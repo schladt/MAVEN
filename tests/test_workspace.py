@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ import uuid
 from tools.memory.boundary import BoundaryError, save_private
 from tools.reconcile_local import LocalStore
 from tools.reconcile_records import TaxonomyError, make_change
-from tools.workspace import SECTIONS, Workspace, WorkspaceMemory
+from tools.workspace import SECTIONS, Workspace, WorkspaceMemory, copy_original, identity, sha
 
 
 def memory_at(root):
@@ -35,6 +36,127 @@ def seed_plan(memory, state='approved'):
     task = seed(memory, 'task', dict(title='Review report', state='completed', added_on='2026-11-27'))
     return seed(memory, 'plan', dict(task_id=task['record_id'], steps=['Read report', 'Sign report'],
                                     state=state, completion_check='Signed report', title='Review'))
+
+
+class CopyOriginalTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.container = Path(self.directory.name).resolve()
+        self.root = self.container / 'project'
+        self.root.mkdir()
+        self.root.chmod(0o755)
+        self.maven = self.root / '.maven'
+        self.maven.mkdir()
+        self.maven.chmod(0o755)
+        self.source = self.root / 'source'
+        self.source.write_bytes(b'private original')
+        self.expected = sha(self.source)
+        self.initial = identity(self.source)
+
+    def test_fresh_and_existing_directories_are_private_under_umask_022(self):
+        original_umask = os.umask(0o022)
+        self.addCleanup(os.umask, original_umask)
+        for category in ('references', 'operational', 'artifacts', 'plans', 'status'):
+            for existing in range(5):
+                with self.subTest(category=category, existing=existing):
+                    root = self.root / f'{category}-{existing}'
+                    root.mkdir()
+                    root.chmod(0o755)
+                    maven = root / '.maven'
+                    maven.mkdir()
+                    maven.chmod(0o755)
+                    unrelated = maven / 'incoming'
+                    unrelated.mkdir()
+                    unrelated.chmod(0o755)
+                    sensitive = maven / 'sensitive'
+                    originals = sensitive / 'workspace-originals'
+                    destination = originals / category / 'original.bin'
+                    managed = (sensitive, originals, destination.parent)
+                    for directory in managed[:existing]:
+                        directory.mkdir()
+                        directory.chmod(0o755)
+                    if existing == 4:
+                        destination.write_bytes(self.source.read_bytes())
+                        destination.chmod(0o600)
+                    untouched = (self.container, self.root, root, maven, unrelated, self.source)
+                    modes = {path: path.stat().st_mode for path in untouched}
+                    result = copy_original(root, self.source, destination.relative_to(root),
+                                           self.expected, self.initial)
+                    self.assertEqual(result, destination)
+                    self.assertEqual(destination.read_bytes(), b'private original')
+                    self.assertEqual(destination.stat().st_mode & 0o7777, 0o600)
+                    for directory in managed:
+                        self.assertEqual(directory.stat().st_mode & 0o7777, 0o700)
+                    self.assertEqual({path: path.stat().st_mode for path in untouched}, modes)
+                    self.assertEqual(identity(self.source), self.initial)
+
+    def test_symlinks_cannot_redirect_directory_permission_changes_or_copy(self):
+        relative = Path('.maven/sensitive/workspace-originals/references/original.bin')
+        for component in range(len(relative.parts)):
+            with self.subTest(component=component):
+                root = self.root / str(component)
+                root.mkdir()
+                external = self.container / f'external-{component}'
+                external.mkdir()
+                external.chmod(0o755)
+                external_file = external / 'original.bin'
+                external_file.write_bytes(b'external original')
+                link = root.joinpath(*relative.parts[:component + 1])
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(external_file if component == len(relative.parts) - 1 else external)
+                with self.assertRaisesRegex(BoundaryError, 'symlinks'):
+                    copy_original(root, self.source, relative, self.expected, self.initial)
+                self.assertEqual(external.stat().st_mode & 0o7777, 0o755)
+                self.assertEqual(external_file.read_bytes(), b'external original')
+                self.assertEqual(set(external.iterdir()), {external_file})
+                self.assertEqual(identity(self.source), self.initial)
+
+    def test_unowned_or_non_directory_components_are_rejected(self):
+        relative = Path('.maven/sensitive/workspace-originals/references/original.bin')
+        lstat = Path.lstat
+        for component in range(len(relative.parts) - 1):
+            for unsafe in ('unowned', 'file'):
+                with self.subTest(component=component, unsafe=unsafe):
+                    root = self.root / f'{component}-{unsafe}'
+                    root.mkdir()
+                    directory = root.joinpath(*relative.parts[:component + 1])
+                    directory.parent.mkdir(parents=True, exist_ok=True)
+                    if unsafe == 'file':
+                        directory.write_bytes(b'not a directory')
+                    else:
+                        directory.mkdir()
+                        directory.chmod(0o755)
+                    def directory_info(path, *args, **kwargs):
+                        info = lstat(path, *args, **kwargs)
+                        if path == directory and unsafe == 'unowned':
+                            values = list(info)
+                            values[4] = os.getuid() + 1
+                            return os.stat_result(values)
+                        return info
+                    with patch.object(Path, 'lstat', directory_info), self.assertRaises(BoundaryError):
+                        copy_original(root, self.source, relative, self.expected, self.initial)
+                    if unsafe == 'unowned':
+                        self.assertEqual(directory.stat().st_mode & 0o7777, 0o755)
+                        self.assertEqual(list(directory.iterdir()), [])
+                    else:
+                        self.assertEqual(directory.read_bytes(), b'not a directory')
+                    self.assertEqual(identity(self.source), self.initial)
+
+    def test_destinations_outside_managed_categories_are_rejected(self):
+        targets = ('../escaped.bin', self.container / 'escaped.bin', 'original.bin',
+                   '.maven/sensitive/other/original.bin',
+                   '.maven/sensitive/workspace-originals/original.bin',
+                   '.maven/sensitive/workspace-originals/references/../../escaped.bin')
+        modes = {path: path.stat().st_mode for path in (self.container, self.root, self.maven)}
+        for target in targets:
+            with self.subTest(target=target), self.assertRaises(BoundaryError):
+                copy_original(self.root, self.source, target, self.expected, self.initial)
+        self.assertEqual({path: path.stat().st_mode for path in modes}, modes)
+        self.assertEqual(set(self.container.iterdir()), {self.root})
+        self.assertEqual(set(self.root.iterdir()), {self.maven, self.source})
+        self.assertEqual(list(self.maven.iterdir()), [])
+        self.assertEqual(identity(self.source), self.initial)
 
 
 class WorkspaceTests(unittest.TestCase):

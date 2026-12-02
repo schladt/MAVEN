@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import uuid
 
@@ -82,9 +83,21 @@ def workspace_lock(root):
 
 
 def copy_original(root, source, target, expected, initial):
+    root = Path(root).resolve()
     target = private_path(root, target)
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    target.parent.chmod(0o700)
+    originals = root / '.maven/sensitive/workspace-originals'
+    if not target.parent.is_relative_to(originals) or target.parent == originals:
+        raise BoundaryError('private original requires a workspace-originals category')
+    directory = root
+    for part in target.relative_to(root).parts[:-1]:
+        directory /= part
+        if not directory.exists():
+            directory.mkdir(mode=0o700)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise BoundaryError('private original directories must be owner-controlled')
+        if directory != root / '.maven':
+            directory.chmod(0o700)
     if target.exists():
         if not target.is_file() or sha(target) != expected:
             raise BoundaryError('private original destination collision; source retained')
