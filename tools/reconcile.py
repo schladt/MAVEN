@@ -138,8 +138,6 @@ def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local
         if not different:
             if handoffs['status'] == 'not_supported':
                 result['routing'] = {'status': 'not_supported'}
-            elif inbox.routing_token == right['token']:
-                result['routing'] = {'status': 'current', 'unchanged': True}
             else:
                 result['routing'] = publish(local, cloud, left, right)
     if not different or verify:

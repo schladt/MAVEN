@@ -195,7 +195,15 @@ class HandoffDeliveryTests(unittest.TestCase):
         self.assertEqual(inspect_views(self.a, self.cloud)['routing']['status'], 'current')
         self.assertEqual({(r['kind'], r['value']) for r in self.cloud.rules}, {
             ('person', 'guest'), ('person', 'guest@guest.test'), ('thread', 'gmail:owner@owner.test/a/b'),
-            ('thread', 'signal:fixture/digest'), ('signal_group', 'signal:fixture/group:G/+=')})
+        })
+
+    def test_bounded_slack_pointers_do_not_route_future_dms_or_channel_messages(self):
+        for n, conv in enumerate(('D123', 'G456', 'C789'), 1):
+            self.replicate(uid(n), 'entity', dict(type='comms-pointer', name='Bounded evidence', source='slack:work',
+                           thread_id=f'T:{conv}:123.4', conversation=conv, until='2026-12-01', participants=[]))
+        inspect_views(self.a, self.cloud)
+        self.assertEqual({(r['kind'], r['value']) for r in self.cloud.rules},
+                         {('thread', f'slack:work/T:{conv}:123.4') for conv in ('D123', 'G456', 'C789')})
 
     def test_approved_effects_never_upload_unpublished_history_even_with_equal_currents(self):
         new, existing = uid(1), uid(2)
@@ -244,7 +252,8 @@ class HandoffDeliveryTests(unittest.TestCase):
         self.replicate(brief, 'brief', dict(owner='Me Only', people=['Me Only', {'name': 'A Person', 'email': 'a@fixture.test'}],
                                             organizations=['Fixture Org'], purpose='Never project this prose'))
         self.replicate(override, 'entity', dict(type='routing-rules', name='Review rules',
-                       include={'meeting_title': ['  Weekly   Review ']}, exclude={'email_domain': ['Private.Test']}))
+                       include={'meeting_title': ['  Weekly   Review '], 'slack_conversation': ['slack:Fixture/C999'],
+                                'signal_group': ['signal:fixture/group:explicit']}, exclude={'email_domain': ['Private.Test']}))
         self.replicate(pointer, 'entity', dict(type='comms-pointer', name='Never Index Pointer Name', source='slack:Fixture',
                        thread_id='TEAM:C123:TS', participants=['Many', 'Other', 'Members'], why='Never project this either'))
         self.replicate(uid(3), 'entity', dict(type='contact', name='A Contact', email='contact@Gmail.com'))
@@ -255,9 +264,13 @@ class HandoffDeliveryTests(unittest.TestCase):
                                  ('email_domain', 'fixture.test', 'include', brief), ('organization', 'fixture org', 'include', brief),
                                  ('person', 'a contact', 'include', uid(3)), ('person', 'contact@gmail.com', 'include', uid(3)),
                                  ('meeting_title', 'weekly review', 'include', override), ('email_domain', 'private.test', 'exclude', override),
-                                 ('slack_conversation', 'slack:Fixture/C123', 'include', pointer),
+                                 ('slack_conversation', 'slack:Fixture/C999', 'include', override),
+                                 ('signal_group', 'signal:fixture/group:explicit', 'include', override),
                                  ('thread', 'slack:Fixture/TEAM:C123:TS', 'include', pointer)})
-        self.assertEqual(inspect_views(self.a, self.cloud, verify=True)['routing'], {'status': 'current', 'unchanged': True})
+        # A prior client published an over-broad rule at this same project token.
+        self.cloud.rules.append(dict(kind='slack_conversation', value='slack:Fixture/C123', mode='include', record_id=pointer))
+        self.assertEqual(inspect_views(self.a, self.cloud, verify=True)['routing']['status'], 'current')
+        self.assertFalse(any(r['value'] == 'slack:Fixture/C123' for r in self.cloud.rules))
         entry = put(self.a, override, 'entity', dict(type='routing-rules', name='Retired rules', state='retired'))
         self.assertEqual(inspect_views(self.a, self.cloud)['status'], 'review_required')
         self.cloud.apply([entry], self.cloud.inventory()['token'])

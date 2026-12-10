@@ -143,15 +143,10 @@ def derive_rules(records):
             provider, _, account = source.partition(':')
             if '@' in account:
                 owners.add(_text(account))
-            if isinstance(thread, str) and thread:
+            # Signal's thread_id hashes the whole conversation, not a bounded thread.
+            if (provider != 'signal' and isinstance(thread, str) and thread
+                    and not (provider == 'slack' and thread == conversation)):
                 add(key, 'thread', source + '/' + thread)
-            if provider == 'slack':
-                if not conversation and isinstance(thread, str) and thread.count(':') == 2:
-                    _, conversation, _ = thread.split(':')
-                if isinstance(conversation, str) and re.fullmatch(r'[CDG][A-Za-z0-9]+', conversation):
-                    add(key, 'slack_conversation', source + '/' + conversation)
-            if provider == 'signal' and isinstance(conversation, str) and conversation.startswith('group:'):
-                add(key, 'signal_group', source + '/' + conversation)
             participants = data.get('participants')
             if isinstance(participants, list):
                 if len(participants) <= 2 and provider not in ('slack', 'anarlog') and not (

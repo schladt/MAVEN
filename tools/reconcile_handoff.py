@@ -125,7 +125,6 @@ class Inbox:
         self.local, self.cloud = local, cloud
         self.local_token, self.cloud_token = local_token, cloud_token
         self.a, self.b = a, b
-        self.routing_token = None
         self.reinspect = False
         self.report = {'status': 'checked', 'delivered': 0, 'awaiting_verification': 0, 'conflicts': 0, 'conflict_ids': []}
 
@@ -221,8 +220,6 @@ class Inbox:
                 items = page.get('items') if isinstance(page, dict) else None
                 if not isinstance(items, list) or 'next_after_id' not in page:
                     raise MemoryClientError('snapshot_incomplete')
-                if cursor is None:
-                    self.routing_token = page.get('routing_token')
                 for item in items:
                     key = record_uuid(item.get('id') if isinstance(item, dict) else None)
                     if cursor is not None and key <= cursor:
