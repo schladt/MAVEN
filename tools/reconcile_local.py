@@ -147,6 +147,36 @@ class LocalStore:
         if actual != expected:
             raise StaleView("local project changed; inspect the current inventory")
 
+    @staticmethod
+    def _has_handoffs(db):
+        return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='applied_handoff'").fetchone()
+
+    @classmethod
+    def _forget_handoffs(cls, db, targets, *, retired=False):
+        if (targets or retired) and cls._has_handoffs(db):
+            if retired:
+                db.execute("DELETE FROM applied_handoff")
+            else:
+                db.executemany("DELETE FROM applied_handoff WHERE id IN "
+                               "(SELECT id FROM applied_handoff WHERE target=?)", ((key,) for key in targets))
+
+    def handoff_digest(self, handoff_id, expected_token):
+        with self._transaction() as (db, token):
+            self._guard(token, expected_token)
+            if self._has_handoffs(db):
+                row = db.execute("SELECT digest FROM applied_handoff WHERE id=? LIMIT 1", (handoff_id,)).fetchone()
+                return row[0] if row else None
+            return None
+
+    def routing_records(self, expected_token):
+        """Stream only routing inputs from one pinned SQLite snapshot, without history."""
+        with self._transaction() as (db, token):
+            self._guard(token, expected_token)
+            for record, in db.execute("SELECT record FROM records WHERE kind='brief' OR (kind='entity' AND "
+                                      "json_extract(record,'$.data.type') IN "
+                                      "('contact','person','organization','comms-pointer','routing-rules')) ORDER BY id"):
+                yield json.loads(record)
+
     def install_redactions(self, ids, *, retired=False):
         """Apply learned, authoritative markers without loading stale payloads into Python.
 
@@ -156,6 +186,7 @@ class LocalStore:
         if not ids and not retired:
             return
         with self._transaction(write=True, redacting=True) as (db, token):
+            self._forget_handoffs(db, ids, retired=retired)
             changed = False
             for key in ids:
                 record = {"erased": True, "id": record_uuid(key), "written_at": REDACTION_TIMESTAMP}
@@ -226,7 +257,7 @@ class LocalStore:
                 result.append(envelope)
             return result
 
-    def apply(self, changes: list[dict], expected_token: str, *, strict_current=True) -> dict:
+    def apply(self, changes: list[dict], expected_token: str, *, strict_current=True, handoff=None) -> dict:
         _batch(changes)
         encoded = {}
         for envelope in changes:
@@ -237,6 +268,18 @@ class LocalStore:
             encoded[key] = (canonical(envelope["record"]), canonical(envelope["history"]), envelope)
         with self._transaction(write=True) as (db, token):
             self._guard(token, expected_token)
+            if handoff is not None:
+                # This additive, content-free journal remains invisible to older
+                # clients. Its rows and ALL record effects commit or roll back together.
+                delivery_id, payload_digest, targets = handoff
+                db.execute("CREATE TABLE IF NOT EXISTS applied_handoff (id TEXT NOT NULL, digest TEXT NOT NULL, "
+                           "target TEXT NOT NULL, PRIMARY KEY(id,target)) WITHOUT ROWID")
+                db.execute("CREATE INDEX IF NOT EXISTS applied_by_target ON applied_handoff(target)")
+                row = db.execute("SELECT digest FROM applied_handoff WHERE id=? LIMIT 1", (delivery_id,)).fetchone()
+                if row and row[0] != payload_digest:
+                    raise ValueError("handoff digest conflicts with local receipt")
+                db.executemany("INSERT OR IGNORE INTO applied_handoff VALUES (?,?,?)",
+                               ((delivery_id, payload_digest, target) for target in targets))
             changed = []
             retyped_tasks = []
             for key, (record, history, envelope) in encoded.items():
@@ -257,6 +300,7 @@ class LocalStore:
                            (key, item["kind"], canonical(item), record, history))
                 changed.append(key)
             if changed:
+                self._forget_handoffs(db, [key for key in changed if encoded[key][2]['record'].get('erased')])
                 # Check the final state under the write lock; failure rolls back the entire batch.
                 if strict_current:
                     for key in changed:

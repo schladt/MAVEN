@@ -21,7 +21,7 @@ from botocore import exceptions as aws_exceptions
 from botocore.session import Session as BotocoreSession
 import requests
 
-from .validation import CLIENT_PROTOCOL, MUTATION_ROUTES, ROUTES, SCHEMA_VERSION
+from .validation import CLIENT_PROTOCOL, MUTATION_ROUTES, ROUTES, SCHEMA_VERSION, handoff_mutation
 
 REGION = 'us-east-1'
 MAX_RESPONSE = 256 * 1024
@@ -274,6 +274,8 @@ class MemoryClient:
                     result = json.loads(content)
                 except (ValueError, RecursionError):
                     raise MemoryClientError('service_response_unavailable') from None
+                if route == '/v1/reconcile/handoff' and response.status_code == 404 and result == {'message': 'Not Found'}:
+                    raise MemoryClientError('unsupported_operation')
                 if not isinstance(result, dict) or not isinstance(result.get('status'), str):
                     raise MemoryClientError('service_response_unavailable')
                 return response.status_code, result
@@ -290,6 +292,8 @@ class MemoryClient:
         if route not in ROUTES:
             raise MemoryClientError('unsupported_operation')
         deadline = time.monotonic() + budget
+        mutation = route in MUTATION_ROUTES or handoff_mutation(route, body)
+        nonreplayable = route == '/v1/reconcile/apply' or handoff_mutation(route, body)
         request_key = body.get('request_key') if route in MUTATION_ROUTES else None
         uncertain = False
         delay = 0.5
@@ -297,20 +301,21 @@ class MemoryClient:
             current_route = '/v1/operations/lookup' if uncertain else route
             current_body = {'request_key': request_key} if uncertain else body
             try:
+                read_only = uncertain or not mutation
                 def post():
                     response = self._post(current_route, current_body, deadline-time.monotonic())
-                    if (current_route not in MUTATION_ROUTES and response[0] == 503
+                    if (read_only and response[0] == 503
                             and response[1].get('status') == 'warming'):
                         raise MemoryClientError('warming')
                     return response
                 status, result = (wait_for_read_only(post, budget=max(0.0, deadline-time.monotonic()))
-                                  if current_route not in MUTATION_ROUTES else post())
+                                  if read_only else post())
             except MemoryClientError as error:
                 if error.code not in ('transport_unavailable', 'service_response_unavailable'):
                     raise MemoryClientError('outcome_unknown' if uncertain else error.code,
                                             request_key=request_key,
                                             detail=None if uncertain else error.detail) from None
-                if route == '/v1/reconcile/apply':
+                if nonreplayable:
                     raise MemoryClientError('outcome_unknown') from None
                 if request_key:
                     uncertain = True
@@ -324,7 +329,10 @@ class MemoryClient:
                     # A lookup receipt proves only that this key committed, not that it
                     # committed this body; callers verify reconciled writes by read-back.
                     return {**result, 'reconciled': True} if uncertain else result
-                if route == '/v1/reconcile/apply' and (status >= 500 or status == 200):
+                if (route == '/v1/reconcile/handoff' and code == 'database_statement_rejected'
+                        and result.get('detail') == 'SQLSTATE: 42883'):
+                    raise MemoryClientError('unsupported_operation')
+                if nonreplayable and (status >= 500 or status == 200):
                     # There is no request journal. Rediscover actual state on the next reconcile.
                     raise MemoryClientError('outcome_unknown')
                 if uncertain and status == 404:

@@ -774,6 +774,9 @@
                       "Fn::Sub": "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MemoryApi}/$default/POST/v1/reconcile/inventory"
                     },
                     {
+                      "Fn::Sub": "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MemoryApi}/$default/POST/v1/reconcile/handoff"
+                    },
+                    {
                       "Fn::Sub": "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MemoryApi}/$default/POST/v1/reconcile/markers"
                     },
                     {
@@ -1188,6 +1191,21 @@
         "Principal": "apigateway.amazonaws.com",
         "SourceAccount": {"Ref": "AWS::AccountId"},
         "SourceArn": {"Fn::Sub": "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MemoryApi}/$default/POST/v1/reconcile/apply"}
+      }
+    },
+    "ReconcileHandoffRoute": {
+      "Type": "AWS::ApiGatewayV2::Route", "Condition": "ApprovedTarget",
+      "Properties": {
+        "ApiId": {"Ref": "MemoryApi"}, "RouteKey": "POST /v1/reconcile/handoff", "AuthorizationType": "AWS_IAM",
+        "Target": {"Fn::Join": ["/", ["integrations", {"Ref": "MemoryIntegration"}]]}
+      }
+    },
+    "ReconcileHandoffInvokePermission": {
+      "Type": "AWS::Lambda::Permission", "Condition": "ApprovedTarget",
+      "Properties": {
+        "Action": "lambda:InvokeFunction", "FunctionName": {"Ref": "MemoryFunction"},
+        "Principal": "apigateway.amazonaws.com", "SourceAccount": {"Ref": "AWS::AccountId"},
+        "SourceArn": {"Fn::Sub": "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MemoryApi}/$default/POST/v1/reconcile/handoff"}
       }
     },
     "ReconcileMarkersRoute": {

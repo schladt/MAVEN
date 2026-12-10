@@ -12,6 +12,9 @@ TAXONOMY_VERSION = 2
 
 def validate_request(route, request):
     action = route.rsplit('/', 1)[-1]
+    if action == 'handoff':
+        from .handoff import validate_request as validate_handoff
+        return validate_handoff(request)
     required = {'instance_id', 'recovery_epoch'}
     optional = set()
     if action != 'status':
@@ -71,6 +74,36 @@ def validate_request(route, request):
 def perform(store, route, request, expected):
     from .store import route_result
     action = route.rsplit('/', 1)[-1]
+
+    if action == 'handoff':
+        from .handoff import rerouted
+        from .validation import HANDOFF_READ_OPS
+
+        def handoff(body, tx=None):
+            raw = store.db.json_scalar('maven.handoff_request(CAST(:request AS jsonb))',
+                                       {'request': canonical(body)}, tx, overflow_status='snapshot_incomplete')
+            value, generation = store.envelope(raw, expected)
+            return route_result(value.get('result')), generation
+
+        op = request['op']
+        if op in HANDOFF_READ_OPS:
+            return handoff(request)
+        with store.db.transaction(timeouts=False) as tx:
+            if op == 'reroute':
+                # Both route locks live until commit. A lost reply is resolved by
+                # the original route's terminal receipt, without another transfer.
+                value, generation = handoff({**request, 'op': 'prepare_reroute'}, tx)
+                if 'payload' in value:
+                    mapped = rerouted(value['payload'], request['destination_project_id'], request['id'])
+                    value, generation = handoff({**request, 'wire': canonical(mapped)}, tx)
+            elif op == 'enqueue':
+                body = {k: v for k, v in request.items() if k != 'payload'}
+                value, generation = handoff({**body, 'wire': canonical(request['payload'])}, tx)
+            else:
+                value, generation = handoff(request, tx)
+            if store.control() != expected:
+                raise MemoryError('context_stale')
+        return value, generation
 
     if action == 'markers':
         raw = store.db.json_scalar('maven.redaction_delivery(CAST(:request AS jsonb))',

@@ -1,8 +1,9 @@
 """Session-free facade over the selected instance's signed IAM service (never the database)."""
-from tools.reconcile_records import KINDS, MAX_BATCH, V2_KINDS, record_uuid, redaction_target, validate_project_envelope
+from datetime import datetime
+from tools.reconcile_records import KINDS, MAX_BATCH, V2_KINDS, digest, record_uuid, redaction_target, validate_project_envelope
 from .client import MemoryClientError
 from .reconcile_transport import TAXONOMY_VERSION, TOKEN
-from .validation import MemoryError, validate
+from .validation import HANDOFF_READ_OPS, MemoryError, handoff_mutation, validate
 
 
 _INVENTORY_KINDS = KINDS | V2_KINDS
@@ -11,6 +12,7 @@ _INVENTORY_KINDS = KINDS | V2_KINDS
 def _request(client, action, body):
     route = '/v1/reconcile/' + action
     request = {**body, 'instance_id': client.config['instance_id'], 'recovery_epoch': client.config['recovery_epoch']}
+    uncertain = action == 'apply' or handoff_mutation(route, request)
     try:
         validate(route, request)
     except MemoryError as exc:
@@ -19,10 +21,10 @@ def _request(client, action, body):
         response = client.invoke(route, request)
     except MemoryClientError as exc:
         if exc.code in {'service_response_unavailable', 'invalid_service_response'}:
-            raise MemoryClientError('outcome_unknown' if action == 'apply' else 'snapshot_incomplete') from None
+            raise MemoryClientError('outcome_unknown' if uncertain else 'snapshot_incomplete') from None
         raise
     if not isinstance(response, dict) or response.get('status') != 'ready' or not isinstance(response.get('data'), dict):
-        raise MemoryClientError('outcome_unknown' if action == 'apply' else 'snapshot_incomplete')
+        raise MemoryClientError('outcome_unknown' if uncertain else 'snapshot_incomplete')
     return response['data']
 
 
@@ -59,6 +61,59 @@ def _item(entry):
             and isinstance(entry.get('state', ''), str) and len(entry.get('state', '')) <= 80)
 
 
+def _handoff_result(op, args, project, data):
+    from .handoff import validate_payload, validate_rules
+
+    def receipt(row, states, *, staged=False):
+        keys = {'id', 'created_at', 'project_id', 'state', 'digest'}
+        if (not isinstance(row, dict) or row.keys() != (keys | {'payload'} if staged else keys)
+                or row['project_id'] != args.get('destination_project_id', project)
+                or row['state'] not in states or record_uuid(row['id']) != args.get('id', row['id'])):
+            return False
+        if not isinstance(row['created_at'], str) or len(row['created_at']) > 40 or datetime.fromisoformat(row['created_at']).utcoffset() is None:
+            return False
+        if row['state'] == 'erased':
+            return row['digest'] is None
+        if not _token(row['digest']) or op != 'reroute' and row['digest'] != args.get('digest', row['digest']):
+            return False
+        if staged:
+            validate_payload(row['payload'])
+            return row['digest'] == digest(row['payload'])
+        return op != 'enqueue' or row['digest'] == digest(args['payload'])
+
+    if op == 'publish':
+        return data == {'token': args['expected_token']}
+    if op not in ('pending', 'directory'):
+        states = ('pending', 'claimed', 'rejected', 'cancelled', 'rerouted', 'delivered', 'erased')
+        expected = {'claim': ('claimed',), 'ack': ('delivered',), 'cancel': ('cancelled',), 'reject': ('rejected',)}
+        return receipt(data, expected.get(op, states))
+    if op == 'pending':
+        if data.keys() != {'items', 'next_after_id', 'routing_token'} or data['routing_token'] is not None and not _token(data['routing_token']):
+            return False
+        rows, key = data['items'], 'id'
+    else:
+        if (data.keys() != {'projects', 'next_after_id', 'directory_token'} or not _token(data['directory_token'])
+                or data['directory_token'] != args.get('expected_directory_token', data['directory_token'])):
+            return False
+        rows, key = data['projects'], 'project_id'
+    if not isinstance(rows, list) or len(rows) > 4:
+        return False
+    previous = args.get('after_id', '')
+    for row in rows:
+        if op == 'pending':
+            if not receipt(row, ('pending', 'claimed'), staged=True):
+                return False
+        else:
+            if not isinstance(row, dict) or row.keys() != {'project_id', 'label', 'rules'} or not isinstance(row['label'], str) or len(row['label']) > 240:
+                return False
+            if row['rules'] is not None:
+                validate_rules(row['rules'])
+        if record_uuid(row[key]) <= previous:
+            return False
+        previous = row[key]
+    return data['next_after_id'] is None or bool(rows) and data['next_after_id'] == previous
+
+
 class CloudStore:
     def __init__(self, client, project_id):
         self.client = client
@@ -66,6 +121,18 @@ class CloudStore:
 
     def _call(self, action, **args):
         return _request(self.client, action, {'project_id': self.project_id, **args})
+
+    def handoff(self, op, **kwargs):
+        """Call the owner's bounded queue/directory using this project's binding."""
+        if {'project_id', 'instance_id', 'recovery_epoch'} & kwargs.keys():
+            raise MemoryClientError('invalid_request')
+        data = self._call('handoff', op=op, **kwargs)
+        try:
+            if _handoff_result(op, kwargs, self.project_id, data):
+                return data
+        except (MemoryError, TypeError, ValueError):
+            pass
+        raise MemoryClientError('snapshot_incomplete' if op in HANDOFF_READ_OPS else 'outcome_unknown')
 
     def marker_pages(self, project_id=None):
         """Read the complete permanent set, even for projects barred from normal reads."""

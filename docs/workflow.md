@@ -40,6 +40,14 @@ If the owner intentionally deleted the **entire** preserved directory, run `mave
 
 Acknowledging deletion skips only the missing directory. If the project is later retired, MAVEN still removes the saved project details and old approval from the local file that recorded the switch.
 
+## Deliver an approved item to another project
+
+`maven-handoff directory` lists active cloud project UUIDs, labels and rules. A folder on the reviewing machine is not required. The default destination is configured Home; `rules: null` means no current projection. UUID filtering uses the existing owner identity, not separate project credentials.
+
+Approve **what to do and where it goes** together. Submit the approved payload once with `maven-handoff enqueue --project UUID --id HANDOFF_UUID --payload PRIVATE_JSON_FILE`. Keep the review item ID stable; the CLI can derive new record IDs for create actions. Inspect `maven-handoff status --project UUID --id HANDOFF_UUID` after a lost reply. `pending` means queued, `claimed` means delivery may already be in progress, `delivered` means the destination effects were verified. Use `pending --project UUID` to inspect the inbox. Do not issue a new handoff ID to fix a lost response.
+
+On the next requested reconcile on any device holding that project, fresh inspect/verify handles its inbox, even when its local and cloud records already match. Failed/conflicting items stay visible; they do not block unrelated work. Check the handoff and routing outcomes separately from record convergence. Source messages stay in the vault. See the [handoff contract](../maven_resources/templates/skills/maven/references/reconcile.md#approved-communications-handoffs) for action shapes and rule overrides.
+
 ## Optional Git publication
 
 Memory does not need Git. Only ask to configure or publish Git when that external effect is intended. Review the actual current branch, remote and accepted push URL; never embed credentials in the URL. Publication requires the destination already to equal the reviewed HEAD. Before publishing, review the exact candidate: paths and bytes, commit message, HEAD and destination, configured checks and their results, and proposed effects. Actual owner approval and confirmation that relevant writers have stopped apply to **that candidate only**. Changed bytes, branch, destination or check results invalidate the review. Approving a candidate with failed checks does not make it integration-ready. A saved decision, a reconcile or a previously approved push grants no new publication approval.

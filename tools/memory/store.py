@@ -10,7 +10,7 @@ import time
 
 from . import redaction_ledger as ledger
 from .validation import (MEMORY_ROUTES, MemoryError, MUTATION_ROUTES, RECONCILE_ROUTES, SCHEMA_VERSION, canonical, decode_json, digest,
-                         fields, uuid_string)
+                         fields, handoff_mutation, uuid_string)
 
 CONTROL_KEYS = {"instance_id", "recovery_epoch", "schema_version", "state", "data_scope"}
 ROLLOUT_SCOPE = "owner_memory"
@@ -327,7 +327,7 @@ class Store:
 
     def perform(self, route, request, actor, *, client_protocol=1):
         """Return (result, authority_generation) for one validated request."""
-        mutation = route in WRITE_ROUTES
+        mutation = route in WRITE_ROUTES or handoff_mutation(route, request)
         expected = self.control()
         self.db.service_fence = expected
         if route in RECONCILE_ROUTES:

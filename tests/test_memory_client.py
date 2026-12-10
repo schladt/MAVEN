@@ -461,6 +461,15 @@ class InstructionClientBoundaries(unittest.TestCase):
         self.assertEqual(failure.exception.code, 'outcome_unknown')
         self.assertEqual(failure.exception.request_key, KEY)
 
+    def test_handoff_writer_does_not_replay_unknown_writes_or_misreport_missing_schema(self):
+        route = '/v1/reconcile/handoff'
+        for failure, code in ((MemoryClientError('transport_unavailable'), 'outcome_unknown'),
+                              ((500, {'status': 'database_statement_rejected', 'detail': 'SQLSTATE: 42883'}), 'unsupported_operation')):
+            with self.subTest(code=code), patch.object(self.client, '_post', side_effect=[failure]) as post:
+                with self.assertRaisesRegex(MemoryClientError, code):
+                    self.client.invoke(route, {'op': 'ack'})
+                post.assert_called_once()
+
     def test_rejected_database_statement_is_not_reported_as_unknown_or_retried(self):
         rejection = (500, {'status': 'database_statement_rejected', 'detail': 'SQLSTATE: 42725'})
         for route in ('/v1/proposals/create', '/v1/proposals/resolve'):

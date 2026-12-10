@@ -173,7 +173,7 @@ def create_server(application=None):
                         ids: list[str] | None = None, choices: list[Choice] | None = None,
                         after_id: str | None = None, limit: int = 100, use_home: bool = False,
                         interactive_login: bool = False, include_history: bool = False) -> dict[str, Any]:
-        """Inspect, read current records (include_history for revisions), apply reviewed choices, or verify. Terminal markers are enforced first. Only apply uploads choices. Supply both observed tokens for paging; sign-in resumes only a fresh inspection."""
+        """Inspect, read pinned records, apply reviewed choices, or verify. Fresh inspection/verification enforces terminal markers, delivers already-approved handoffs, and refreshes routing only on verified sync. Other differences need reviewed choices. Supply both tokens for paging."""
         from tools.memory.reconcile_cloud import CloudStore
         from tools.project import load_project, require_binding
 

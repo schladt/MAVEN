@@ -118,6 +118,14 @@ def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local
         raise ValueError('invalid page or missing pinned view')
     left, right = _views(local, cloud, local_token, cloud_token)
     a, b = _by_id(left), _by_id(right)
+    inbox = None
+    if after_id is None and hasattr(cloud, 'handoff') and (verify or not local_token and not cloud_token):
+        from tools.reconcile_handoff import Inbox, publish
+        inbox = Inbox(local, cloud, a, b, left['token'], right['token'])
+        handoffs = inbox.drain()
+        if inbox.reinspect:
+            left, right = _views(local, cloud)
+            a, b = _by_id(left), _by_id(right)
     keys = sorted(a.keys() | b.keys())
     def same(key):
         return key in a and key in b and a[key]['digest'] == b[key]['digest']
@@ -125,6 +133,15 @@ def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local
     result = {'project_id': local.project_id, 'local_token': left['token'], 'cloud_token': right['token'],
               'total': len(keys), 'different': different,
               'status': 'synced' if not different else 'review_required'}
+    if inbox is not None:
+        result['handoffs'] = handoffs
+        if not different:
+            if handoffs['status'] == 'not_supported':
+                result['routing'] = {'status': 'not_supported'}
+            elif inbox.routing_token == right['token']:
+                result['routing'] = {'status': 'current', 'unchanged': True}
+            else:
+                result['routing'] = publish(local, cloud, left, right)
     if not different or verify:
         return result
     if after_id is not None and after_id not in a and after_id not in b:

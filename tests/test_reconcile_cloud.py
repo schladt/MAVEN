@@ -49,7 +49,7 @@ def ready(data):
 class ReconciliationBoundaryTests(unittest.TestCase):
     def test_every_route_refuses_approval_role_before_provider_access(self):
         with patch.object(service, 'configuration', return_value=CONFIG), patch.object(service, 'make_store') as provider:
-            for action in ('status', 'inventory', 'read', 'apply', 'markers'):
+            for action in ('status', 'inventory', 'read', 'apply', 'markers', 'handoff'):
                 with self.subTest(action=action):
                     self.assertEqual(service.handler(event(action, {}, 'MavenApproval'), None)['statusCode'], 403)
             provider.assert_not_called()
@@ -234,6 +234,9 @@ class SQLTransport:
         self.conn = conn
 
     def json_scalar(self, expression, values, tx=None, **kwargs):
+        if expression == 'maven.handoff_request(CAST(:request AS jsonb))':
+            from test_memory_concurrency import literal
+            return '\n'.join(self.conn.query('SELECT maven.handoff_request(' + literal(json.loads(values['request'])) + ');'))
         if expression == 'maven.redaction_delivery(CAST(:request AS jsonb))':
             from test_memory_concurrency import literal
             return '\n'.join(self.conn.query('SELECT maven.redaction_delivery(' + literal(json.loads(values['request'])) + ');'))
@@ -293,7 +296,7 @@ class Endpoint:
 @unittest.skipUnless(shutil.which('psql') and os.getenv('MAVEN_MEMORY_TEST_DSN')
                      and os.getenv('MAVEN_MEMORY_TEST_ALLOW_CREATE_DATABASE') == '1',
                      'requires psql and an explicitly disposable local PostgreSQL cluster')
-class PostgreSQLReconciliationTests(unittest.TestCase):
+class PostgreSQLReconciliationFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from test_memory_concurrency import database_dsn, run_sql
@@ -318,18 +321,29 @@ class PostgreSQLReconciliationTests(unittest.TestCase):
         return conn
 
     def setUp(self):
-        from test_memory_concurrency import literal
         self.conn = self.connect()
-        self.project = str(uuid4())
-        self.project_request = {'record_id': self.project, 'request_key': str(uuid4()), 'expected_revision': 0,
-                                'kind': 'entity', 'classification': 'Sensitive', 'data_scope': 'owner',
-                                'data': {'entity_type': 'project', 'name': 'Reconcile fixture', 'aliases': []},
-                                'source': {'origin': 'test', 'excerpt': 'project selected'}, 'change_reason': 'fixture'}
-        # Reviewed project administration remains available without creating any approved pages.
-        self.assertEqual(self.conn.json("maven.memory_request('/v1/memory/write'," + literal(self.project_request)
-                         + f",'{digest(self.project_request)}',NULL,'fixture',{CLIENT_PROTOCOL})->'result'")['revision'], 1)
         self.client = Endpoint(self.conn)
-        self.cloud = CloudStore(self.client, self.project)
+        self.cloud = self.create_cloud()
+        self.project = self.cloud.project_id
+
+    @staticmethod
+    def project_body(project_id, label):
+        return {'record_id': project_id, 'request_key': str(uuid4()), 'expected_revision': 0,
+                'kind': 'entity', 'classification': 'Sensitive', 'data_scope': 'owner',
+                'data': {'entity_type': 'project', 'name': label, 'aliases': []},
+                'source': {'origin': 'test', 'excerpt': 'project selected'}, 'change_reason': 'fixture'}
+
+    def create_cloud(self, project_id=None, label='Reconcile fixture'):
+        from test_memory_concurrency import literal
+        project_id = project_id or str(uuid4())
+        project_request = self.project_body(project_id, label)
+        # Reviewed project administration remains available without creating any approved pages.
+        self.assertEqual(self.conn.json("maven.memory_request('/v1/memory/write'," + literal(project_request)
+                         + f",'{digest(project_request)}',NULL,'fixture',{CLIENT_PROTOCOL})->'result'")['revision'], 1)
+        return CloudStore(self.client, project_id)
+
+
+class PostgreSQLReconciliationTests(PostgreSQLReconciliationFixture):
 
     def test_scope_and_archive_barriers_without_session_or_instructions(self):
         self.assertEqual(status(self.client), {**TARGET, 'capability': 'project_reconcile_v1'})
@@ -369,7 +383,7 @@ class PostgreSQLReconciliationTests(unittest.TestCase):
         stored = self.conn.query(f"SELECT wire||item::text FROM maven.reconcile_records WHERE project_id='{self.project}' AND id='{rid}';")[-1]
         self.assertNotIn('former-unique-wording', stored)
         self.assertNotIn('updated wording', stored)
-        dto = {**self.project_request, 'kind': 'note', 'project_id': self.project, 'data': {'title': 'legacy'}}
+        dto = {**self.project_body(self.project, 'fixture'), 'kind': 'note', 'project_id': self.project, 'data': {'title': 'legacy'}}
         result = self.conn.json("maven.memory_request('/v1/memory/write'," + literal(dto) + ",repeat('a',64),NULL,'fixture',4)")
         self.assertEqual(result['result']['status'], 'client_incompatible')
 

@@ -19,7 +19,8 @@ MEMORY_KINDS = {"entity", "fact", "relationship", "task", "decision", "risk",
 MEMORY_ROUTES = {"/v1/memory/" + action for action in ("write", "read", "search", "context",
                                                        "secret_lookup", "secret_catalog",
                                                        "secret_adapter_policy", "secret_adapter_consume")}
-RECONCILE_ROUTES = {"/v1/reconcile/" + action for action in ("status", "inventory", "read", "apply", "markers")}
+RECONCILE_ROUTES = {"/v1/reconcile/" + action for action in ("status", "inventory", "read", "apply", "markers", "handoff")}
+HANDOFF_READ_OPS = ('directory', 'status', 'pending')
 APPROVAL_ROUTES = {"/v1/proposals/challenge", "/v1/proposals/resolve"}
 MUTATION_ROUTES = {"/v1/proposals/create", "/v1/proposals/resolve", "/v1/reconcile/apply",
                    "/v1/memory/write", "/v1/memory/secret_catalog"}
@@ -33,9 +34,15 @@ CLIENT_PROTOCOL = 4
 
 
 
+def handoff_mutation(route, body):
+    return route == "/v1/reconcile/handoff" and body.get("op") not in HANDOFF_READ_OPS
+
+
 def request_limit(route):
     if route == "/v1/reconcile/apply":
         return 1024 * 1024
+    if route == "/v1/reconcile/handoff":
+        return 65536
     if route in ("/v1/memory/write", "/v1/memory/secret_catalog", "/v1/memory/secret_adapter_consume"):
         return MAX_MEMORY_REQUEST_BYTES
     return MAX_PROPOSAL_REQUEST_BYTES if route == "/v1/proposals/create" else MAX_REQUEST_BYTES

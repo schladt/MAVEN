@@ -160,7 +160,7 @@ class ApplicationVerificationTests(unittest.TestCase):
             GRANT USAGE ON SCHEMA maven TO maven_app;
             GRANT SELECT ON maven.service_state, maven.record_versions TO maven_app;
             GRANT EXECUTE ON FUNCTION maven.reconcile_request(text,jsonb), maven.instruction_read(jsonb),
-              maven.reconcile_taxonomy(jsonb), maven.redaction_delivery(jsonb) TO maven_app;
+              maven.reconcile_taxonomy(jsonb), maven.redaction_delivery(jsonb), maven.handoff_request(jsonb) TO maven_app;
         """)
         admin._verify_application(db, config)
         db.query('SAVEPOINT missing_grant; REVOKE EXECUTE ON FUNCTION maven.reconcile_request(text,jsonb) FROM maven_app;')
@@ -171,6 +171,8 @@ class ApplicationVerificationTests(unittest.TestCase):
         for privilege in ('EXECUTE ON FUNCTION maven.change_fact(jsonb,text,text)',
                           'EXECUTE ON FUNCTION maven.memory_write(text,jsonb,text,text)',
                           'EXECUTE ON FUNCTION maven.memory_request_before_reconcile(text,jsonb,text,text,text,integer)',
+                          'SELECT ON maven.handoff_queue', 'UPDATE ON maven.handoff_rules',
+                          'EXECUTE ON FUNCTION maven.handoff_run(jsonb,jsonb)',
                           'SELECT ON maven.reconcile_records', 'UPDATE ON maven.reconcile_projects',
                           'EXECUTE ON FUNCTION maven.forget_records(uuid[],boolean,uuid,jsonb,text,text,text)',
                           'EXECUTE ON FUNCTION maven.erase_records(uuid[],uuid,jsonb,text,text,text)',
