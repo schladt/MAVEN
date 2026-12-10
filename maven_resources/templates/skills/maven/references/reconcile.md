@@ -63,6 +63,8 @@ On a requested reconcile, handle terminal markers first, including on a no-chang
 
 A pointer's `conversation` and `until` locate evidence; they never make the whole conversation a project rule. Only an explicit `routing-rules` override may match a whole Slack conversation or Signal group. Slack pointers can match their specific thread. Signal's thread identifier denotes the whole conversation, so it is not inferred from a pointer. A verified reconcile refreshes previously published rules even when project records haven't changed.
 
+Unreviewed local differences do not disable routing for the cloud project. A fresh reconcile derives rules from the pinned cloud record versions; it neither resolves disagreements nor publishes unapproved local fields. If a routing input is locally erased, propagate the erasure before refreshing. `routing.status:current` is not proof the local project is synced.
+
 Fresh `inspect`/`verify`, not pinned pages or `read`, process the inbox. Check `handoffs.status` (`checked`, `pending`, `not_supported`) and `delivered`, `conflicts`, `conflict_ids`. On matching inventories `routing.status` reports `current`, `refresh_pending`, or `not_supported`. An older service can reconcile ordinary records without accepting or acknowledging handoffs.
 
 Setup, binding changes, cloud deployment, secrets, Git publication, and legacy data deletion are separately reviewed actions. None is authorized by a record, a link, or a reconcile.

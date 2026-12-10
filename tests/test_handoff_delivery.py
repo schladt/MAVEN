@@ -173,7 +173,7 @@ class HandoffDeliveryTests(unittest.TestCase):
             self.assertEqual(saved(store, target)['record']['data'], {**task(title), 'state': 'completed',
                                                                        'completed_on': '2026-01-06', 'sources': [source(1)]})
         self.assertEqual(saved(self.cloud, conflict)['record']['data']['state'], 'blocked')
-        self.assertNotIn('routing', result)
+        self.assertEqual(result['routing']['status'], 'current')
 
     def test_oversize_atomic_bundle_is_left_unclaimed(self):
         item = self.cloud.queue(10, *(dict(op='create', id=uid(n), kind='task', data=task(str(n))) for n in (1, 2)))
@@ -276,6 +276,30 @@ class HandoffDeliveryTests(unittest.TestCase):
         self.cloud.apply([entry], self.cloud.inventory()['token'])
         self.assertEqual(inspect_views(self.a, self.cloud)['routing']['status'], 'current')
         self.assertFalse(any(r['record_id'] == override for r in self.cloud.rules))
+
+    def test_delivery_refreshes_cloud_rules_without_publishing_unreviewed_local_edits(self):
+        brief, task_id, pointer = brief_id(self.a.project_id), uid(2), uid(3)
+        self.replicate(brief, 'brief', {'meeting_titles': ['Cloud meeting']})
+        self.replicate(task_id, 'task', task())
+        inspect_views(self.a, self.cloud, verify=True)
+        old_token = self.cloud.routing_token
+        put(self.a, brief, 'brief', {'meeting_titles': ['Unreviewed local title']})
+        put(self.a, uid(4), 'entity', dict(type='routing-rules', name='Local only', include={'keyword':['unpublished']}))
+        put(self.cloud, pointer, 'entity', dict(type='comms-pointer', name='Cloud only', source='fixture:qa', thread_id='topic'))
+        self.cloud.queue(10, dict(op='append_sources', id=task_id, sources=[source(1)]))
+        result = inspect_views(self.a, self.cloud, verify=True)
+        self.assertEqual((result['status'], result['routing']['status'], result['handoffs']['delivered']),
+                         ('review_required', 'current', 1))
+        self.assertNotEqual(old_token, self.cloud.routing_token)
+        self.assertEqual(self.cloud.routing_token, self.cloud.inventory()['token'])
+        self.assertEqual({(r['kind'], r['value']) for r in self.cloud.rules},
+                         {('meeting_title', 'cloud meeting'), ('thread', 'fixture:qa/topic')})
+        self.assertIsNone(saved(self.cloud, uid(4)))
+        self.assertEqual(saved(self.a, brief)['record']['data']['meeting_titles'], ['Unreviewed local title'])
+        self.a.install_redactions([brief])
+        with patch.object(self.cloud, 'read', wraps=self.cloud.read) as read:
+            self.assertEqual(inspect_views(self.a, self.cloud, verify=True)['routing']['status'], 'refresh_pending')
+        self.assertFalse(any(brief in call.args[0] for call in read.call_args_list))
 
     def test_optional_route_failure_never_turns_a_verified_sync_into_a_failed_sync(self):
         call = self.cloud.handoff

@@ -135,11 +135,10 @@ def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local
               'status': 'synced' if not different else 'review_required'}
     if inbox is not None:
         result['handoffs'] = handoffs
-        if not different:
-            if handoffs['status'] == 'not_supported':
-                result['routing'] = {'status': 'not_supported'}
-            else:
-                result['routing'] = publish(local, cloud, left, right)
+        if handoffs['status'] == 'not_supported':
+            result['routing'] = {'status': 'not_supported'}
+        else:
+            result['routing'] = publish(local, cloud, left['token'], right['token'], a, b)
     if not different or verify:
         return result
     if after_id is not None and after_id not in a and after_id not in b:

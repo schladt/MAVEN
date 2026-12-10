@@ -7,7 +7,7 @@ from tools.memory.handoff import validate_payload
 from tools.memory.reconcile_transport import TAXONOMY_VERSION
 from tools.memory.validation import MemoryError as InvalidPayload, request_limit
 from tools.reconcile_local import StaleView
-from tools.reconcile_records import accept_change, canonical, combine_history, digest, record_uuid, validate_project_envelope
+from tools.reconcile_records import MAX_BATCH, accept_change, canonical, combine_history, digest, record_uuid, validate_project_envelope
 from tools.reconcile_routing import derive_rules
 
 
@@ -259,11 +259,33 @@ class Inbox:
             self.report['conflict_ids'].append(key)
 
 
-def publish(local, cloud, left, right):
+def _cloud_routing_inputs(local, cloud, local_token, cloud_token, a, b):
+    # Reuse local inputs only where their entire envelope matches the cloud snapshot.
+    # Never expose a cloud predecessor of a locally erased routing input.
+    changed = []
+    for key, entry in b.items():
+        if entry['kind'] not in ('brief', 'entity'):
+            continue
+        left = a.get(key)
+        if left and left['kind'] == 'erased':
+            raise StaleView('Reconcile the pending erasure before refreshing routing.')
+        if not left or left['digest'] != entry['digest']:
+            changed.append(key)
+    for record in local.routing_records(local_token):
+        key = record['id']
+        if key in b and a[key]['digest'] == b[key]['digest']:
+            yield record
+    for start in range(0, len(changed), MAX_BATCH):
+        for envelope in _read_targets(cloud, changed[start:start + MAX_BATCH], b, cloud_token).values():
+            yield envelope['record']
+
+
+def publish(local, cloud, local_token, cloud_token, a, b):
     try:
-        rules, skipped = derive_rules(local.routing_records(left['token']))
-        result = cloud.handoff('publish', rules=rules, expected_token=right['token'])
-        if not isinstance(result, dict) or result.get('token') != right['token']:
+        rules, skipped = derive_rules(_cloud_routing_inputs(local, cloud, local_token, cloud_token, a, b))
+        local.read([], local_token)
+        result = cloud.handoff('publish', rules=rules, expected_token=cloud_token)
+        if not isinstance(result, dict) or result.get('token') != cloud_token:
             raise MemoryClientError('snapshot_incomplete')
         return {'status': 'current', 'rules': len(rules), 'ignored_inputs': skipped}
     except (MemoryClientError, InvalidPayload, ValueError, sqlite3.Error, OSError):
