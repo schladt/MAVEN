@@ -14,6 +14,7 @@ from tools import login as owner_login
 from tools.interaction import Field, OperationPaused
 from tools.memory.client import MemoryClientError
 from tools.setup_common import SetupPending
+from tools.team_policy import guard_cli
 
 
 _STAGE_NAMES = {
@@ -478,6 +479,8 @@ def _run_cli(argv):
     parser.add_argument('--private-selector', choices=('ssm', 'encrypted-file', 'skill_bundle', 'recovery_object'),
                         help='Read a provider selector privately on the owner terminal; never pass its name in argv')
     args = parser.parse_args(argv)
+    if not guard_cli('administration'):
+        return 2
     home = args.home.expanduser().absolute()
     os.environ['MAVEN_HOME'] = str(home)
     from tools.tui import run_workflow

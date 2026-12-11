@@ -20,6 +20,7 @@ import tempfile
 
 from uuid import UUID, uuid4
 from tools.recovery import DEFAULT_NEXT_ACTION
+from tools.team_policy import guard_cli
 from tools.interaction import Field, OperationPaused, checkpoint, current, message, require, stage
 from tools.harness import (
     HARNESS_PATHS as INTEGRATIONS, SKILL_FILES, apply_reviewed_integration, integration_plan,
@@ -225,6 +226,8 @@ def main(argv=None) -> int:
     parser.add_argument('--local-only', action='store_true',
                         help='Install local tools only; no prompts, login, cloud setup, or project initialization')
     args = parser.parse_args(argv)
+    if not guard_cli('install'):
+        return 2
     if args.approve_harness_review and not args.local_only:
         parser.error('--approve-harness-review applies only to --local-only')
     if args.refresh_integrations and (not args.local_only or args.harness or args.skill_dir or args.stage_harnesses

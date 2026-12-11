@@ -21,6 +21,7 @@ from tools.reconcile_records import (
     make_change, record_uuid, tombstone, validate_current_data, validate_project_envelope,
 )
 from tools.setup_common import SetupPending
+from tools.team_policy import guard_cli
 from tools.turn_memory import LocalApplication
 
 
@@ -352,10 +353,14 @@ def main(argv=None):
     apply.add_argument('--expected-token', help='ordinary local-store stale-write guard')
     apply.add_argument('--dry-run', action='store_true', help='report the same preflight without writes')
     args = parser.parse_args(argv)
+    # Opening a bound workspace can initialize the replica or apply recovery markers.
+    if (args.workspace is not None or args.command == 'apply') and not guard_cli('taxonomy.' + args.command):
+        return 2
     try:
         project = _id(args.project)
         selected = (LocalApplication().local(args.workspace.expanduser().absolute(), project_id=project)
-                    if args.workspace is not None else nullcontext(LocalStore.open_copy(args.database, project)))
+                    if args.workspace is not None else nullcontext(LocalStore.open_copy(
+                        args.database, project, read_only=args.command in ('scan', 'check'))))
         with selected as store:
             if args.command == 'apply':
                 report = apply_mapping(store, _json_mapping(args.mapping), dry_run=args.dry_run,

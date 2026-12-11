@@ -13,6 +13,7 @@ import sys
 from uuid import UUID
 from urllib.parse import urlsplit
 from tools.recovery import DEFAULT_NEXT_ACTION
+from tools.team_policy import guard_cli
 
 
 class ProjectError(ValueError):
@@ -370,7 +371,7 @@ def _run_cli(argv):
     initialize = commands.add_parser('init', help='Validate a cloud project and create private local selection')
     initialize.add_argument('--root', type=Path, required=True)
     initialize.add_argument('--project-id', required=True)
-    initialize.add_argument('--env', type=Path, default=default_environment())
+    initialize.add_argument('--env', type=Path)
     initialize.add_argument('--remote')
     initialize.add_argument('--accepted-url')
     initialize.add_argument('--branch')
@@ -383,7 +384,7 @@ def _run_cli(argv):
     initialize.add_argument('--json', action='store_true')
     setup = commands.add_parser('setup', help='Guide project selection with private, resumable request receipts')
     setup.add_argument('--root', type=Path, required=True)
-    setup.add_argument('--env', type=Path, default=default_environment())
+    setup.add_argument('--env', type=Path)
     setup.add_argument('--non-interactive', action='store_true', help='Use explicit choices already approved by the owner')
     selection = setup.add_mutually_exclusive_group()
     selection.add_argument('--create', action='store_true')
@@ -398,7 +399,7 @@ def _run_cli(argv):
     setup.add_argument('--json', action='store_true')
     git_setup = commands.add_parser('git', help='Explicitly configure optional Git publication for an enabled memory project')
     git_setup.add_argument('--root', type=Path, required=True)
-    git_setup.add_argument('--env', type=Path, default=default_environment())
+    git_setup.add_argument('--env', type=Path)
     git_setup.add_argument('--remote', required=True)
     git_setup.add_argument('--accepted-url', required=True)
     git_setup.add_argument('--branch', required=True)
@@ -409,6 +410,10 @@ def _run_cli(argv):
     show.add_argument('--root', type=Path, required=True)
     show.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
+    if args.command != 'show' and not guard_cli('project.' + args.command):
+        return 2
+    if args.command in ('init', 'setup', 'git') and args.env is None:
+        args.env = default_environment()
     from tools.setup_common import SetupPending
     try:
         if args.command == 'setup':

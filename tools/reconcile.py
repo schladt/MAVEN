@@ -71,7 +71,7 @@ def _by_id(inventory):
     return {item['id']: item for item in inventory['items']}
 
 
-def local_write(store, expected_token, kind, data, reason, *, record_id=None, erase=False):
+def local_write(store, expected_token, kind, data, reason, *, record_id=None, erase=False, proposal=None):
     if not erase:
         validate_current_data(kind, data)
     if kind == 'profile':
@@ -102,7 +102,11 @@ def local_write(store, expected_token, kind, data, reason, *, record_id=None, er
         raise ValueError('erased records cannot be restored')
     entry = (tombstone(prior, record_id=record_id) if erase else
              make_change(prior, kind, data, reason, record_id=record_id))
-    result = store.apply([entry], expected_token, strict_current=True)
+    journal = None
+    if proposal is not None:
+        delivery_id, pin = proposal
+        journal = (delivery_id, pin + ':' + digest(entry), [record_id])
+    result = store.apply([entry], expected_token, strict_current=True, handoff=journal)
     return {'status': 'local', 'id': record_id, **result, 'cloud_checked': False}
 
 

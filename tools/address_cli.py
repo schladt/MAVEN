@@ -7,6 +7,7 @@ import sys
 
 from tools.address_names import canonical_name, grant_matches, project_slug
 from tools.project import instance_home
+from tools.team_policy import guard_cli
 
 
 def main(argv=None):
@@ -30,6 +31,8 @@ def main(argv=None):
         if args.op == 'slug':
             persist = args.save or args.rename is not None
             if persist:
+                if not guard_cli('address.rename' if args.rename is not None else 'address.save'):
+                    return 2
                 from tools.address_registry import stored_slug
                 value = stored_slug(instance_home(), args.project, args.label, rename=args.rename)
             else:

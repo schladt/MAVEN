@@ -116,8 +116,9 @@ def consult(app, cwd):
                 'error': error, 'next_action': action}
 
 
-def capture(app, cwd, *, project_id, use_home, expected_token, reason, kind=None, data=None, record_id=None, erase=False):
-    """Capture at the explicitly selected destination; the caller obtains the owner's preference scope."""
+@contextmanager
+def capture_destination(app, cwd, *, project_id, use_home, reason, kind, data, record_id, erase=False):
+    """Keep binding/replica protection through a conditional capture and any readback."""
     if type(use_home) is not bool or type(erase) is not bool:
         raise ValueError('invalid capture selection')
     if erase:
@@ -146,25 +147,40 @@ def capture(app, cwd, *, project_id, use_home, expected_token, reason, kind=None
         with _destination(app, cwd, tracked, tracked, active=True) as (_, _, identity):
             cohort = identity
     with _destination(app, cwd, tracked, selected, active=active, cohort=cohort) as (store, binding, _):
-        prefix = binding + '.'
-        if not isinstance(expected_token, str) or not expected_token.startswith(prefix):
-            raise StaleView('workspace context is not bound to this destination; reload context')
-        if not active and kind == 'reference' and record_id:
-            previous = store.lookup(record_id, expected_token[len(prefix):])
-            if previous and previous['record'].get('kind') != 'reference':
-                raise ProjectError('only an existing Home reference may be edited across project boundaries')
-        if record_id and preference:
-            previous = store.lookup(record_id, expected_token[len(prefix):])
-            if previous is not None:
-                old = previous['record']
-                if old.get('erased'):
-                    raise ValueError('erased records cannot be restored')
-                fields = old.get('data', {})
-                if old.get('kind') == 'preference' or (old.get('kind') == 'setting'
-                                                       and fields.get('category') == 'preference'):
-                    if fields.get('scope') != data['scope']:
-                        raise ProjectError('a correction cannot change preference scope')
-                elif not active:
-                    raise ProjectError('only a Nexus preference may be corrected across project boundaries')
-        result = local_write(store, expected_token[len(prefix):], kind, data, reason, record_id=record_id, erase=erase)
-        return {**result, 'changed': bool(result['changed']), 'token': prefix + result['token']}
+        def write(expected_token, *, proposal=None):
+            return _capture_at(store, binding, active, expected_token, reason, kind, data, record_id, erase, proposal)
+
+        yield store, binding, write
+
+
+def _capture_at(store, binding, active, expected_token, reason, kind, data, record_id, erase, proposal):
+    prefix = binding + '.'
+    if not isinstance(expected_token, str) or not expected_token.startswith(prefix):
+        raise StaleView('workspace context is not bound to this destination; reload context')
+    token = expected_token[len(prefix):]
+    if not active and kind == 'reference' and record_id:
+        previous = store.lookup(record_id, token)
+        if previous and previous['record'].get('kind') != 'reference':
+            raise ProjectError('only an existing Home reference may be edited across project boundaries')
+    if record_id and not erase and kind == 'preference':
+        previous = store.lookup(record_id, token)
+        if previous is not None:
+            old = previous['record']
+            if old.get('erased'):
+                raise ValueError('erased records cannot be restored')
+            fields = old.get('data', {})
+            if old.get('kind') == 'preference' or (old.get('kind') == 'setting'
+                                                   and fields.get('category') == 'preference'):
+                if fields.get('scope') != data['scope']:
+                    raise ProjectError('a correction cannot change preference scope')
+            elif not active:
+                raise ProjectError('only a Nexus preference may be corrected across project boundaries')
+    result = local_write(store, token, kind, data, reason, record_id=record_id, erase=erase, proposal=proposal)
+    return {**result, 'changed': bool(result['changed']), 'token': prefix + result['token']}
+
+
+def capture(app, cwd, *, project_id, use_home, expected_token, reason, kind=None, data=None, record_id=None, erase=False):
+    """Capture at the explicitly selected destination; the caller obtains the owner's preference scope."""
+    with capture_destination(app, cwd, project_id=project_id, use_home=use_home, reason=reason, kind=kind,
+                             data=data, record_id=record_id, erase=erase) as (_, _, write):
+        return write(expected_token)

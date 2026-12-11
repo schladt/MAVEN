@@ -25,6 +25,7 @@ from tools.aws import settings
 from tools.aws.settings import prefix, required
 from tools.memory.environment import MemoryClientError, selected_aws_session
 from tools.recovery import DEFAULT_NEXT_ACTION
+from tools.team_policy import guard_cli
 
 MAX_BYTES = 4096
 NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}\Z")
@@ -223,6 +224,8 @@ def main(argv=None) -> int:
     get_file.add_argument("name", help="short, non-sensitive object name")
     get_file.add_argument("destination", help="new local output path; never overwritten")
     args = parser.parse_args(argv)
+    if args.action != 'list' and not guard_cli('secrets.' + args.action):
+        return 2
     try:
         if args.action == "list":
             from tools.aws.secret_store import SecretStore

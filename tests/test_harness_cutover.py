@@ -97,6 +97,35 @@ class HarnessIntegrationTests(unittest.TestCase):
         record_installation(self.home, self.source, [], [], integrations=[receipt])
         return target, receipt
 
+    def test_omp_role_launch_upgrade_preserves_ownership_and_unrelated_servers(self):
+        from tools.harness import remove_integration
+        config = self.user / HARNESS_PATHS['omp'][0]
+        config.parent.mkdir(parents=True)
+        legacy = {'type': 'stdio', 'command': str(self.home / 'venv/bin/maven-mcp'), 'args': [],
+                  'env': {'MAVEN_HOME': str(self.home), 'HOME': str(self.user)}}
+        other = {'mcpServers': {'other': {'command': '/owner/executable'}}}
+        document = {'mcpServers': {**other['mcpServers'], 'maven': legacy}}
+        config.write_text(json.dumps(document))
+        config.chmod(0o600)
+        receipt = {'path': str(config), 'key': 'maven', 'format': 'json-entry', 'value': legacy,
+                   'harness': 'omp', 'target': 'config', 'created': False, 'created_container': False}
+        record_installation(self.home, self.source, [], [], integrations=[receipt])
+        # An edit to our old entry must block migration, even with a matching old receipt.
+        document['mcpServers']['maven'] = {**legacy, 'args': ['--owner-option']}
+        config.write_text(json.dumps(document))
+        conflict = integration_plan(self.home, ['omp'], user_home=self.user)[0]
+        self.assertIn('conflict', conflict.receipt)
+        self.assertEqual(json.loads(config.read_text()), document)
+        document['mcpServers']['maven'] = legacy
+        config.write_text(json.dumps(document))
+        change, _ = self.apply(['omp'])
+        migrated = json.loads(config.read_text())['mcpServers']['maven']
+        self.assertNotEqual(migrated, legacy)
+        current = next(i for i in read_private(self.home / MANIFEST)['integrations'] if i['path'] == str(config))
+        self.assertEqual(current['value'], migrated)
+        remove_integration(change.receipt)
+        self.assertEqual(json.loads(config.read_text()), other)
+
     def test_staged_install_and_machine_removal_for_all_five_clients(self):
         from tools.uninstall import local
         stage = self.user / 'inactive'

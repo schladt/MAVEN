@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from tools.project import ProjectError, instance_home, load_project, require_binding
 from tools.recovery import DEFAULT_NEXT_ACTION
+from tools.team_policy import guard_cli
 from tools.uninstall.common import UninstallError, private_directory, read_private, save_private
 
 SCHEMA = 1
@@ -912,6 +913,10 @@ def main(argv=None):
             command.add_argument('--approval-excerpt', required=action == 'apply')
     args = parser.parse_args(argv)
     candidate = getattr(args, 'candidate', None)
+    observing = args.action == 'status' or (args.action == 'recover' and candidate is None
+                                            and args.approval_origin is None and args.approval_excerpt is None)
+    if not observing and not guard_cli('git.' + args.action):
+        return EXIT_BLOCKED
     approval = None
     try:
         if args.action in ('apply', 'recover') and (candidate or args.approval_origin or args.approval_excerpt):

@@ -419,7 +419,7 @@ with using(object()):
             self.assertEqual(receipt['owned'][str(home / 'venv')], inventory(home / 'venv'))
             self.assertFalse((user / '.omp').exists())
             config = staged / HARNESS_PATHS['omp'][0]
-            self.assertEqual(json.loads(_read(config))['mcpServers']['maven']['command'], str(launcher))
+            self.assertEqual(json.loads(_read(config))['mcpServers']['maven']['args'][-1], str(launcher))
             from tools.harness import SKILL_FILES, TURN_PATHS, remove_integrations
             for name, (_, _, skill_root) in HARNESS_PATHS.items():
                 root = staged / skill_root
@@ -485,8 +485,13 @@ with using(object()):
                 raw = (root / relative).read_text()
                 document = tomllib.loads(raw) if name == 'codex' else json.loads(raw)
                 server = document['mcp_servers' if name == 'codex' else 'mcpServers']['maven']
-                self.assertEqual(server['command'], str(root / 'instance with spaces/venv/bin/maven-mcp'))
-                self.assertEqual(server['args'], [])
+                executable = str(root / 'instance with spaces/venv/bin/maven-mcp')
+                if name == 'omp':
+                    self.assertEqual(server['command'], '/usr/bin/env')
+                    self.assertEqual(server['args'][-1], executable)
+                else:
+                    self.assertEqual(server['command'], executable)
+                    self.assertEqual(server['args'], [])
                 self.assertNotIn('never-copy', raw)
                 self.assertEqual(server['env']['MAVEN_HOME'], str(root / 'instance with spaces'))
             again = integration_plan(root / 'instance with spaces', HARNESS_PATHS, user_home=root)

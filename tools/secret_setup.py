@@ -578,8 +578,15 @@ def ensure_store(env):
     from tools.aws.secrets import StoreError
     from tools.memory.client import AUTHENTICATION_CODES, MemoryClientError
     from tools.memory.environment import load_environment, selected_aws_session, sign_in
+    from tools.team_policy import is_worker, WorkerRestricted
     env = Path(env)
     values = load_environment(env)
+    if is_worker():
+        if not configured(values):
+            raise WorkerRestricted('first-use secret-store binding')
+        # Worker metadata reads may use the existing binding, not enroll it or
+        # publish its marker. A delegated invocation has the same restriction.
+        return values
     if any(key in values for key in SECRETS_KEYS):
         if configured(values):
             _publish_once(env, values)

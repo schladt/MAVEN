@@ -488,6 +488,18 @@ class SecretSetupTests(unittest.TestCase):
         selected.assert_not_called()
         self.assertEqual(values, self.wizard.values)
 
+    def test_worker_metadata_reads_never_publish_or_discover_bindings(self):
+        from tools.team_policy import WorkerRestricted
+        with patch.dict('os.environ', MAVEN_ROLE='worker'), \
+                patch('tools.memory.environment.selected_aws_session') as select:
+            self.assertEqual(secrets.ensure_store(self.home / '.env'), VALUES)
+            self.assertFalse((self.home / secrets.BINDING_RECEIPT).exists())
+            before = self.unbound(DOCUMENT)
+            with self.assertRaisesRegex(WorkerRestricted, 'first-use'):
+                secrets.ensure_store(self.home / '.env')
+            self.assertEqual((self.home / '.env').read_bytes(), before)
+            select.assert_not_called()
+
     def test_bound_host_publishes_its_store_description_once(self):
         from tools.memory.client import MemoryClientError
         marker = SETTINGS['MAVEN_SECRETS_PARAMETER_PREFIX'] + secrets.BINDING_MARKER

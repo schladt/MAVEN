@@ -1,14 +1,23 @@
 """Exercise the installed-protocol surface with actual stdio subprocesses and no cloud config."""
+from contextlib import asynccontextmanager
 from pathlib import Path
 import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from tools.memory.boundary import save_private
+
+
+def server_args(home):
+    # Isolate imports from the user's installation, including outside a venv.
+    launch = ('import sys,json; sys.path[:]=json.loads(sys.argv.pop(1)); '
+              'from tools.mcp.server import main; main()')
+    return ['-I', '-c', launch, json.dumps([str(Path(p).resolve()) for p in sys.path]), '--home', str(home)]
 
 
 class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
@@ -71,6 +80,103 @@ class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([c.args[0] for c in client.invoke.call_args_list], ['/v1/reconcile/markers'])
             self.assertFalse(archive.exists())
 
+    async def test_omp_worker_stdio_authority_isolated_from_leader_and_other_delegations(self):
+        from tools.harness import _mcp_change
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, home, ordinary = base / 'enabled', base / 'instance', base / 'ordinary'
+            for path in (root, home, ordinary):
+                path.mkdir(mode=0o700)
+            project, pin = str(uuid4()), str(uuid4())
+            save_private(root, '.maven/project.json', {'schema': 2, 'root': str(root), 'project_id': project,
+                         'recovery_epoch': str(uuid4()), 'instance_id': str(uuid4())})
+            with patch.object(Path, 'home', return_value=base):
+                server = _mcp_change(home, 'omp', base / 'mcp.json', None, {}).receipt['value']
+            selected = {'cwd': str(root), 'project_id': project}
+
+            @asynccontextmanager
+            async def connect(role=None, delegated=None):
+                # Model only OMP's documented discovery substitution, not a live OMP session.
+                # The filtered SDK environment contains no role or invocation. Run the real
+                # configured launcher, substituting the test interpreter for the wheel entry point.
+                args = [a.replace('${MAVEN_ROLE:-leader}', role or 'leader').replace(
+                    '${MAVEN_DELEGATED_INVOCATION:-}', delegated or '') for a in server['args']]
+                self.assertEqual(args.pop(), str(home / 'venv/bin/maven-mcp'))
+                params = StdioServerParameters(command=server['command'], args=[*args, sys.executable, *server_args(home)],
+                                              env=server['env'], cwd=ordinary)
+                async with stdio_client(params) as (rx, tx), ClientSession(rx, tx) as client:
+                    await client.initialize()
+                    yield client
+
+            async def call(client, name, args, *, ok=True):
+                result = await client.call_tool(name, args)
+                self.assertEqual(not result.is_error, ok, (name, result.content))
+                return result.structured_content
+
+            # Unset role in the same profile remains a leader; seed a real conditional write.
+            async with connect() as leader:
+                context = await call(leader, 'maven_context', {'cwd': str(root)})
+                self.assertNotIn('team_role', context)
+                write = {**selected, 'expected_token': context['active']['token'], 'kind': 'brief',
+                         'data': {'purpose': 'Leader-authored fixture'}, 'reason': 'Synthetic project'}
+                saved = await call(leader, 'maven_local_write', write)
+            write.update(expected_token=saved['token'], data={'purpose': 'Unauthorized worker edit'})
+            execute = {'cwd': str(ordinary), 'action': 'execute', 'parameters': {'invocation': {'invocation_id': pin}}}
+
+            async with connect('worker') as worker:
+                context = await call(worker, 'maven_context', {'cwd': str(root)})
+                self.assertEqual(context['team_role'], 'worker')
+                self.assertEqual(context['active']['token'], saved['token'])
+                orient = await call(worker, 'maven_orient', {'cwd': str(root)})
+                self.assertEqual(orient['brief']['data']['purpose'], 'Leader-authored fixture')
+                inventory = await call(worker, 'maven_local_read', {**selected, 'kind': 'brief'})
+                self.assertIn(saved['id'], [i['id'] for i in inventory['items']])
+                pending = await call(worker, 'maven_workspace', {'cwd': str(root), 'action': 'intake-pending'})
+                self.assertEqual(pending['pending']['files'], 0)
+
+                def snapshot():
+                    return {p: (p.stat().st_mtime_ns, p.read_bytes()) if p.is_file() else None
+                            for directory in (root, home) for p in directory.rglob('*')}
+
+                before = snapshot()
+                refused = [
+                    ('maven_local_write', write),
+                    ('maven_local_write', {**selected, 'expected_token': saved['token'], 'id': saved['id'],
+                                           'erase': True, 'reason': 'Unauthorized erasure'}),
+                    *(('maven_reconcile', {**selected, 'action': action, 'interactive_login': True})
+                      for action in ('inspect', 'read', 'apply', 'verify')),
+                    ('maven_admin', {'action': 'begin', 'kind': 'setup', 'parameters': {'role': 'leader'}}),
+                    ('maven_admin', {'action': 'login', 'interactive_login': True}),
+                    *(('maven_git', {'cwd': str(root), 'action': action})
+                      for action in ('configure', 'inspect', 'apply', 'cancel')),
+                    *(('maven_secrets', {'cwd': str(root), 'action': action})
+                      for action in ('store_and_catalog', 'retry_catalog', 'resolve_catalog')),
+                    *(('maven_secret_adapter', {'cwd': str(root), 'action': action, 'parameters': {}})
+                      for action in ('draft', 'review', 'approve', 'prepare')),
+                    ('maven_secret_adapter', execute),
+                    *(('maven_workspace', {'cwd': str(root), 'action': action})
+                      for action in ('intake', 'archive-plan')),
+                    ('maven_workspace', {'cwd': str(root), 'action': 'status', 'request': {'output': 'team-status.md'}}),
+                ]
+                for name, args in refused:
+                    with self.subTest(tool=name, action=args.get('action')):
+                        blocked = await call(worker, name, args, ok=False)
+                        self.assertEqual((blocked['status'], blocked['error']), ('blocked', 'worker_read_only'))
+                        self.assertIn('leader', blocked['next_action'])
+                await call(worker, 'maven_local_write', {**write, 'role': 'leader'}, ok=False)
+                self.assertEqual(snapshot(), before)
+
+                # Even a delegated worker must pass normal downstream checks. A deliberately
+                # unbound cwd stops there, without loading any secret client or grant.
+                async with connect('worker', pin) as delegated:
+                    checked = await call(delegated, 'maven_secret_adapter', execute, ok=False)
+                    self.assertIn('workspace does not select', checked['error'])
+                    other = {**execute, 'parameters': {'invocation': {'invocation_id': str(uuid4())}}}
+                    self.assertEqual((await call(delegated, 'maven_secret_adapter', other, ok=False))['error'],
+                                     'worker_read_only')
+                self.assertEqual((await call(worker, 'maven_secret_adapter', execute, ok=False))['error'],
+                                 'worker_read_only')
+
     async def test_independent_harnesses_see_durable_local_knowledge_without_login_or_exit_steps(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -82,11 +188,7 @@ class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
             project = str(uuid4())
             save_private(root, '.maven/project.json', {'schema': 2, 'root': str(root), 'project_id': project,
                          'recovery_epoch': str(uuid4()), 'instance_id': str(uuid4())})
-            # Isolate imports from the user's installation, including when the test runner is not in a venv.
-            launch = ('import sys,json; sys.path[:]=json.loads(sys.argv.pop(1)); '
-                      'from tools.mcp.server import main; main()')
-            params = StdioServerParameters(command=sys.executable, args=['-I', '-c', launch,
-                               json.dumps([str(Path(p).resolve()) for p in sys.path]), '--home', str(home)])
+            params = StdioServerParameters(command=sys.executable, args=server_args(home))
             async def call(client, name, args, *, ok=True):
                 result = await client.call_tool(name, args)
                 self.assertEqual(not result.is_error, ok, result.content)

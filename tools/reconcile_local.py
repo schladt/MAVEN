@@ -93,14 +93,16 @@ class LocalStore:
         self.path = self.root / ".maven" / "reconcile" / f"{project_id}.sqlite3"
         self.replica = None
         self._existing_only = False
+        self._read_only = False
 
     @classmethod
-    def open_copy(cls, path: Path, project_id: str):
+    def open_copy(cls, path: Path, project_id: str, *, read_only=False):
         """Select an existing standalone database, without selecting or initializing a project."""
         path = Path(path).absolute()
         store = cls(path.parent, project_id)
         store.path = path
         store._existing_only = True
+        store._read_only = read_only
         return store
 
     @contextmanager
@@ -109,7 +111,8 @@ class LocalStore:
             _directory(self.path.parent.parent, private=False)
         _directory(self.path.parent, private=True, create=not self._existing_only)
         _private_database(self.path, create=not self._existing_only)
-        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, isolation_level=None)
+        mode = "ro" if self._read_only else "rw"
+        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=" + mode, uri=True, isolation_level=None)
         try:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA synchronous=FULL")
@@ -161,13 +164,23 @@ class LocalStore:
                 db.executemany("DELETE FROM applied_handoff WHERE id IN "
                                "(SELECT id FROM applied_handoff WHERE target=?)", ((key,) for key in targets))
 
+    def _receipt_digest(self, db, delivery_id):
+        if self._has_handoffs(db):
+            row = db.execute("SELECT digest FROM applied_handoff WHERE id=? LIMIT 1", (delivery_id,)).fetchone()
+            if row:
+                return row[0]
+        return None
+
     def handoff_digest(self, handoff_id, expected_token):
         with self._transaction() as (db, token):
             self._guard(token, expected_token)
-            if self._has_handoffs(db):
-                row = db.execute("SELECT digest FROM applied_handoff WHERE id=? LIMIT 1", (handoff_id,)).fetchone()
-                return row[0] if row else None
-            return None
+            return self._receipt_digest(db, handoff_id)
+
+    def receipt_view(self, delivery_id, record_id):
+        """Read the receipt and its exact effect at one current project token."""
+        with self._transaction() as (db, token):
+            receipt = self._receipt_digest(db, delivery_id)
+            return token, receipt, self._lookup(db, record_id) if receipt is not None else None
 
     def routing_records(self, expected_token):
         """Stream only routing inputs from one pinned SQLite snapshot, without history."""

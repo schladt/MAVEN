@@ -796,6 +796,14 @@ def _mcp_change(home, harness, path, ca_bundle, receipts):
     server = {'command': str(home / 'venv/bin/maven-mcp'), 'args': [], 'env': environment}
     if harness in ('claude', 'omp'):
         server['type'] = 'stdio'
+    if harness == 'omp':
+        # OMP expands argv during discovery and keys shared stdio processes by argv.
+        # Unlike config env values, arguments undergo no !command or secret lookup.
+        legacy = server
+        server = {**server, 'command': '/usr/bin/env', 'args': [
+            'MAVEN_ROLE=${MAVEN_ROLE:-leader}',
+            'MAVEN_DELEGATED_INVOCATION=${MAVEN_DELEGATED_INVOCATION:-}',
+            legacy['command']]}
     elif harness == 'copilot':
         server.update(type='local', tools=['*'])
     if harness == 'codex':
@@ -812,9 +820,11 @@ def _mcp_change(home, harness, path, ca_bundle, receipts):
     receipt = {'path': str(path), 'format': 'json-entry', 'key': 'maven',
                'value': server, 'created': before is None, 'created_container': created_container}
     if 'maven' in servers:
-        if servers['maven'] != server:
+        if servers['maven'] == server:
+            return Change(path, before, before, {**receipt, 'owned': False})
+        if not (harness == 'omp' and entry and entry.get('owned', True) and entry['value'] == legacy):
             raise ValueError(f'Existing MAVEN MCP entry differs; preserved: {path}')
-        return Change(path, before, before, {**receipt, 'owned': False})
+        receipt.update(created=entry.get('created', False), created_container=entry.get('created_container', False))
     servers['maven'] = server
     return Change(path, before, _encode(value), receipt)
 

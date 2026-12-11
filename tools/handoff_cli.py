@@ -12,6 +12,7 @@ from tools.memory.client import MemoryClientError
 from tools.memory.environment import configured_client
 from tools.memory.reconcile_cloud import CloudStore
 from tools.project import ProjectError, default_environment
+from tools.team_policy import guard_cli
 from tools.uninstall.common import UninstallError, read_private
 
 
@@ -105,6 +106,8 @@ def main(argv=None):
         if name == 'reroute':
             cmd.add_argument('--to', required=True, type=_uuid)
     args = parser.parse_args(argv)
+    if args.op not in ('directory', 'pending', 'status') and not guard_cli('handoff.' + args.op):
+        return 2
     client = None
     try:
         env = default_environment()

@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from tools.interaction import Field, OperationPaused, checkpoint, message, require, stage
 from tools.recovery import DEFAULT_NEXT_ACTION
+from tools.team_policy import guard_cli
 
 
 from tools.setup_common import (
@@ -407,6 +408,8 @@ def main(argv=None):
     parser.add_argument('--fresh-operation', action='store_true', help='Review a new administration operation after verified completion; unresolved operations are never discarded')
     parser.add_argument('--restart-operation', help='Review abandonment of this unfinished setup UUID and start over without deleting cloud resources')
     args = parser.parse_args(argv)
+    if not guard_cli('setup'):
+        return 2
     if args.deployment_access and (args.mode or args.fresh_operation or args.restart_operation
                                    or args.repair_secrets or args.migrate_environment):
         parser.error('--deployment-access is separate; use --operation only to resume its exact UUID')

@@ -18,6 +18,8 @@ import sys
 import time
 import uuid
 
+from tools.team_policy import guard_cli
+
 from .common import (PauseRequested, UninstallError, canonical, checked_path, digest, file_digest,
                      private_directory, read_private, save_private)
 
@@ -691,6 +693,8 @@ def _interactive():
 def main(argv=None):
     root = parser()
     args = root.parse_args(argv)
+    if args.command != 'status' and not guard_cli('uninstall.' + (args.command or 'interactive')):
+        return 2
     try:
         if args.command is None:
             return _interactive()
