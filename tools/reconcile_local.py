@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from .address_registry import validate_registry_change, validate_registry_record
 from .reconcile_records import (
     MAX_BATCH, REDACTION_TIMESTAMP, accept_change, brief_id, canonical, profile_id, record_uuid, summarize,
     TaxonomyError, validate_current_data, validate_project_envelope,
@@ -288,6 +289,15 @@ class LocalStore:
                     continue
                 previous = _decode(row) if row else None
                 accept_change(previous, envelope)
+                new = envelope['record']
+                registry = validate_registry_record(new, self.project_id)
+                if previous is not None:
+                    validate_registry_change(new, previous['record'], registry)
+                if registry and db.execute(
+                    "SELECT 1 FROM records WHERE kind='entity' AND json_extract(record,'$.data.type')=? AND id<>? LIMIT 1",
+                    (registry, key),
+                ).fetchone():
+                    raise ValueError('duplicate address registries; resolve competing records before updating')
                 if strict_current:
                     old = previous['record'] if previous else {}
                     new = envelope['record']

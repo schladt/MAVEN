@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 from uuid import UUID, uuid4
 
+from tools.address_registry import registry_id, registry_type, validate_registry_change, validate_registry_record
 from tools.project import ProjectError, load_project, project_label
 from tools.reconcile_records import (
     TaxonomyError, brief_id, combine_history, digest, make_change, profile_id, tombstone,
@@ -80,12 +81,21 @@ def local_write(store, expected_token, kind, data, reason, *, record_id=None, er
         if record_id is not None and record_id != reserved:
             raise TaxonomyError('profile requires its reserved Home record ID')
         record_id = reserved
+    typ = registry_type(kind, data)
+    create_registry = typ and record_id is None
+    if typ:
+        if getattr(store, 'selection', {}).get('mode') != 'home':
+            raise TaxonomyError('address registries may only be authored in the configured Home')
+        if create_registry:
+            record_id = registry_id(store.project_id, typ)
     if kind == 'brief' and not record_id:
         record_id = brief_id(store.project_id)
     if erase and (not record_id or kind is not None or data is not None):
         raise ValueError('erasure requires an existing exact ID and no kind or data')
     record_id = record_id or str(uuid4())
     prior = store.lookup(record_id, expected_token)
+    if create_registry and prior:
+        raise ValueError('address registry already exists; update it by exact record ID and token')
     if erase and prior is None:
         raise ValueError('unknown local record; read the affected record before erasing')
     if prior and prior['record'].get('erased') and not erase:
@@ -233,6 +243,17 @@ def apply_review(local, cloud, choices, local_token, cloud_token):
             else:
                 raise ValueError('choose local, cloud, merge, or propagate an existing erasure')
             entry = source if _covers(source, parents) else combine_history(source['record'], parents, choice['reason'])
+        record = entry['record']
+        typ = validate_registry_record(record, local.project_id)
+        if typ:
+            if getattr(local, 'selection', {}).get('mode') != 'home':
+                raise TaxonomyError('address registries may only be reconciled in the configured Home')
+        # Keep every tip's current assignments: two divergent branches both
+        # count; an ancestor must not veto its descendant's explicit rename.
+        for parent in parents:
+            keep = typ and not any(other is not parent and other != parent and _covers(other, [parent])
+                                   for other in parents)
+            validate_registry_change(record, parent['record'], typ, preserve=keep)
         hashed = digest(entry)
         if hashed != a.get(key, {}).get('digest') or hashed != b.get(key, {}).get('digest'):
             validate_project_envelope(entry, local.project_id, strict_current=True)

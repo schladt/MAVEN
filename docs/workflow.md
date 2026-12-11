@@ -40,6 +40,14 @@ If the owner intentionally deleted the **entire** preserved directory, run `mave
 
 Acknowledging deletion skips only the missing directory. If the project is later retired, MAVEN still removes the saved project details and old approval from the local file that recorded the switch.
 
+## Compute or resolve a session address
+
+`maven-address slug --project UUID --label 'Project label'` previews an abbreviation without writing anything. Add `--save` to allocate it in configured Home; `--rename SLUG` explicitly changes it. Future display-label changes do not change an allocated slug.
+
+`maven-address name --slug prsft --machine gen --worker 42` returns `prsft-gen-worker-42`. Omit `--worker` for a leader. Add `--granted NAME` to check the actual claim: `canonical:false` means **do not send to that name as the canonical address**. A name never grants the writer role. Worker numbers are reusable after confirmed close-out and release of the collective claim; identify historical work by assignment and session UUIDs.
+
+`maven-address resolve --snapshot FILE` (or JSON on stdin) takes a single caller-supplied observation: `observer`, `target`, local `routes`, `collective` and `terminals` lists, and `now`/`ttl` in seconds. The target names the project UUID, session UUID, machine ID, profile and expected callsign. A verified endpoint needs a fresh hello bound to that endpoint. Check `status`, `transport`, `address`, `freshness` and `reason`; a null address is not a delivery. This command does not discover peers, enroll machines, launch terminals, rename sessions or send messages.
+
 ## Deliver an approved item to another project
 
 `maven-handoff directory` lists active cloud project UUIDs, labels and rules. A folder on the reviewing machine is not required. The default destination is configured Home; `rules: null` means no current projection. UUID filtering uses the existing owner identity, not separate project credentials.

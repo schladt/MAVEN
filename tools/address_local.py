@@ -1,0 +1,109 @@
+"""Local session assignments. One private installation DB, independent of cwd/omp profile."""
+from contextlib import closing, contextmanager
+from pathlib import Path
+import sqlite3
+
+from .address_names import machine_id
+from .reconcile_local import _directory, _private_database
+from .reconcile_records import record_uuid
+from .uninstall.common import read_private, save_private
+
+
+def _route_path(home, observer):
+    root = Path(home)
+    if not root.is_absolute():
+        raise ValueError('select an absolute installation home')
+    return root / 'runtime' / 'address-routes' / (machine_id(observer) + '.json')
+
+
+def save_routes(home, observer, routes):
+    """Explicit local settings only: no machine registration or network probe."""
+    from .address_resolve import validate_routes
+    path = _route_path(home, observer)
+    checked = validate_routes(routes, observer)
+    save_private(path, checked)
+
+
+def read_routes(home, observer):
+    from .address_resolve import validate_routes
+    path = _route_path(home, observer)
+    return validate_routes(read_private(path), observer)
+
+
+@contextmanager
+def _transaction(home):
+    home = Path(home)
+    if not home.is_absolute():
+        raise ValueError('select an absolute installation home')
+    _directory(home, private=True, create=False)
+    root = home / 'runtime'
+    _directory(root, private=True)
+    path = root / 'addressing.sqlite3'
+    _private_database(path)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, isolation_level=None)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('CREATE TABLE IF NOT EXISTS workers (machine TEXT, project TEXT, assignment TEXT, session TEXT NOT NULL, number INTEGER NOT NULL CHECK(number BETWEEN 1 AND 999), state TEXT NOT NULL, PRIMARY KEY(machine, project, assignment))')
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS held_number ON workers(machine, project, number) WHERE state != 'closed'")
+        db.execute('CREATE TABLE IF NOT EXISTS leaders (machine TEXT, project TEXT, session TEXT NOT NULL, PRIMARY KEY(machine, project))')
+        yield db
+        db.commit()
+
+
+def _number(db, key, assignment, session, occupied):
+    old = db.execute('SELECT number,session,state FROM workers WHERE machine=? AND project=? AND assignment=?', (*key, assignment)).fetchone()
+    if old:
+        if old[2] == 'closed' or old[1] != session:
+            raise ValueError('assignment is closed or bound to another session; use its recorded IDs, not the worker number')
+        return old[0]
+    taken = set(occupied)
+    if any(type(n) is not int or not 1 <= n <= 999 for n in taken):
+        raise ValueError('occupied entries must be worker numbers 1–999')
+    taken.update(n for n, in db.execute("SELECT number FROM workers WHERE machine=? AND project=? AND state != 'closed'", key))
+    for n in range(1, 1000):
+        if n not in taken:
+            db.execute("INSERT INTO workers VALUES (?,?,?,?,?, 'active')", (*key, assignment, session, n))
+            return n
+    raise ValueError('all 999 worker numbers held or reserved; resume a held assignment, finish its close-out, or wait for a collective reservation to clear')
+
+
+def worker_number(home, machine, project, assignment, *, session=None, occupied):
+    key = machine_id(machine), record_uuid(project)
+    assignment = record_uuid(assignment)
+    with _transaction(home) as db:
+        return _number(db, key, assignment, record_uuid(session) if session is not None else assignment, occupied)
+
+
+def worker_state(home, machine, project, assignment, session, state):
+    """Only 'closed' releases the number. A delayed update cannot reopen an old assignment."""
+    if state not in ('active', 'resumable', 'incomplete', 'closed'):
+        raise ValueError('expected active, resumable, incomplete or closed')
+    key = machine_id(machine), record_uuid(project), record_uuid(assignment), record_uuid(session)
+    with _transaction(home) as db:
+        if db.execute("UPDATE workers SET state=? WHERE machine=? AND project=? AND assignment=? AND session=? AND (state != 'closed' OR state=?)",
+                      (state, *key, state)).rowcount != 1:
+            raise ValueError('assignment/session not found or already closed; verify the original IDs')
+    return {'assignment_id': assignment, 'session_id': session, 'state': state}
+
+
+def assign_role(home, machine, project, session, *, occupied):
+    """Explicit interactive registration. Never expire a leader by age or process exit."""
+    key = machine_id(machine), record_uuid(project)
+    session = record_uuid(session)
+    with _transaction(home) as db:
+        db.execute('INSERT INTO leaders VALUES (?,?,?) ON CONFLICT(machine,project) DO NOTHING', (*key, session))
+        leader, = db.execute('SELECT session FROM leaders WHERE machine=? AND project=?', key).fetchone()
+        if leader == session:
+            return {'role': 'leader', 'worker_number': None}
+        return {'role': 'worker', 'worker_number': _number(db, key, session, session, occupied)}
+
+
+def handover(home, machine, project, expected_session, successor):
+    key = machine_id(machine), record_uuid(project)
+    expected_session, successor = record_uuid(expected_session), record_uuid(successor)
+    if expected_session == successor:
+        raise ValueError('handover needs a different successor session')
+    with _transaction(home) as db:
+        if db.execute('UPDATE leaders SET session=? WHERE machine=? AND project=? AND session=?',
+                      (successor, *key, expected_session)).rowcount != 1:
+            raise ValueError('leader changed or not registered; check the current assignment before handover')
+    return {'role': 'leader', 'session_id': successor}
