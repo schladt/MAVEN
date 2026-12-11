@@ -3,6 +3,7 @@ from argparse import Namespace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from uuid import uuid4
 
 try:  # Test discovery adds the tests folder to sys.path.
@@ -10,6 +11,7 @@ try:  # Test discovery adds the tests folder to sys.path.
 except ModuleNotFoundError:
     from tests.test_reconcile_cloud import PostgreSQLReconciliationFixture
 from tools.handoff_cli import request
+from tools.memory.client import MemoryClientError
 from tools.reconcile import apply_review, inspect_views, local_write
 from tools.reconcile_local import LocalStore
 
@@ -59,6 +61,8 @@ class HandoffPilot(PostgreSQLReconciliationFixture):
             view = inspect_views(a, remote)
             apply_review(a, remote, [{'id':rule_id,'take':'local','reason':'Reviewed synthetic rule'}],
                          view['local_token'], view['cloud_token'])
+            previous = directory()[remote.project_id]
+            self.assertEqual((previous['rules_status'], previous['rules']), ('stale', []))
             self.assertEqual(inspect_views(a, remote, verify=True)['status'], 'synced')
             self.assertIn({'kind':'email_domain','value':'fixture.invalid','mode':'include','record_id':rule_id},
                           directory()[remote.project_id]['rules'])
@@ -67,7 +71,22 @@ class HandoffPilot(PostgreSQLReconciliationFixture):
             payload.write_text(json.dumps({'actions': [{'op': 'complete_task', 'id': rid, 'expected_state': 'open',
                 'completed_on': '2026-12-02', 'results': 'Synthetic work verified', 'sources': [evidence]}]}))
             request(remote, Namespace(op='enqueue', id=done_id, payload=payload), None)
-            inspect_views(a, remote, verify=True)
+            # Delivery writes a task, then a publication can lose its CAS. The
+            # verified project data and the status of its routing are distinct.
+            original = remote.handoff
+            def lose_publish(op, **args):
+                if op == 'publish':
+                    raise MemoryClientError('view_conflict')
+                return original(op, **args)
+            with patch.object(remote, 'handoff', side_effect=lose_publish):
+                delivered = inspect_views(a, remote, verify=True)
+            self.assertEqual((delivered['status'], delivered['handoffs']['delivered'], delivered['routing']['reason']),
+                             ('synced', 1, 'view_conflict'))
+            last = directory()[remote.project_id]
+            self.assertEqual(last['rules_status'], 'stale')
+            self.assertEqual([r['value'] for r in last['rules']], ['fixture.invalid'])
+            self.assertEqual(inspect_views(a, remote, verify=True)['routing']['status'], 'current')
+            self.assertEqual(directory()[remote.project_id]['rules_status'], 'current')
             self.assertEqual(remote.handoff('status', id=done_id)['state'], 'delivered')
             completed = a.read([rid], a.inventory()['token'])[0]['record']['data']
             self.assertEqual(completed, {**data, 'state':'completed','completed_on':'2026-12-02',

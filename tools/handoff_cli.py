@@ -26,11 +26,22 @@ def _pages(store, op, field):
     rows = []
     directory_token = None
     after = None
+    include_stale = op == 'directory'
     while True:
         args = {'after_id': after} if after else {}
         if directory_token is not None:
             args['expected_directory_token'] = directory_token
-        page = store.handoff(op, **args)
+        if include_stale:
+            args['include_stale'] = True
+        try:
+            page = store.handoff(op, **args)
+        except MemoryClientError as exc:
+            # Older services reject the optional field. Negotiate only on the
+            # first read; never switch snapshots midway or retry a mutation.
+            if not include_stale or after is not None or exc.code != 'invalid_request':
+                raise
+            include_stale = False
+            continue
         if op == 'directory':
             observed = page.get('directory_token')
             if not observed or directory_token is not None and observed != directory_token:

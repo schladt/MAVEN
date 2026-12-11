@@ -104,7 +104,13 @@ def _handoff_result(op, args, project, data):
             if not receipt(row, ('pending', 'claimed'), staged=True):
                 return False
         else:
-            if not isinstance(row, dict) or row.keys() != {'project_id', 'label', 'rules'} or not isinstance(row['label'], str) or len(row['label']) > 240:
+            keys = {'project_id', 'label', 'rules'}
+            if args.get('include_stale'):
+                keys.add('rules_status')
+            if not isinstance(row, dict) or row.keys() != keys or not isinstance(row['label'], str) or len(row['label']) > 240:
+                return False
+            if args.get('include_stale') and row['rules_status'] not in (
+                    ('unavailable',) if row['rules'] is None else ('current', 'stale')):
                 return False
             if row['rules'] is not None:
                 validate_rules(row['rules'])

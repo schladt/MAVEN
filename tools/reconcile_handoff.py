@@ -288,5 +288,8 @@ def publish(local, cloud, local_token, cloud_token, a, b):
         if not isinstance(result, dict) or result.get('token') != cloud_token:
             raise MemoryClientError('snapshot_incomplete')
         return {'status': 'current', 'rules': len(rules), 'ignored_inputs': skipped}
-    except (MemoryClientError, InvalidPayload, ValueError, sqlite3.Error, OSError):
+    except MemoryClientError as exc:
+        return {'status': 'refresh_pending', 'reason': exc.code,
+                'next_action': 'Routing publication was not confirmed. Verify this project again against the latest cloud view.'}
+    except (InvalidPayload, ValueError, sqlite3.Error, OSError):
         return {'status': 'refresh_pending', 'next_action': 'Check the routing-rules record and verify this project again.'}

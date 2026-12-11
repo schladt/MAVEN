@@ -65,6 +65,8 @@ A pointer's `conversation` and `until` locate evidence; they never make the whol
 
 Unreviewed local differences do not disable routing for the cloud project. A fresh reconcile derives rules from the pinned cloud record versions; it neither resolves disagreements nor publishes unapproved local fields. If a routing input is locally erased, propagate the erasure before refreshing. `routing.status:current` is not proof the local project is synced.
 
+`maven-handoff directory` distinguishes `rules_status:current`, `stale` (the last verified publication for this project), and `unavailable` (no usable publication). Stale selectors are leads for review, not proof of the current route. A record write or a handoff can change the project token before verification republishes. Check **both** `status` and `routing.status` on verify; if routing is `refresh_pending`, follow its recovery rather than treating a synced record count as a routing receipt. Older services return only a rule list or `null`.
+
 Fresh `inspect`/`verify`, not pinned pages or `read`, process the inbox. Check `handoffs.status` (`checked`, `pending`, `not_supported`) and `delivered`, `conflicts`, `conflict_ids`. On matching inventories `routing.status` reports `current`, `refresh_pending`, or `not_supported`. An older service can reconcile ordinary records without accepting or acknowledging handoffs.
 
 Setup, binding changes, cloud deployment, secrets, Git publication, and legacy data deletion are separately reviewed actions. None is authorized by a record, a link, or a reconcile.

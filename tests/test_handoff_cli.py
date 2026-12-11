@@ -25,7 +25,19 @@ class HandoffReviewTests(TestCase):
             {'projects': [remote], 'next_after_id': None, 'directory_token': token}]
         view = request(store, Namespace(op='directory'), HOME)
         self.assertEqual(view, {'projects': [first, remote], 'default_project_id': HOME})
-        store.handoff.assert_called_with('directory', after_id=HOME, expected_directory_token=token)
+        store.handoff.assert_called_with('directory', after_id=HOME, expected_directory_token=token, include_stale=True)
+
+    def test_old_service_does_not_lose_the_directory_or_retry_every_page(self):
+        token = 'b' * 64
+        store = Mock(project_id=HOME)
+        store.handoff.side_effect = [
+            MemoryClientError('invalid_request'),
+            {'projects': [{'project_id': HOME, 'rules': []}], 'next_after_id': HOME, 'directory_token': token},
+            {'projects': [{'project_id': REMOTE, 'rules': None}], 'next_after_id': None, 'directory_token': token}]
+        view = request(store, Namespace(op='directory'), HOME)
+        self.assertEqual([p['rules'] for p in view['projects']], [[], None])
+        self.assertEqual([c.kwargs for c in store.handoff.call_args_list],
+                         [{'include_stale': True}, {}, {'after_id': HOME, 'expected_directory_token': token}])
 
     def test_mixed_snapshot_is_not_an_empty_directory_or_a_home_fallback(self):
         store = Mock(project_id=HOME)

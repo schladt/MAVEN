@@ -5,10 +5,11 @@ from unittest.mock import Mock, patch
 
 from test_memory_concurrency import literal
 from test_reconcile_cloud import CONFIG, TARGET, PostgreSQLReconciliationFixture, entity, event
-from tools.memory import service
+from tools.memory import admin, service
 from tools.memory.client import MemoryClientError
 from tools.memory.handoff import create_id
 from tools.memory.reconcile_cloud import CloudStore
+from tools.memory.validation import CLIENT_PROTOCOL
 from tools.reconcile_records import digest, make_change, tombstone
 
 
@@ -63,7 +64,45 @@ class HandoffBoundaryTests(unittest.TestCase):
             store.handoff('pending')
 
 
-class HandoffSQLTests(PostgreSQLReconciliationFixture):
+class HandoffDirectoryFixture(PostgreSQLReconciliationFixture):
+    def directory(self, **options):
+        page = self.cloud.handoff('directory', **options)
+        rows = list(page['projects'])
+        while page['next_after_id']:
+            page = self.cloud.handoff('directory', after_id=page['next_after_id'],
+                                      expected_directory_token=page['directory_token'], **options)
+            rows.extend(page['projects'])
+        return {r['project_id']: r for r in rows}
+
+    def routing(self):
+        return {p: (r['rules_status'], r['rules']) for p, r in self.directory(include_stale=True).items()}
+
+
+class HandoffUpgradeSQLTests(HandoffDirectoryFixture):
+    @classmethod
+    def setUpClass(cls):
+        migrations = admin.migrations()
+        i = next(i for i, row in enumerate(migrations) if row[0] == '032_handoff_routing_scope.sql')
+        cls.upgrade = migrations[i][2]
+        with patch.object(admin, 'migrations', return_value=migrations[:i]):
+            super().setUpClass()
+
+    def test_upgrade_pins_only_provably_current_publications(self):
+        old = self.create_cloud()
+        for project in (self.cloud, old):
+            project.handoff('publish', expected_token=project.inventory()['token'], rules=[])
+        old.apply([envelope(task())], old.inventory()['token'])
+        legacy = self.cloud.handoff('directory')
+        self.conn.query('BEGIN;\n' + ';\n'.join(self.upgrade) + ';\nCOMMIT;')
+        self.assertEqual(self.cloud.handoff('directory'), legacy)
+        self.assertEqual(self.routing(), {self.project: ('current', []), old.project_id: ('unavailable', None)})
+        self.cloud.apply([envelope(task())], self.cloud.inventory()['token'])
+        self.assertEqual(self.routing(), {self.project: ('stale', []), old.project_id: ('unavailable', None)})
+        old.handoff('publish', expected_token=old.inventory()['token'], rules=[])
+        self.assertEqual(self.routing()[old.project_id], ('current', []))
+
+
+class HandoffSQLTests(HandoffDirectoryFixture):
     def submit(self, *actions, cloud=None, key=None):
         return (cloud or self.cloud).handoff('enqueue', id=key or uid(), payload={'actions': list(actions)})
 
@@ -77,14 +116,6 @@ class HandoffSQLTests(PostgreSQLReconciliationFixture):
         with self.assertRaisesRegex(MemoryClientError, error):
             fn(*args, **kwargs)
 
-    def directory(self):
-        page = self.cloud.handoff('directory')
-        rows = list(page['projects'])
-        while page['next_after_id']:
-            page = self.cloud.handoff('directory', after_id=page['next_after_id'], expected_directory_token=page['directory_token'])
-            rows.extend(page['projects'])
-        return {r['project_id']: r for r in rows}
-
     def test_catalog_snapshot_includes_unpublished_and_hides_stale_or_invisible_rules(self):
         for _ in range(4):
             self.create_cloud()
@@ -93,20 +124,56 @@ class HandoffSQLTests(PostgreSQLReconciliationFixture):
         second = self.create_cloud(label='same name is not an identity')
         self.check_error('view_conflict', self.cloud.handoff, 'directory', after_id=page['next_after_id'],
                          expected_directory_token=page['directory_token'])
-        self.assertIsNone(self.directory()[second.project_id]['rules'])
+        self.assertEqual(self.directory()[second.project_id],
+                         {'project_id': second.project_id, 'label': 'same name is not an identity', 'rules': None})
+        self.assertEqual(self.routing()[second.project_id], ('unavailable', None))
         record = entity(); token = self.apply(record)
         rule = {'kind': 'person', 'value': 'Example', 'mode': 'include', 'record_id': record['record']['id']}
         self.cloud.handoff('publish', expected_token=token, rules=[rule])
         self.assertEqual(self.directory()[self.project]['rules'], [rule])
-        changed = self.apply(entity())
+        self.assertEqual(self.routing()[self.project], ('current', [rule]))
+        current = self.cloud.handoff('directory', include_stale=True)
+        self.apply(envelope(task()))
+        self.check_error('view_conflict', self.cloud.handoff, 'directory', include_stale=True,
+                         after_id=current['next_after_id'], expected_directory_token=current['directory_token'])
         self.check_error('view_conflict', self.cloud.handoff, 'publish', expected_token=token, rules=[rule])
         self.assertIsNone(self.directory()[self.project]['rules'])
+        self.assertEqual(self.routing()[self.project], ('stale', [rule]))
+        self.assertIsNone(self.cloud.handoff('pending')['routing_token'])
+        stale = self.cloud.handoff('directory', include_stale=True)
+        changed = self.apply(envelope(task()))
+        self.cloud.handoff('directory', include_stale=True, after_id=stale['next_after_id'],
+                           expected_directory_token=stale['directory_token'])
+        self.assertEqual(self.routing()[self.project], ('stale', [rule]))
         self.check_error('view_conflict', self.cloud.handoff, 'publish', expected_token=changed, rules=[{**rule, 'record_id': uid()}])
         self.cloud.handoff('publish', expected_token=changed, rules=[])
         self.assertEqual(self.directory()[self.project]['rules'], [])
+        self.check_error('view_conflict', self.cloud.handoff, 'directory', include_stale=True,
+                         after_id=stale['next_after_id'], expected_directory_token=stale['directory_token'])
+        self.assertEqual(self.routing()[self.project], ('current', []))
+        second.handoff('publish', expected_token=second.inventory()['token'], rules=[])
+        second.apply([envelope(task())], second.inventory()['token'])
+        self.assertEqual(self.routing()[second.project_id], ('stale', []))
         self.conn.query(f"UPDATE maven.records SET visibility_state='forgotten' WHERE id='{second.project_id}';")
         self.assertNotIn(second.project_id, self.directory())
+        self.assertNotIn(second.project_id, self.routing())
         self.check_error('project_unavailable', second.handoff, 'pending')
+
+    def test_revised_project_identity_and_restored_epoch_require_new_publication(self):
+        self.cloud.handoff('publish', expected_token=self.cloud.inventory()['token'], rules=[])
+        self.apply(envelope(task()))
+        revised = {**self.project_body(self.project, 'Renamed project'), 'expected_revision': 1}
+        result = self.conn.json("maven.memory_request('/v1/memory/write'," + literal(revised)
+                                + f",'{digest(revised)}',NULL,'fixture',{CLIENT_PROTOCOL})->'result'")
+        self.assertEqual(result['revision'], 2)
+        self.assertEqual(self.routing()[self.project], ('unavailable', None))
+        self.cloud.handoff('publish', expected_token=self.cloud.inventory()['token'], rules=[])
+        self.assertEqual(self.routing()[self.project], ('current', []))
+        epoch = uid()
+        self.addCleanup(self.conn.query, f"UPDATE maven.service_state SET recovery_epoch='{TARGET['recovery_epoch']}';")
+        self.conn.query(f"UPDATE maven.service_state SET recovery_epoch='{epoch}';")
+        with patch.dict(CONFIG, recovery_epoch=epoch):
+            self.assertEqual(self.routing()[self.project], ('unavailable', None))
 
     def test_idempotent_receipt_requires_all_pinned_effects_and_disallows_scope_substitution(self):
         a, b = task(), task(); receipt = self.submit(a, b); arguments = {'id': receipt['id'], 'digest': receipt['digest']}
@@ -172,10 +239,13 @@ class HandoffSQLTests(PostgreSQLReconciliationFixture):
         dep = task(); record = envelope(dep); token = self.apply(record); item = self.submit(pointer([dep['id']]))
         rule = {'kind': 'keyword', 'mode': 'include', 'value': 'fixture', 'record_id': dep['id']}
         self.cloud.handoff('publish', rules=[rule], expected_token=token)
+        self.apply(envelope(task()))
+        self.assertEqual(self.routing()[self.project], ('stale', [rule]))
         self.apply(tombstone(record, record_id=dep['id']))
         self.assertEqual(self.cloud.handoff('status', id=item['id'])['state'], 'erased')
         self.assertIsNone(self.cloud.handoff('status', id=item['id'])['digest'])
         self.assertEqual(self.conn.query(f"SELECT count(*) FROM maven.handoff_rules WHERE project_id='{self.project}';"), ['0'])
+        self.assertEqual(self.routing()[self.project], ('unavailable', None))
         self.check_error('erased_record', self.submit, pointer([dep['id']]))
         for narrow in (False, True):
             absent = task(); waiting = self.submit(absent, pointer([absent['id']]))
@@ -195,8 +265,10 @@ class HandoffSQLTests(PostgreSQLReconciliationFixture):
         self.conn.query('INSERT INTO maven.project_lifecycle(project_id,archived,generation,action_key,actor_id) '
                         f"VALUES('{other.project_id}',true,1,repeat('b',64),'fixture');")
         self.assertNotIn(other.project_id, self.directory()); self.check_error('project_archived', other.handoff, 'pending')
+        self.assertNotIn(other.project_id, self.routing())
         self.conn.query(f"UPDATE maven.project_lifecycle SET archived=false,generation=2 WHERE project_id='{other.project_id}';")
         self.assertIsNone(self.directory()[other.project_id]['rules'])
+        self.assertEqual(self.routing()[other.project_id], ('unavailable', None))
         self.assertEqual(other.handoff('pending')['items'][0]['id'], receipt['id'])
         # Model a restored prior-epoch receipt without changing shared fixture identity.
         self.conn.query(f"UPDATE maven.handoff_queue SET epoch='{uid()}' WHERE project_id='{other.project_id}';")

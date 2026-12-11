@@ -180,7 +180,7 @@ def validate_request(request):
     op = request.get('op') if isinstance(request, dict) else None
     required, optional = (), ()
     if op in ('pending', 'directory'):
-        optional = ('after_id', 'expected_directory_token') if op == 'directory' else ('after_id',)
+        optional = ('after_id', 'expected_directory_token', 'include_stale') if op == 'directory' else ('after_id',)
     elif op == 'publish':
         required = ('expected_token', 'rules')
     elif op == 'enqueue':
@@ -196,6 +196,8 @@ def validate_request(request):
     else:
         invalid('unknown handoff operation')
     fields(request, base.union(required), optional)
+    if 'include_stale' in request and request['include_stale'] is not True:
+        invalid('include_stale must be true when supplied')
     for key in ('instance_id', 'recovery_epoch', 'project_id', 'id', 'after_id', 'destination_project_id'):
         if key in request:
             uuid_string(request[key], name=key)

@@ -29,7 +29,7 @@ MIGRATION_FILES = ("001_foundation.sql", "002_fact_change.sql", "003_current_ver
                    "023_retired_work_visibility.sql", "024_immutable_secret_consumption.sql",
                    "025_project_reconciliation.sql", "026_reviewed_redaction.sql",
                    "027_redaction_delivery.sql", "028_redaction_outbox.sql", "029_narrow_erase_restore.sql",
-                   "030_reconcile_taxonomy.sql", "031_project_handoff.sql")
+                   "030_reconcile_taxonomy.sql", "031_project_handoff.sql", "032_handoff_routing_scope.sql")
 CLEANUP_LIMIT = 200
 _CLEANUP_REFUSAL = re.compile(r"cleanup_refused:([a-z_]{1,40})")
 

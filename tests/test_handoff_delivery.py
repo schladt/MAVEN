@@ -314,6 +314,7 @@ class HandoffDeliveryTests(unittest.TestCase):
         with patch.object(self.cloud, 'handoff', side_effect=service):
             result = inspect_views(self.a, self.cloud)
         self.assertEqual((result['status'], result['routing']['status']), ('synced', 'refresh_pending'))
+        self.assertEqual(result['routing']['reason'], 'view_conflict')
         with patch.object(self.cloud, 'handoff', side_effect=MemoryClientError('unsupported_operation')):
             result = inspect_views(self.a, self.cloud)
         self.assertEqual((result['status'], result['handoffs']['status']), ('synced', 'not_supported'))

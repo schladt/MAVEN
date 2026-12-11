@@ -88,7 +88,7 @@ class CloudContractTests(unittest.TestCase):
                                              '024_immutable_secret_consumption.sql', '025_project_reconciliation.sql',
                                              '026_reviewed_redaction.sql', '027_redaction_delivery.sql', '028_redaction_outbox.sql',
                                              '029_narrow_erase_restore.sql', '030_reconcile_taxonomy.sql',
-                                             '031_project_handoff.sql'])
+                                             '031_project_handoff.sql', '032_handoff_routing_scope.sql'])
         installed = {name: digest for name, digest, _ in bundle[:first_new]}
         old = {**store.control_document(CONFIG, 'ready'), 'schema_version': 1,
                'app_secret_arn': CONFIG['app_secret_arn'], 'app_secret_version': 'fixture-version'}
