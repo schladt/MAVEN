@@ -143,8 +143,8 @@ def derive_rules(records):
             provider, _, account = source.partition(':')
             if '@' in account:
                 owners.add(_text(account))
-            # Signal's thread_id hashes the whole conversation, not a bounded thread.
-            if (provider != 'signal' and isinstance(thread, str) and thread
+            # Signal and WhatsApp expose a whole chat, not a bounded discussion thread.
+            if (provider not in ('signal', 'whatsapp') and isinstance(thread, str) and thread
                     and not (provider == 'slack' and thread == conversation)):
                 add(key, 'thread', source + '/' + thread)
             participants = data.get('participants')

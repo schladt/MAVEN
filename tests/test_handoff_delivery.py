@@ -253,9 +253,12 @@ class HandoffDeliveryTests(unittest.TestCase):
                                             organizations=['Fixture Org'], purpose='Never project this prose'))
         self.replicate(override, 'entity', dict(type='routing-rules', name='Review rules',
                        include={'meeting_title': ['  Weekly   Review '], 'slack_conversation': ['slack:Fixture/C999'],
-                                'signal_group': ['signal:fixture/group:explicit']}, exclude={'email_domain': ['Private.Test']}))
+                                'signal_group': ['signal:fixture/group:explicit'],
+                                'thread': ['whatsapp:fixture/approved@g.us']}, exclude={'email_domain': ['Private.Test']}))
         self.replicate(pointer, 'entity', dict(type='comms-pointer', name='Never Index Pointer Name', source='slack:Fixture',
                        thread_id='TEAM:C123:TS', participants=['Many', 'Other', 'Members'], why='Never project this either'))
+        self.replicate(uid(4), 'entity', dict(type='comms-pointer', name='Group excerpt',
+                       source='whatsapp:fixture', thread_id='group@g.us'))
         self.replicate(uid(3), 'entity', dict(type='contact', name='A Contact', email='contact@Gmail.com'))
         whole = inspect_views(self.a, self.cloud, verify=True)
         self.assertEqual((whole['status'], whole['routing']['status']), ('synced', 'current'))
@@ -266,6 +269,7 @@ class HandoffDeliveryTests(unittest.TestCase):
                                  ('meeting_title', 'weekly review', 'include', override), ('email_domain', 'private.test', 'exclude', override),
                                  ('slack_conversation', 'slack:Fixture/C999', 'include', override),
                                  ('signal_group', 'signal:fixture/group:explicit', 'include', override),
+                                 ('thread', 'whatsapp:fixture/approved@g.us', 'include', override),
                                  ('thread', 'slack:Fixture/TEAM:C123:TS', 'include', pointer)})
         # A prior client published an over-broad rule at this same project token.
         self.cloud.rules.append(dict(kind='slack_conversation', value='slack:Fixture/C123', mode='include', record_id=pointer))
