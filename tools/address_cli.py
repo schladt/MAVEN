@@ -24,6 +24,21 @@ def main(argv=None):
     name.add_argument('--machine', required=True, help='machine nickname')
     name.add_argument('--worker', type=int, help='worker number 1–999 (omit for leader)')
     name.add_argument('--granted', help='check the observed callsign, not just the expected one')
+    enroll = ops.add_parser('enroll', help='save an explicitly confirmed machine ID and nickname in local Home')
+    enroll.add_argument('--machine', required=True, help='stable Herdr core ID, not hostname')
+    enroll.add_argument('--nickname', required=True)
+    routes = ops.add_parser('routes', help='read observer-local routes, or explicitly replace them from a JSON object')
+    routes.add_argument('--observer', required=True, help='stable ID of the observing core')
+    routes.add_argument('--file', type=Path, help='complete confirmed ID-to-route map, including observer: self')
+    for op, help_text in [('register-leader', 'claim the empty local leader seat, without launching or renaming'),
+                          ('handover', 'transfer the exact local leader seat on explicit owner direction')]:
+        seat = ops.add_parser(op, help=help_text)
+        seat.add_argument('--cwd', required=True)
+        seat.add_argument('--project', required=True, help='bound project UUID')
+        seat.add_argument('--machine', required=True, help='stable local core ID')
+        seat.add_argument('--session', required=True, help='exact current native session UUID')
+        if op == 'handover':
+            seat.add_argument('--to', required=True, help='verified successor session UUID')
     resolve = ops.add_parser('resolve', help='resolve a prepared JSON snapshot, without contacting any session')
     resolve.add_argument('--snapshot', default='-', metavar='FILE', help='JSON file or - for stdin')
     args = parser.parse_args(argv)
@@ -43,6 +58,31 @@ def main(argv=None):
             result = {'name': expected}
             if args.granted is not None:
                 result['canonical'] = grant_matches(expected, args.granted)
+        elif args.op == 'enroll':
+            if not guard_cli('address.enroll'):
+                return 2
+            from tools.address_registry import enroll_machine
+            result = enroll_machine(instance_home(), args.machine, args.nickname)
+        elif args.op == 'routes':
+            from tools.address_local import read_routes, save_routes
+            home = instance_home()
+            if args.file is not None:
+                if not guard_cli('address.routes'):
+                    return 2
+                with args.file.open(encoding='utf-8') as f:
+                    save_routes(home, args.observer, json.load(f))
+            result = {'routes': read_routes(home, args.observer)}
+        elif args.op in ('register-leader', 'handover'):
+            if not guard_cli('address.' + args.op):
+                return 2
+            from tools.address_local import handover, register_leader
+            from tools.reconcile import select_project
+            home = instance_home()
+            bound = select_project(args.cwd, home)
+            if not bound or bound['project_id'] != args.project:
+                raise ValueError('selected folder does not belong to the named project')
+            seat = (home, args.machine, args.project, args.session)
+            result = handover(*seat, args.to) if args.op == 'handover' else register_leader(*seat)
         else:
             from tools.address_resolve import resolve as lookup
             if args.snapshot == '-':

@@ -1,10 +1,16 @@
 """Address claims and reviewed branch merges; all bindings and replicas are disposable."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
-from tools.address_registry import MACHINES, SLUG_MAP, registry_id, stored_slug
+from tools.address_cli import main as address
+from tools.address_registry import MACHINES, SLUG_MAP, enroll_machine, registry_id, stored_slug
 from tools.home import save_home
 from tools.memory.boundary import save_private
 from tools.reconcile import apply_review, local_write, select_project
@@ -72,6 +78,43 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(stored_slug(self.home, p, 'Nexus'), 'alpha')
         self.assertEqual(stored_slug(self.home, q, 'Anything'), colliding)
         self.assertEqual(self.left.lookup(other, self.left.inventory()['token'])['record']['data']['name'], 'Unrelated')
+
+    def test_cli_worker_cannot_enroll_and_leader_changes_require_the_exact_holder(self):
+        def run(*args):
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                code = address(args)
+                return code, json.loads(out.getvalue() or err.getvalue())
+
+        with patch.dict(os.environ, MAVEN_HOME=str(self.home), MAVEN_ROLE='worker'):
+            code, error = run('enroll', '--machine', 'fixture', '--nickname', 'lab')
+            self.assertEqual((code, error['error']), (2, 'worker_read_only'))
+            self.assertFalse(self.left.inventory(entity_type=MACHINES)['items'])
+        with patch.dict(os.environ, MAVEN_HOME=str(self.home), MAVEN_ROLE='leader'):
+            old, new = uid(), uid()
+            seat = ('--machine', 'fixture', '--project', self.home_id, '--cwd', self.left.selection['root'])
+            self.assertTrue(run('enroll', '--machine', 'fixture', '--nickname', 'lab')[1]['changed'])
+            self.assertEqual(run('register-leader', *seat, '--session', old)[1]['status'], 'registered')
+            self.assertEqual(run('register-leader', *seat, '--session', new)[1]['leader_session_id'], old)
+            self.assertEqual(run('handover', *seat, '--session', uid(), '--to', new)[0], 2)
+            self.assertEqual(run('handover', *seat, '--session', old, '--to', new)[1]['session_id'], new)
+            routes = self.root / 'routes.json'
+            routes.write_text('{"fixture":"self","remote-core":"LAB"}')
+            expected = {'routes': {'fixture': 'self', 'remote-core': 'LAB'}}
+            self.assertEqual(run('routes', '--observer', 'fixture', '--file', str(routes)), (0, expected))
+            self.assertEqual(run('routes', '--observer', 'fixture'), (0, expected))
+
+    def test_enrollment_is_local_idempotent_and_preserves_other_mappings(self):
+        result = enroll_machine(self.home, 'fixture-box', 'box')
+        self.assertTrue(result['changed'])
+        self.assertFalse(enroll_machine(self.home, 'fixture-box', 'box')['changed'])
+        self.assertTrue(enroll_machine(self.home, 'fixture-lab', 'lab')['changed'])
+        for key, nickname in [('fixture-new', 'box'), ('fixture-box', 'new')]:
+            with self.assertRaises(ValueError):
+                enroll_machine(self.home, key, nickname)
+        latest = self.left.inventory()
+        rows = self.left.read([result['id']], latest['token'], include_history=False)
+        self.assertEqual(rows[0]['record']['data']['machines'],
+                         {'fixture-box': {'nickname': 'box'}, 'fixture-lab': {'nickname': 'lab'}})
 
     def test_invalid_directory_does_not_replace_a_good_one(self):
         m = {'type': MACHINES, 'name': 'Machines', 'machines': {'dev-1': {'nickname': 'abc', 'hints': {'label': 'Lab'}}}}

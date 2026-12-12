@@ -93,6 +93,40 @@ def validate_registry_change(record, previous, typ, *, preserve=False):
         raise ValueError('conflicting address registry branches: preserve current assignments; resolve conflicts explicitly before reconciling')
 
 
+def _registry(store, typ, field, name):
+    key = registry_id(store.project_id, typ)
+    view = store.inventory(entity_type=typ)
+    if any(item['id'] != key for item in view['items']):
+        raise ValueError('competing address registries; resolve them before modifying Home')
+    records = store.read([key], view['token'], include_history=False) if view['items'] else []
+    data = records[0]['record']['data'] if records else {'type': typ, 'name': name, field: {}}
+    return key, view['token'], data, _mapping(data)
+
+
+def enroll_machine(home, stable_id, nickname):
+    """Add one owner-confirmed mapping, without changing routes, discovering machines or reconciling."""
+    from tools.reconcile import local_write
+    from tools.turn_memory import LocalApplication
+
+    machine_id(stable_id)
+    machine_nickname(nickname)
+    app = LocalApplication(home=home)
+    try:
+        with app.local(home, use_home=True) as store:
+            key, token, data, machines = _registry(store, MACHINES, 'machines', 'Machine directory')
+            existing = machines.get(stable_id)
+            if existing is not None:
+                if existing['nickname'] != nickname:
+                    raise ValueError('machine already has a different nickname; explicitly review the Home directory edit')
+                return {'id': key, 'machine_id': stable_id, 'nickname': nickname, 'changed': False}
+            machines[stable_id] = {'nickname': nickname}
+            validate_directory(machines)
+            result = local_write(store, token, 'entity', data, 'Enroll confirmed machine nickname', record_id=key)
+            return {'id': key, 'machine_id': stable_id, 'nickname': nickname, 'changed': result['changed']}
+    finally:
+        app.close()
+
+
 def stored_slug(home: Path, project_id: str, label: str, *, rename: str | None = None) -> str:
     """Lookup or claim a slug in the explicitly bound local Home; rename is a literal slug."""
     from tools.reconcile import local_write
@@ -107,13 +141,7 @@ def stored_slug(home: Path, project_id: str, label: str, *, rename: str | None =
     app = LocalApplication(home=home)
     try:
         with app.local(home, use_home=True) as store:
-            key = registry_id(store.project_id, SLUG_MAP)
-            view = store.inventory(entity_type=SLUG_MAP)
-            if any(item['id'] != key for item in view['items']):
-                raise ValueError('unexpected or duplicate project slug registry; resolve competing registries before claiming')
-            rows = store.read([key], view['token'], include_history=False) if view['items'] else []
-            data = rows[0]['record']['data'] if rows else {'type': SLUG_MAP, 'name': 'Project slugs', 'projects': {}}
-            projects = _mapping(data)
+            key, token, data, projects = _registry(store, SLUG_MAP, 'projects', 'Project slugs')
             current = projects.get(project_id)
             if current is not None and (rename is None or rename == current):
                 return current
@@ -127,7 +155,7 @@ def stored_slug(home: Path, project_id: str, label: str, *, rename: str | None =
                 slug = project_slug(label, project_id, projects.values())
             projects[project_id] = slug  # Private decoded snapshot; persisted only under the matching CAS.
             reason = 'Explicit project slug rename' if rename else 'Claim project slug'
-            local_write(store, view['token'], 'entity', data, reason, record_id=key)
+            local_write(store, token, 'entity', data, reason, record_id=key)
             return slug
     except StaleView as exc:
         raise StaleView('Home address registry changed; retry the slug command against the current Home') from exc

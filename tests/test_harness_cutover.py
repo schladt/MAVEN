@@ -244,7 +244,7 @@ class HarnessIntegrationTests(unittest.TestCase):
         options = ['--local-only', '--home', str(self.home), '--refresh-integrations']
         with patch.object(install, '_prerequisites') as prerequisites, \
                 patch('venv.EnvBuilder.create', side_effect=AssertionError('healthy environment replaced')), \
-                patch.object(install.subprocess, 'run', return_value=Mock(returncode=0)), \
+                patch.object(install.subprocess, 'run', return_value=Mock(returncode=0, stdout=b'')), \
                 patch.object(install, '_install_command') as pip, patch('tools.update.record_package_inputs'), \
                 redirect_stdout(io.StringIO()) as output:
             self.assertEqual(install.main(options), 1)
@@ -546,7 +546,8 @@ class HarnessIntegrationTests(unittest.TestCase):
             for root in roots:
                 self.assertEqual(list(root.rglob('SKILL.md')), [root / 'maven/SKILL.md'])
                 for leaf in ('SKILL.md', 'references/project.md', 'references/reconcile.md',
-                             'references/secrets.md', 'references/update.md'):
+                             'references/secrets.md', 'references/update.md', 'references/addressing.md',
+                             'references/team.md'):
                     self.assertEqual((root / 'maven' / leaf).read_bytes(),
                                      resource_path('templates/skills/maven/' + leaf).read_bytes())
                 self.assertEqual((root / 'maven-update/owner-note').read_text(), 'not installer-owned')

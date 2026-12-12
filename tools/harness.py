@@ -27,7 +27,8 @@ HARNESS_PATHS = {
     'gemini': ('.gemini/settings.json', '.gemini/GEMINI.md', '.gemini/skills'),
 }
 SKILL_FILES = ('maven/SKILL.md', 'maven/references/project.md', 'maven/references/reconcile.md',
-               'maven/references/secrets.md', 'maven/references/update.md')
+               'maven/references/secrets.md', 'maven/references/update.md',
+               'maven/references/addressing.md', 'maven/references/team.md')
 RETIRED_SKILLS = ('maven-setup', 'maven-connect', 'maven-skill-use', 'maven-start-work',
                   'maven-checkpoint', 'maven-stop-work', 'maven-maintenance',
                   'maven-reconcile', 'maven-secrets', 'maven-update')
@@ -800,10 +801,12 @@ def _mcp_change(home, harness, path, ca_bundle, receipts):
         # OMP expands argv during discovery and keys shared stdio processes by argv.
         # Unlike config env values, arguments undergo no !command or secret lookup.
         legacy = server
-        server = {**server, 'command': '/usr/bin/env', 'args': [
-            'MAVEN_ROLE=${MAVEN_ROLE:-leader}',
-            'MAVEN_DELEGATED_INVOCATION=${MAVEN_DELEGATED_INVOCATION:-}',
-            legacy['command']]}
+        role_args = ['MAVEN_ROLE=${MAVEN_ROLE:-leader}',
+                     'MAVEN_DELEGATED_INVOCATION=${MAVEN_DELEGATED_INVOCATION:-}']
+        role_only = {**server, 'command': '/usr/bin/env', 'args': [*role_args, legacy['command']]}
+        server = {**role_only, 'args': [*role_args,
+                  'MAVEN_MCP_TEAM_DIRECTORY=${MAVEN_TEAM_DIRECTORY:-}', 'MAVEN_MCP_TERMINAL_ID=${HC_TERMINAL_ID:-}',
+                  legacy['command']]}
     elif harness == 'copilot':
         server.update(type='local', tools=['*'])
     if harness == 'codex':
@@ -822,7 +825,7 @@ def _mcp_change(home, harness, path, ca_bundle, receipts):
     if 'maven' in servers:
         if servers['maven'] == server:
             return Change(path, before, before, {**receipt, 'owned': False})
-        if not (harness == 'omp' and entry and entry.get('owned', True) and entry['value'] == legacy):
+        if not (harness == 'omp' and entry and entry.get('owned', True) and entry['value'] in (legacy, role_only)):
             raise ValueError(f'Existing MAVEN MCP entry differs; preserved: {path}')
         receipt.update(created=entry.get('created', False), created_container=entry.get('created_container', False))
     servers['maven'] = server

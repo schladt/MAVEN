@@ -15,6 +15,25 @@ from tools.tui.administration import present
 
 
 class TuiBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_installer_shows_missing_worker_tools_before_approval(self):
+        import argparse
+        import install
+        with tempfile.TemporaryDirectory() as directory:
+            user = Path(directory).resolve()
+            args = argparse.Namespace(home=user / 'instance', harness=[], skill_dir=[],
+                                      ca_bundle=None, local_only=True, harness_stopped=False)
+            with patch.dict(os.environ, {'HOME': str(user), 'PATH': str(user)}, clear=True):
+                app = WorkflowApp('Local installation', [], lambda ui: install._install(args))
+                async with app.run_test(size=(100, 34)) as pilot:
+                    await pilot.pause()
+                    body = app.screen.query_one('#review-body', TextArea).text
+                    self.assertIn('missing from PATH: hc, omp.', body)
+                    self.assertIn('memory do not require these tools', body)
+                    await pilot.click('#decline')
+                    await pilot.pause()
+                    self.assertFalse(args.home.exists())
+                    await pilot.press('ctrl+q')
+
     async def test_real_environment_migration_requires_terminal_approval(self):
         from tools.administration import AdminOperations
         from tools.memory.environment import load_environment

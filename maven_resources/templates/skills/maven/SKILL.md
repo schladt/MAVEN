@@ -23,6 +23,8 @@ On any failure, tell the owner what failed, what was confirmed, and at least one
 
 Use the route that matches the owner's intent. These phrases are conversational shortcuts, not shell commands.
 
+- **Reach a project agent** — [Addressing](references/addressing.md): resolve the project UUID, machine and session before sending. Use the collective for a uniquely verified local peer; otherwise use the verified Herdr terminal. Never send to a remembered callsign alone.
+- **Lead or join a team** — [Team lifecycle](references/team.md): launch, verify the worker, check in and close the assignment. Ordinary local memory does not need Herdr, omp, a machine nickname or a worker.
 - **maven project** — [Select or enable a project](references/project.md). Create, connect or switch bindings only on request; turn routing never configures a project, Home or Git.
 - **maven reconcile** — [Reconcile the complete selected project](references/reconcile.md) only when asked. Local consultation or capture does not request sync.
 - **maven secrets** — [Use a configured secret store](references/secrets.md). Secret access, consumers and grants require their own authority. Never put credentials in memory or chat.

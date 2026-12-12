@@ -12,7 +12,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from tools.address_cli import main
-from tools.address_local import assign_role, handover, read_routes, save_routes, worker_number, worker_state
+from tools.address_local import assign_role, handover, read_routes, register_leader, save_routes, worker_number, worker_state
 from tools.address_names import canonical_name, grant_matches, occupied_workers, project_slug, validate_callsign
 
 
@@ -90,6 +90,15 @@ class LocalAssignments(unittest.TestCase):
         handover(*self.key,current[0],second[0])
         self.assertEqual(assign_role(*self.key,second[0],occupied=[])['role'], 'leader')
         self.assertEqual(assign_role(*self.key,current[0],occupied=[])['role'], 'worker')
+
+    def test_interactive_registration_never_displaces_or_reserves_a_worker(self):
+        self.assertEqual(register_leader(*self.key, uid(1))['status'], 'registered')
+        self.assertEqual(register_leader(*self.key, uid(1))['session_id'], uid(1))
+        second = register_leader(*self.key, uid(2))
+        self.assertEqual((second['status'], second['leader_session_id']), ('occupied', uid(1)))
+        self.assertEqual(worker_number(*self.key, uid(3), occupied=[]), 1)
+        handover(*self.key, uid(1), uid(2))
+        self.assertEqual(register_leader(*self.key, uid(1))['leader_session_id'], uid(2))
 
     def test_closed_only_reuse_and_reservations(self):
         taken = occupied_workers('nexus','mac', ['nexus-mac-worker-1','nexus-gen-worker-3','nexus-mac-worker-3-002'])

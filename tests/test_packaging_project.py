@@ -24,7 +24,7 @@ class ProjectPackagingTests(unittest.TestCase):
         skills = resource_path('templates/skills')
         self.assertEqual(list(skills.rglob('SKILL.md')), [skills / 'maven/SKILL.md'])
         router = (skills / 'maven/SKILL.md').read_text()
-        for name in ('project', 'reconcile', 'secrets', 'update'):
+        for name in ('project', 'reconcile', 'secrets', 'update', 'addressing', 'team'):
             relative = f'references/{name}.md'
             self.assertIn(relative, router)
             self.assertTrue((skills / 'maven' / relative).read_text().strip())
@@ -75,7 +75,7 @@ root = Path('custom profile/skills').resolve()
 for target, body, expected in skill_plan([root]):
     write_skill(target, body, expected)
 files = {'maven/SKILL.md', *('maven/references/' + name + '.md'
-                             for name in ('project', 'reconcile', 'secrets', 'update'))}
+                             for name in ('project', 'reconcile', 'secrets', 'update', 'addressing', 'team'))}
 for tree in (packaged, root):
     assert {p.relative_to(tree).as_posix() for p in tree.rglob('*') if p.is_file()} == files
 for name in files:

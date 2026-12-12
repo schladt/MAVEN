@@ -85,14 +85,29 @@ def worker_state(home, machine, project, assignment, session, state):
     return {'assignment_id': assignment, 'session_id': session, 'state': state}
 
 
+def register_leader(home, machine, project, session):
+    """Claim an empty local seat; an unmanaged second session cannot become a managed worker in place."""
+    key = machine_id(machine), record_uuid(project)
+    session = record_uuid(session)
+    with _transaction(home) as db:
+        holder = _leader(db, key, session)
+    if holder != session:
+        return {'status': 'occupied', 'leader_session_id': holder,
+                'next_action': 'Keep the existing leader. Have it launch a worker for the task, or explicitly hand over.'}
+    return {'status': 'registered', 'role': 'leader', 'session_id': session}
+
+
+def _leader(db, key, session):
+    db.execute('INSERT INTO leaders VALUES (?,?,?) ON CONFLICT(machine,project) DO NOTHING', (*key, session))
+    return db.execute('SELECT session FROM leaders WHERE machine=? AND project=?', key).fetchone()[0]
+
+
 def assign_role(home, machine, project, session, *, occupied):
     """Explicit interactive registration. Never expire a leader by age or process exit."""
     key = machine_id(machine), record_uuid(project)
     session = record_uuid(session)
     with _transaction(home) as db:
-        db.execute('INSERT INTO leaders VALUES (?,?,?) ON CONFLICT(machine,project) DO NOTHING', (*key, session))
-        leader, = db.execute('SELECT session FROM leaders WHERE machine=? AND project=?', key).fetchone()
-        if leader == session:
+        if _leader(db, key, session) == session:
             return {'role': 'leader', 'worker_number': None}
         return {'role': 'worker', 'worker_number': _number(db, key, session, session, occupied)}
 

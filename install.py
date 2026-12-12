@@ -60,6 +60,34 @@ def _no_symlink_parents(path: Path) -> None:
 
 
 
+def _team_cli_notice() -> str:
+    missing, versions = [], []
+    for name in ('hc', 'omp'):
+        path = shutil.which(name)
+        if path is None:
+            missing.append(name)
+            continue
+        version = 'version unknown'
+        try:
+            result = subprocess.run([path, '--version'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=2, check=False)
+            if result.returncode == 0:
+                match = re.search(rb'\b(v?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.-]+)?)\b',
+                                  result.stdout[:512])
+                if match:
+                    version = match[1][:64].decode('ascii')
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # Optional tooling cannot block ordinary installation.
+        versions.append(f'{name}: {version}')
+    notice = 'Optional team tools on PATH: ' + (', '.join(versions) or 'none') + '.'
+    if missing:
+        notice += (f' Team worker lifecycle unavailable: missing from PATH: {", ".join(missing)}. '
+                   'Ordinary MAVEN installation, updates and memory do not require these tools. '
+                   'To use team workers, make both executables available on PATH in the terminal running MAVEN.')
+    return (notice + ' No machines or servers checked. Machine enrollment is optional: before saving a '
+            'machine-directory entry, confirm the stable machine ID and its unique nickname with the owner.')
+
+
 def _prerequisites(require_aws: bool) -> None:
     if sys.platform == 'win32':
         raise ValueError('Use Windows Subsystem for Linux; native Windows is not supported.')
@@ -695,6 +723,9 @@ def _install(args, handoff=None):
         else:
             stage('Prerequisites')
         _prerequisites(require_aws=not args.local_only)
+        team_notice = _team_cli_notice()
+        if current() is None:
+            _notify(team_notice)
         home = args.home or Path(os.environ.get('MAVEN_HOME', '~/.maven')).expanduser()
         home = home.expanduser().absolute()
         _no_symlink_parents(home)
@@ -833,6 +864,7 @@ def _install(args, handoff=None):
                        'It does not log in to AWS, create cloud resources, or enable any project.\n'
                        'Existing private connection settings and unrelated harness configuration are preserved.\n'
                        'Quit after installation does not uninstall the software; rerun to continue setup.')
+            summary += '\n' + team_notice
             if deferred:
                 summary += '\nHarness integration has a local conflict and will be skipped; its existing files are preserved.'
             if skipped_notice:

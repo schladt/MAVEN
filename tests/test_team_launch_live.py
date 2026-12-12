@@ -27,7 +27,8 @@ from tools.turn_memory import LocalApplication
 class LiveSmoke(unittest.TestCase):
     def test_genuine_grant_and_role_hello(self):
         hc, omp, sandbox = (shutil.which(x) for x in ('hc','omp','sandbox-exec'))
-        self.assertTrue(sys.platform == 'darwin' and hc and omp and sandbox, 'requires macOS network sandbox, hc and omp')
+        if sys.platform != 'darwin' or not all((hc, omp, sandbox)):
+            self.skipTest('isolated lifecycle smoke requires macOS with sandbox-exec, hc and omp on PATH')
         user = Path.home().resolve()
         plugin = Path(os.environ.get('MAVEN_TEST_COLLECTIVE_SOURCE',user/'.omp/plugins/node_modules/agent-collective')).resolve(strict=True)
         self.assertEqual(json.loads((plugin/'package.json').read_text())['version'],'0.5.4')
@@ -91,8 +92,13 @@ class LiveSmoke(unittest.TestCase):
             launcher = bindir/binary
             launcher.write_text('#!/bin/sh\nexec '+shlex.join(module(mod))+' "$@"\n')
             launcher.chmod(0o700)
-        (profile/'mcp.json').write_text(json.dumps({'mcpServers':{'maven':{'type':'stdio','command':'/usr/bin/env',
-            'args':['MAVEN_ROLE=${MAVEN_ROLE:-leader}',str(bindir/'maven-mcp')], 'env':{'HOME':str(home),'MAVEN_HOME':str(install)}}}}))
+        from tools.harness import _mcp_change
+        launcher = install / 'venv/bin/maven-mcp'
+        launcher.parent.mkdir(parents=True)
+        shutil.copy2(bindir / 'maven-mcp', launcher)
+        with patch.dict(os.environ, env, clear=True):
+            config = profile / 'mcp.json'
+            config.write_bytes(_mcp_change(install, 'omp', config, None, {}).after)
         (profile/'config.yml').write_text('startup:\n  setupWizard: false\nmcp:\n  shared: false\n  startupTimeoutMs: 0\n')
         self.enterContext(patch.dict(os.environ,env,clear=True))
         # No fallback to an existing/default endpoint even for fixture seeding/cleanup.

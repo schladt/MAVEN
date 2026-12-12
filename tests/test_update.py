@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import update
-from tools.harness import skill_plan, write_skill
+from tools.harness import SKILL_FILES, skill_plan, write_skill
 from tools.uninstall.common import read_private, save_private
 from tools.uninstall import local
 
@@ -42,8 +42,9 @@ class LocalUpdateTests(unittest.TestCase):
         installed = {'tools/__init__.py': b'', 'tools/kept.py': b'same\n', 'tools/changed.py': b'old\n',
                      'tools/removed.py': b'gone\n', 'maven_resources/__init__.py': b'',
                      'maven_resources/templates/skills/maven/SKILL.md': b'skill v2\n'}
-        for name in ('project', 'reconcile', 'secrets', 'update'):
-            relative = f'maven_resources/templates/skills/maven/references/{name}.md'
+        for leaf in SKILL_FILES[1:]:
+            name = Path(leaf).stem
+            relative = 'maven_resources/templates/skills/' + leaf
             path = self.checkout / relative
             path.parent.mkdir(exist_ok=True)
             path.write_text(name + ' procedure\n')

@@ -30,6 +30,35 @@ def setUpModule():
 
 
 class InstallerTests(unittest.TestCase):
+    def test_team_diagnostics_check_only_executables_on_path(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'PATH': directory}):
+            for present in ((), ('hc',), ('omp',), ('hc', 'omp')):
+                with self.subTest(present=present):
+                    for cli in ('hc', 'omp'):
+                        path = Path(directory) / cli
+                        path.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "tool v1.2.3"\n')
+                        path.chmod(0o700 if cli in present else 0o600)
+                    notice = install._team_cli_notice()
+                    missing = [cli for cli in ('hc', 'omp') if cli not in present]
+                    for cli in present:
+                        self.assertIn(f'{cli}: v1.2.3', notice)
+                    if missing:
+                        self.assertIn('missing from PATH: ' + ', '.join(missing) + '.', notice)
+                        self.assertIn('Ordinary MAVEN installation, updates and memory', notice)
+                        self.assertIn('terminal running MAVEN', notice)
+                    else:
+                        self.assertNotIn('unavailable', notice)
+                        self.assertIn('No machines or servers checked', notice)
+
+    def test_unavailable_cli_version_does_not_block_or_expose_tool_output(self):
+        with patch.object(install.shutil, 'which', side_effect=['/test/hc', '/test/omp']), \
+                patch.object(install.subprocess, 'run', side_effect=[
+                    subprocess.TimeoutExpired(['hc', '--version'], 2),
+                    subprocess.CompletedProcess([], 1, stdout=b'private diagnostic')]):
+            notice = install._team_cli_notice()
+        self.assertIn('hc: version unknown, omp: version unknown', notice)
+        self.assertNotIn('private diagnostic', notice)
+
     def test_installed_handoff_ignores_checkout_cwd_and_pythonpath(self):
         import venv
         with tempfile.TemporaryDirectory() as directory:
@@ -392,7 +421,7 @@ with using(object()):
                 launcher.chmod(0o775)
             mask = os.umask(0o002)
             try:
-                with patch.object(Path, 'home', return_value=user), patch.dict(os.environ, {}, clear=True), \
+                with patch.object(Path, 'home', return_value=user), patch.dict(os.environ, {'PATH': str(user)}, clear=True), \
                         patch.object(install, '_prerequisites'), \
                         patch('venv.EnvBuilder.create', side_effect=create_runtime), \
                         patch.object(install.subprocess, 'run', return_value=Mock(returncode=0)), \
@@ -402,6 +431,7 @@ with using(object()):
                     for name in HARNESS_PATHS:
                         options.extend(['--harness', name])
                     self.assertEqual(install.main(options), 1)
+                    self.assertIn('missing from PATH: hc, omp.', review.getvalue())
                     token = review.getvalue().split('--approve-harness-review ')[-1].split()[0]
                     self.assertFalse(home.exists())
                     self.assertFalse(staged.exists())
@@ -733,6 +763,7 @@ class HarnessFinishTests(unittest.TestCase):
                 patch('tools.tui.run_workflow', side_effect=workflow), \
                 patch('tools.tui.bootstrap.run_terminal', return_value=0), \
                 patch.object(install, '_prerequisites'), patch.object(install, '_install_command'), \
+                patch.dict(os.environ, {'PATH': str(self.user)}), \
                 patch('tools.update.record_package_inputs'), \
                 patch.object(install.subprocess, 'run', return_value=Mock(returncode=0)), \
                 redirect_stdout(io.StringIO()) as terminal:
@@ -740,6 +771,7 @@ class HarnessFinishTests(unittest.TestCase):
         notice = f'Skipped skill root (conflict): {root}'
         ui.review.assert_called_once()
         self.assertIn(notice, ui.review.call_args.args[1].splitlines())
+        self.assertIn('missing from PATH: hc, omp.', ui.review.call_args.args[1])
         self.assertEqual(ui.form.call_args.args[0], 'MAVEN setup result')
         self.assertIn(notice, ui.form.call_args.kwargs['description'].splitlines())
         self.assertIn(notice, terminal.getvalue().splitlines())

@@ -49,5 +49,6 @@ maven_resources = [
   "templates/skills/maven/SKILL.md",
   "templates/skills/maven/references/project.md", "templates/skills/maven/references/reconcile.md",
   "templates/skills/maven/references/secrets.md", "templates/skills/maven/references/update.md",
+  "templates/skills/maven/references/addressing.md", "templates/skills/maven/references/team.md",
 ]
 "tools.memory" = ["migrations/*.sql"]

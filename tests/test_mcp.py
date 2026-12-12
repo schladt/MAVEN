@@ -144,7 +144,7 @@ class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
                     ('maven_local_write', {**selected, 'expected_token': saved['token'], 'id': saved['id'],
                                            'erase': True, 'reason': 'Unauthorized erasure'}),
                     *(('maven_reconcile', {**selected, 'action': action, 'interactive_login': True})
-                      for action in ('inspect', 'read', 'apply', 'verify')),
+                      for action in ('review', 'inspect', 'read', 'apply', 'verify')),
                     ('maven_admin', {'action': 'begin', 'kind': 'setup', 'parameters': {'role': 'leader'}}),
                     ('maven_admin', {'action': 'login', 'interactive_login': True}),
                     *(('maven_git', {'cwd': str(root), 'action': action})

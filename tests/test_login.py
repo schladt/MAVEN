@@ -188,12 +188,14 @@ class OperationTests(unittest.TestCase):
                     patch('tools.project.load_project', return_value={'schema': 2}), \
                     patch('tools.project.require_binding'), patch('tools.login.daily_handoff', return_value=HANDOFF), \
                     patch('tools.login.offer', side_effect=offer) as launch, \
-                    patch('tools.mcp.server.apply_review', side_effect=MemoryClientError('authentication_required')) as apply, \
+                    patch('tools.mcp.server.apply_project', return_value={'status': 'blocked', 'error': 'authentication_required',
+                          'applied_ids': ['first-batch'], 'verified': False}) as apply, \
                     patch('tools.mcp.server.inspect_views', return_value={'status': 'review_required'}) as inspect:
                 result = asyncio.run(server.call_tool('maven_reconcile', {'action': 'apply', 'cwd': '/bound/project',
                     'project_id': 'b5b1b52f-b543-4cd4-a1f1-31d54ddcd2e7', 'interactive_login': True, 'local_token': 'old-local', 'cloud_token': 'old-cloud',
-                    'choices': [{'id': 'selected', 'take': 'local', 'reason': 'old review'}]})).structured_content
-                self.assertEqual(result, {'status': 'review_required', 'login_status': 'verified', 'resumed_action': 'inspect'})
+                    'review_receipt': 'original-review', 'choices': [{'id': 'selected', 'take': 'local', 'reason': 'old review'}]})).structured_content
+                self.assertEqual(result, {'status': 'review_required', 'login_status': 'verified', 'resumed_action': 'inspect',
+                                          'interrupted_apply': apply.return_value})
                 inspect.assert_called_once_with(store, ANY, limit=100)
                 apply.assert_called_once()
                 launch.assert_called_once()

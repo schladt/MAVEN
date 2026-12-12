@@ -131,6 +131,19 @@ class ReconciliationBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(MemoryClientError, 'snapshot_incomplete'):
             cloud.read([item['id']], TOKEN)
 
+    def test_cloud_apply_receipt_accepts_unordered_ids_but_not_duplicates_or_unsubmitted_ids(self):
+        records = [entity(), entity()]
+        ids = [entry['record']['id'] for entry in records]
+        client = Mock(config=CONFIG)
+        cloud = CloudStore(client, PROJECT)
+        for changed in (ids[::-1], [ids[0], ids[0]], [str(uuid4())]):
+            client.invoke.return_value = ready({'token': 'c' * 64, 'changed': changed})
+            if changed == ids[::-1]:
+                self.assertCountEqual(cloud.apply(records, TOKEN)['changed'], ids)
+            else:
+                with self.assertRaisesRegex(MemoryClientError, 'outcome_unknown'):
+                    cloud.apply(records, TOKEN)
+
     def test_instance_capability_is_pinned(self):
         client = Mock(config=CONFIG)
         client.invoke.return_value = ready({**TARGET, 'recovery_epoch': str(uuid4()), 'capability': 'project_reconcile_v1'})
@@ -344,6 +357,31 @@ class PostgreSQLReconciliationFixture(unittest.TestCase):
 
 
 class PostgreSQLReconciliationTests(PostgreSQLReconciliationFixture):
+    def test_reviewed_local_batches_converge_against_deployed_sql_contract(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tools.reconcile_batch import apply_project, review_project
+        from tools.reconcile_local import LocalStore
+
+        with TemporaryDirectory() as directory:
+            local = LocalStore(Path(directory).resolve(), self.project)
+            records = [entity(f'fixture {n}') for n in range(51)]
+            for batch in (records[:50], records[50:]):
+                local.apply(batch, local.inventory()['token'])
+            page = review_project(local, self.cloud, limit=13)
+            pins = {key: page[key] for key in ('local_token', 'cloud_token')}
+            count = len(page['items'])
+            while 'review_cursor' in page:
+                page = review_project(local, self.cloud, **pins, review_cursor=page['review_cursor'], limit=13)
+                count += len(page['items'])
+            self.assertEqual(count, 51)
+            choices = [{'id': entry['record']['id'], 'take': 'local', 'reason': 'Synthetic import reviewed'}
+                       for entry in records]
+            result = apply_project(local, self.cloud, choices, **pins, review_receipt=page['review_receipt'])
+            self.assertEqual((result['status'], result.get('batches'), self.client.actions.count('apply')),
+                             ('synced', 2, 2), result)
+            self.assertEqual(self.cloud.inventory()['items'], local.inventory()['items'])
+
 
     def test_scope_and_archive_barriers_without_session_or_instructions(self):
         self.assertEqual(status(self.client), {**TARGET, 'capability': 'project_reconcile_v1'})

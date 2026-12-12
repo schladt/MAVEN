@@ -119,7 +119,8 @@ def _views(local, cloud, local_token=None, cloud_token=None):
     left = local.inventory()
     if local_token is not None and left['token'] != local_token:
         raise StaleView('local project changed; inspect again')
-    right = cloud.inventory()
+    right = (cloud.inventory_at(cloud_token) if cloud_token is not None and hasattr(cloud, 'inventory_at')
+             else cloud.inventory())
     if cloud_token is not None and right['token'] != cloud_token:
         raise StaleView('cloud project changed; inspect again')
     # A matching local token on both sides of the cloud read proves that the snapshots coexisted.
@@ -127,8 +128,9 @@ def _views(local, cloud, local_token=None, cloud_token=None):
     return left, right
 
 
-def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local_token=None, cloud_token=None):
-    if not 1 <= limit <= 200 or (after_id and not (local_token and cloud_token)):
+def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local_token=None, cloud_token=None,
+                  include_agreed=False):
+    if not 1 <= limit <= 200 or bool(local_token) != bool(cloud_token) or (after_id and not local_token):
         raise ValueError('invalid page or missing pinned view')
     left, right = _views(local, cloud, local_token, cloud_token)
     a, b = _by_id(left), _by_id(right)
@@ -153,7 +155,7 @@ def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local
             result['routing'] = {'status': 'not_supported'}
         else:
             result['routing'] = publish(local, cloud, left['token'], right['token'], a, b)
-    if not different or verify:
+    if verify or not different and not include_agreed:
         return result
     if after_id is not None and after_id not in a and after_id not in b:
         raise ValueError('unknown inventory page boundary')
@@ -169,10 +171,9 @@ def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local
             'next_after_id': remaining[limit - 1] if len(remaining) > limit else None}
 
 
-def _details(local, cloud, ids, left, right):
+def _details(local, cloud, ids, a, b, local_token, cloud_token):
     if not 1 <= len(ids) <= 50 or len(set(ids)) != len(ids) or any(str(UUID(key)) != key for key in ids):
         raise ValueError('supply 1–50 distinct canonical record IDs')
-    a, b = _by_id(left), _by_id(right)
     if any(key not in a and key not in b for key in ids):
         raise ValueError('unknown record in reviewed project')
     erased = {key for key in ids if a.get(key, {}).get('kind') == 'erased' or b.get(key, {}).get('kind') == 'erased'}
@@ -183,12 +184,12 @@ def _details(local, cloud, ids, left, right):
         if by_id.keys() != set(wanted) or any(digest(e) != index[k]['digest'] for k, e in by_id.items()):
             raise StaleView('incomplete record snapshot')
         return by_id
-    return fetch(local, a, left['token']), fetch(cloud, b, right['token'])
+    return fetch(local, a, local_token), fetch(cloud, b, cloud_token)
 
 
 def read_details(local, cloud, ids, local_token, cloud_token, *, include_history=False):
     left, right = _views(local, cloud, local_token, cloud_token)
-    a, b = _details(local, cloud, ids, left, right)
+    a, b = _details(local, cloud, ids, _by_id(left), _by_id(right), local_token, cloud_token)
     # Validate complete envelopes against the reviewed digests before projecting what the caller asked for.
     def visible(entry):
         return entry if include_history or entry is None else {'record': entry['record']}
@@ -204,17 +205,19 @@ def _covers(entry, parents):
                for p in parents)
 
 
-def apply_review(local, cloud, choices, local_token, cloud_token):
-    """Publish explicit semantic decisions, never pick the newer timestamp for the agent."""
-    if not choices or not local_token or not cloud_token:
-        raise ValueError('apply requires choices and both observed tokens')
-    ids = [choice['id'] for choice in choices]
-    left, right = _views(local, cloud, local_token, cloud_token)
-    local_entries, cloud_entries = _details(local, cloud, ids, left, right)
-    a, b = _by_id(left), _by_id(right)
-    to_cloud, to_local = [], []
+def _resolve(local, cloud, choices, a, b, local_token, cloud_token):
+    """Resolve this pinned read batch without writing either store."""
+    local_entries, cloud_entries = _details(local, cloud, [c['id'] for c in choices], a, b, local_token, cloud_token)
     for choice in choices:
         key, take = choice['id'], choice['take']
+        reason = choice.get('reason')
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 512:
+            raise TaxonomyError('Each choice requires a nonblank reason of at most 512 characters')
+        if take not in ('local', 'cloud', 'merge', 'erasure'):
+            raise TaxonomyError('Choose local, cloud, merge, or an existing erasure')
+        if ('kind' in choice or 'data' in choice) != (take == 'merge') or (
+                take == 'merge' and not {'kind', 'data'} <= choice.keys()):
+            raise TaxonomyError('Only merge choices supply both kind and data')
         parents = [entries[key] for entries in (local_entries, cloud_entries) if key in entries]
         markers = [entry for entry in parents if entry['record'].get('erased')]
         if markers:
@@ -261,6 +264,18 @@ def apply_review(local, cloud, choices, local_token, cloud_token):
         hashed = digest(entry)
         if hashed != a.get(key, {}).get('digest') or hashed != b.get(key, {}).get('digest'):
             validate_project_envelope(entry, local.project_id, strict_current=True)
+        yield key, entry, hashed
+
+
+def apply_review(local, cloud, choices, local_token, cloud_token):
+    """Low-level, single atomic pair of CAS operations (not an MCP review receipt)."""
+    if not choices or not local_token or not cloud_token:
+        raise ValueError('apply requires choices and both observed tokens')
+    left, right = _views(local, cloud, local_token, cloud_token)
+    a, b = _by_id(left), _by_id(right)
+    ids, to_cloud, to_local = [], [], []
+    for key, entry, hashed in _resolve(local, cloud, choices, a, b, local_token, cloud_token):
+        ids.append(key)
         if a.get(key, {}).get('digest') != hashed:
             to_local.append(entry)
         if b.get(key, {}).get('digest') != hashed:

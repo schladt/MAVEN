@@ -183,14 +183,24 @@ class CloudStore:
         return set(retired)
 
     def inventory(self):
+        return self.inventory_at(None)
+
+    def inventory_at(self, expected_token):
+        """Pin even the first transport page when the caller already has a reviewed token."""
         items = []
-        cursor = token = total = None
+        cursor = total = None
+        token = expected_token
         while True:
-            response = self._call('inventory', **({'after_id': cursor, 'expected_token': token} if cursor else {}))
+            request = {'expected_token': token} if token is not None else {}
+            if cursor is not None:
+                request['after_id'] = cursor
+            response = self._call('inventory', **request)
             if not {'token', 'items', 'next_after_id', 'total'} <= response.keys():
                 raise MemoryClientError('snapshot_incomplete')
-            if token is None:
-                token, total = response['token'], response['total']
+            if cursor is None:
+                total = response['total']
+                if token is None:
+                    token = response['token']
             page = response['items']
             if (not _token(token) or response['token'] != token or type(total) is not int or total < 0
                     or type(response['total']) is not int or response['total'] != total
@@ -235,11 +245,11 @@ class CloudStore:
     def apply(self, changes, expected_token):
         response = self._call('apply', changes=changes, expected_token=expected_token, taxonomy_version=TAXONOMY_VERSION)
         changed, token = response.get('changed'), response.get('token')
-        ids = [env['record']['id'] for env in changes]
+        ids = {env['record']['id'] for env in changes}
         if not isinstance(changed, list) or any(not isinstance(rid, str) for rid in changed):
             raise MemoryClientError('outcome_unknown')
         changed_ids = set(changed)
-        if (changed != [rid for rid in ids if rid in changed_ids] or not _token(token)
+        if (len(changed_ids) != len(changed) or not changed_ids <= ids or not _token(token)
                 or bool(changed) != (token != expected_token)):
             raise MemoryClientError('outcome_unknown')
         return {'token': token, 'changed': changed}
