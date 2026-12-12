@@ -1,4 +1,5 @@
 """No hosted sessions or credentials. Real temporary binding, task, Git exclusions and files."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -8,6 +9,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from tools import team_case as case
+from tools import team_launch as launch
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.team_policy import WorkerRestricted
@@ -39,6 +41,36 @@ class TeamCaseTests(unittest.TestCase):
         args = dict(cwd=self.root, project_id=self.project, assignment_id=self.task, machine='node1',
                     nick='mac', slug='test', profile='fixture', occupied={1}, brief='Check synthetic inputs only.')
         return case.init_case(**(args | changes))
+
+    def test_tool_only_brief_pins_requirements_without_requiring_revival(self):
+        brief = 'MAVEN-Team: {"required_clis":["jq","g++","omp"]}\nReview synthetic data.'
+        directory, m = self.start(brief=brief)
+        self.assertEqual(m['required_clis'], [*launch.REQUIRED_CLIS, 'jq', 'g++'])
+        self.assertNotIn('revival_scope', m)
+        self.assertFalse((directory/'revival.json').exists())
+        with self.assertRaisesRegex(case.TeamInputError, 'different inputs'):
+            self.start(brief='MAVEN-Team: {"required_clis":[]}\nReview synthetic data.')
+        case.save_case(directory, m | {'required_clis':list(launch.REQUIRED_CLIS)})
+        with self.assertRaisesRegex(case.TeamInputError, 'no longer claims'):
+            case.load_case(directory)
+
+    def test_interrupted_claim_cannot_drop_tools_from_pinned_brief(self):
+        brief = 'MAVEN-Team: {"required_clis":["jq"]}\nReview synthetic data.'
+        with patch.object(case, '_claim_task', side_effect=OSError('interrupted')), self.assertRaises(OSError):
+            self.start(brief=brief)
+        directory = next((self.root / '.maven/team' / self.task).iterdir())
+        m = case.private_read(directory, 'manifest.json')
+        case.save_case(directory, m | {'required_clis': list(launch.REQUIRED_CLIS)})
+        with self.assertRaisesRegex(case.TeamInputError, 'differ from the original brief'):
+            self.start(brief=brief)
+
+    def test_invalid_cli_metadata_never_claims_task(self):
+        for value in (None, 'jq', 4, {'jq': True}, [''], ['jq', 'jq'], [True], [['jq']], ['/bin/jq'], ['../jq'],
+                      ['jq --help'], ['$(date)'], ['jq;ls'], ['.'], ['--help'], ['a\nb']):
+            with self.subTest(value=value), self.assertRaisesRegex(case.TeamInputError, 'required_clis'):
+                self.start(brief='MAVEN-Team: ' + json.dumps({'required_clis': value}))
+        _, m = self.start()
+        self.assertEqual(m['required_clis'], list(launch.REQUIRED_CLIS))
 
     def test_retry_recovers_number_and_exact_session_not_a_second_launch(self):
         with patch.object(case, 'private_create', side_effect=OSError('interrupted manifest write')):

@@ -5,6 +5,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from tools.memory.validation import MemoryError as InvalidJSON, decode_json, rej
 from tools.project import instance_home
 from tools.reconcile import select_project
 from tools.reconcile_records import canonical, record_uuid
+from tools.team_launch import required_clis
 from tools.team_policy import WorkerRestricted, leader_only
 from tools.team_proposals import validate as validate_proposal
 
@@ -171,10 +173,47 @@ def _report(doc, m, events=None):
     return doc
 
 
+def _missing_clis(resolved, manifest):
+    # Validate the worker's testimony, not the reader's (possibly remote) filesystem.
+    names = required_clis(manifest)
+    _require(isinstance(resolved, dict) and resolved.keys() <= set(names) and
+             all(isinstance(path, str) and path.isprintable() and Path(path).is_absolute()
+                 and Path(path).name == name for name, path in resolved.items()),
+             'Worker CLI evidence must identify the absolute executable path for each resolved command.')
+    return [name for name in names if name not in resolved]
+
+
+def path_blocked(manifest):
+    """A failed current PATH observation supersedes any earlier successful hello."""
+    if 'worker_path_blocked' not in manifest:
+        return None
+    check = manifest['worker_path_blocked']
+    _fields(check, {'resolved_clis', 'missing_clis'})
+    _require(check['missing_clis'] and check['missing_clis'] == _missing_clis(check['resolved_clis'], manifest))
+    try:
+        reject_secrets([*check['missing_clis'], *check['resolved_clis'].values()])
+    except InvalidJSON:
+        raise EvidenceError('Credential-shaped material is not worker CLI evidence.') from None
+    return {**{k: manifest[k] for k in IDS}, 'status': 'blocked', 'error': 'worker_clis_missing', **check,
+            'next_action': 'Make the missing executables available on PATH in the assigned worker shell, '
+                           'then rerun maven-team hello in that terminal.'}
+
+
+def _worker_paths(manifest):
+    path = os.environ.get('PATH', '')  # Never substitute the leader's PATH or a platform default.
+    resolved, missing = {}, []
+    for name in required_clis(manifest):
+        found = shutil.which(name, path=path)
+        if found is None:
+            missing.append(name)
+        else:
+            resolved[name] = str(Path(found).absolute())
+    return resolved, missing
+
+
 def validate_hello(doc, m):
     keys = ('machine', 'profile', 'cwd', 'terminal')
-    _fields(doc, BASE | {*keys, 'observed_name', 'session_file', 'role', 'context_call_id', 'brief_sha256'})
-    _base(doc, m)
+    _fields(doc, BASE | {*keys, 'observed_name', 'session_file', 'role', 'context_call_id', 'brief_sha256'}, {'resolved_clis'})
     _require(isinstance(doc['brief_sha256'], str) and re.fullmatch('[0-9a-f]{64}', doc['brief_sha256'])
              and doc['brief_sha256'] == m['brief_sha256'], 'Worker hello does not bind the recorded assignment brief.')
     _require(isinstance(doc['terminal'], str) and re.fullmatch(r't[0-9a-z]+', doc['terminal'])
@@ -183,6 +222,12 @@ def validate_hello(doc, m):
              and isinstance(doc['session_file'], str) and Path(doc['session_file']).is_absolute()
              and (not m.get('session_file') or doc['session_file'] == m['session_file']))
     _id(doc['context_call_id'])
+    if 'required_clis' in m or 'resolved_clis' in doc:
+        _require(not _missing_clis(doc.get('resolved_clis'), m), 'Worker hello lacks a required CLI path.')
+        # Executable names (e.g. passwd) are data, not credential field names.
+        _base({**doc, 'resolved_clis': list(doc['resolved_clis'].values())}, m)
+    else:
+        _base(doc, m)
     return doc
 
 
@@ -210,8 +255,9 @@ def _scope(directory, m):
 
 
 def _current_hello(doc, manifest):
-    if doc is None or ('resume_boundary' in manifest and doc == manifest['prior_launch']['hello']):
-        return None  # The old hello remains evidence, but cannot identify the resumed worker.
+    if (doc is None or 'worker_path_blocked' in manifest or
+            ('resume_boundary' in manifest and doc == manifest['prior_launch']['hello'])):
+        return None  # Historical testimony cannot identify a currently verified worker.
     return validate_hello(doc, manifest)
 
 
@@ -367,10 +413,13 @@ def verify_context(manifest, session_file, context_call_id):
              'Hello does not identify a successful worker context result in this session.')
 
 
-def _worker(directory, m):
+def _worker_terminal(directory, m):
     _require(os.environ.get('MAVEN_ROLE') == 'worker' and os.environ.get('MAVEN_TEAM_DIRECTORY') == str(directory)
              and m.get('terminal') and os.environ.get('HC_TERMINAL_ID') == m['terminal'],
              'Run this inside the assigned worker terminal with its launch environment.')
+
+
+def _worker(m):
     from tools.team_launch import worker_observation
     obs = worker_observation(m)
     _require(obs['terminal'] == m['terminal'] and obs['observed_name'] == m['name'], 'Worker observation does not match.')
@@ -383,25 +432,38 @@ def _worker_command(action, directory):
         states = ('launched', 'ready') if action == 'hello' else ('ready',)
         _require(m['state'] in states, 'Check launch status. Only a verified ready worker can publish evidence.')
         _scope(directory, m)
-        obs = _worker(directory, m)
+        _worker_terminal(directory, m)
+        if action == 'hello':
+            # Check before observing the terminal: the observation itself needs hc.
+            resolved, missing = _worker_paths(m)
+            if missing:
+                check = {'resolved_clis': resolved, 'missing_clis': missing}
+                changed = m.get('worker_path_blocked') != check or m['state'] != 'launched'
+                m.update(worker_path_blocked=check, state='launched')
+                result = path_blocked(m)
+                if changed:
+                    case.save_case(directory, m)
+                return result
+        obs = _worker(m)
         if action == 'hello':
             resumed = 'resume_boundary' in m
-            if resumed:
+            raw = _optional(directory, 'hello.json', DOC_LIMIT)
+            previous = _decode(raw) if raw is not None else None
+            prior = m['prior_launch']['hello'] if resumed else None
+            if resumed and previous == prior:
                 _require(_optional(directory, 'report.json', DOC_LIMIT) is None,
                          'A final report already exists. Preserve the evidence for leader close-out, not a new hello.')
             doc = {**{k: m[k] for k in (*IDS, 'machine', 'profile', 'cwd', 'brief_sha256')}, 'schema': 1, 'role': 'worker',
                    **{k: obs[k] for k in ('observed_name', 'terminal', 'session_file')},
-                   'context_call_id': _worker_context(obs['session_file'], m)}
+                   'context_call_id': _worker_context(obs['session_file'], m), 'resolved_clis': resolved}
             validate_hello(doc, m)
-            raw = _optional(directory, 'hello.json', DOC_LIMIT)
-            prior = m['prior_launch']['hello'] if resumed else None
+            _require(len(canonical(doc).encode()) + 1 <= DOC_LIMIT, 'Worker hello exceeds the evidence size limit.')
             if raw is None:
                 _require(prior is None, 'The pinned prior hello is missing. Preserve the case for recovery.')
                 if _optional(directory, 'journal.jsonl', JOURNAL_LIMIT) is None:
                     case.private_write_bytes(directory, 'journal.jsonl', b'')
                 case.private_create(directory, 'hello.json', doc)
             else:
-                previous = _decode(raw)
                 if resumed and previous == prior:
                     _require(prior['context_call_id'] != doc['context_call_id'], 'Resumed worker reused an old context call ID.')
                     _require(_optional(directory, 'journal.jsonl', JOURNAL_LIMIT) is not None,
@@ -409,11 +471,16 @@ def _worker_command(action, directory):
                     case.private_write(directory, 'hello.json', doc)
                 else:
                     validate_hello(previous, m)
-                    _require(all(previous[k] == v for k, v in doc.items() if k != 'context_call_id'),
+                    _require(all(previous[k] == v for k, v in doc.items() if k not in ('context_call_id', 'resolved_clis')),
                              'Existing hello is not the prior launch pinned by the leader.')
                     if resumed:
                         verify_context(m, obs['session_file'], previous['context_call_id'])
-            return {'status': 'hello', **{k: m[k] for k in IDS}}
+                    if previous.get('resolved_clis') != resolved:
+                        case.private_write(directory, 'hello.json', doc)
+            if 'worker_path_blocked' in m:
+                del m['worker_path_blocked']
+                case.save_case(directory, m)
+            return {'status': 'hello', **{k: m[k] for k in IDS}, 'resolved_clis': resolved}
         hello = validate_hello(_decode(case.private_bytes(directory, 'hello.json', DOC_LIMIT)), m)
         _require(hello['session_file'] == obs['session_file'])
         raw = sys.stdin.buffer.read(DOC_LIMIT + 1)
@@ -484,6 +551,8 @@ def _remote(args, directory):
              (project['project_id'], a, s, args.machine, str(directory.parents[3])), 'Remote manifest does not match the exact selection.')
     _require(m.get('number') is not None and m.get('name') == canonical_name(m['slug'], m['nickname'], m['number']),
              'Remote manifest does not identify a canonical worker name.')
+    if blocked := path_blocked(m):
+        return blocked
     hello = _current_hello(document('hello.json', optional=True), m)
     if hello is None:
         return {'status': 'awaiting_hello', 'next_action': 'Verify startup on the selected worker machine; do not send input.'}
@@ -529,6 +598,8 @@ def _run(args):
         with case.case_lock(directory):
             m = case.load_case(directory)
             ev = read_evidence(directory, m)
+            if blocked := path_blocked(m):
+                return blocked
         start = args.offset - 1
         return _page(m, ev['hello'], ev['journal'][start:start + args.limit], ev['report'], args.offset,
                      len(ev['journal']) > start + args.limit, 'local_files', ev.get('revival'))
@@ -542,7 +613,7 @@ def _run(args):
 
 
 def register(subparsers):
-    for name, help_text in [('hello', 'Verify the worker MCP context, terminal, session and granted name.'),
+    for name, help_text in [('hello', 'Verify the worker PATH, MCP context, terminal, session and granted name.'),
                             ('journal', 'Append one sanitized, scoped material event from stdin.'),
                             ('report', 'Publish a sanitized, scoped worker report from stdin.'),
                             ('checkin', 'Read reported evidence only; no sends or execution.')]:

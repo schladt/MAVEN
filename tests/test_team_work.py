@@ -1,6 +1,7 @@
 """Offline synthetic worker/leader cases. Never open a live transcript or invoke hc/omp."""
 import argparse
 from copy import deepcopy
+import hashlib
 from io import BytesIO
 import json
 import os
@@ -45,15 +46,20 @@ class WorkerEvidenceTests(unittest.TestCase):
             local_write(store, store.orient()['token'], 'task', {'title': 'Practice', 'state': 'in_progress',
                         'added_on': '2026-12-11'}, 'Synthetic assignment', record_id=task)
         self.directory, self.m = team_case.init_case(self.root, project, task, 'work-node', 'wrk', 'demo', 'fixture', [],
-                                                     brief='Only synthetic test files.')
+                                                     brief='MAVEN-Team: {"required_clis":["fixture-review"]}\nOnly synthetic test files.')
         self.session_file = base / ('2026-12-11_' + self.m['session_id'] + '.jsonl')
         self.m.update(state='launched', terminal='t4')
         team_case.save_case(self.directory, self.m)
         self.base = {'schema': 1, **{key: self.m[key] for key in work.IDS}}
         self.obs = {'terminal': 't4', 'session_file': str(self.session_file), 'observed_name': self.m['name']}
         self.observe = self.enterContext(patch('tools.team_launch.worker_observation', return_value=self.obs))
+        self.bin = base / 'worker bins'
+        self.bin.mkdir()
+        self.commands = ('hc', 'herdr-app', 'omp', 'maven-team', 'fixture-review')
+        for name in self.commands:
+            (self.bin / name).touch(mode=0o700)
         self.enterContext(patch.dict(os.environ, MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(self.directory),
-                                    HC_TERMINAL_ID='t4', MAVEN_PROPOSAL_DIR=str(self.directory)))
+                                    HC_TERMINAL_ID='t4', MAVEN_PROPOSAL_DIR=str(self.directory), PATH=str(self.bin)))
         self.run_hc = self.enterContext(patch.object(work.subprocess, 'run', side_effect=AssertionError('no live commands')))
         self.parser = argparse.ArgumentParser()
         work.register(self.parser.add_subparsers())
@@ -94,6 +100,100 @@ class WorkerEvidenceTests(unittest.TestCase):
         return {**self.base, 'verdict': 'complete', 'summary': 'Synthetic output reviewed.', 'sources': ['receipt-7'],
                 'observations': ['Receipt was present.'], 'inferences': [], 'open_questions': [], 'actions': [],
                 'decisions': [], 'owner_workflows': [], 'proposals': [], 'outputs': [], **kw}
+
+    def test_hello_reports_every_missing_executable_before_using_hc_and_recovers(self):
+        self.transcript(self.entries())
+        (self.bin / 'hc').unlink()
+        (self.bin / 'fixture-review').chmod(0o600)
+        resolved = {name: str(self.bin / name) for name in ('herdr-app', 'omp', 'maven-team')}
+        self.m['omp_environment'] = {'PATH': '/not-the-worker-shell'}
+        team_case.save_case(self.directory, self.m)
+        blocked = self.cmd('hello')
+        self.assertEqual((blocked['status'], blocked['error'], blocked['resolved_clis'], blocked['missing_clis']),
+                         ('blocked', 'worker_clis_missing', resolved, ['hc', 'fixture-review']))
+        self.assertIn('PATH', blocked['next_action'])
+        self.assertFalse((self.directory / 'hello.json').exists())
+        self.assertFalse((self.directory / 'journal.jsonl').exists())
+        self.observe.assert_not_called()
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            self.assertEqual(self.cmd('checkin'), blocked)
+        (self.bin / 'hc').touch(mode=0o700)
+        (self.bin / 'fixture-review').chmod(0o700)
+        ready = self.cmd('hello')
+        self.assertEqual(ready['status'], 'hello')
+        paths = {name: str(self.bin / name) for name in self.commands}
+        self.assertEqual(ready['resolved_clis'], paths)
+        with patch.dict(os.environ, MAVEN_ROLE='leader', PATH=''):
+            self.assertEqual(self.cmd('checkin')['hello']['resolved_clis'], paths)
+
+    def test_failed_retest_blocks_stale_success_until_corrected_on_worker_path(self):
+        self.start()
+        original = (self.directory / 'hello.json').read_bytes()
+        event = self.event()
+        self.assertEqual(self.cmd('journal', event)['status'], 'journaled')
+        second = self.bin.with_name('next bins')
+        second.mkdir()
+        (self.bin / 'fixture-review').rename(second / 'fixture-review')
+        blocked = self.cmd('hello')
+        self.assertEqual((blocked['status'], blocked['missing_clis']), ('blocked', ['fixture-review']))
+        self.assertEqual(team_case.load_case(self.directory)['state'], 'launched')
+        self.assertEqual((self.directory / 'hello.json').read_bytes(), original)
+        self.assertEqual(self.cmd('report', self.report())['status'], 'blocked')
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            self.assertEqual(self.cmd('checkin'), blocked)
+        # A relative search entry must still produce the actual absolute executable path.
+        with patch.dict(os.environ, PATH=os.pathsep.join((str(self.bin), os.path.relpath(second)))):
+            result = self.cmd('hello')
+        self.assertEqual(result['status'], 'hello')
+        self.assertEqual(Path(result['resolved_clis']['fixture-review']).resolve(), second / 'fixture-review')
+        self.assertTrue(Path(result['resolved_clis']['fixture-review']).is_absolute())
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            checked = self.cmd('checkin')
+        self.assertEqual(checked['hello']['resolved_clis'], result['resolved_clis'])
+        self.assertEqual(checked['journal'], [event])
+
+    def test_historical_hello_read_without_paths_but_legacy_retest_needs_defaults(self):
+        self.start()
+        # Reconstitute a pre-PATH assignment and its original testimony.
+        brief = b'Historical synthetic work.'
+        self.m.pop('required_clis')
+        self.m['brief_sha256'] = hashlib.sha256(brief).hexdigest()
+        team_case.private_write_bytes(self.directory, 'brief.md', brief)
+        team_case.save_case(self.directory, self.m)
+        # Older task claims did not carry the later executable-list pin either.
+        with patch.dict(os.environ, MAVEN_ROLE='leader'), LocalApplication().local(
+                self.root, project_id=self.m['project_id']) as store:
+            ident = self.m['assignment_id']
+            token = store.orient()['token']
+            data = store.read([ident], token, include_history=False)[0]['record']['data']
+            del data['team_assignment']['required_clis_sha256']
+            local_write(store, token, 'task', data, 'Historical synthetic claim', record_id=ident)
+        historical = team_case.private_read(self.directory, 'hello.json')
+        del historical['resolved_clis']
+        historical['brief_sha256'] = self.m['brief_sha256']
+        team_case.private_write(self.directory, 'hello.json', historical)
+        with patch.dict(os.environ, MAVEN_ROLE='leader', PATH=''):
+            self.assertEqual(self.cmd('checkin')['hello'], historical)
+        with patch.dict(os.environ, PATH=''):
+            blocked = self.cmd('hello')
+        self.assertEqual(blocked['missing_clis'], ['hc', 'herdr-app', 'omp', 'maven-team'])
+        self.assertEqual(blocked['resolved_clis'], {})
+        self.assertEqual(team_case.private_read(self.directory, 'hello.json'), historical)
+        recovered = self.cmd('hello')
+        self.assertEqual(recovered['status'], 'hello')
+        self.assertEqual(set(recovered['resolved_clis']), {'hc', 'herdr-app', 'omp', 'maven-team'})
+
+    def test_checkin_rejects_incomplete_or_relative_resolution_for_new_assignment(self):
+        self.start()
+        hello = team_case.private_read(self.directory, 'hello.json')
+        paths = hello.pop('resolved_clis')
+        incomplete = {name: path for name, path in paths.items() if name != 'fixture-review'}
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            for receipt in (hello, hello | {'resolved_clis': incomplete},
+                            hello | {'resolved_clis': paths | {'hc': 'bin/hc'}}):
+                with self.subTest(receipt=receipt):
+                    team_case.private_write(self.directory, 'hello.json', receipt)
+                    self.assertEqual(self.cmd('checkin')['status'], 'blocked')
 
     def test_hello_requires_actual_paired_result_not_user_prose_or_shell_echo(self):
         rows = self.entries(bridge=True)

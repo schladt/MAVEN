@@ -61,7 +61,7 @@ def _object(pairs):
 
 def _lease(m, ids):
     # A transcript/manifest is not authority to execute a binary or inject a loader environment.
-    executable = shutil.which('omp')
+    executable = shutil.which('omp', path=team_launch.worker_path())
     require(executable and Path(executable).is_absolute() and executable == m.get('worker_omp'),
             'Restore the verified omp executable on the leader PATH before inspecting leases.')
     allowed = {'HOME', 'PI_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'OMP_PROFILE', 'PI_PROFILE',

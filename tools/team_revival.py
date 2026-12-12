@@ -41,7 +41,8 @@ def _caller_pid(pid):
     while current > 1:
         if current == pid:
             return True
-        result = subprocess.run(['ps', '-o', 'ppid=', '-p', str(current)], capture_output=True, timeout=3)
+        result = subprocess.run(['ps', '-o', 'ppid=', '-p', str(current)], capture_output=True, timeout=3,
+                                env={'PATH': os.defpath, 'LC_ALL': 'C'})
         if result.returncode or not result.stdout.strip().isdigit():
             break
         parent = int(result.stdout.strip())
@@ -75,12 +76,22 @@ def _leader(m, endpoint):
     require(identity and identity['machine_id'] == m['machine'], 'No matching current leader seat for this assignment.')
 
 
-def stage(call, m, brief):
-    """Called once while preparing the case, BEFORE the task claim. No name search."""
+def brief_metadata(brief):
     first = brief.split('\n', 1)[0]
     selected = first.startswith(HEADER)
     meta = work._decode(first[len(HEADER):].encode()) if selected else {}
-    require(isinstance(meta, dict) and meta.keys() <= {'partners', 'recurring'}, 'Invalid first-line MAVEN-Team brief metadata.')
+    require(isinstance(meta, dict) and meta.keys() <= {'partners', 'recurring', 'required_clis'},
+            'Invalid first-line MAVEN-Team brief metadata.')
+    commands = launch.staged_clis(meta.get('required_clis', []))
+    return meta, commands, selected and meta.keys() != {'required_clis'}
+
+
+def stage(call, m, brief):
+    """Called once while preparing the case, BEFORE the task claim. No name search."""
+    meta, m['required_clis'], selected = brief_metadata(brief)
+    if call is None:
+        require(not selected, 'Stage revival scope from the verified registered leader terminal on this core.')
+        return None
     partners = meta.get('partners', [])
     require(isinstance(partners, list) and len(partners) <= 16, 'List at most sixteen exact partner session/terminal pairs.')
     recurring = meta.get('recurring')

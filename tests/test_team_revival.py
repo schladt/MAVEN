@@ -56,6 +56,12 @@ class SyntheticCore:
         return {'sent': True, 'request_id': args['request_id'], 'session_id': live['session_id'], 'turn': len(self.sent)}
 
 
+class StagingProcessTests(unittest.TestCase):
+    def test_identifies_own_parent_with_empty_caller_path(self):
+        with patch.dict(os.environ, PATH=''):
+            self.assertTrue(revival._caller_pid(os.getppid()))
+
+
 class RevivalTests(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -80,7 +86,8 @@ class RevivalTests(unittest.TestCase):
         self.enterContext(patch.object(revival.time, 'time', side_effect=lambda: self.clock))
         self.peer(101, 't1', self.leader, 'lead')
         self.peer(103, 't3', self.partner, 'explicit-partner')
-        meta = {'partners': [{'session_id': self.partner, 'terminal': 't3'}], 'recurring': {'cadence_seconds': 30, 'stop_at': 10300}}
+        meta = {'partners': [{'session_id': self.partner, 'terminal': 't3'}], 'recurring': {'cadence_seconds': 30, 'stop_at': 10300},
+                'required_clis': ['jq']}
         self.d, self.m = case.init_case(self.root, self.project, self.task, 'machine', 'mac', 'test', 'fixture', [],
                                          core=self.core, brief=revival.HEADER + json.dumps(meta) + '\nRead the files.')
         self.worker = self.m['session_id']
@@ -101,7 +108,8 @@ class RevivalTests(unittest.TestCase):
         case.save_case(self.d, self.m)
         hello = {k: self.m[k] for k in ('schema', *team_work.IDS, 'machine', 'profile', 'cwd', 'terminal', 'observed_name',
                                         'session_file', 'brief_sha256')}
-        case.private_create(self.d, 'hello.json', {**hello, 'role': 'worker', 'context_call_id': 'ctx'})
+        case.private_create(self.d, 'hello.json', {**hello, 'role': 'worker', 'context_call_id': 'ctx',
+                                                  'resolved_clis': {n:'/fixture/'+n for n in self.m['required_clis']}})
         case.private_write_bytes(self.d, 'journal.jsonl', b'')
         def reserved(request):
             journal = self.journal()
@@ -111,6 +119,13 @@ class RevivalTests(unittest.TestCase):
         self.parser = argparse.ArgumentParser()
         sub = self.parser.add_subparsers(dest='command'); revival.register(sub); team_work.register(sub)
         self.clock += 30
+
+    def test_tool_only_header_preserves_ordinary_verified_leader_scope(self):
+        m = dict(self.m)
+        scope = revival.stage(self.core, m, 'MAVEN-Team: {"required_clis":["jq"]}\nPractice.')
+        self.assertEqual(scope['leader']['session_id'], self.leader)
+        self.assertEqual((scope['partners'], scope['recurring']), ([], None))
+        self.assertEqual(m['required_clis'], [*launch.REQUIRED_CLIS, 'jq'])
 
     def peer(self, pid, terminal, session, name):
         self.core.sessions[terminal] = session

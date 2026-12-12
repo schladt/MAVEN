@@ -14,8 +14,56 @@ import time
 from uuid import uuid4
 
 from .address_names import occupied_workers
-from .team_case import assignment_path, case_lock, init_case, load_case, private_bytes, private_read, save_case
+from .project import instance_home
+from .team_case import TeamInputError, assignment_path, case_lock, init_case, load_case, private_bytes, private_read, save_case
 from .team_policy import leader_only
+
+REQUIRED_CLIS = ('hc', 'herdr-app', 'omp', 'maven-team')
+
+
+def staged_clis(names):
+    if (not isinstance(names, list) or len(names) > 64
+            or not all(isinstance(n, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,254}', n) for n in names)
+            or len(set(names)) != len(names)):
+        raise TeamInputError('required_clis must list unique literal executable basenames, not paths or commands.')
+    commands = [*REQUIRED_CLIS, *(n for n in names if n not in REQUIRED_CLIS)]
+    if len(commands) > 64:
+        raise TeamInputError('List at most 64 required CLIs including the defaults.')
+    return commands
+
+
+def required_clis(m):
+    if 'required_clis' not in m:  # Assignment prepared before CLI requirements were recorded.
+        return list(REQUIRED_CLIS)
+    commands = m['required_clis']
+    if staged_clis(commands) != commands:
+        raise TeamInputError('Restore the original staged CLI requirements, including the defaults.')
+    return commands
+
+
+def worker_path():
+    """Keep explicit login choices, then fill customary install locations without running a login shell."""
+    usual = (str(instance_home() / 'venv/bin'), str(Path.home() / '.local/bin'), '/opt/homebrew/bin',
+             '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin')
+    dirs = {}
+    for entry in (*os.environ.get('PATH', '').split(os.pathsep), *usual):
+        if not os.path.isabs(entry) or os.pathsep in entry or '..' in Path(entry).parts:
+            continue
+        entry = os.path.normpath(entry)
+        if entry in dirs:
+            continue
+        try:
+            info = os.stat(entry)
+        except FileNotFoundError:
+            if entry not in usual:
+                continue
+        except OSError:
+            continue
+        else:
+            if not stat.S_ISDIR(info.st_mode) or info.st_mode & stat.S_IWOTH:
+                continue
+        dirs[entry] = None
+    return os.pathsep.join(dirs)
 
 
 class CoreError(ValueError):
@@ -30,7 +78,7 @@ def _core(expected=None):
     do not reconnect between the identity check and terminal.rm.
     """
     p = subprocess.Popen(['hc', 'connect'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL)
+                         stderr=subprocess.DEVNULL, env={**os.environ, 'PATH': worker_path()})
     serial = 0
     def call(method, **params):
         nonlocal serial
@@ -168,7 +216,7 @@ def _process_start(pid):
     if type(pid) is not int or pid <= 0:
         raise ValueError('Invalid collective process identity')
     result = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True,
-                            env={**os.environ, 'LC_ALL': 'C'}, timeout=3)
+                            env={**os.environ, 'PATH': os.defpath, 'LC_ALL': 'C'}, timeout=3)
     if result.returncode == 1 and not result.stdout.strip():
         return None
     if result.returncode or not result.stdout.strip():
@@ -251,7 +299,7 @@ def worker_observation(manifest):
 
 
 def lease_environment(manifest):
-    return {**os.environ, **manifest['omp_environment']}
+    return {**os.environ, **manifest['omp_environment'], 'PATH': worker_path()}
 
 
 def _environment(m):
@@ -268,8 +316,8 @@ def _environment(m):
     return env
 
 
-def _prepare(directory, m):
-    omp = shutil.which('omp')
+def _prepare(directory, m, path):
+    omp = shutil.which('omp', path=path)
     if not omp or not Path(omp).is_absolute():
         raise ValueError('No absolute OMP executable on PATH')
     sessions = directory / 'sessions'
@@ -294,8 +342,8 @@ def _launch_intent(directory, m, selector):
     save_case(directory, m)  # durable BEFORE terminal.run, including its ambiguous-failure window
 
 
-def _run_worker(call, directory, m):
-    env = {**m['omp_environment'], 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
+def _run_worker(call, directory, m, path):
+    env = {**m['omp_environment'], 'PATH': path, 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
            'MAVEN_DELEGATED_INVOCATION': '', 'MAVEN_TEAM_DIRECTORY': str(directory),
            'MAVEN_PROPOSAL_DIR': str(directory)}
     row = _match(call('terminal.run', argv=m['launch_argv'], name=m['name'], cwd=m['cwd'],
@@ -341,7 +389,10 @@ def _status(directory, m, call):
         if name != m['name']:
             raise ValueError(f'Collective granted {name!r}, not the expected address')
         session = _session_file(m)
-        from .team_work import validate_hello, verify_context
+        from .team_work import path_blocked, validate_hello, verify_context
+        blocked = path_blocked(m)
+        if blocked:
+            return _hold(directory, m, 'Required executables are missing from the worker shell.') | blocked
         hello = private_read(directory, 'hello.json')
         validate_hello(hello, {**m, 'observed_name': name, 'session_file': session})
         if hashlib.sha256(private_bytes(directory, 'brief.md', 65536)).hexdigest() != m['brief_sha256']:
@@ -397,8 +448,9 @@ def spawn(args):
             m = load_case(directory)
             try:
                 if m['state'] == 'prepared':
-                    _prepare(directory, m)
-                    _run_worker(call, directory, m)
+                    path = worker_path()
+                    _prepare(directory, m, path)
+                    _run_worker(call, directory, m, path)
                 return _status(directory, m, call)
             except (ValueError, OSError) as exc:
                 return _hold(directory, m, exc)
@@ -444,10 +496,12 @@ def resume(args):
                 m['prior_launch'] = {key:m[key] for key in ('terminal','terminal_created_at','launch_argv','reason','next_step')}
                 m['prior_launch'].update(hello=hello, retired=False, launch_id=m.get('launch_id'),
                                          resume_boundary=m.get('resume_boundary'))
+                path = worker_path()
+                m.pop('worker_path_blocked', None)  # An observation belongs to its launch, not the resumed shell.
                 m.update(launch_id=str(uuid4()), resume_boundary=boundary, terminal=None, terminal_created_at=None,
                          observed_name=None)
                 _launch_intent(directory, m, ['--resume', session])
-                _run_worker(call, directory, m)
+                _run_worker(call, directory, m, path)
                 return _status(directory, m, call)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             return _hold(directory, m, exc)

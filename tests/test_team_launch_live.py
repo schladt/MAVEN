@@ -1,6 +1,6 @@
 """Opt-in macOS smoke: MAVEN_TEST_TEAM_HC_OMP=1 python -m unittest discover -s tests -p test_team_launch_live.py
 
-Requires installed hc, omp, sandbox-exec and the reviewed agent-collective 0.5.4 source package.
+Requires installed hc, herdr-app, omp, sandbox-exec and the reviewed agent-collective 0.5.4 source package.
 No installation, real provider, live project, live socket, live registry, credentials or terminal input.
 """
 import json
@@ -26,9 +26,9 @@ from tools.turn_memory import LocalApplication
 @unittest.skipUnless(os.environ.get('MAVEN_TEST_TEAM_HC_OMP') == '1', 'opt-in isolated real hc/omp fixture')
 class LiveSmoke(unittest.TestCase):
     def test_genuine_grant_and_role_hello(self):
-        hc, omp, sandbox = (shutil.which(x) for x in ('hc','omp','sandbox-exec'))
-        if sys.platform != 'darwin' or not all((hc, omp, sandbox)):
-            self.skipTest('isolated lifecycle smoke requires macOS with sandbox-exec, hc and omp on PATH')
+        hc, app, omp, sandbox = (shutil.which(x) for x in ('hc','herdr-app','omp','sandbox-exec'))
+        if sys.platform != 'darwin' or not all((hc, app, omp, sandbox)):
+            self.skipTest('isolated lifecycle smoke requires macOS with sandbox-exec, hc, herdr-app and omp on PATH')
         user = Path.home().resolve()
         plugin = Path(os.environ.get('MAVEN_TEST_COLLECTIVE_SOURCE',user/'.omp/plugins/node_modules/agent-collective')).resolve(strict=True)
         self.assertEqual(json.loads((plugin/'package.json').read_text())['version'],'0.5.4')
@@ -63,6 +63,7 @@ class LiveSmoke(unittest.TestCase):
         (bindir/'hc').write_text('#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = connect ] || exit 2\nexec ' +
             shlex.join(['/usr/bin/env','HC_SOCKET='+env['HC_SOCKET'],'HC_SESSION='+env['HC_SESSION'],str(core_client),'connect']) + '\n')
         (bindir/'hc').chmod(0o700)
+        (bindir/'herdr-app').symlink_to(app)  # hello resolves this executable; never opens the desktop app.
         # OMP and all its children are denied remote IP networking, real credential directories,
         # and the owner's collective/Herdr state even if a discovery path ignores the new HOME.
         deny = [user/x for x in ('.omp','.pi','.codex','.aws','.claude','.config','.gemini','.copilot',

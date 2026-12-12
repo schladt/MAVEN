@@ -132,9 +132,11 @@ def _local_only(root, rel):
         raise TeamInputError('Team files cannot be staged inside a cloud-synced directory; select a local checkout.')
     if not any(os.path.lexists(d / '.git') for d in (root, *root.parents)):
         return
+    from .team_launch import worker_path
     def git(*args):
         return subprocess.run(['git', '-C', str(root), *args], capture_output=True, check=False,
-                              env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}, timeout=10)
+                              env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')} | {'PATH': worker_path()},
+                              timeout=10)
     tracked = git('ls-files', '-z', '--', '.maven/team')
     if (tracked.returncode or tracked.stdout or
             git('check-ignore', '-q', '--', '.maven/team/').returncode != 0):
@@ -165,6 +167,8 @@ def _task_identity(directory, m):
     identity = {**{key: m[key] for key in fields}, 'directory': str(directory)}
     if 'revival_scope' in m:
         identity['revival_scope_sha256'] = hashlib.sha256(_json([m['brief_sha256'], m['revival_scope']])).hexdigest()
+    if 'required_clis' in m:
+        identity['required_clis_sha256'] = hashlib.sha256(_json([m['brief_sha256'], m['required_clis']])).hexdigest()
     return identity
 
 
@@ -236,7 +240,7 @@ def init_case(cwd, project_id, assignment_id, machine, nick, slug, profile, occu
                  machine=machine_id(machine), nickname=machine_nickname(nick), slug=validate_slug(slug),
                  profile=machine_id(profile), brief_sha256=hashlib.sha256(brief.encode()).hexdigest())
     with _binding(root, project_id, assignment, starting=True) as snapshot:
-        home, binding, _ = snapshot
+        home, binding, claim = snapshot
     _private_dir(base, create=True)
     parent = _private_dir(base / assignment, create=True)
     with case_lock(parent):
@@ -250,26 +254,30 @@ def init_case(cwd, project_id, assignment_id, machine, nick, slug, profile, occu
         # Pin directory identity before allocating. A crash can be retried with
         # the same UUID and the same SQLite number; no pid/name heuristics.
         directory = _private_dir(parent / session, create=True)
+        from . import team_revival
         if os.path.lexists(directory / 'manifest.json'):
             previous = load_case(directory, _recover_preparation=True)
             if any(previous.get(k) != v for k,v in scope.items()) or previous['binding'] != binding:
                 raise TeamInputError('Assignment was already prepared with different inputs; inspect its original session.')
             if hashlib.sha256(private_bytes(directory, 'brief.md', 65536)).hexdigest() != scope['brief_sha256']:
                 raise TeamInputError('Prepared brief changed; inspect the assignment before launching.')
+            if claim is None:
+                # An interrupted preparation has no immutable task claim to check yet.
+                from .team_launch import required_clis
+                if team_revival.brief_metadata(brief)[1] != required_clis(previous):
+                    raise TeamInputError('Prepared CLI requirements differ from the original brief; do not launch.')
             _claim_task(directory, previous)
             return directory, previous
         m = dict(scope, schema=1, home=home, binding=binding, session_id=session, terminal=None, state='prepared')
-        if core is not None:
-            from . import team_revival
-            members = team_revival.stage(core, m, brief)
-            if members is not None:
-                m['revival_scope'] = members
-                initial = team_revival.new_journal(m)
-                if os.path.lexists(directory / team_revival.FILE):
-                    if private_read(directory, team_revival.FILE) != initial:
-                        raise TeamInputError('An earlier revival journal exists. Recover the original assignment without resetting it.')
-                else:
-                    private_create(directory, team_revival.FILE, initial)
+        members = team_revival.stage(core, m, brief)
+        if members is not None:
+            m['revival_scope'] = members
+            initial = team_revival.new_journal(m)
+            if os.path.lexists(directory / team_revival.FILE):
+                if private_read(directory, team_revival.FILE) != initial:
+                    raise TeamInputError('An earlier revival journal exists. Recover the original assignment without resetting it.')
+            else:
+                private_create(directory, team_revival.FILE, initial)
         number = worker_number(home, machine, project_id, assignment, session=session, occupied=occupied)
         m.update(number=number, name=canonical_name(slug, nick, number))
         private_write_bytes(directory, 'brief.md', brief.encode())

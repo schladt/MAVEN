@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
@@ -35,9 +36,20 @@ class LaunchTests(TestCase):
         brief.write_text('Review synthetic shape')
         self.args = SimpleNamespace(cwd=str(self.cwd), project=self.project, assignment=self.task, machine='fake-core',
                                     nickname='mac', slug='test', profile='sample', brief_file=str(brief))
+        self.owner_bin = self.base / '.local/bin'
+        self.maven_bin = home / 'venv/bin'
+        for directory in (self.owner_bin, self.maven_bin):
+            directory.mkdir(parents=True)
+        for name in launch.REQUIRED_CLIS:
+            command = (self.maven_bin if name in ('omp', 'maven-team') else self.owner_bin) / name
+            # Only the native lease probe may run; the Herdr connection is a protocol fixture.
+            command.write_text('#!/bin/sh\n' + ('[ "$1 $2" = "session lease" ] || exit 1\n'
+                               'echo \'{"held":[],"unknown":[]}\'\n' if name == 'omp' else 'exit 1\n'))
+            command.chmod(0o700)
+        self.enterContext(patch.dict(os.environ, PATH=':relative:.:'))
+        self.connect = launch._core
         self.calls = Mock(side_effect=self.reply)
         self.enterContext(patch.object(launch, '_core', lambda expected: nullcontext(self.calls)))
-        self.enterContext(patch.object(launch.shutil, 'which', return_value='/fixture/omp'))
         self.launched = 0
         self.prior_rows = {}
         self.row = None
@@ -69,6 +81,46 @@ class LaunchTests(TestCase):
                 self.prior_rows.pop(params['terminal'])
             return {}
         self.fail(f'Unexpected Herdr operation {op}')
+
+    def assert_launch_path(self, directory, selector, target):
+        request = next(c for c in reversed(self.calls.call_args_list) if c.args == ('terminal.run',)).kwargs
+        path = request['env']['PATH']
+        entries = path.split(os.pathsep)
+        self.assertTrue(all(os.path.isabs(entry) for entry in entries))
+        self.assertEqual(len(entries), len(set(entries)))
+        self.assertTrue({'/opt/homebrew/bin', '/usr/bin', '/bin'} <= set(entries))
+        for name in launch.REQUIRED_CLIS:
+            expected = (self.maven_bin if name in ('omp', 'maven-team') else self.owner_bin) / name
+            self.assertEqual(shutil.which(name, path=path), str(expected))
+        argv = request['argv']
+        self.assertEqual(argv[:10], ['/bin/sh', '-c', 'umask 077; exec "$@"', 'maven-worker', str(self.maven_bin/'omp'),
+                                     '--session-dir', str(directory / 'sessions'), selector, target, '--no-title'])
+        return entries
+
+    def test_minimal_path_reaches_owner_hc_without_opening_any_terminal(self):
+        with patch.object(launch.subprocess, 'Popen', side_effect=OSError('fixture boundary')) as popen:
+            with self.assertRaisesRegex(OSError, 'fixture boundary'), self.connect('fake-core'):
+                self.fail('Must stop before opening a connection')
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[1:], ['connect'])
+        self.assertEqual(shutil.which(argv[0], path=popen.call_args.kwargs['env']['PATH']), str(self.owner_bin / 'hc'))
+
+    def test_legacy_resume_refreshes_path_not_storage_or_profile(self):
+        # Simulate the pre-S4.2 staging format: no required_clis on its manifest or hello.
+        with patch('tools.team_revival.stage', return_value=None):
+            directory, old = self.resumable_case()
+        self.assert_launch_path(directory, '--session-id', old['session_id'])
+        caller_bin = self.base / 'login bin'
+        caller_bin.mkdir()
+        args = SimpleNamespace(directory=directory)
+        with patch.dict(os.environ, PI_CODING_AGENT_DIR=str(self.base/'unrelated')):
+            self.assertIn('original OMP profile and storage', launch.resume(args)['reason'])
+        with patch.dict(os.environ, PATH=f':relative:{caller_bin}:.:{caller_bin}'):
+            result = launch.resume(args)
+        self.assertEqual(result['terminal'], 't2')
+        self.assertEqual(self.assert_launch_path(directory, '--resume', old['session_file'])[0], str(caller_bin))
+        new = case.load_case(directory)
+        self.assertEqual((new['omp_environment'], new['session_id']), (old['omp_environment'], old['session_id']))
 
     def test_lost_response_recovers_without_replaying_launch_or_guessing_a_name(self):
         first = launch.spawn(self.args)
@@ -149,7 +201,8 @@ class LaunchTests(TestCase):
         hello = {key:m[key] for key in ('project_id','assignment_id','session_id','machine','profile','cwd',
                                         'brief_sha256','terminal')}
         case.private_create(directory,'hello.json',hello | {'schema':1,'role':'worker','observed_name':m['name'],
-                                                            'session_file':str(path),'context_call_id':'from-chat'})
+                                                            'session_file':str(path),'context_call_id':'from-chat',
+                                                            'resolved_clis':{n:'/fixture/'+n for n in m['required_clis']}})
         with patch.object(launch,'_peer',return_value=m['name']):
             result = launch.status(SimpleNamespace(directory=directory))
         self.assertEqual((result['status'],result['observed_name']),('hold',m['name']))
@@ -173,6 +226,8 @@ class LaunchTests(TestCase):
         case.save_case(directory,m)
         hello = {key:m[key] for key in ('schema','project_id','assignment_id','session_id','machine','profile','cwd',
                                         'brief_sha256','terminal','observed_name','session_file')}
+        if 'required_clis' in m:
+            hello['resolved_clis'] = {n:'/fixture/'+n for n in m['required_clis']}
         case.private_create(directory,'hello.json',hello | {'role':'worker','context_call_id':'old-context'})
         case.private_write_bytes(directory,'journal.jsonl',b'')
         self.row['state'] = 'finished'
