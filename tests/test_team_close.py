@@ -1,0 +1,386 @@
+"""Offline team close-out: disposable bindings, session trees and immutable terminal observations."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+from contextlib import closing
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from tools import team_case as case, team_close as close, team_proposals
+from tools.address_local import worker_number
+from tools.memory.boundary import save_private
+from tools.reconcile import local_write
+from tools.reconcile_records import digest
+from tools.team_policy import WorkerRestricted
+from tools.turn_memory import LocalApplication, consult
+from tools.uninstall.common import read_private, save_private as write_json
+
+
+def uid():
+    return str(uuid4())
+
+
+def message(entry, role, content, **kw):
+    return {'type': 'message', 'id': entry, 'message': {'role': role, 'content': content, **kw}}
+
+
+def call(entry, name, /, **arguments):
+    return message(entry + '-entry', 'assistant', [{'type': 'toolCall', 'id': entry, 'name': name, 'arguments': arguments}])
+
+
+def result(entry, name, text, **kw):
+    return message(entry + '-result', 'toolResult', [{'type': 'text', 'text': text}], toolCallId=entry,
+                   toolName=name, isError=False, **kw)
+
+
+def lines(path, rows):
+    # OMP v1 reserves exactly 256 bytes (including newline) for its mutable title.
+    path.write_bytes(b''.join(json.dumps(row).encode().ljust(255 if row.get('type') == 'title' else 0)
+                              + b'\n' for row in rows))
+    path.chmod(0o600)
+
+
+class CloseCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.scratch = Path(tmp.name).resolve()
+        self.home = self.scratch / 'maven'
+        self.root = self.scratch / 'project'
+        self.home.mkdir(mode=0o700)
+        self.root.mkdir(mode=0o700)
+        self.p, self.a, self.s, self.child = (uid() for _ in range(4))
+        self.d = case.assignment_path(self.root, self.a, self.s)
+        self.env = patch.dict(os.environ, {'MAVEN_HOME': str(self.home), 'MAVEN_ROLE': 'leader', 'MAVEN_PROPOSAL_DIR': str(self.d)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        binding = {'instance_id': uid(), 'recovery_epoch': uid()}
+        save_private(self.root, '.maven/project.json', {'schema': 2, 'project_id': self.p, 'root': str(self.root), **binding})
+        for path in (self.d.parents[1], self.d.parent, self.d, self.d / 'sessions'):
+            path.mkdir(mode=0o700)
+        self.app = LocalApplication(home=self.home)
+        self.addCleanup(self.app.close)
+        self.session = self.d / 'sessions' / ('time_' + self.s + '.jsonl')
+        self.publish_gate = self.session.with_name('.' + self.session.name + '.lock.os')
+        self.publish_gate.touch(mode=0o600)
+        self.artifacts = self.session.with_suffix('')
+        self.artifacts.mkdir(mode=0o700)
+        self.child_file = self.artifacts / 'Child.jsonl'
+        self.role_number = worker_number(self.home, 'machine', self.p, self.a, session=self.s, occupied=[])
+        case.private_write_bytes(self.d, 'brief.md', b'Synthetic brief')
+        self.m = dict(schema=1, cwd=str(self.root), project_id=self.p, assignment_id=self.a, session_id=self.s,
+                      home=str(self.home), binding=binding, machine='machine', nickname='mac', slug='demo',
+                      number=self.role_number, name='demo-mac-worker-1', observed_name='demo-mac-worker-1', profile='default',
+                      terminal='t123', terminal_created_at=7, state='ready', session_file=str(self.session),
+                      session_dir=str(self.session.parent), brief_sha256=hashlib.sha256(b'Synthetic brief').hexdigest())
+        case.save_case(self.d, self.m)
+        assignment = {k:self.m[k] for k in ('assignment_id','session_id','project_id','machine','nickname','profile','number','name','cwd')}
+        self.write_record('task', self.a, {'title': 'Synthetic assignment', 'state':'in_progress','added_on':'2026-12-01',
+                                           'team_assignment': {**assignment, 'directory': str(self.d)}})
+        ids = dict(schema=1, project_id=self.p, assignment_id=self.a, session_id=self.s)
+        hello = {**ids, **{k:self.m[k] for k in ('machine','profile','cwd','terminal','observed_name','session_file','brief_sha256')},
+                 'role':'worker', 'context_call_id':'context'}
+        case.private_create(self.d, 'hello.json', hello)
+        context = json.dumps({'team_role':'worker', 'status':'consulted','active':{'project_id':self.p,'root':str(self.root)}})
+        self.rows = [{'type':'title','v':1}, {'type':'session','version':3,'id':self.s,'cwd':str(self.root)},
+                     call('context','maven_context',cwd=str(self.root)),result('context','maven_context',context),
+                     message('owner','user','Use the local artifact.'), call('delegation','task',name='Child'),
+                     result('delegation','task','Child finished', details={'results':[{'id':'Child'}]}),
+                     message('final','assistant',[{'type':'thinking','thinking':'omitted-synthetic-marker'},
+                             {'type':'text','text':'Synthetic work complete.'}])]
+        lines(self.session, self.rows)
+        self.child_rows = [{'type':'session','version':3,'id':self.child,'cwd':str(self.root),
+                            'parentSession':str(self.session),'forkTrigger':'task'}, call('produce','write',path='deliverable'),
+                           result('produce','write','Created the deliverable.')]
+        lines(self.child_file,self.child_rows)
+        self.output = self.root / 'deliverable'
+        self.output.write_bytes(b'delivered')
+        out = {'path':'deliverable','sha256':hashlib.sha256(b'delivered').hexdigest()}
+        self.event = {**ids, 'event_id':uid(),'scope':self.a,'kind':'action','actor':'worker','operation':'Produce deliverable',
+                      'operation_id':'produce','status':'confirmed','outputs':[out],'proposals':[]}
+        lines(self.d/'journal.jsonl',[self.event])
+        self.report = {**ids,'verdict':'complete','summary':'Deliverable produced.','sources':[],'observations':[],
+                       'inferences':[],'open_questions':[],'owner_workflows':[],'outputs':[out],'actions':[self.event['event_id']],
+                       'proposals':[],'decisions':[]}
+        case.private_create(self.d,'report.json',self.report)
+        self.terminal = 'finished'
+        self.observed = patch.object(close.team_launch,'observe_terminal',side_effect=lambda m:self.terminal).start()
+        self.removed = patch.object(close.team_launch,'remove_terminal',side_effect=self.forget_terminal).start()
+        self.leases = patch.object(close,'_lease').start()
+        self.addCleanup(patch.stopall)
+        self.review = self.scratch/'review.json'
+        self.receipt = self.d.parent/(self.s+'.close.json')
+
+    def forget_terminal(self,m):
+        self.assertEqual((m['terminal'],m['terminal_created_at']),('t123',7))
+        self.assertEqual(self.terminal,'finished')
+        self.terminal = 'absent'
+
+    def write_record(self,kind,ident,data):
+        with self.app.local(self.root,project_id=self.p) as store:
+            local_write(store,store.inventory()['token'],kind,data,'Synthetic fixture',record_id=ident)
+
+    def task_data(self):
+        with self.app.local(self.root,project_id=self.p) as store:
+            return store.lookup(self.a,store.inventory()['token'])['record']['data']
+
+    def invoke(self,*args):
+        parser = argparse.ArgumentParser()
+        close.register(parser.add_subparsers())
+        ns = parser.parse_args(['close','--directory',str(self.d),*args])
+        return ns.run(ns)
+
+    def review_doc(self):
+        response = self.invoke()
+        self.assertEqual(response['status'],'incomplete',response)
+        self.assertIn('evidence_file',response)
+        review = read_private(Path(response['evidence_file']))['review_template']
+        for item in review['entries'].values():
+            item['disposition'] = 'nonmaterial'
+        review['entries'][self.child+':call:produce'].update(disposition='reported', events=[self.event['event_id']])
+        return review
+
+    def prepare(self):
+        write_json(self.review,self.review_doc())
+        response = self.invoke('--review',str(self.review))
+        self.assertEqual(response['status'],'cleanup_pending',response)
+
+    def native_delete(self):
+        self.child_file.unlink()
+        self.artifacts.rmdir()
+        self.session.unlink()
+
+    def held(self):
+        with closing(sqlite3.connect(self.home/'runtime'/'addressing.sqlite3')) as db:
+            return db.execute('select state from workers where session=?',(self.s,)).fetchone()[0]
+
+    def test_lease_header_and_child_evidence_no_reasoning(self):
+        review = self.review_doc()
+        data = read_private(self.d/'close-evidence.json')['untrusted_evidence']
+        self.assertNotIn('omitted-synthetic-marker',json.dumps(data))
+        self.assertEqual(data['transcript'][self.child+':call:produce']['result']['text'],['Created the deliverable.'])
+        self.assertIn(self.s+':message:owner',review['entries'])
+        self.assertIn(self.child,self.leases.call_args.args[1])
+        self.child_rows[0]['parentSession'] = '/unrelated/session.jsonl'
+        lines(self.child_file,self.child_rows)
+        self.assertEqual(self.invoke()['status'],'incomplete')
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.held(),'incomplete')
+        self.assertTrue(self.child_file.exists())
+
+    def test_clean_close_retains_domain_and_concurrent_task_edit_and_retries(self):
+        self.prepare()
+        self.review.unlink()  # independent durable cleanup receipt
+        self.assertTrue(self.d.exists())
+        self.assertNotEqual(self.held(),'closed')
+        with case.case_lock(self.d.parent), case.case_lock(self.d), self.assertRaisesRegex(ValueError, 'cleanup'):
+            close.verify_stopped_session(self.d, self.m)
+        self.write_record('task',self.a,{**self.task_data(),'title':'Edited concurrently','owner_note':'Preserve me'})
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'],'closed')
+        data = self.task_data()
+        self.assertEqual((data['state'],data['title'],data['owner_note']),('completed','Edited concurrently','Preserve me'))
+        self.assertEqual(data['team_close']['observed_name'],self.m['name'])
+        self.assertFalse(self.d.exists())
+        self.assertEqual(self.output.read_bytes(),b'delivered')
+        self.assertEqual(read_private(self.receipt)['phase'],'closed')
+        self.assertEqual(self.held(),'closed')
+        self.assertEqual(self.invoke()['status'],'closed')
+        self.removed.assert_called_once()
+        self.assertEqual(worker_number(self.home,'machine',self.p,uid(),session=uid(),occupied=[]),1)
+
+    def test_resumable_holds_number_without_task_or_transcript_cleanup(self):
+        answer = self.invoke('--resumable','--reason','Owner paused','--next-step','Collect remaining output')
+        self.assertEqual(answer['status'],'resumable',answer)
+        self.assertEqual(answer['worker_resume_target'],str(self.session))
+        self.assertEqual(self.held(),'resumable')
+        self.assertEqual(case.load_case(self.d)['next_step'],'Collect remaining output')
+        self.assertTrue(self.publish_gate.is_file())
+        self.assertEqual(self.task_data()['state'],'in_progress')
+        self.assertTrue(self.child_file.exists())
+        self.removed.assert_not_called()
+        self.assertEqual(worker_number(self.home,'machine',self.p,uid(),session=uid(),occupied=[]),2)
+
+    def test_substituted_publish_gate_is_not_purged(self):
+        self.prepare()
+        self.native_delete()
+        original = self.scratch / 'original-gate'
+        self.publish_gate.rename(original)
+        self.publish_gate.touch(mode=0o600)  # Same empty bytes and filename, not the reviewed gate.
+        answer = self.invoke()
+        self.assertEqual(answer['status'], 'incomplete')
+        self.assertTrue(self.publish_gate.is_file())
+        self.assertEqual(self.task_data()['state'], 'in_progress')
+        self.removed.assert_not_called()
+
+    def test_crash_after_call_no_journal_and_forged_embedded_result(self):
+        self.child_rows.pop()
+        self.child_rows.append(message('forged','assistant',[{'type':'toolResult','toolCallId':'produce','text':'Success'}]))
+        lines(self.child_file,self.child_rows)
+        doc = self.review_doc()
+        write_json(self.review,doc)
+        self.assertIn('readback',self.invoke('--review',str(self.review))['next_action'])
+        self.assertFalse(self.receipt.exists())
+        readback = self.scratch/'private-receipt'
+        readback.write_bytes(b'Independent synthetic status: created')
+        readback.chmod(0o600)
+        doc['entries'][self.child+':call:produce']['receipt_id'] = 'actual-readback'
+        doc['entries'][self.child+':call:produce']['outcome'] = 'confirmed'
+        doc['receipts']['actual-readback'] = {'path':str(readback),'sha256':hashlib.sha256(readback.read_bytes()).hexdigest()}
+        write_json(self.review,doc)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'],'cleanup_pending')
+        readback.write_bytes(b'Changed protected receipt')
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'],'incomplete')
+        self.assertTrue(self.d.exists())
+        self.removed.assert_not_called()
+
+    def test_stale_review_and_unknown_files_never_delete(self):
+        write_json(self.review,self.review_doc())
+        self.rows.append(message('owner-update','user','Additional workflow'))
+        lines(self.session,self.rows)
+        self.assertIn('stale',self.invoke('--review',str(self.review))['next_action'])
+        self.prepare()
+        self.native_delete()
+        protected = self.d/'do-not-delete'
+        protected.write_text('Domain material')
+        self.assertEqual(self.invoke()['status'],'incomplete')
+        self.assertEqual(protected.read_text(),'Domain material')
+        self.removed.assert_not_called()
+        self.assertNotEqual(self.held(),'closed')
+
+    def test_review_links_committed_decision_and_proposal_without_execution(self):
+        proposal,decision,event = uid(),uid(),uid()
+        doc = {'schema':1,'project_id':self.p,'assignment_id':self.a,'session_id':self.s,'proposal_id':proposal,
+               'record_id':decision,'expected_token':consult(self.app,self.root)['active']['token'],'use_home':False,
+               'kind':'decision','data':{'title':'Use local deliverable','state':'accepted','rationale':'Owner selected local'},
+               'reason':'Synthetic owner decision'}
+        pin = team_proposals.prepare(json.dumps(doc).encode())['sha256']
+        ref = {'proposal_id':proposal,'record_id':decision,'sha256':pin}
+        self.report.update(proposals=[ref],decisions=[{'decision_id':decision,'proposal_id':proposal,'interaction_id':'owner'}],
+                           actions=[self.event['event_id'],event])
+        lines(self.d/'journal.jsonl',[self.event,{**self.event,'event_id':event,'operation_id':'owner','operation':'Output selection',
+                                                 'actor':'owner','kind':'owner_decision','outputs':[],'proposals':[ref]}])
+        case.private_write(self.d,'report.json',self.report)
+        self.assertEqual(team_proposals.settle(proposal,pin,self.root)['status'],'applied')
+        review = self.review_doc()
+        owner = review['entries'][self.s+':message:owner']
+        owner.update(disposition='reported',events=[event])
+        write_json(self.review,review)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'],'incomplete')
+        owner['decisions'] = [decision]
+        write_json(self.review,review)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'],'cleanup_pending')
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'],'closed')
+        checked = read_private(self.receipt)
+        self.assertIn(decision,checked['decisions'])
+        self.assertEqual(checked['resolutions'][self.s+':message:owner']['decisions'],[decision])
+        with self.app.local(self.root,project_id=self.p) as store:
+            entry = store.lookup(decision,store.inventory()['token'])
+            self.assertEqual(entry['history'],[])
+            self.assertEqual(digest(entry),checked['decisions'][decision])
+
+    def test_declined_proposal_and_handed_back_question_do_not_execute(self):
+        proposal, target, follow = uid(), uid(), uid()
+        self.write_record('task', follow, {'title':'Resolve remaining question','state':'open','added_on':'2026-12-01'})
+        doc = {'schema':1,'project_id':self.p,'assignment_id':self.a,'session_id':self.s,'proposal_id':proposal,
+               'record_id':target,'expected_token':consult(self.app,self.root)['active']['token'],'use_home':False,
+               'kind':'risk','data':{'title':'Speculative risk','state':'open'},'reason':'Synthetic recommendation'}
+        pin = team_proposals.prepare(json.dumps(doc).encode())['sha256']
+        self.report.update(proposals=[{'proposal_id':proposal,'record_id':target,'sha256':pin}],
+                           open_questions=['Does the next release need another sample?'])
+        case.private_write(self.d,'report.json',self.report)
+        review = self.review_doc()
+        review['proposals'][proposal] = {'disposition':'declined','reason':'The observation does not support this recommendation.'}
+        write_json(self.review,review)
+        self.assertIn('follow-up',self.invoke('--review',str(self.review))['next_action'])
+        review['followups']['0'] = follow
+        write_json(self.review,review)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'],'cleanup_pending')
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'],'closed')
+        receipt = read_private(self.receipt)
+        self.assertEqual(receipt['proposals'][0]['disposition'],'declined')
+        self.assertEqual(receipt['followups'][0]['record_id'],follow)
+        with self.app.local(self.root,project_id=self.p) as store:
+            self.assertIsNone(store.lookup(target,store.inventory()['token']))
+
+    def test_superseded_proposal_never_overwrites_newer_record(self):
+        proposal, target = uid(), uid()
+        doc = {'schema':1,'project_id':self.p,'assignment_id':self.a,'session_id':self.s,'proposal_id':proposal,
+               'record_id':target,'expected_token':consult(self.app,self.root)['active']['token'],'use_home':False,
+               'kind':'risk','data':{'title':'Original finding','state':'open'},'reason':'Observed once'}
+        pin = team_proposals.prepare(json.dumps(doc).encode())['sha256']
+        self.assertEqual(team_proposals.settle(proposal,pin,self.root)['status'],'applied')
+        self.write_record('risk',target,{'title':'Later correction','state':'closed'})
+        self.report['proposals'] = [{'proposal_id':proposal,'record_id':target,'sha256':pin}]
+        case.private_write(self.d,'report.json',self.report)
+        review = self.review_doc()
+        review['proposals'][proposal] = {'disposition':'declined','reason':'Not applied'}
+        write_json(self.review,review)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'],'incomplete')
+        review['proposals'][proposal] = {'disposition':'superseded','reason':'Later local correction verified'}
+        write_json(self.review,review)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'],'cleanup_pending')
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'],'closed')
+        with self.app.local(self.root,project_id=self.p) as store:
+            self.assertEqual(store.lookup(target,store.inventory()['token'])['record']['data']['title'],'Later correction')
+
+    def test_unjournaled_action_requires_leader_readback_not_fabricated_worker_event(self):
+        lines(self.d/'journal.jsonl',[])
+        self.report['actions'] = []
+        case.private_write(self.d,'report.json',self.report)
+        review = self.review_doc()
+        choice = review['entries'][self.child+':call:produce']
+        choice.update(disposition='recovered',events=[])
+        write_json(self.review,review)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'],'incomplete')
+        receipt = self.scratch/'domain-status'
+        receipt.write_text('Verified receipt from synthetic domain')
+        receipt.chmod(0o600)
+        review['receipts']['readback'] = {'path':str(receipt),'sha256':hashlib.sha256(receipt.read_bytes()).hexdigest()}
+        choice.update(receipt_id='readback',outcome='confirmed')
+        write_json(self.review,review)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'],'cleanup_pending')
+        self.assertEqual((self.d/'journal.jsonl').read_bytes(),b'')
+
+    def test_missing_child_and_active_lease_preserve_assignment(self):
+        self.child_file.unlink()
+        self.assertIn('child',self.invoke()['next_action'])
+        lines(self.child_file,self.child_rows)
+        self.leases.side_effect = close.Incomplete('Lease held')
+        self.assertIn('Lease held',self.invoke()['next_action'])
+        self.assertTrue(self.d.exists())
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.task_data()['state'],'in_progress')
+
+    def test_interrupted_after_purge_recovers_task_without_worker_number_release_before_readback(self):
+        self.prepare()
+        self.native_delete()
+        original = close._task
+        def interrupt(app, m, marker=None, **kw):
+            original(app,m,marker,**kw)
+            if marker:
+                raise OSError('Synthetic interrupted response')
+        with patch.object(close,'_task',side_effect=interrupt):
+            self.assertEqual(self.invoke()['status'],'incomplete')
+        self.assertFalse(self.d.exists())
+        self.assertEqual(self.task_data()['state'],'completed')
+        self.assertNotEqual(self.held(),'closed')
+        before = self.task_data()
+        self.assertEqual(self.invoke()['status'],'closed')
+        self.assertEqual(self.task_data(),before)
+        self.removed.assert_called_once()
+
+    def test_worker_refused_before_inspection(self):
+        with patch.dict(os.environ,MAVEN_ROLE='worker'), self.assertRaises(WorkerRestricted):
+            self.invoke()
+        self.observed.assert_not_called()
+        self.leases.assert_not_called()

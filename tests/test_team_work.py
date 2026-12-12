@@ -1,0 +1,278 @@
+"""Offline synthetic worker/leader cases. Never open a live transcript or invoke hc/omp."""
+import argparse
+from copy import deepcopy
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import shlex
+from subprocess import CompletedProcess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from tools import team_case, team_proposals, team_work as work
+from tools.address_local import save_routes
+from tools.memory.boundary import save_private
+from tools.reconcile import local_write
+from tools.turn_memory import LocalApplication
+
+
+def uid():
+    return str(uuid4())
+
+
+def payload(doc):
+    return (json.dumps(doc) + '\n').encode()
+
+
+class WorkerEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.root = base / 'synthetic project'
+        self.home = base / 'install'
+        for path in (self.root, self.home):
+            path.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, HOME=str(base), MAVEN_HOME=str(self.home), MAVEN_ROLE='leader',
+                                    AWS_EC2_METADATA_DISABLED='true'))
+        project, task = uid(), uid()
+        save_private(self.root, '.maven/project.json', dict(schema=2, root=str(self.root), project_id=project,
+                                                           instance_id=uid(), recovery_epoch=uid()))
+        with LocalApplication().local(self.root, project_id=project) as store:
+            local_write(store, store.orient()['token'], 'task', {'title': 'Practice', 'state': 'in_progress',
+                        'added_on': '2026-12-11'}, 'Synthetic assignment', record_id=task)
+        self.directory, self.m = team_case.init_case(self.root, project, task, 'work-node', 'wrk', 'demo', 'fixture', [],
+                                                     brief='Only synthetic test files.')
+        self.session_file = base / ('2026-12-11_' + self.m['session_id'] + '.jsonl')
+        self.m.update(state='launched', terminal='t4')
+        team_case.save_case(self.directory, self.m)
+        self.base = {'schema': 1, **{key: self.m[key] for key in work.IDS}}
+        self.obs = {'terminal': 't4', 'session_file': str(self.session_file), 'observed_name': self.m['name']}
+        self.observe = self.enterContext(patch('tools.team_launch.worker_observation', return_value=self.obs))
+        self.enterContext(patch.dict(os.environ, MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(self.directory),
+                                    HC_TERMINAL_ID='t4', MAVEN_PROPOSAL_DIR=str(self.directory)))
+        self.run_hc = self.enterContext(patch.object(work.subprocess, 'run', side_effect=AssertionError('no live commands')))
+        self.parser = argparse.ArgumentParser()
+        work.register(self.parser.add_subparsers())
+
+    def cmd(self, action, doc=None, *options, directory=None):
+        args = self.parser.parse_args([action, '--directory', str(directory or self.directory), *options])
+        data = payload(doc) if doc is not None else b''
+        with patch.object(sys, 'stdin', SimpleNamespace(buffer=BytesIO(data))):
+            return args.run(args)
+
+    def entries(self, *, bridge=False):
+        name = 'bash' if bridge else 'mcp__maven_context'
+        args = {'command': 'mcp__maven_context ' + shlex.quote(str(self.root))} if bridge else {'cwd': str(self.root)}
+        context = {'status': 'consulted', 'team_role': 'worker', 'active': {'root': str(self.root),
+                   'project_id': self.m['project_id'], 'brief': 'private context must not be copied'}}
+        return [{'type': 'session', 'cwd': str(self.root), 'id': self.m['session_id']},
+                {'type': 'message', 'message': {'role': 'assistant', 'content': [{'type': 'thinking',
+                 'thinking': 'not public testimony'}, {'type': 'toolCall', 'id': 'call-1', 'name': name, 'arguments': args}]}},
+                {'type': 'message', 'message': {'role': 'toolResult', 'toolName': name, 'toolCallId': 'call-1',
+                 'isError': False, 'content': [{'type': 'text', 'text': json.dumps(context)}]}}]
+
+    def transcript(self, rows):
+        self.session_file.write_bytes(b''.join(map(payload, rows)))
+        self.session_file.chmod(0o600)
+
+    def start(self):
+        self.transcript(self.entries())
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.m.update(state='ready', session_file=str(self.session_file), observed_name=self.m['name'])
+        team_case.save_case(self.directory, self.m)
+
+    def event(self, **kw):
+        return {**self.base, 'event_id': uid(), 'scope': self.m['assignment_id'], 'actor': 'worker', 'kind': 'action',
+                'operation': 'Checked the synthetic output.', 'operation_id': 'call-review', 'status': 'confirmed',
+                'outputs': [], 'proposals': [], **kw}
+
+    def report(self, **kw):
+        return {**self.base, 'verdict': 'complete', 'summary': 'Synthetic output reviewed.', 'sources': ['receipt-7'],
+                'observations': ['Receipt was present.'], 'inferences': [], 'open_questions': [], 'actions': [],
+                'decisions': [], 'owner_workflows': [], 'proposals': [], 'outputs': [], **kw}
+
+    def test_hello_requires_actual_paired_result_not_user_prose_or_shell_echo(self):
+        rows = self.entries(bridge=True)
+        for label in ('wrong-session', 'wrong-project', 'other-result', 'shell-echo', 'owner-paste', 'failed', 'no-role'):
+            with self.subTest(label=label):
+                data = deepcopy(rows)
+                block = data[1]['message']['content'][1]
+                result = data[2]['message']
+                if label == 'wrong-session':
+                    data[0]['id'] = uid()
+                elif label == 'wrong-project':
+                    result['content'][0]['text'] = result['content'][0]['text'].replace(self.m['project_id'], uid())
+                elif label == 'other-result':
+                    result['toolCallId'] = 'another-call'
+                elif label == 'shell-echo':
+                    block['arguments']['command'] += '; printf "%s" "$FAKE"'
+                elif label == 'owner-paste':
+                    result['role'] = 'user'
+                elif label == 'failed':
+                    result['isError'] = True
+                else:
+                    result['content'][0]['text'] = result['content'][0]['text'].replace('team_role', 'pretend_role')
+                self.transcript(data)
+                self.assertEqual(self.cmd('hello')['status'], 'blocked')
+                self.assertFalse((self.directory / 'hello.json').exists())
+        alias = self.root.parent / 'reported-cwd'
+        alias.symlink_to(self.root, target_is_directory=True)
+        rows[0]['cwd'] = str(alias)
+        title = b'{"type":"title","v":1,"title":"Synthetic worker"}'.ljust(255) + b'\n'
+        self.session_file.write_bytes(title + b''.join(map(payload, rows)))
+        self.session_file.chmod(0o600)
+        with patch.dict(self.obs, observed_name='wrong-002'):
+            self.assertEqual(self.cmd('hello')['status'], 'blocked')
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        raw = (self.directory / 'hello.json').read_bytes()
+        self.assertNotIn(b'private context', raw)
+        self.assertNotIn(b'not public testimony', raw)
+        self.assertEqual(json.loads(raw)['context_call_id'], 'call-1')
+        with self.assertRaises(ValueError):
+            work.verify_context(self.m, self.session_file, 'wrong-call')
+
+    def test_resumed_hello_needs_new_call_and_result_after_the_pinned_eof(self):
+        self.start()
+        event = self.event()
+        self.assertEqual(self.cmd('journal', event)['status'], 'journaled')
+        old_hello = team_case.private_read(self.directory, 'hello.json')
+        rows = self.entries()
+        call = payload(rows[1]).replace(b'call-1', b'call-2')
+        result = payload(rows[2]).replace(b'call-1', b'call-2')
+        with self.session_file.open('ab') as f:
+            f.write(call)  # Before resume, the call existed but its result did not.
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            boundary = work.pin_resume_boundary(self.session_file)
+        prefix = self.session_file.read_bytes()
+        self.m.update(prior_launch={'hello': old_hello}, resume_boundary=boundary, terminal='t5', state='launched')
+        team_case.save_case(self.directory, self.m)
+        with patch.dict(os.environ, HC_TERMINAL_ID='t5'), patch.dict(self.obs, terminal='t5'):
+            self.assertEqual(self.cmd('hello')['status'], 'blocked')  # Old successful call is insufficient.
+            with self.session_file.open('ab') as f:
+                f.write(result)
+            self.assertEqual(self.cmd('hello')['status'], 'blocked')  # A new result for an old call is insufficient.
+            suffix = result + (call + result).replace(b'call-2', b'call-3')
+            self.session_file.write_bytes(prefix.replace(b'testimony', b'altered!!') + suffix)
+            self.assertEqual(self.cmd('hello')['status'], 'blocked')  # Same inode and size, rewritten prefix.
+            self.session_file.write_bytes(prefix + suffix)
+            team_case.private_write(self.directory, 'hello.json', old_hello | {'context_call_id': 'another-call'})
+            self.assertEqual(self.cmd('hello')['status'], 'blocked')  # Existing evidence was not the pinned old hello.
+            team_case.private_write(self.directory, 'hello.json', old_hello)
+            team_case.private_write(self.directory, 'report.json', self.report())
+            self.assertEqual(self.cmd('hello')['status'], 'blocked')  # Do not overwrite a finalized case.
+            (self.directory / 'report.json').unlink()
+            self.assertEqual(self.cmd('hello')['status'], 'hello')
+            self.assertEqual(self.cmd('hello')['status'], 'hello')  # Same resumed proof is idempotent.
+        new = team_case.private_read(self.directory, 'hello.json')
+        self.assertEqual((new['terminal'], new['context_call_id']), ('t5', 'call-3'))
+        self.assertEqual(team_case.private_read(self.directory, 'manifest.json')['prior_launch']['hello'], old_hello)
+        self.assertEqual(json.loads((self.directory / 'journal.jsonl').read_bytes()), event)
+
+    def test_resume_prefix_cannot_end_midline_or_move_to_a_replacement_file(self):
+        self.start()
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            original = self.session_file.read_bytes()
+            self.session_file.write_bytes(original.rstrip(b'\n'))
+            with self.assertRaises(ValueError):
+                work.pin_resume_boundary(self.session_file)
+            self.session_file.write_bytes(original)
+            boundary = work.pin_resume_boundary(self.session_file)
+        self.session_file.rename(self.session_file.with_suffix('.old'))
+        self.transcript(self.entries())
+        with self.assertRaisesRegex(ValueError, 'identity or length'):
+            work.verify_context(self.m | {'resume_boundary': boundary}, self.session_file, 'call-1')
+
+    def test_scope_identity_and_private_schema_rejections_leave_original_journal(self):
+        self.start()
+        event = self.event()
+        self.assertEqual(self.cmd('journal', event)['event_id'], event['event_id'])
+        self.assertEqual(self.cmd('journal', event)['event_id'], event['event_id'])
+        for change in [dict(session_id=uid()), dict(scope=uid()), dict(event_id=uid(), operation='api_key=example'),
+                       dict(event_id=uid(), private_reasoning='never solicit this'), dict(event_id=uid(), status='approved'),
+                       dict(event_id=uid(), outputs=[{'path': '../escape', 'sha256': '1' * 64}]),
+                       dict(event_id=uid(), outputs=[{'path': 'out', 'sha256': 'bad'}]), dict(operation='Other action')]:
+            with self.subTest(fields=list(change)):
+                self.assertEqual(self.cmd('journal', event | change)['status'], 'blocked')
+        with patch.dict(os.environ, HC_TERMINAL_ID='t7'):
+            self.assertEqual(self.cmd('journal', self.event())['status'], 'blocked')
+        team_case.private_write_bytes(self.directory, 'brief.md', b'Different scope')
+        self.assertEqual(self.cmd('journal', self.event())['status'], 'blocked')
+        self.assertEqual((self.directory / 'journal.jsonl').read_bytes().count(b'\n'), 1)
+        self.assertEqual(json.loads((self.directory / 'journal.jsonl').read_bytes()), event)
+
+    def test_owner_decision_and_forwarded_proposal_are_not_execution(self):
+        self.start()
+        proposal_id, record_id, workflow_id = uid(), uid(), uid()
+        proposal = {**self.base, 'proposal_id': proposal_id, 'record_id': record_id, 'use_home': False,
+                    'expected_token': '0' * 64 + '.' + uid(), 'kind': 'decision', 'reason': 'Synthetic scope decision',
+                    'data': {'title': 'Separate review', 'rationale': 'Keep the synthetic review separate.', 'state': 'accepted'}}
+        pin = {k: v for k, v in team_proposals.prepare(payload(proposal)).items() if k in ('proposal_id', 'record_id', 'sha256')}
+        owner = self.event(kind='owner_decision', actor='owner', operation_id='turn-owner', owner_workflow_id=workflow_id)
+        forwarded = self.event(kind='forwarded_proposal', status='attempted', owner_workflow_id=workflow_id, proposals=[pin],
+                               authority={'actor': 'leader', 'interaction_id': 'turn-owner', 'operation_id': 'op-review',
+                                          'receipt_id': 'receipt-7'})
+        for event in (owner, forwarded):
+            self.assertEqual(self.cmd('journal', event)['status'], 'journaled')
+        report = self.report(actions=[owner['event_id'], forwarded['event_id']], proposals=[pin],
+                             decisions=[dict(decision_id=record_id, proposal_id=proposal_id, interaction_id='turn-owner')],
+                             owner_workflows=[dict(workflow_id=workflow_id, interaction_id='turn-owner', status='handed_back',
+                                                   event_ids=[owner['event_id'], forwarded['event_id']])])
+        self.assertEqual(self.cmd('report', report)['status'], 'reported')
+        for change in [dict(actions=[uid()]), dict(proposals=[pin | {'sha256': 'f' * 64}]),
+                       dict(decisions=[report['decisions'][0] | {'interaction_id': 'turn-missing'}]),
+                       dict(owner_workflows=[report['owner_workflows'][0] | {'workflow_id': uid()}])]:
+            with self.subTest(fields=list(change)):
+                self.assertEqual(self.cmd('report', report | change)['status'], 'blocked')
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            checkin = self.cmd('checkin', None, '--offset', '2', '--limit', '1')
+        self.assertEqual((checkin['journal'], checkin['report'], checkin['next_offset']), ([forwarded], report, None))
+        self.assertTrue(checkin['testimony_only'])
+        self.assertEqual(checkin['transport'], 'local_files')
+        with LocalApplication().local(self.root, project_id=self.m['project_id']) as store:
+            self.assertNotIn(record_id, {row['id'] for row in store.inventory()['items']})
+
+    def test_remote_pull_anchors_machine_case_and_offsets_before_reading_worker_evidence(self):
+        self.start()
+        remote_root = Path('/disposable/nonlocal/project')
+        remote = remote_root / '.maven' / 'team' / self.m['assignment_id'] / self.m['session_id']
+        opts = ('--machine', 'work-node', '--observer', 'leader-node', '--cwd', str(self.root),
+                '--assignment-id', self.m['assignment_id'], '--session-id', self.m['session_id'], '--offset', '2', '--limit', '1')
+        manifest = self.m | {'cwd': str(remote_root)}
+        hello = team_case.private_read(self.directory, 'hello.json') | {'cwd': str(remote_root)}
+        events = [self.event() for _ in range(3)]
+        files = {'manifest.json': [payload(manifest)], 'hello.json': [payload(hello)],
+                 'journal.jsonl': list(map(payload, events))}
+        calls = []
+
+        def hc(argv, **unused):
+            self.assertEqual(argv[:5], ['hc', 'file', 'read', '--on', 'routed-host'])
+            self.assertEqual((argv[5], argv[7], Path(argv[-1]).parent), ('--offset', '--limit', remote))
+            start, limit = int(argv[6]) - 1, int(argv[8])
+            name = Path(argv[-1]).name
+            calls.append((name, start, limit))
+            lines = files.get(name)
+            return CompletedProcess(argv, 3 if lines is None else 0, b''.join((lines or [])[start:start + limit]), b'')
+
+        self.run_hc.side_effect = hc
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            save_routes(self.home, 'leader-node', {'leader-node': 'self'})
+            self.assertEqual(self.cmd('checkin', None, *opts, directory=remote)['status'], 'blocked')
+            self.assertFalse(calls)
+            save_routes(self.home, 'leader-node', {'leader-node': 'self', 'work-node': 'routed-host'})
+            files['manifest.json'] = [payload(manifest | {'session_id': uid()})]
+            self.assertEqual(self.cmd('checkin', None, *opts, directory=remote)['status'], 'blocked')
+            self.assertEqual([c[0] for c in calls], ['manifest.json'])
+            files['manifest.json'] = [payload(manifest)]
+            result = self.cmd('checkin', None, *opts, directory=remote)
+        self.assertEqual((result['status'], result['transport'], result['journal'], result['next_offset']),
+                         ('awaiting_report', 'herdr_file_pull', [events[1]], 3))
+        self.assertIn(('journal.jsonl', 1, 2), calls)
+        self.assertIn('next_action', result)
+
+    def test_worker_checkin_is_denied_before_case_io(self):
+        with patch.object(team_case, 'case_lock', side_effect=AssertionError('read another worker')):
+            self.assertEqual(self.cmd('checkin')['error'], 'worker_read_only')

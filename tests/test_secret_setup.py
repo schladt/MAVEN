@@ -42,7 +42,7 @@ class SecretSetupTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.home = Path(self.temporary.name) / 'home'
+        self.home = Path(self.temporary.name).resolve() / 'home'
         self.wizard = Wizard(self.home)
         self.wizard.settings(VALUES)
         self.controller = AdminOperations(self.home)
@@ -107,7 +107,7 @@ class SecretSetupTests(unittest.TestCase):
                 secrets.validate_settings({**SETTINGS, key: value})
 
     def test_import_merges_only_integration_locators_not_host_login_or_memory(self):
-        path = Path(self.temporary.name) / 'source.env'
+        path = self.home.parent / 'source.env'
         imported = {**VALUES, 'MAVEN_AWS_PROFILE': 'other-host', 'MAVEN_AWS_LOGIN_CACHE': '/other/private/cache',
                     'MAVEN_DEPLOY_MODE': 'role', 'MAVEN_DEPLOY_ROLE_ARN': 'arn:aws:iam::123456789012:role/Other',
                     'MAVEN_MEMORY_ENDPOINT': 'https://other.example', 'MAVEN_SECRETS_OBJECT_PREFIX': 'changed/'}
@@ -200,7 +200,7 @@ class SecretSetupTests(unittest.TestCase):
         self.assertNotIn('sensitive-invalid-value', str(caught.exception))
 
     def test_partial_existing_binding_offers_repair_not_creation(self):
-        empty = Wizard(Path(self.temporary.name) / 'partial')
+        empty = Wizard(self.home.parent / 'partial')
         empty.settings({'MAVEN_SECRETS_BUCKET': SETTINGS['MAVEN_SECRETS_BUCKET']})
         result = AdminOperations(empty.home).begin('secrets_setup', {})
         choices = result['pending_interaction']['fields'][0]['choices']

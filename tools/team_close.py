@@ -1,0 +1,689 @@
+"""Leader close-out of one local Herdr/omp assignment. Never replay an operation."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+
+from tools import team_case, team_launch, team_proposals, team_work
+from tools.address_local import worker_state
+from tools.memory.validation import MemoryError as UnsafeData, reject_secrets
+from tools.memory.boundary import BoundaryError
+from tools.reconcile import local_write
+from tools.reconcile_records import digest, record_uuid
+from tools.setup_common import SetupPending
+from tools.team_policy import leader_only
+from tools.turn_memory import LocalApplication
+from tools.uninstall.common import checked_path, file_digest, read_private, save_private
+
+
+_FAILURES = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, UnsafeData, BoundaryError,
+             SetupPending, sqlite3.Error, subprocess.SubprocessError)
+
+
+class Incomplete(ValueError):
+    """Content-free, actionable diagnosis; never echo an untrusted transcript."""
+
+
+class ReviewNeeded(Incomplete):
+    def __init__(self, pin, action):
+        super().__init__(action)
+        self.pin = pin
+
+
+def require(condition, recovery):
+    if not condition:
+        raise Incomplete(recovery)
+
+
+def _sha(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def _pin(path):
+    checked_path(path)
+    require(stat.S_ISREG(path.lstat().st_mode), 'Inspect the expected regular file; links and special files are not evidence.')
+    return file_digest(path)
+
+
+def _object(pairs):
+    value = dict(pairs)
+    require(len(value) == len(pairs), 'Recover the original evidence; duplicate JSON keys are ambiguous.')
+    return value
+
+
+def _lease(m, ids):
+    # A transcript/manifest is not authority to execute a binary or inject a loader environment.
+    executable = shutil.which('omp')
+    require(executable and Path(executable).is_absolute() and executable == m.get('worker_omp'),
+            'Restore the verified omp executable on the leader PATH before inspecting leases.')
+    allowed = {'HOME', 'PI_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'OMP_PROFILE', 'PI_PROFILE',
+               'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR'}
+    require(m['omp_environment'].keys() <= allowed, 'Inspect the unexpected worker environment; do not execute its contents.')
+    proc = subprocess.run([executable, 'session', 'lease', '--json', '--', *ids], env=team_launch.lease_environment(m),
+                          cwd=m['cwd'], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False)
+    require(proc.returncode == 0, 'Inspect the native lease probe on the worker machine; do not kill or resume to test it.')
+    require(json.loads(proc.stdout) == {'held': [], 'unknown': []},
+            'Have every owner workflow handed back and the root and child sessions exit; resolve unknown leases first.')
+
+
+def _identifier(value):
+    require(isinstance(value, str) and value and len(value) <= 512 and not any(ord(c) < 32 for c in value),
+            'Recover the recorded session entry and operation identifiers.')
+    return value
+
+
+def _blocks(msg):
+    content = msg.get('content')
+    if isinstance(content, str):
+        return [{'type': 'text', 'text': content}]
+    require(isinstance(content, list) and all(isinstance(b, dict) for b in content),
+            'Inspect the unsupported message content before closing.')
+    return content
+
+
+def _visible(block):
+    return (block.get('channel') in (None, 'commentary', 'final') and not block.get('hidden')
+            and block.get('visibility') in (None, 'public'))
+
+
+def _transcript(path, m, root):
+    """Read JSONL once. Never serialize the raw message, details, metadata or reasoning blocks."""
+    require(path.is_absolute() and path == checked_path(path), 'Recover the exact unlinked session JSONL.')
+    hashed = hashlib.sha256()
+    header = None
+    entries = {}
+    calls = {}
+    children = set()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1 and not info.st_mode & 0o077,
+                'Recover the owner-private, single-link native transcript.')
+        for line_no, raw in enumerate(iter(lambda: stream.readline(16 * 1024 * 1024 + 1), b''), 1):
+            require(len(raw) <= 16 * 1024 * 1024, 'Inspect oversized native evidence locally before closing.')
+            require(raw.endswith(b'\n'), 'Recover the partial final native transcript line.')
+            hashed.update(raw)
+            row = json.loads(raw, object_pairs_hook=_object)
+            require(isinstance(row, dict), 'Inspect the malformed transcript line.')
+            if line_no == 1 and row.get('type') == 'title' and row.get('v') == 1:
+                continue  # Native 256-byte physical title slot before the logical header.
+            if header is None:
+                require(row.get('type') == 'session' and row.get('version') == 3, 'Recover the exact supported omp session header.')
+                sid = record_uuid(row.get('id'))
+                if root:
+                    require(sid == m['session_id'] and team_launch.same_cwd(row.get('cwd'), m['cwd']) and not row.get('parentSession'),
+                            'The root transcript does not match the launch UUID and cwd.')
+                else:
+                    require(row.get('forkTrigger') == 'task' and isinstance(row.get('parentSession'), str),
+                            'A child transcript has no exact task-parent link; inspect it without deleting it.')
+                header = {'id': sid, 'parent': row.get('parentSession')}
+                continue
+            require(row.get('type') != 'session', 'Recover the transcript with one exact session header.')
+            if row.get('type') != 'message':
+                # Never reveal system prompts, summaries, injected extension context or private payloads.
+                require(not (row.get('type') == 'custom_message' and row.get('attribution') == 'user'),
+                        'Inspect the custom owner interaction; this transcript format is not supported for close-out.')
+                continue
+            if not _visible(row):
+                continue
+            msg = row['message']
+            require(isinstance(msg, dict), 'Inspect the malformed native message.')
+            role = msg['role']
+            if role not in ('assistant', 'user', 'toolResult') or not _visible(msg):
+                require(role not in ('bashExecution', 'pythonExecution') and msg.get('attribution') != 'user',
+                        'Inspect this additional execution or owner interaction before closing.')
+                continue
+            eid = _identifier(row['id'])
+            blocks = [b for b in _blocks(msg) if _visible(b)]
+            texts = [b['text'] for b in blocks if b.get('type') == 'text' and isinstance(b.get('text'), str)]
+            attachment = any(b.get('type') in ('image','audio','file') or
+                             b.get('type') == 'text' and not isinstance(b.get('text'), str) for b in blocks)
+            if role == 'toolResult':
+                cid = _identifier(msg['toolCallId'])
+                call = calls.get(cid)
+                require(call is not None and call['name'] == msg.get('toolName') and 'result' not in call,
+                        'Reconcile the orphan, duplicate or mismatched native tool result.')
+                require(type(msg.get('isError')) is bool, 'Recover the native tool result with its error status.')
+                call['result'] = {'entry_id': eid, 'text': texts, 'is_error': msg['isError']}
+                if attachment:
+                    call['attachment'] = True
+                if call['name'] == 'task':
+                    details = msg.get('details') or {}
+                    child_ids = {_identifier(child['id']) for child in (details.get('results') or details.get('progress') or [])}
+                    if not child_ids:
+                        args = call['arguments']
+                        child_ids = {_identifier(t.get('name')) for t in args.get('tasks', [args])}
+                    require(child_ids, 'Recover the child identities for this task call.')
+                    children.update(child_ids)
+                continue
+            if texts or role == 'user' or attachment:
+                key = 'message:' + eid
+                require(key not in entries, 'Inspect duplicate transcript entry IDs.')
+                entries[key] = {'role': role, 'operation_id': eid, 'text': texts}
+                if attachment:
+                    entries[key]['attachment'] = True
+            if role == 'assistant':
+                for block in blocks:
+                    if block.get('type') != 'toolCall':
+                        continue
+                    cid, name = _identifier(block['id']), _identifier(block['name'])
+                    require(cid not in calls and isinstance(block.get('arguments'), dict), 'Inspect the ambiguous native tool call.')
+                    calls[cid] = entries['call:' + cid] = {'role': 'tool', 'operation_id': cid, 'name': name,
+                                                            'arguments': block['arguments']}
+    require(header is not None, 'Recover the missing session header.')
+    require(all('result' in c for c in calls.values() if c['name'] == 'task'),
+            'Recover missing task results and child identities before closing a delegated session.')
+    return header, entries, children, hashed.hexdigest()
+
+
+def _gate_path(session):
+    # OMP's per-transcript native publish gate, NOT the shared per-UUID ownership lease.
+    return session.with_name('.' + session.name + '.lock.os')
+
+
+def _gate_pin(path, *, remove_pin=None):
+    checked_path(path)
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_uid == os.getuid()
+                and info.st_nlink == 1 and info.st_size == 0, 'Inspect the unexpected native publish-gate file; do not remove it.')
+        # Linux OMP uses an OFD write lock (conflicts with POSIX lockf); Darwin/BSD use flock.
+        acquire = fcntl.lockf if sys.platform == 'linux' else fcntl.flock
+        acquire(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = path.lstat()
+        require(os.path.samestat(info, current) and current.st_ctime_ns == info.st_ctime_ns,
+                'Native session publish gate changed during inspection.')
+        pin = digest(['omp-publish-gate-v1', info.st_dev, info.st_ino, info.st_ctime_ns])
+        if remove_pin is not None:
+            require(pin == remove_pin, 'The native publish gate is not the reviewed inode. Preserve it for inspection.')
+            path.unlink()
+        return pin
+    finally:
+        os.close(fd)
+
+
+def _native(directory, m):
+    sessions = directory / 'sessions'
+    root = Path(m.get('session_file') or '')
+    require(m.get('session_dir') == str(sessions) and root.parent == sessions and root.name.endswith('_' + m['session_id'] + '.jsonl'),
+            'Recover the exact session path from the verified launch and hello.')
+    checked_path(root)
+    artifacts = root.with_suffix('')
+    gate = _gate_path(root)
+    allowed = {root, artifacts, gate}
+    require(all(item in allowed for item in sessions.iterdir()), 'Inspect additional sessions or artifacts; do not delete this directory.')
+    files = [root]
+    pins = {}
+    if os.path.lexists(gate):
+        pins[str(gate.relative_to(directory))] = _gate_pin(gate)
+    if artifacts.exists() or artifacts.is_symlink():
+        require(not artifacts.is_symlink() and artifacts.is_dir(), 'Inspect the exact omp artifacts directory.')
+        for parent, dirs, names in os.walk(artifacts, onerror=_raise):
+            for name in dirs:
+                require(not (Path(parent) / name).is_symlink(), 'Preserve linked artifacts; inspect them before cleanup.')
+            for name in sorted(names):
+                path = Path(parent) / name
+                if path.suffix == '.jsonl':
+                    files.append(path)
+                else:
+                    pins[str(path.relative_to(directory))] = _pin(path)
+    ids, parents, named, requested, evidence = {}, {}, set(), set(), {}
+    for path in sorted(files, key=lambda p: (p != root, p)):
+        header, entries, children, pin = _transcript(path, m, path == root)
+        require(entries, 'Recover the missing public interactions for the exact root or child session.')
+        sid = header['id']
+        require(sid not in ids, 'Inspect duplicate native session identities.')
+        ids[sid] = str(path)
+        parents[str(path)] = header['parent']
+        if path != root:
+            named.add((header['parent'], path.stem))
+        requested.update((str(path), child) for child in children)
+        evidence.update({sid + ':' + key: item for key, item in entries.items()})
+        pins[str(path.relative_to(directory))] = pin
+    for child in files[1:]:
+        seen = set()
+        current = str(child)
+        while current != str(root):
+            require(current not in seen and current in parents, 'Inspect the unrelated or cyclic child session link.')
+            seen.add(current)
+            current = parents[current]
+    require(requested <= named, 'Recover every child transcript named in the native task results.')
+    require(evidence, 'No public interaction evidence exists; recover the original session.')
+    _lease(m, list(ids))
+    return evidence, pins, ids
+
+
+def verify_stopped_session(directory, m):
+    """Parent and case locks held; never acquire a lease, resume, remove or mutate anything."""
+    leader_only('verify a stopped team session')
+    app = LocalApplication()
+    try:
+        require(directory == team_case.assignment_path(m['cwd'], m['assignment_id'], m['session_id'])
+                and not os.path.lexists(directory.parent / (m['session_id'] + '.close.json')),
+                'This exact session must still belong to its original assignment, with no cleanup in progress.')
+        _task(app, m)
+        _lease(m, [m['session_id']])
+        _native(directory, m)  # exact root/child identity graph and a fresh joint lease probe
+    except Incomplete:
+        raise
+    except _FAILURES as exc:
+        raise Incomplete('Inspect the original task binding, native session tree and closed leases before resuming.') from exc
+    finally:
+        app.close()
+
+
+def _raise(error):
+    raise error
+
+
+def _retained_path(directory, m, pointer):
+    path = Path(pointer)
+    if not path.is_absolute():
+        path = Path(m['cwd']) / path
+    require(path.resolve() == path and not path.is_relative_to(directory.parents[1]),
+            'Move deliverables or protected readbacks outside the transient team tree and pin the retained copy.')
+    return path
+
+
+def _task(app, m, marker=None, *, readback=False):
+    with app.local(m['cwd'], project_id=m['project_id']) as store:
+        require(store.root == Path(m['cwd']) and all(store.binding.get(k) == m['binding'][k]
+                for k in ('instance_id', 'recovery_epoch')), 'The selected local project binding changed; inspect before continuing.')
+        token = store.context_view(active=False, nexus=False)['token']
+        entry = store.lookup(m['assignment_id'], token)
+        require(entry and entry['record'].get('kind') == 'task', 'Recover the original live assignment task in the selected project.')
+        data = entry['record']['data']
+        assignment = data.get('team_assignment', {})
+        require(all(assignment.get(k) == m[k] for k in ('assignment_id','session_id','project_id','machine','number','name','cwd','profile','nickname'))
+                and assignment.get('directory') == str(team_case.assignment_path(m['cwd'], m['assignment_id'], m['session_id'])),
+                'The task no longer identifies this exact worker assignment; inspect the original record.')
+        if marker and data.get('team_close') == marker and data['state'] == 'completed':
+            return
+        require(not readback, 'Inspect the closed task receipt; do not replay or overwrite a later task edit.')
+        require(data['state'] in ('open', 'in_progress', 'blocked') and 'team_close' not in data,
+                'Inspect the independently closed, cancelled or replaced task; do not overwrite it.')
+        if marker:
+            updated = {**data, 'state': 'completed', 'team_close': marker}
+            result = local_write(store, token, 'task', updated, 'Verified local team close-out', record_id=m['assignment_id'])
+            checked = store.lookup(m['assignment_id'], result['token'])
+            require(checked and checked['record']['data'] == updated, 'Inspect the exact task readback without replaying the write.')
+
+
+def _proposals(app, m, directory, refs):
+    pins = []
+    for ref in refs:
+        target = record_uuid(ref['record_id'])
+        pid = record_uuid(ref['proposal_id'])
+        raw = team_case.private_bytes(directory, pid + '.json', team_proposals.MAX_BYTES)
+        doc = team_proposals._document(raw)
+        require(hashlib.sha256(raw).hexdigest() == ref['sha256'] and doc['proposal_id'] == pid and doc['project_id'] == m['project_id']
+                and doc['record_id'] == target and doc['assignment_id'] == m['assignment_id'] and doc['session_id'] == m['session_id'],
+                'Recover the reviewed proposal bytes and exact assignment, session and record IDs.')
+        with app.local(m['cwd'], project_id=doc['project_id'], use_home=doc['use_home']) as store:
+            _, receipt, entry = store.receipt_view('worker-proposal:' + pid, target)
+            current = digest(entry) if entry else None
+            if receipt is None:
+                state = 'unapplied'
+            else:
+                original = receipt.removeprefix(ref['sha256'] + ':')
+                require(_sha(original) and original != receipt, 'The proposal ID has a mismatched receipt; preserve both for investigation.')
+                state = 'superseded' if original != current else 'applied'
+                if state == 'applied':
+                    require(entry['record'].get('data') == doc['data'] and entry['record'].get('kind') == doc['kind'],
+                            'The proposal receipt does not match the exact record readback.')
+        pins.append({**ref, 'project_id': doc['project_id'], 'use_home': doc['use_home'], 'entry_sha256': current,
+                     'receipt': receipt, 'observed': state})
+    return pins
+
+
+def _decision(app, m, ident):
+    with app.local(m['cwd'], project_id=m['project_id']) as store:
+        entry = store.lookup(record_uuid(ident), store.context_view(active=False, nexus=False)['token'])
+        require(entry and entry['record'].get('kind') == 'decision' and entry['record']['data']['state'] == 'accepted',
+                'Record the material decision in the selected project and link its accepted record ID; do not execute its action again.')
+        return digest(entry)
+
+
+def _followup(app, m, ident):
+    require(ident and ident != m['assignment_id'], 'Hand back each open question to a distinct, existing follow-up task.')
+    with app.local(m['cwd'], project_id=m['project_id']) as store:
+        entry = store.lookup(record_uuid(ident), store.context_view(active=False, nexus=False)['token'])
+        require(entry and entry['record'].get('kind') == 'task' and entry['record']['data']['state'] in ('open','in_progress','blocked'),
+                'Open questions need a live follow-up task in this project, not a new execution.')
+        return digest(entry)
+
+
+def _files(directory, m, proposals):
+    names = {'manifest.json', 'brief.md', 'hello.json', 'journal.jsonl', 'report.json', 'close-evidence.json',
+             *(record_uuid(p['proposal_id']) + '.json' for p in proposals)}
+    pins = {}
+    for path in directory.iterdir():
+        if path.name == 'sessions' and path.is_dir() and not path.is_symlink():
+            continue
+        require(path.name in names, 'Preserve unclassified files outside the transient directory; update and review the report before cleanup.')
+        pins[path.name] = _pin(path)
+    return pins
+
+
+def _review(directory, m, app, review_path):
+    require(team_launch.observe_terminal(m) == 'finished', 'Hand back owner work and exit the exact worker normally; keep its finished terminal for inspection.')
+    _lease(m, [m['session_id']])
+    transcript, native, ids = _native(directory, m)
+    work = team_work.read_evidence(directory, m)
+    report = work['report']
+    require(report and work['hello'] and report['verdict'] == 'complete'
+            and all(w['status'] != 'active' for w in report['owner_workflows']),
+            'Complete the hello, final report and owner handbacks; resolve open questions before cleanup.')
+    require(m.get('observed_name') == m['name'] and work['hello']['session_file'] == m['session_file'],
+            'Recover the observed worker name and exact verified hello.')
+    team_work.verify_context(m, m['session_file'], work['hello']['context_call_id'])
+    events = {e['event_id']: e for e in work['journal']}
+    require(set(events) == set(report['actions']), 'Compare every journal event with the final report; reconcile omitted actions.')
+    outputs = {o['path']: o['sha256'] for o in report['outputs']}
+    refs = {r['proposal_id']: r for r in report['proposals']}
+    for event in events.values():
+        require(all(outputs.get(o['path']) == o['sha256'] for o in event['outputs']) and
+                all(refs.get(r['proposal_id']) == r for r in event['proposals']), 'Reconcile journal and report output/proposal pins.')
+    retained = {str(_retained_path(directory, m, p)): h for p, h in outputs.items()}
+    require(all(_pin(Path(p)) == h for p, h in retained.items()), 'Inspect changed or missing deliverables and reconcile their hashes.')
+    proposals = _proposals(app, m, directory, list(refs.values()))
+    files = _files(directory, m, proposals)
+    require('journal.jsonl' in files and files.get('brief.md') == m['brief_sha256'], 'Recover the final journal and original pinned assignment brief.')
+    # The mutable manifest describes lifecycle status, not worker testimony. Pin it for deletion separately.
+    work_pins = {k: v for k, v in files.items() if k not in ('manifest.json', 'close-evidence.json')}
+    evidence = {'assignment_id': m['assignment_id'], 'session_id': m['session_id'], 'project_id': m['project_id'],
+                'transcript': transcript, 'worker_testimony': work, 'native_files': native, 'worker_files': work_pins,
+                'proposals': proposals, 'outputs': retained}
+    pin = digest(evidence)
+    template = {'evidence_sha256': pin, 'entries': {k: {'disposition': '', 'events': [], 'decisions': []} for k in transcript},
+                'receipts': {}, 'followups': {str(i): '' for i in range(len(report['open_questions']))},
+                'proposals': {p['proposal_id']: {'disposition': 'applied' if p['observed'] == 'applied' else '', 'reason': ''}
+                              for p in proposals}}
+    # This file is private, not stdout, not a prompt, and never copied into the task or durable close receipt.
+    save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template})
+    if review_path is None:
+        raise ReviewNeeded(pin, 'Compare the private close-evidence.json with the journal, report, outputs and receipts. Fill its review_template in an owner-private file outside the case; rerun close with --review FILE.')
+    path = _retained_path(directory, m, review_path)
+    doc = read_private(path)
+    if not (doc.get('evidence_sha256') == pin and set(doc) == set(template) and set(doc['entries']) == set(transcript)):
+        raise ReviewNeeded(pin, 'Review the current evidence digest and every public interaction; the supplied review is stale or incomplete.')
+    receipts = doc['receipts']
+    require(set(doc['proposals']) == set(refs) and set(doc['followups']) == set(template['followups']),
+            'Review every pinned proposal and link each outstanding question to its follow-up task.')
+    followups = []
+    for i, question in enumerate(report['open_questions']):
+        ident = doc['followups'][str(i)]
+        followups.append({'question_sha256': digest(question), 'record_id': ident, 'entry_sha256': _followup(app, m, ident)})
+    for p in proposals:
+        disposition = doc['proposals'][p['proposal_id']]
+        expected = 'declined' if p['observed'] == 'unapplied' else p['observed']
+        require(isinstance(disposition, dict) and set(disposition) == {'disposition','reason'} and disposition['disposition'] == expected,
+                'A proposal needs exact applied readback, or an explicit declined/superseded disposition consistent with its receipt.')
+        reason = disposition['reason']
+        require(isinstance(reason, str) and len(reason) <= 512 and (not reason or reason.isprintable())
+                and (expected == 'applied' or reason.strip()), 'Give a short sanitized reason for a declined or superseded proposal.')
+        reject_secrets(reason)
+        p.update(disposition=expected, reason=reason)
+    used_receipts, linked, decision_pins = set(), set(), {}
+    decision_events = {}
+    for decision in report['decisions']:
+        require(refs[decision['proposal_id']]['record_id'] == decision['decision_id'], 'Inspect the proposed decision record ID.')
+        if doc['proposals'][decision['proposal_id']]['disposition'] == 'applied':
+            decision_events.setdefault(decision['interaction_id'], set()).add(decision['decision_id'])
+        # A declined/superseded proposal isn't the decision. Its owner_decision event must
+        # still link an accepted record; never force applying the rejected wording.
+    for key, item in transcript.items():
+        row = doc['entries'][key]
+        require(isinstance(row, dict) and {'disposition','events','decisions'} <= row.keys() <= {'disposition','events','decisions','receipt_id','outcome'}
+                and isinstance(row['events'], list) and isinstance(row['decisions'], list), 'Complete each typed close-review entry.')
+        cited = row['events']
+        rid = row.get('receipt_id')
+        if item.get('attachment'):
+            require(rid, 'Inspect the native public attachment and link a protected readback; its contents were not copied into the projection.')
+        outcome = row.get('outcome')
+        require(outcome is None or rid and outcome in ('confirmed', 'no_effect'), 'Unknown effects cannot be closed; inspect independent status.')
+        if row['disposition'] == 'recovered':
+            require(not cited and item['role'] == 'tool' and rid and outcome,
+                    'For an unjournaled action, link an independent protected readback and its verified outcome. Do not rewrite worker testimony.')
+        else:
+            require(row['disposition'] in ('nonmaterial', 'reported') and (row['disposition'] == 'reported') == bool(cited or row['decisions']),
+                    'Classify each interaction as nonmaterial, reported or recovered; link material actions and decisions.')
+        operation = item['operation_id']
+        if item['role'] == 'tool' and (not item.get('result') or item['result']['is_error'] or not item['result']['text']):
+            require(rid and outcome, 'A call has no successful recorded result: inspect independent status and link a protected readback and outcome, never replay it.')
+        for event_id in cited:
+            event = events.get(event_id)
+            require(event and event_id not in linked and event['operation_id'] == operation,
+                    'A journal event must match one exact transcript operation or interaction ID.')
+            if event['kind'] == 'action' and (event['status'] != 'confirmed' or item['role'] != 'tool'):
+                require(rid and outcome, 'Inspect independent status for an attempted, unknown or unobserved action and link the protected readback and outcome.')
+            if event.get('receipt_id'):
+                require(rid == event['receipt_id'], 'Link the exact protected receipt named by this journal event.')
+            if event.get('authority'):
+                used_receipts.add(event['authority']['receipt_id'])
+            if event['kind'] == 'owner_decision':
+                require(row['decisions'], 'Link the accepted local decision for this owner interaction.')
+            linked.add(event_id)
+        require(decision_events.get(operation, set()) <= set(row['decisions']), 'Link the committed decision for this exact owner interaction.')
+        for ident in row['decisions']:
+            if ident not in decision_pins:
+                decision_pins[ident] = _decision(app, m, ident)
+        if rid:
+            used_receipts.add(rid)
+    require(linked == set(events) and set(receipts) == used_receipts and
+            all(ds <= set(decision_pins) for ds in decision_events.values()), 'Reconcile every event, decision and protected receipt with its source.')
+    for rid, receipt in receipts.items():
+        require(set(receipt) == {'path', 'sha256'} and _sha(receipt['sha256']), 'Link each inspected protected receipt by retained path and SHA-256.')
+        p = _retained_path(directory, m, receipt['path'])
+        info = p.lstat()
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o077, 'Provide an owner-private protected receipt or status readback.')
+        require(_pin(p) == receipt['sha256'], 'Recover or re-review the changed protected receipt.')
+        retained[str(p)] = receipt['sha256']
+    return {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc),
+            'sessions': ids, 'native': native, 'transient': _files(directory, m, proposals), 'retained': retained,
+            'receipt_links': {k: str(_retained_path(directory, m, r['path'])) for k,r in receipts.items()},
+            'resolutions': {k: row for k, row in doc['entries'].items() if row['events'] or row['decisions'] or row.get('receipt_id')},
+            'decisions': decision_pins, 'proposals': proposals, 'followups': followups}
+
+
+def _binding(directory, app, receipt):
+    m = receipt['manifest']
+    require(directory.name == record_uuid(m['session_id']) and directory.parent.name == record_uuid(m['assignment_id'])
+            and Path(m['cwd']) / '.maven' / 'team' == directory.parents[1] and app.home == Path(m['home'])
+            and m['session_dir'] == str(directory / 'sessions') and receipt['schema'] == 1,
+            'Inspect the durable receipt and original project/installation binding; do not act on an unrelated path.')
+    require(receipt['phase'] in ('cleanup','purging','closed'), 'Inspect the incomplete durable close receipt.')
+    with app.local(m['cwd'], project_id=m['project_id']) as store:
+        require(store.root == Path(m['cwd']) and all(store.binding.get(k) == m['binding'][k] for k in ('instance_id', 'recovery_epoch')),
+                'Inspect the changed installation or project binding; retain the original receipt.')
+    return m
+
+
+def _state(m, state):
+    worker_state(m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], state)
+
+
+def _finish(directory, receipt, app, receipt_name):
+    m = _binding(directory, app, receipt)
+    marker = {'session_id': m['session_id'], 'evidence_sha256': receipt['evidence_sha256'], 'review_sha256': receipt['review_sha256'],
+              'terminal': m['terminal'], 'terminal_created_at': m['terminal_created_at'], 'observed_name': m['observed_name'],
+              'receipt': str(directory.parent / receipt_name)}
+    if receipt['phase'] == 'closed':
+        require(not os.path.lexists(directory), 'An unexpected directory exists for this closed case; preserve and inspect it.')
+        _task(app, m, marker, readback=True)
+        _state(m, 'closed')  # Idempotent recovery if interrupted after the durable receipt.
+        return {'status': 'closed', 'receipt': str(directory.parent / receipt_name), 'assignment_id': m['assignment_id']}
+    for p, h in receipt['retained'].items():
+        require(_pin(_retained_path(directory, m, p)) == h, 'Retained output or receipt changed; recover the checked version before finalizing.')
+    for ident, expected in receipt['decisions'].items():
+        require(_decision(app, m, ident) == expected, 'Inspect the changed decision; do not execute it again.')
+    for link in receipt['followups']:
+        require(_followup(app, m, link['record_id']) == link['entry_sha256'], 'Inspect the changed follow-up task before completing the handback.')
+    for ref in receipt['proposals']:
+        with app.local(m['cwd'], project_id=ref['project_id'], use_home=ref['use_home']) as store:
+            _, stamp, entry = store.receipt_view('worker-proposal:' + ref['proposal_id'], ref['record_id'])
+            require((digest(entry) if entry else None) == ref['entry_sha256'] and stamp == ref['receipt'],
+                    'Proposal disposition or readback changed since review. Reassess its receipt; do not replay the write.')
+    _lease(m, list(receipt['sessions']))
+    require(team_launch.observe_terminal(m) in ('finished', 'absent'), 'The exact terminal is not finished; do not stop it.')
+    if os.path.lexists(directory):
+        with team_case.case_lock(directory):
+            files = _files(directory, m, receipt['proposals'])
+            expected = receipt['transient']
+            require(all(expected.get(p) == h for p,h in files.items()) and (receipt['phase'] == 'purging' or files == expected),
+                    'Case evidence changed since review. Recover the pinned files; do not purge unreviewed material.')
+            sessions = directory / 'sessions'
+            if sessions.exists():
+                root = Path(m['session_file'])
+                gate = _gate_path(root)
+                require(root.parent == sessions and all(p in (root, root.with_suffix(''), gate) for p in sessions.iterdir()),
+                        'Preserve unexpected sessions or artifacts for inspection.')
+                remaining = False
+                for parent, dirs, names in os.walk(sessions, onerror=_raise):
+                    require(all(not (Path(parent)/n).is_symlink() for n in dirs), 'Inspect linked native artifact directories.')
+                    for name in names:
+                        p = Path(parent) / name
+                        relative = str(p.relative_to(directory))
+                        if p == gate:
+                            require(receipt['native'].get(relative) == _gate_pin(p), 'Preserve the unreviewed native session publish gate.')
+                            continue  # Removed under lock after the transcript, artifacts and terminal are gone.
+                        require(receipt['native'].get(relative) == _pin(p), 'Native evidence changed since review. Do not remove this session; inspect and recover the pinned evidence.')
+                        remaining = True
+                if remaining or root.with_suffix('').exists():
+                    return {'status': 'cleanup_pending', 'receipt': str(directory.parent / receipt_name),
+                            'session_id': m['session_id'], 'session_file': str(root),
+                            'review_sha256': receipt['review_sha256'], 'evidence_sha256': receipt['evidence_sha256'],
+                            'next_action': ('Keep deliverables and protected material outside omp artifacts. In the native omp /resume picker using this session directory, delete only the reviewed exact UUID/path and its artifacts after checking the lease. Never use /delete or remove shared indexes. Then rerun: ' + _command(directory))}
+            require(all(not os.path.lexists(p) and not os.path.lexists(Path(p).with_suffix('')) for p in receipt['sessions'].values()),
+                    'Verify every exact root and child transcript and artifact directory has been removed natively.')
+            if receipt['phase'] == 'cleanup':
+                _task(app, m)
+                receipt['phase'] = 'purging'
+                team_case.private_write(directory.parent, receipt_name, receipt)
+            if not team_launch.all_terminals_absent(m):
+                team_launch.remove_terminal(m)
+            require(team_launch.all_terminals_absent(m), 'Inspect terminal removal by exact immutable identity; never kill or remove a replacement.')
+            gate = _gate_path(Path(m['session_file']))
+            if os.path.lexists(gate):
+                pin = receipt['native'].get(str(gate.relative_to(directory)))
+                require(_sha(pin), 'Preserve the unreviewed native session publish gate.')
+                _gate_pin(gate, remove_pin=pin)
+            for name, pin in files.items():
+                p = directory / name
+                require(_pin(p) == pin, 'A transient file changed during cleanup. Preserve it and inspect.')
+                p.unlink()
+            if sessions.exists():
+                sessions.rmdir()  # No recursive deletion, even for unexpected empty child directories.
+            directory.rmdir()
+    require(receipt['phase'] == 'purging' and not os.path.lexists(directory) and team_launch.all_terminals_absent(m),
+            'Resolve the interrupted cleanup; do not close a task with unverified removals.')
+    _task(app, m, marker)
+    receipt['phase'] = 'closed'
+    receipt.pop('next_action', None)
+    team_case.private_write(directory.parent, receipt_name, receipt)
+    _state(m, 'closed')
+    return {'status': 'closed', 'assignment_id': m['assignment_id'], 'receipt': str(directory.parent / receipt_name)}
+
+
+def _command(directory):
+    return 'maven-team close --directory ' + shlex.quote(str(directory))
+
+
+def close(args):
+    leader_only('team close')
+    directory = Path(args.directory)
+    app = LocalApplication()
+    m = None
+    receipt = None
+    try:
+        require(directory.is_absolute() and directory == directory.resolve() and directory.parents[1].name == 'team'
+                and directory.parents[2].name == '.maven', 'Select the absolute original private .maven/team/assignment/session directory.')
+        receipt_name = record_uuid(directory.name) + '.close.json'
+        record_uuid(directory.parent.name)
+        with team_case.case_lock(directory.parent):
+            if os.path.lexists(directory.parent / receipt_name):
+                receipt = json.loads(team_case.private_bytes(directory.parent, receipt_name, 32 * 1024 * 1024))
+                require(not args.resumable, 'Cleanup is already recorded; preserve the original reviewed evidence.')
+                if args.review:
+                    # Only supersede a review while every original session and artifact still exists.
+                    _binding(directory, app, receipt)
+                    require(receipt['phase'] == 'cleanup', 'Partial purge cannot be re-reviewed; recover from the durable receipt.')
+                    with team_case.case_lock(directory):
+                        require(all((directory / name).is_file() for name in receipt['native'])
+                                and all((directory / name).is_file() for name in receipt['transient']),
+                                'Part of the original evidence has been removed. Do not rebaseline a partial case.')
+                        current = team_case.load_case(directory)
+                        _task(app, current)
+                        revised = _review(directory, current, app, args.review)
+                        require(receipt['sessions'].items() <= revised['sessions'].items(),
+                                'One of the originally reviewed native session identities changed; retain the case.')
+                        team_case.private_write(directory.parent, receipt_name, revised)
+                        receipt = revised
+            else:
+                with team_case.case_lock(directory):
+                    m = team_case.load_case(directory)
+                    if args.resumable:
+                        require(args.reason and args.reason.strip() and args.next_step and args.next_step.strip() and not args.review,
+                                'Provide --reason and --next-step for a resumable assignment.')
+                        require(all(isinstance(t, str) and t.isprintable() and len(t) <= 512 for t in (args.reason, args.next_step)),
+                                'Use short, sanitized resume reasons and next steps, not source material.')
+                        require(team_launch.observe_terminal(m) == 'finished', 'Exit the exact worker normally before marking it resumable.')
+                        verify_stopped_session(directory, m)
+                        m.update(state='resumable', reason=args.reason, next_step=args.next_step)
+                        reject_secrets([args.reason, args.next_step])
+                        team_case.save_case(directory, m)
+                        _state(m, 'resumable')
+                        next_command = (_command(directory) if os.path.lexists(directory / 'report.json') else
+                                        'maven-team resume --directory ' + shlex.quote(str(directory)))
+                        return {'status': 'resumable', 'reason': args.reason, 'next_step': args.next_step, 'next_action': next_command,
+                                'worker_resume_target': m['session_file'], 'worker_profile': m['profile']}
+                    _task(app, m)
+                    try:
+                        # A premature close must not change the live worker's publishing state.
+                        if team_launch.observe_terminal(m) == 'live':
+                            return {'status': 'incomplete', 'next_action': 'Hand back owner work, write the final journal/report and exit normally before close-out.'}
+                        receipt = _review(directory, m, app, args.review)
+                    except _FAILURES as exc:
+                        action = str(exc) if isinstance(exc, (Incomplete, team_work.EvidenceError)) else 'Inspect missing, malformed or unavailable local evidence and exact lease/terminal identity; recover it before retrying.'
+                        m.update(state='incomplete', next_step=action)
+                        team_case.save_case(directory, m)
+                        _state(m, 'incomplete')
+                        result = {'status': 'incomplete', 'next_action': action}
+                        if isinstance(exc, ReviewNeeded):
+                            result['evidence_sha256'] = exc.pin
+                            result['evidence_file'] = str(directory / 'close-evidence.json')
+                        return result
+                    team_case.private_create(directory.parent, receipt_name, receipt)
+            try:
+                return _finish(directory, receipt, app, receipt_name)
+            except _FAILURES as exc:
+                if receipt['phase'] != 'closed':
+                    _binding(directory, app, receipt)
+                    receipt['next_action'] = str(exc) if isinstance(exc, Incomplete) else 'Inspect the held case and interrupted cleanup. Retry the same close command after recovering exact evidence.'
+                    team_case.private_write(directory.parent, receipt_name, receipt)
+                raise
+    except _FAILURES as exc:
+        if isinstance(exc, ReviewNeeded):
+            return {'status': 'incomplete', 'next_action': str(exc), 'evidence_sha256': exc.pin, 'evidence_file': str(directory / 'close-evidence.json')}
+        action = str(exc) if isinstance(exc, Incomplete) else 'Inspect the original binding, held worker number, private case and durable receipt; fix the unavailable evidence and retry the same close command.'
+        return {'status': 'incomplete', 'next_action': action}
+    finally:
+        app.close()
+
+
+def register(subparsers):
+    parser = subparsers.add_parser('close', help='Reconcile and close one local assignment, or retain it for resume.')
+    parser.add_argument('--directory', required=True)
+    parser.add_argument('--review', help='Private leader adjudication, based on the current close-evidence.json review_template.')
+    parser.add_argument('--resumable', action='store_true')
+    parser.add_argument('--reason')
+    parser.add_argument('--next-step')
+    parser.set_defaults(run=close)

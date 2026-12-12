@@ -1,0 +1,219 @@
+"""No live lookups: synthetic Herdr connection, collective claims and local transcript files."""
+from contextlib import nullcontext
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from tools import team_launch as launch
+from tools import team_case as case
+from tools.memory.boundary import save_private
+from tools.reconcile import local_write
+from tools.turn_memory import LocalApplication
+
+
+class LaunchTests(TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.project, self.task = str(uuid4()), str(uuid4())
+        self.cwd = self.base / 'cwd'
+        self.cwd.mkdir(mode=0o700)
+        home = self.base / 'install'
+        home.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, {'HOME': str(self.base), 'MAVEN_HOME': str(home),
+                                                 'MAVEN_ROLE': 'leader'}))
+        save_private(self.cwd, '.maven/project.json', dict(root=str(self.cwd), project_id=self.project,
+                     schema=2, instance_id=str(uuid4()), recovery_epoch=str(uuid4())))
+        with LocalApplication().local(self.cwd, project_id=self.project) as store:
+            local_write(store, store.orient()['token'], 'task', dict(title='Practice', state='open', added_on='2026-12-11'),
+                        'Fixture scope', record_id=self.task)
+        brief = self.base / 'brief'
+        brief.write_text('Review synthetic shape')
+        self.args = SimpleNamespace(cwd=str(self.cwd), project=self.project, assignment=self.task, machine='fake-core',
+                                    nickname='mac', slug='test', profile='sample', brief_file=str(brief))
+        self.calls = Mock(side_effect=self.reply)
+        self.enterContext(patch.object(launch, '_core', lambda expected: nullcontext(self.calls)))
+        self.enterContext(patch.object(launch.shutil, 'which', return_value='/fixture/omp'))
+        self.launched = 0
+        self.prior_rows = {}
+        self.row = None
+        self.lose_reply = True
+
+    def reply(self, op, **params):
+        if op == 'terminal.run':
+            self.launched += 1
+            if self.row:
+                self.prior_rows[self.row['address']] = self.row
+            self.row = {k:params[k] for k in ('argv','labels','cwd','name')} | {
+                'created_ms':99 + self.launched, 'address':f't{self.launched}', 'state':'live', 'pid':101}
+            if self.lose_reply:
+                raise OSError('launch reply lost')
+            return self.row
+        if op == 'terminal.list':
+            rows = [*self.prior_rows.values(), *([self.row] if self.row else [])]
+            return {'terminals':[r for r in rows if params['labels'].items() <= r['labels'].items()]}
+        if op == 'terminal.get':
+            if self.row and self.row['address'] == params['terminal']:
+                return self.row
+            if params['terminal'] in self.prior_rows:
+                return self.prior_rows[params['terminal']]
+            raise launch.CoreError('not_found')
+        if op == 'terminal.rm':
+            if self.row and self.row['address'] == params['terminal']:
+                self.row = None
+            else:
+                self.prior_rows.pop(params['terminal'])
+            return {}
+        self.fail(f'Unexpected Herdr operation {op}')
+
+    def test_lost_response_recovers_without_replaying_launch_or_guessing_a_name(self):
+        first = launch.spawn(self.args)
+        self.assertEqual((first['status'], first['state'], first['terminal']), ('hold', 'launching', None))
+        second = launch.spawn(self.args)
+        self.assertEqual((second['status'], second['state'], second['terminal'], second['observed_name']),
+                         ('hold','launched','t1',None))
+        self.assertEqual((self.launched,first['session_id']), (1,second['session_id']))
+        self.row = None
+        self.assertEqual(launch.spawn(self.args)['status'], 'hold')
+        self.assertEqual(self.launched, 1)
+
+    def test_reused_terminal_must_not_be_observed_or_removed(self):
+        self.lose_reply = False
+        m = case.load_case(Path(launch.spawn(self.args)['directory']))
+        self.row['state'] = 'finished'
+        original = self.row.copy()
+        for key, value in [('created_ms',101),('labels',{}),('argv',['other']),('cwd','/other'),('name','other')]:
+            with self.subTest(key=key):
+                self.row = original | {key:value}
+                with self.assertRaisesRegex(ValueError, 'identity changed'):
+                    launch.remove_terminal(m)
+        self.assertNotIn('terminal.rm', [c.args[0] for c in self.calls.call_args_list])
+        self.row = original
+        launch.remove_terminal(m)
+        self.assertEqual(launch.observe_terminal(m), 'absent')
+
+    def test_expired_reservation_is_free_but_cross_profile_claims_hold_numbers(self):
+        def claim(profile, n, age, pid, left):
+            root = self.base / '.agent-collective' / profile / 'names'
+            root.mkdir(parents=True, exist_ok=True)
+            p = root / f'test-mac-worker-{n}'
+            p.write_text(json.dumps({'pid':pid,'left':left,'start':'start','sessionId':str(uuid4())}))
+            os.utime(p,(age,age))
+        with patch.object(launch.time,'time',return_value=1000000), patch.object(launch,'_process_start',return_value='start'):
+            claim('other',1,1000000,101,True)
+            claim('sample',2,0,102,True)
+            claim('sample',3,0,103,False)
+            self.assertEqual(launch._occupied(self.base,'test','mac'), {1,3})
+
+    def test_stale_or_suffixed_grant_cannot_make_worker_ready(self):
+        self.lose_reply = False
+        initial = launch.spawn(self.args)
+        directory = Path(initial['directory'])
+        m = case.load_case(directory)
+        scope = self.base / '.agent-collective' / 'sample'
+        names = scope / 'names'
+        names.mkdir(parents=True)
+        name = m['name'] + '-002'
+        claim = {'pid':101,'via':'omp','sessionId':m['session_id'],'start':'now','cwd':str(self.cwd)}
+        (names/name).write_text(json.dumps(claim))
+        (scope/'101.json').write_text(json.dumps(claim | {'v':2,'callsign':name,'where':{'herdr':{'terminal':'t1'}}}))
+        with patch.object(launch, '_process_start',return_value='now'):
+            result = launch.status(SimpleNamespace(directory=directory))
+            self.assertEqual((result['status'],result['observed_name']),('hold',name))
+        with patch.object(launch, '_process_start',return_value='reused'):
+            self.assertIsNone(launch.status(SimpleNamespace(directory=directory))['observed_name'])
+
+    def test_transcript_must_bind_header_not_filename_or_user_text(self):
+        self.lose_reply = False
+        m = case.load_case(Path(launch.spawn(self.args)['directory']))
+        path = Path(m['session_dir']) / ('fixture_' + m['session_id'] + '.jsonl')
+        path.write_text(json.dumps({'type':'message','role':'user','id':m['session_id'],'cwd':m['cwd']}) + '\n')
+        path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError,'header'):
+            launch._session_file(m)
+
+    def test_canonical_live_worker_and_plausible_hello_still_need_actual_mcp_receipt(self):
+        self.lose_reply = False
+        directory = Path(launch.spawn(self.args)['directory'])
+        m = case.load_case(directory)
+        path = Path(m['session_dir']) / ('fixture_' + m['session_id'] + '.jsonl')
+        payload = {'status':'consulted','active':{'project_id':m['project_id'],'root':m['cwd']},'team_role':'worker'}
+        header = {'type':'session','id':m['session_id'],'cwd':m['cwd']}
+        pasted = {'type':'message','message':{'role':'user','content':json.dumps(payload)}}
+        path.write_text(json.dumps(header) + '\n' + json.dumps(pasted) + '\n')
+        path.chmod(0o600)
+        hello = {key:m[key] for key in ('project_id','assignment_id','session_id','machine','profile','cwd',
+                                        'brief_sha256','terminal')}
+        case.private_create(directory,'hello.json',hello | {'schema':1,'role':'worker','observed_name':m['name'],
+                                                            'session_file':str(path),'context_call_id':'from-chat'})
+        with patch.object(launch,'_peer',return_value=m['name']):
+            result = launch.status(SimpleNamespace(directory=directory))
+        self.assertEqual((result['status'],result['observed_name']),('hold',m['name']))
+        self.assertIn('maven_context',result['reason'])
+
+    def resumable_case(self):
+        self.lose_reply = False
+        directory = Path(launch.spawn(self.args)['directory'])
+        m = case.load_case(directory)
+        path = Path(m['session_dir']) / ('stopped_' + m['session_id'] + '.jsonl')
+        rows = [
+            {'type':'session','version':3,'id':m['session_id'],'cwd':m['cwd']},
+            {'type':'message','id':'call','message':{'role':'assistant','content':[{'type':'toolCall','id':'old-context',
+                'name':'maven_context','arguments':{'cwd':m['cwd']}}]}},
+            {'type':'message','id':'response','message':{'role':'toolResult','toolName':'maven_context',
+                'toolCallId':'old-context','isError':False,'content':[{'type':'text','text':json.dumps(
+                    {'status':'consulted','team_role':'worker','active':{'root':m['cwd'],'project_id':m['project_id']}})}]}}]
+        path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+        path.chmod(0o600)
+        m.update(state='resumable',reason='Paused',next_step='Review results',observed_name=m['name'],session_file=str(path))
+        case.save_case(directory,m)
+        hello = {key:m[key] for key in ('schema','project_id','assignment_id','session_id','machine','profile','cwd',
+                                        'brief_sha256','terminal','observed_name','session_file')}
+        case.private_create(directory,'hello.json',hello | {'role':'worker','context_call_id':'old-context'})
+        case.private_write_bytes(directory,'journal.jsonl',b'')
+        self.row['state'] = 'finished'
+        return directory,m
+
+    def test_resumed_uncertain_launch_recovers_only_new_generation_and_preserves_old_evidence(self):
+        directory, old = self.resumable_case()
+        hello = (directory/'hello.json').read_bytes()
+        self.lose_reply = True
+        args = SimpleNamespace(directory=directory)
+        with patch('tools.team_close._lease') as lease, patch.object(launch,'_peer',return_value=old['name']):
+            first = launch.resume(args)
+            second = launch.resume(args)
+        self.assertTrue(lease.called)
+        self.assertEqual((first['status'],first['terminal'],second['status'],second['terminal']),('hold',None,'hold','t2'))
+        self.assertEqual(self.launched,2)
+        new = case.load_case(directory)
+        self.assertEqual((old['session_id'],old['assignment_id'],old['number']),
+                         (new['session_id'],new['assignment_id'],new['number']))
+        index = new['launch_argv'].index('--resume')
+        self.assertEqual(new['launch_argv'][index + 1],old['session_file'])
+        self.assertNotIn('--session-id',new['launch_argv'])
+        self.assertEqual((directory/'hello.json').read_bytes(),hello)
+        self.assertEqual(launch.observe_terminal(launch._predecessor(new)), 'finished')
+        self.row = None
+        self.assertFalse(launch.all_terminals_absent(new))
+        self.prior_rows['t1']['created_ms'] += 1
+        with self.assertRaisesRegex(ValueError,'identity changed'):
+            launch.remove_terminal(new)
+        self.assertIn('t1',self.prior_rows)
+
+    def test_never_resume_frozen_report_active_lease_or_unverified_previous_terminal(self):
+        directory,m = self.resumable_case()
+        args = SimpleNamespace(directory=directory)
+        case.private_create(directory,'report.json',{'frozen':True})
+        self.assertIn('final report',launch.resume(args)['reason'])
+        self.assertTrue((directory/'report.json').is_file())
+        (directory/'report.json').unlink()  # separate synthetic precondition
+        with patch('tools.team_close._lease',side_effect=ValueError('active lease')):
+            self.assertEqual(launch.resume(args)['status'],'hold')
+        self.row['state'] = 'live'
+        self.assertIn('previous finished',launch.resume(args)['reason'])
+        self.assertEqual(self.launched,1)
+        self.assertEqual(case.load_case(directory),m)

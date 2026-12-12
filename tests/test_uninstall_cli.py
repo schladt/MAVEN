@@ -14,7 +14,7 @@ from tools.uninstall.common import UninstallError, digest, save_private
 class UninstallApprovalTests(unittest.TestCase):
     def test_wrong_approval_and_changed_recovery_code_cannot_detach_project(self):
         with tempfile.TemporaryDirectory() as temporary:
-            base = Path(temporary)
+            base = Path(temporary).resolve()
             project = base / 'project'
             project.mkdir()
             config = project / '.maven/project.json'
@@ -67,7 +67,7 @@ class UninstallApprovalTests(unittest.TestCase):
 
     def test_pause_between_real_detach_actions_and_resume(self):
         with tempfile.TemporaryDirectory() as temporary:
-            result, configs = self._plan_projects(Path(temporary), count=2)
+            result, configs = self._plan_projects(Path(temporary).resolve(), count=2)
             pause = False
             events = []
 
@@ -91,7 +91,7 @@ class UninstallApprovalTests(unittest.TestCase):
 
     def test_tui_worker_rejects_current_source_even_with_correct_approval(self):
         with tempfile.TemporaryDirectory() as temporary:
-            result, configs = self._plan_projects(Path(temporary))
+            result, configs = self._plan_projects(Path(temporary).resolve())
             with self.assertRaisesRegex(UninstallError, 'exact snapshotted'):
                 cli.apply(self._approval(result, '--tui-worker'), reexec=False)
             self.assertTrue(configs[0].exists())
@@ -99,7 +99,7 @@ class UninstallApprovalTests(unittest.TestCase):
     def test_pinned_worker_pauses_on_control_line_or_terminal_eof(self):
         for control in ('pause\n', ''):
             with self.subTest(control=control), tempfile.TemporaryDirectory() as temporary:
-                base = Path(temporary)
+                base = Path(temporary).resolve()
                 result, configs = self._plan_projects(base)
                 child = subprocess.run([
                     sys.executable, '-B', str(base / 'operation/runner/run.py'),
@@ -117,7 +117,7 @@ class UninstallApprovalTests(unittest.TestCase):
         from tools.tui.uninstall import _approve
 
         with tempfile.TemporaryDirectory() as temporary:
-            result, configs = self._plan_projects(Path(temporary))
+            result, configs = self._plan_projects(Path(temporary).resolve())
             reviewed = result['plan']
             changed = dict(reviewed, warnings=[*reviewed['warnings'], 'new inventory warning'])
             changed['plan_digest'] = digest({key: value for key, value in changed.items()
