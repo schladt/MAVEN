@@ -223,8 +223,12 @@ def read_evidence(directory, manifest):
     _require(hello is None or journal is not None, 'The verified worker journal is missing. Inspect the case; do not replay actions.')
     events = _events(journal, manifest)
     report = _optional(directory, 'report.json', DOC_LIMIT)
-    return {'hello': _current_hello(_decode(hello) if hello is not None else None, manifest),
-            'journal': events, 'report': _report(_decode(report), manifest, events) if report is not None else None}
+    evidence = {'hello': _current_hello(_decode(hello) if hello is not None else None, manifest),
+                'journal': events, 'report': _report(_decode(report), manifest, events) if report is not None else None}
+    if 'revival_scope' in manifest:
+        from . import team_revival
+        evidence['revival'] = team_revival.summary(case.private_read(directory, team_revival.FILE), manifest)
+    return evidence
 
 
 def _public(block):
@@ -492,12 +496,17 @@ def _remote(args, directory):
     report = document('report.json', optional=True)
     if report is not None:
         _report(report, m)  # A check-in page need not contain its report's entire action history.
-    return _page(m, hello, entries, report, args.offset, more, 'herdr_file_pull')
+    from . import team_revival
+    revival = team_revival.summary(document(team_revival.FILE), m) if 'revival_scope' in m else None
+    return _page(m, hello, entries, report, args.offset, more, 'herdr_file_pull', revival)
 
 
-def _page(m, hello, entries, report, offset, more, transport):
+def _page(m, hello, entries, report, offset, more, transport, revival):
     result = {**{k: m[k] for k in IDS}, 'status': 'checked_in', 'transport': transport, 'testimony_only': True,
               'hello': hello, 'journal': entries, 'report': report, 'next_offset': offset + len(entries) if more else None}
+    if revival is not None:
+        from .team_revival import next_cue_at
+        result['revival'] = {**revival, 'next_cue_at': next_cue_at(m, revival) if report is None else None}
     if hello is None or report is None:
         result.update(status='awaiting_report' if hello else 'awaiting_hello',
                       next_action='Consult the next file check-in after the worker publishes evidence; do not replay actions.')
@@ -522,7 +531,7 @@ def _run(args):
             ev = read_evidence(directory, m)
         start = args.offset - 1
         return _page(m, ev['hello'], ev['journal'][start:start + args.limit], ev['report'], args.offset,
-                     len(ev['journal']) > start + args.limit, 'local_files')
+                     len(ev['journal']) > start + args.limit, 'local_files', ev.get('revival'))
     except WorkerRestricted as exc:
         return exc.response()
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, UnicodeError, InvalidJSON, RecursionError, ValueError) as exc:

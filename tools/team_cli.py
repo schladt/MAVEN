@@ -15,10 +15,10 @@ class Parser(argparse.ArgumentParser):
 
 
 def main(argv=None):
-    from . import team_launch, team_work, team_close
+    from . import team_launch, team_work, team_close, team_revival
     parser = Parser(prog='maven-team', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    for module in (team_launch, team_work, team_close):
+    for module in (team_launch, team_work, team_close, team_revival):
         module.register(commands)
     args = parser.parse_args(argv)
     try:

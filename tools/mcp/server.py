@@ -18,7 +18,7 @@ from tools.memory.boundary import BoundaryError
 from tools.memory.client import AUTHENTICATION_CODES, MemoryClientError
 from tools.project import ProjectError
 from tools.reconcile import inspect_views, read_details, select_project
-from tools.reconcile_batch import apply_project, review_project
+from tools.reconcile_batch import ReviewRequired, apply_project, review_project
 from tools.reconcile_local import StaleView
 from tools.reconcile_records import TaxonomyError
 from tools.recovery import DEFAULT_NEXT_ACTION, recovery_action
@@ -135,6 +135,9 @@ def create_server(application=None):
             except (AdminInputError, SetupPending, BoundaryError) as exc:
                 return {'status': 'blocked', 'error': str(exc),
                         'next_action': getattr(exc, 'next_action', None) or DEFAULT_NEXT_ACTION}
+            except ReviewRequired as exc:
+                return {'status': 'blocked', 'error': 'review_required', 'detail': str(exc),
+                        'next_action': exc.next_action}
             except TaxonomyError as exc:
                 return {'status': 'error', 'error': str(exc),
                         'next_action': 'Correct the named record field or kind, then submit the corrected record.'}
@@ -202,7 +205,7 @@ def create_server(application=None):
                         review_cursor: str | None = None, review_receipt: str | None = None,
                         groups: list[list[str]] | None = None,
                         interactive_login: bool = False, include_history: bool = False) -> dict[str, Any]:
-        """Review the complete project: read each bounded display and continue with its trailing review_cursor and both tokens. Apply requires the final review_receipt and explicit reasoned choices. Optional groups stay atomic. Stops on change and verifies independently. Inspect, read and verify remain available without choosing records."""
+        """Start review without tokens or cursor; inspect is optional, not a prerequisite. Read every page; continue with its review_cursor and both original tokens. Apply requires those tokens, the final review_receipt and explicit reasoned choices; optional groups stay atomic. After reconnect or snapshot change, review afresh. Read and verify remain available independently."""
         from tools.memory.reconcile_cloud import CloudStore
         from tools.project import load_project, require_binding
 
@@ -227,7 +230,7 @@ def create_server(application=None):
                     return inspect_views(store, cloud, limit=limit)
                 if action == 'review':
                     if after_id is not None:
-                        raise TaxonomyError('Continue a whole-project review with its review_cursor, not after_id')
+                        raise ReviewRequired('Continue a whole-project review with its review_cursor, not after_id')
                     return review_project(store, cloud, local_token=local_token, cloud_token=cloud_token,
                                           review_cursor=review_cursor, limit=limit)
                 if action in ('inspect', 'verify'):

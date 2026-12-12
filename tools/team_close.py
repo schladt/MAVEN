@@ -166,6 +166,11 @@ def _transcript(path, m, root):
             if texts or role == 'user' or attachment:
                 key = 'message:' + eid
                 require(key not in entries, 'Inspect duplicate transcript entry IDs.')
+                # Herdr delivers typed agent messages as native user turns. They are
+                # evidence of communication, never a person granting authority.
+                if role == 'user' and any(text.lstrip().startswith(('[agent via Herdr:', '<hc from=', '[collective] message from peer '))
+                                          for text in texts):
+                    role = 'agent'
                 entries[key] = {'role': role, 'operation_id': eid, 'text': texts}
                 if attachment:
                     entries[key]['attachment'] = True
@@ -364,6 +369,9 @@ def _followup(app, m, ident):
 def _files(directory, m, proposals):
     names = {'manifest.json', 'brief.md', 'hello.json', 'journal.jsonl', 'report.json', 'close-evidence.json',
              *(record_uuid(p['proposal_id']) + '.json' for p in proposals)}
+    if 'revival_scope' in m:
+        from .team_revival import FILE
+        names.add(FILE)
     pins = {}
     for path in directory.iterdir():
         if path.name == 'sessions' and path.is_dir() and not path.is_symlink():
@@ -418,6 +426,11 @@ def _review(directory, m, app, review_path):
     receipts = doc['receipts']
     require(set(doc['proposals']) == set(refs) and set(doc['followups']) == set(template['followups']),
             'Review every pinned proposal and link each outstanding question to its follow-up task.')
+    agent_inputs = {entry['operation_id'] for entry in transcript.values() if entry['role'] == 'agent'}
+    require(not any(d['interaction_id'] in agent_inputs for d in report['decisions']) and
+            not any(w['interaction_id'] in agent_inputs for w in report['owner_workflows']) and
+            not any(e.get('authority', {}).get('interaction_id') in agent_inputs for e in events.values()),
+            'An agent message is not owner authority. Refer to the genuine owner interaction or keep the action unresolved.')
     followups = []
     for i, question in enumerate(report['open_questions']):
         ident = doc['followups'][str(i)]
@@ -445,6 +458,11 @@ def _review(directory, m, app, review_path):
         require(isinstance(row, dict) and {'disposition','events','decisions'} <= row.keys() <= {'disposition','events','decisions','receipt_id','outcome'}
                 and isinstance(row['events'], list) and isinstance(row['decisions'], list), 'Complete each typed close-review entry.')
         cited = row['events']
+        if item['role'] == 'agent':
+            require(not row['decisions'] and all(
+                e in events and events[e]['actor'] != 'owner' and events[e]['kind'] != 'owner_decision'
+                and 'approval_excerpt' not in events[e] for e in cited),
+                'An agent message can report work, not grant approval or record an owner decision.')
         rid = row.get('receipt_id')
         if item.get('attachment'):
             require(rid, 'Inspect the native public attachment and link a protected readback; its contents were not copied into the projection.')

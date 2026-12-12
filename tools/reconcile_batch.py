@@ -24,13 +24,19 @@ _HEADER_BYTES = len(canonical({'changes': [], 'project_id': '0'*36, 'instance_id
 _RECOVER = 'Preserve local work. Start a fresh whole-project review, inspect the actual records and reconsider. Never replay an interrupted apply.'
 
 
+class ReviewRequired(ValueError):
+    next_action = ('Start a fresh whole-project review (action="review", no tokens or cursor). Read every page; '
+                   'continue with its review_cursor and both original tokens (local_token and cloud_token). '
+                   'Then apply explicit choices with those tokens and the final review_receipt.')
+
+
 def _proof(project, lt, ct, boundary):
     return hmac.digest(_REVIEW_KEY, canonical([project, lt, ct, boundary]).encode(), 'sha256').hex()
 
 
 def _require_proof(value, project, lt, ct, boundary):
     if not isinstance(value, str) or not value.isascii() or not hmac.compare_digest(value, _proof(project, lt, ct, boundary)):
-        raise TaxonomyError('Read a complete whole-project review on this connection before applying its choices')
+        raise ReviewRequired('Read a complete whole-project review on this connection before applying its choices')
 
 
 def review_project(local, cloud, *, local_token=None, cloud_token=None, review_cursor=None, limit=100):
@@ -42,7 +48,7 @@ def review_project(local, cloud, *, local_token=None, cloud_token=None, review_c
         record_uuid(after)
         _require_proof(proof, local.project_id, local_token, cloud_token, after)
     elif local_token is not None or cloud_token is not None:
-        raise TaxonomyError('Start whole-project review without tokens; continue with its cursor and both tokens')
+        raise ReviewRequired('Start whole-project review without tokens; continue with its cursor and both tokens')
     page = inspect_views(local, cloud, after_id=after, local_token=local_token, cloud_token=cloud_token,
                          include_agreed=True, limit=limit)
     items = page.pop('items')

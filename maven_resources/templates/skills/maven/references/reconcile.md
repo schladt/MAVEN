@@ -58,6 +58,26 @@ Reconcile **only at the owner's explicit request**. Never schedule sync after a 
 4. Send `action="apply"` with `review_receipt`, both tokens and the full set of explicit `choices:[{id,take,reason,...}]`. Use `take:"local"` or `"cloud"` to adopt an established version; `"merge"` with `kind` and `data` for a reasoned correction; `"erasure"` only for an existing marker. An erasure takes priority over stale content. Include `groups:[[id,...],...]` for choices that must not be split (for example a decision and the outcome relying on it). Do not split the request to circumvent a size or dependency error. The client preflights count and payload bytes including history, batches the choices, and refreshes between writes. If either view changes outside the expected writes, stop. Report the confirmed batches separately from uncertain/remaining work, review fresh whole-project evidence and never replay an uncertain choice to test whether it worked.
 5. An independent read of both stores verifies convergence. Report **synced** only on a verified match, not on a write receipt, a matching routing entry or a partial result. Use `action="verify"` when verification remains outstanding. Distinguish confirmed records, unresolved questions and unsynced local work.
 
+### Migrating an inspect → apply caller
+
+1. On the updated client, `apply` with tokens and choices but no receipt returns `blocked` / `review_required` before executing any choices. Existing installed clients keep their previous behavior until updated.
+2. Start `action:"review"` with `cwd` and `project_id` only. `inspect` is optional; do not pass its tokens into the first review.
+3. Read every displayed page. While `review_cursor` is present, call `review` with that cursor and the **original review’s** `local_token` and `cloud_token`.
+4. Call `apply` with both original tokens, the last page’s `review_receipt`, and explicit reasoned `choices`; optionally put IDs that must stay together in `groups`.
+5. After reconnect or a snapshot change, discard the old pins, cursor and receipt. Start a fresh review and reconsider the choices; never replay an interrupted apply.
+
+Start via the generated shell bridge (substitute the selected workspace and project):
+
+```sh
+mcp__maven_reconcile -j '{"cwd":"/work/example","project_id":"PROJECT_UUID","action":"review"}'
+```
+
+After reviewing every page, the corresponding MCP call is `maven_reconcile` with these JSON arguments (replace the example values with the returned pins, final receipt and your reviewed choice):
+
+```json
+{"cwd":"/work/example","project_id":"PROJECT_UUID","action":"apply","local_token":"LOCAL_TOKEN","cloud_token":"CLOUD_TOKEN","review_receipt":"FINAL_RECEIPT","choices":[{"id":"RECORD_UUID","take":"local","reason":"The local correction matches the reviewed evidence."}]}
+```
+
 An out-of-date client cannot write through reconciliation. Keep its offline data; update through the installer before reconciling. On the updated device, take the converted cloud version if the local version is an unchanged ancestor. Divergent or local-only legacy current records need conversion on that device, not a forced push. Retain history; erasure wins over stale content. Don't create replacement records for erased IDs. The checkout's `docs/taxonomy-conversion.md` describes the per-project mapping procedure.
 
 On an owner-requested reconcile, pass `interactive_login=true` to allow a private terminal prompt if the selected daily login expires. Leave it off for background work. Only the owner may press a key or complete AWS sign-in; Esc/Ctrl-C cancels. If no private terminal opens, give the owner `terminal_command` (or the exact `sign_in_command`). Never send keystrokes, request MFA in chat, poll or loop. After sign-in start a fresh whole-project review, not an interrupted apply.

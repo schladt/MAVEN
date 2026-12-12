@@ -141,7 +141,8 @@ def _local_only(root, rel):
         raise TeamInputError('Exclude .maven/team from Git and remove any tracked team files before spawning.')
 
 
-def _binding(cwd, project, task, *, starting):
+@contextmanager
+def _binding(cwd, project, task, *, starting, active=False):
     app = LocalApplication()
     try:
         with app.local(cwd, project_id=project) as store:
@@ -151,15 +152,20 @@ def _binding(cwd, project, task, *, starting):
             row = store.read([task], token, include_history=False)[0]['record']
             if row.get('kind') != 'task' or starting and row['data'].get('state') not in ('open', 'in_progress'):
                 raise TeamInputError('Select an open or in-progress assignment task in the project before launching.')
-            return (str(app.home), {key: store.binding[key] for key in ('instance_id', 'recovery_epoch')},
-                    row['data'].get('team_assignment'))
+            if active and row['data'].get('state') != 'in_progress':
+                raise TeamInputError('The assignment task is not in progress; use file check-in, not terminal input.')
+            yield (str(app.home), {key: store.binding[key] for key in ('instance_id', 'recovery_epoch')},
+                   row['data'].get('team_assignment'))
     finally:
         app.close()
 
 
 def _task_identity(directory, m):
     fields = ('project_id', 'assignment_id', 'session_id', 'machine', 'nickname', 'profile', 'number', 'name', 'cwd')
-    return {**{key: m[key] for key in fields}, 'directory': str(directory)}
+    identity = {**{key: m[key] for key in fields}, 'directory': str(directory)}
+    if 'revival_scope' in m:
+        identity['revival_scope_sha256'] = hashlib.sha256(_json([m['brief_sha256'], m['revival_scope']])).hexdigest()
+    return identity
 
 
 def _claim_task(directory, m):
@@ -189,7 +195,9 @@ def _claim_task(directory, m):
         app.close()
 
 
-def load_case(directory, *, _recover_preparation=False):
+@contextmanager
+def bound_case(directory, *, _recover_preparation=False, active=False):
+    """Retain the project binding/task lock when an operation must serialize with a task pause."""
     directory = _private_dir(directory)
     m = private_read(directory, 'manifest.json')
     if (not isinstance(m, dict) or m.get('schema') != 1 or
@@ -198,19 +206,24 @@ def load_case(directory, *, _recover_preparation=False):
         raise TeamInputError('Assignment manifest does not identify this exact session directory.')
     _private_dir(directory.parent)
     _private_dir(directory.parent.parent)
-    home, binding, claim = _binding(Path(m['cwd']), record_uuid(m['project_id']), m['assignment_id'], starting=False)
-    if home != m['home'] or binding != m['binding']:
-        raise TeamInputError('Assignment no longer belongs to the selected installation and project binding.')
-    if not (_recover_preparation and claim is None) and claim != _task_identity(directory, m):
-        raise TeamInputError('Task no longer claims this worker session. Preserve the original assignment for review.')
-    return m
+    with _binding(Path(m['cwd']), record_uuid(m['project_id']), m['assignment_id'], starting=False, active=active) as (home, binding, claim):
+        if home != m['home'] or binding != m['binding']:
+            raise TeamInputError('Assignment no longer belongs to the selected installation and project binding.')
+        if not (_recover_preparation and claim is None) and claim != _task_identity(directory, m):
+            raise TeamInputError('Task no longer claims this worker session. Preserve the original assignment for review.')
+        yield m
+
+
+def load_case(directory, *, _recover_preparation=False):
+    with bound_case(directory, _recover_preparation=_recover_preparation) as m:
+        return m
 
 
 def save_case(directory, manifest):
     private_write(directory, 'manifest.json', manifest)
 
 
-def init_case(cwd, project_id, assignment_id, machine, nick, slug, profile, occupied, *, brief):
+def init_case(cwd, project_id, assignment_id, machine, nick, slug, profile, occupied, *, brief, core=None):
     """Prepare exactly one fresh session per assignment; a retry recovers its UUID, not a second worker."""
     leader_only('spawn a team worker')
     root = _canonical(cwd)
@@ -222,7 +235,8 @@ def init_case(cwd, project_id, assignment_id, machine, nick, slug, profile, occu
     scope = dict(cwd=str(root), project_id=record_uuid(project_id), assignment_id=assignment,
                  machine=machine_id(machine), nickname=machine_nickname(nick), slug=validate_slug(slug),
                  profile=machine_id(profile), brief_sha256=hashlib.sha256(brief.encode()).hexdigest())
-    home, binding, _ = _binding(root, project_id, assignment, starting=True)
+    with _binding(root, project_id, assignment, starting=True) as snapshot:
+        home, binding, _ = snapshot
     _private_dir(base, create=True)
     parent = _private_dir(base / assignment, create=True)
     with case_lock(parent):
@@ -244,9 +258,20 @@ def init_case(cwd, project_id, assignment_id, machine, nick, slug, profile, occu
                 raise TeamInputError('Prepared brief changed; inspect the assignment before launching.')
             _claim_task(directory, previous)
             return directory, previous
+        m = dict(scope, schema=1, home=home, binding=binding, session_id=session, terminal=None, state='prepared')
+        if core is not None:
+            from . import team_revival
+            members = team_revival.stage(core, m, brief)
+            if members is not None:
+                m['revival_scope'] = members
+                initial = team_revival.new_journal(m)
+                if os.path.lexists(directory / team_revival.FILE):
+                    if private_read(directory, team_revival.FILE) != initial:
+                        raise TeamInputError('An earlier revival journal exists. Recover the original assignment without resetting it.')
+                else:
+                    private_create(directory, team_revival.FILE, initial)
         number = worker_number(home, machine, project_id, assignment, session=session, occupied=occupied)
-        m = dict(scope, schema=1, home=home, binding=binding, session_id=session, number=number,
-                 name=canonical_name(slug, nick, number), terminal=None, state='prepared')
+        m.update(number=number, name=canonical_name(slug, nick, number))
         private_write_bytes(directory, 'brief.md', brief.encode())
         private_create(directory, 'manifest.json', m)
         _claim_task(directory, m)

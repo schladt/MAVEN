@@ -80,6 +80,41 @@ class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([c.args[0] for c in client.invoke.call_args_list], ['/v1/reconcile/markers'])
             self.assertFalse(archive.exists())
 
+    async def test_legacy_reconcile_apply_requires_review_without_executing_choices(self):
+        from unittest.mock import Mock
+        from tools.mcp.server import MavenApplication, create_server
+        from tools.reconcile_local import LocalStore
+        from tools.reconcile_records import make_change
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home, root, remote = base / 'installation', base / 'local', base / 'cloud'
+            for folder in (home, root, remote):
+                folder.mkdir(mode=0o700)
+            identity = {'instance_id': str(uuid4()), 'recovery_epoch': str(uuid4())}
+            project, key = str(uuid4()), str(uuid4())
+            save_private(root, '.maven/project.json', {**identity, 'schema': 2, 'root': str(root), 'project_id': project})
+            local, cloud = LocalStore(root, project), LocalStore(remote, project)
+            record = make_change(None, 'entity', {'type': 'fixture', 'name': 'Example'}, 'Fixture', record_id=key)
+            local.apply([record], local.inventory()['token'])
+            before = local.inventory(), cloud.inventory()
+            app = MavenApplication(home=home)
+            app._unbound_client = Mock(config=identity)
+            with patch('tools.memory.reconcile_cloud.CloudStore', return_value=cloud):
+                result = await create_server(app).call_tool('maven_reconcile', {
+                    'cwd': str(root), 'project_id': project, 'action': 'apply',
+                    'local_token': before[0]['token'], 'cloud_token': before[1]['token'],
+                    'choices': [{'id': key, 'take': 'local', 'reason': 'Use the local correction'}]})
+            self.assertTrue(result.is_error)
+            error = result.structured_content
+            self.assertEqual((error['status'], error['error']), ('blocked', 'review_required'))
+            self.assertEqual(json.loads(result.content[0].text), error)
+            self.assertIn('complete whole-project review', error['detail'])
+            for step in ('action="review"', 'no tokens', 'review_cursor', 'local_token', 'cloud_token',
+                         'apply explicit choices', 'review_receipt'):
+                self.assertIn(step, error['next_action'])
+            self.assertEqual((local.inventory(), cloud.inventory()), before)
+
     async def test_omp_worker_stdio_authority_isolated_from_leader_and_other_delegations(self):
         from tools.harness import _mcp_change
         with tempfile.TemporaryDirectory() as directory:

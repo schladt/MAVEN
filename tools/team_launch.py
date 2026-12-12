@@ -50,6 +50,9 @@ def _core(expected=None):
         if (hello.get('generation') != 1 or not isinstance(hello.get('core'), dict)
                 or not hello['core'].get('id') or expected and hello['core']['id'] != expected):
             raise ValueError('The selected Herdr core does not match the assignment machine')
+        for field in ('features', 'methods'):
+            values = hello.get(field)
+            setattr(call, field, frozenset(values) if isinstance(values, list) and all(isinstance(v, str) for v in values) else frozenset())
         yield call
     finally:
         p.stdin.close()
@@ -389,7 +392,7 @@ def spawn(args):
     with _core(args.machine) as call:
         occupied = _occupied(Path.home().resolve(strict=True), args.slug, args.nickname)
         directory, _ = init_case(Path(args.cwd), args.project, args.assignment, args.machine, args.nickname,
-                                 args.slug, args.profile, occupied, brief=brief)
+                                 args.slug, args.profile, occupied, brief=brief, core=call)
         with case_lock(directory):
             m = load_case(directory)
             try:
