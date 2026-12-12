@@ -1,0 +1,196 @@
+"""No external Herdr connection; one synthetic case and a strict in-process keys endpoint."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from copy import deepcopy
+import os
+import unittest
+from unittest.mock import patch
+
+from tools import team_case as case, team_exit, team_launch as launch, team_revival as revival
+from tools.reconcile import local_write
+from tools.turn_memory import LocalApplication
+import test_team_work as evidence_tests
+
+
+class Core:
+    methods = {'terminal.keys', 'terminal.get'}
+
+    def __init__(self, m, directory):
+        self.directory = directory
+        self.row = {'address': m['terminal'], 'created_ms': m['terminal_created_at'], 'labels': launch._labels(m),
+                    'cwd': m['cwd'], 'argv': m['launch_argv'], 'name': m['name'], 'state': 'live', 'pid': 12345,
+                    'foreground': {'pid': 12345}, 'turn': 7, 'status': {'state': 'idle'}}
+        self.keys = []
+        self.lose_reply = False
+
+    def __call__(self, method, **params):
+        if params['terminal'] != 't4':
+            raise AssertionError('Never resolve or operate on a second address')
+        if method == 'terminal.get':
+            return deepcopy(self.row)
+        if method != 'terminal.keys' or params != {'terminal':'t4', 'keys':['/', 'e', 'x', 'i', 't', 'enter']}:
+            raise AssertionError('Only exact literal named keys to the confirmed worker')
+        if case.private_read(self.directory, 'manifest.json')['exit_request']['phase'] != 'attempted':
+            raise AssertionError('Input before durable no-replay intent')
+        self.keys.append(params)
+        if self.lose_reply:
+            raise OSError('connection lost after input')
+        return {'turn': 7}
+
+
+class ExitTests(unittest.TestCase):
+    def setUp(self):
+        # Reuse a genuine synthetic binding, worker hello, native context proof and report publisher.
+        w = self.w = evidence_tests.WorkerEvidenceTests()
+        self.addCleanup(w.doCleanups)
+        w.setUp()
+        w.m.update(terminal_created_at=23, launch_argv=['omp-fixture'])
+        case.save_case(w.directory, w.m)
+        w.start()
+        self.d = w.directory
+        self.core = Core(w.m, self.d)
+        self.enterContext(patch.object(launch, '_core', lambda machine: nullcontext(self.core) if machine == 'work-node' else self.fail('wrong core')))
+        self.enterContext(patch.object(launch, '_peer', return_value=w.m['name']))
+        self.enterContext(patch.object(launch, '_session_file', return_value=str(w.session_file)))
+        self.enterContext(patch.object(launch, '_process_start', return_value='worker process start'))
+        self.ancestor = self.enterContext(patch.object(revival, '_caller_pid', return_value=True))
+        self.parser = argparse.ArgumentParser()
+        team_exit.register(self.parser.add_subparsers(dest='command', required=True))
+
+    def publish(self):
+        result = self.w.cmd('report', self.w.report())
+        self.assertEqual(result['status'], 'reported', result)
+
+    def invoke(self, command, *flags):
+        args = self.parser.parse_args([command, '--directory', str(self.d), *flags])
+        return args.run(args)
+
+    def leader(self, *flags):
+        with patch.dict(os.environ, MAVEN_ROLE='leader', HC_TERMINAL_ID='t1'):
+            return self.invoke('exit', *flags)
+
+    def request(self):
+        result = self.leader('--request')
+        self.assertEqual(result['status'], 'exit_requested', result)
+        return result['request_id']
+
+    def attest(self, request):
+        return self.invoke('ready-to-exit', '--request-id', request, '--nothing-pending', '--composer-empty')
+
+    def execute(self, request):
+        return self.leader('--request-id', request, '--confirm-exclusive-input', '--confirm-no-hold')
+
+    def ready(self):
+        self.publish()
+        request = self.request()
+        result = self.attest(request)
+        self.assertEqual(result['status'], 'ready_to_exit', result)
+        return request
+
+    def test_no_missing_readiness_or_unpublished_report_shortcut(self):
+        self.assertEqual(self.leader('--request')['status'], 'blocked')
+        case.private_write(self.d, 'report.json', self.w.report())
+        self.assertEqual(self.leader('--request')['status'], 'blocked')
+        self.assertEqual(self.attest('unrequested')['status'], 'blocked')
+        self.assertFalse(self.core.keys)
+
+    def test_ready_is_worker_scoped_and_new_request_supersedes_it(self):
+        self.publish()
+        req = self.request()
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertEqual(self.leader('--status')['status'], 'incomplete')
+        with patch.dict(os.environ, HC_TERMINAL_ID='t5'):
+            self.assertEqual(self.attest(req)['status'], 'blocked')
+        self.ancestor.return_value = False
+        self.assertEqual(self.attest(req)['status'], 'blocked')
+        self.ancestor.return_value = True
+        self.assertEqual(self.attest(req)['status'], 'ready_to_exit')
+        self.assertEqual(self.leader('--status')['status'], 'ready_to_exit')
+        self.request()
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertFalse(self.core.keys)
+
+    def test_foreground_turn_generation_and_supervision_must_still_match(self):
+        req = self.ready()
+        for edit in ({'turn':8}, {'pid':555}, {'address':'t8'}, {'created_ms':24}, {'foreground': {'pid':555}},
+                     {'status':{'state':'blocked','kind':'question'}}, {'status':{'state':'working'}}, {'labels':{}}):
+            with self.subTest(edit=edit), patch.dict(self.core.row, edit):
+                self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertEqual(self.leader('--request-id', req, '--confirm-no-hold')['status'], 'blocked')
+        self.assertEqual(self.leader('--request-id', req, '--confirm-exclusive-input')['status'], 'blocked')
+        with patch.object(self.core, 'methods', {'terminal.get'}):
+            self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertFalse(self.core.keys)
+
+    def test_two_concurrent_leaders_cannot_repeat_an_uncertain_attempt(self):
+        req = self.ready()
+        self.core.lose_reply = True
+        # Threads share their process environment; set role once outside the race.
+        with patch.dict(os.environ, MAVEN_ROLE='leader', HC_TERMINAL_ID='t1'), ThreadPoolExecutor(2) as pool:
+            flags = ('exit','--request-id',req,'--confirm-exclusive-input','--confirm-no-hold')
+            results = [f.result(timeout=10) for f in [pool.submit(self.invoke, *flags), pool.submit(self.invoke, *flags)]]
+        self.assertCountEqual([r['status'] for r in results], ['unknown','blocked'])
+        self.assertEqual(len(self.core.keys), 1)
+        self.assertEqual(self.leader('--request')['status'], 'blocked')
+        self.assertEqual(self.leader('--verify')['status'], 'incomplete')
+        self.core.row['state'] = 'finished'
+        verified = self.leader('--verify')
+        self.assertEqual((verified['status'], verified['terminal']), ('finished','t4'))
+        self.assertIn('maven-team close --directory', verified['next_action'])
+        self.assertEqual(len(self.core.keys), 1)
+
+    def test_worker_last_tool_turn_settles_before_keys_idle_is_not_finished(self):
+        self.publish()
+        req = self.request()
+        self.core.row['status']['state'] = 'working'
+        self.assertEqual(self.attest(req)['status'], 'ready_to_exit')
+        self.core.row.update(turn=8, status={'state':'done'})
+        self.assertEqual(self.execute(req)['status'], 'incomplete')
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertEqual(len(self.core.keys), 1)
+
+    def test_holds_survive_release_of_another_issuer_and_never_revive_readiness(self):
+        req = self.ready()
+        for source in team_exit.SOURCES:
+            self.assertEqual(self.leader('--hold', source)['status'], 'hold')
+        self.assertEqual(self.leader('--release-hold', team_exit.SOURCES[0])['status'], 'hold')
+        self.assertEqual(self.leader('--request')['status'], 'hold')
+        self.assertEqual(self.leader('--verify')['status'], 'hold')
+        self.assertEqual(self.execute(req)['status'], 'hold')
+        self.assertEqual(self.leader('--release-hold', team_exit.SOURCES[1])['status'], 'released')
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertNotEqual(req, self.request())
+        self.assertFalse(self.core.keys)
+
+    def test_replaced_generation_or_changed_publication_does_not_authorize_keys(self):
+        req = self.ready()
+        m = case.private_read(self.d, 'manifest.json')
+        # Even on the same terminal address, a relabelled launch cannot inherit consent.
+        replacement = {**m, 'launch_id': evidence_tests.uid()}
+        case.save_case(self.d, replacement)
+        with patch.dict(self.core.row, labels=launch._labels(replacement)):
+            self.assertEqual(self.execute(req)['status'], 'blocked')
+            self.assertEqual(self.leader('--verify')['status'], 'blocked')
+        case.save_case(self.d, m)
+        case.private_write(self.d, 'report.json', self.w.report(summary='Edited after handback.'))
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertFalse(self.core.keys)
+
+    def test_foreign_closed_or_paused_task_cannot_exit(self):
+        req = self.ready()
+        m = self.w.m
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            def update(**fields):
+                with LocalApplication().local(m['cwd'], project_id=m['project_id']) as store:
+                    token = store.orient()['token']
+                    data = store.lookup(m['assignment_id'], token)['record']['data']
+                    local_write(store, token, 'task', {**data, **fields}, 'Synthetic task update', record_id=m['assignment_id'])
+            update(state='blocked')
+            self.assertEqual(self.execute(req)['status'], 'blocked')
+            update(state='completed')
+            self.assertEqual(self.execute(req)['status'], 'blocked')  # exact task changed after consent
+            self.assertNotEqual(req, self.request())  # still the very same claimed assignment
+            update(team_close={'session_id': evidence_tests.uid()})
+            self.assertEqual(self.leader('--request')['status'], 'blocked')
+        self.assertFalse(self.core.keys)

@@ -14,7 +14,7 @@ from uuid import uuid4
 from .address_local import worker_number
 from .address_names import canonical_name, machine_id, machine_nickname
 from .address_registry import stored_slug
-from .reconcile_records import record_uuid
+from .reconcile_records import digest, record_uuid
 from .team_policy import leader_only
 from .turn_memory import LocalApplication
 
@@ -145,7 +145,7 @@ def _local_only(root, rel):
 
 
 @contextmanager
-def _binding(cwd, project, task, *, starting, active=False):
+def _binding(cwd, project, task, *, starting, active=False, exiting=False):
     app = LocalApplication()
     try:
         with app.local(cwd, project_id=project) as store:
@@ -157,8 +157,10 @@ def _binding(cwd, project, task, *, starting, active=False):
                 raise TeamInputError('Select an open or in-progress assignment task in the project before launching.')
             if active and row['data'].get('state') != 'in_progress':
                 raise TeamInputError('The assignment task is not in progress; use file check-in, not terminal input.')
+            if exiting and (row['data'].get('state') not in ('in_progress', 'completed') or 'team_close' in row['data']):
+                raise TeamInputError('The assignment is paused, cancelled or already closed. Do not send exit input.')
             yield (str(app.home), {key: store.binding[key] for key in ('instance_id', 'recovery_epoch')},
-                   row['data'].get('team_assignment'), store.selection['label'])
+                   row, store.selection['label'])
     finally:
         app.close()
 
@@ -201,8 +203,7 @@ def _claim_task(directory, m):
 
 
 @contextmanager
-def bound_case(directory, *, _recover_preparation=False, active=False):
-    """Retain the project binding/task lock when an operation must serialize with a task pause."""
+def _bound_case(directory, *, _recover_preparation=False, active=False, exiting=False):
     directory = _private_dir(directory)
     m = private_read(directory, 'manifest.json')
     if (not isinstance(m, dict) or m.get('schema') != 1 or
@@ -211,12 +212,28 @@ def bound_case(directory, *, _recover_preparation=False, active=False):
         raise TeamInputError('Assignment manifest does not identify this exact session directory.')
     _private_dir(directory.parent)
     _private_dir(directory.parent.parent)
-    with _binding(Path(m['cwd']), record_uuid(m['project_id']), m['assignment_id'], starting=False, active=active) as (home, binding, claim, _):
+    with _binding(Path(m['cwd']), record_uuid(m['project_id']), m['assignment_id'], starting=False,
+                  active=active, exiting=exiting) as (home, binding, row, _):
+        claim = row['data'].get('team_assignment')
         if home != m['home'] or binding != m['binding']:
             raise TeamInputError('Assignment no longer belongs to the selected installation and project binding.')
         if not (_recover_preparation and claim is None) and claim != _task_identity(directory, m):
             raise TeamInputError('Task no longer claims this worker session. Preserve the original assignment for review.')
+        yield m, row
+
+
+@contextmanager
+def bound_case(directory, *, _recover_preparation=False, active=False):
+    """Retain the project binding/task lock when an operation must serialize with a task pause."""
+    with _bound_case(directory, _recover_preparation=_recover_preparation, active=active) as (m, _):
         yield m
+
+
+@contextmanager
+def exit_case(directory, *, observe=False):
+    """Retain the task lock through keys; detect intervening task edits across the handshake."""
+    with _bound_case(directory, exiting=not observe) as (m, task):
+        yield m, digest(task)
 
 
 def load_case(directory, *, _recover_preparation=False):
@@ -241,7 +258,8 @@ def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, 
                  machine=machine_id(machine), nickname=machine_nickname(nick),
                  profile=machine_id(profile), brief_sha256=hashlib.sha256(brief.encode()).hexdigest())
     with _binding(root, project_id, assignment, starting=True) as snapshot:
-        home, binding, claim, label = snapshot
+        home, binding, row, label = snapshot
+        claim = row['data'].get('team_assignment')
     _private_dir(base, create=True)
     parent = _private_dir(base / assignment, create=True)
     with case_lock(parent):

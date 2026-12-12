@@ -300,7 +300,7 @@ def _retained_path(directory, m, pointer):
     return path
 
 
-def _task(app, m, marker=None, *, readback=False, inspect_only=False):
+def _task(app, m, marker=None, *, readback=False, inspect_only=False, closing=False):
     with app.local(m['cwd'], project_id=m['project_id']) as store:
         require(store.root == Path(m['cwd']) and all(store.binding.get(k) == m['binding'][k]
                 for k in ('instance_id', 'recovery_epoch')), 'The selected local project binding changed; inspect before continuing.')
@@ -316,11 +316,14 @@ def _task(app, m, marker=None, *, readback=False, inspect_only=False):
         if marker and data.get('team_close') == marker and (unaccepted or data['state'] == 'completed'):
             return data['state']
         require(not readback, 'Inspect the closed task receipt; do not replay or overwrite a later task edit.')
-        require((unaccepted or data['state'] in ('open', 'in_progress', 'blocked')) and 'team_close' not in data,
-                'Inspect the independently closed, cancelled or replaced task; do not overwrite it.')
+        # A leader may already have recorded the work. Only a close, not a
+        # resume, can attach its receipt to that exact completed assignment.
+        eligible = data['state'] in ('open', 'in_progress', 'blocked') or closing and data['state'] == 'completed'
+        require((unaccepted or eligible) and 'team_close' not in data,
+                'Inspect the task state and existing close marker. Do not reopen, resume or overwrite a different handback.')
         if marker and not inspect_only:
-            # This worker never accepted the work. Its handback owns only its
-            # receipt, not the task state (even in_progress may belong to a fallback).
+            # Never replace independently recorded results. A never-started
+            # handback owns only the marker, even if a fallback is still working.
             updated = {**data, 'team_close': marker}
             if not unaccepted:
                 updated['state'] = 'completed'
@@ -376,7 +379,7 @@ def _followup(app, m, ident):
 
 
 def _files(directory, m, proposals):
-    names = {'manifest.json', 'brief.md', 'hello.json', 'journal.jsonl', 'report.json', 'close-evidence.json',
+    names = {'manifest.json', 'brief.md', 'hello.json', 'journal.jsonl', 'report.json', team_work.REPORT_RECEIPT, 'close-evidence.json',
              *(record_uuid(p['proposal_id']) + '.json' for p in proposals)}
     if 'revival_scope' in m:
         from .team_revival import FILE
@@ -414,6 +417,12 @@ def _review(directory, m, app, review_path):
     proposals = _proposals(app, m, directory, list(refs.values()))
     files = _files(directory, m, proposals)
     require('journal.jsonl' in files and files.get('brief.md') == m['brief_sha256'], 'Recover the final journal and original pinned assignment brief.')
+    publication = work['report_publication']
+    verified = publication['status'] == 'published'
+    require(files.get('report.json') == publication['sha256'] and
+            (verified and team_work.REPORT_RECEIPT in files or
+             publication.get('reason') == 'receipt_missing' and team_work.REPORT_RECEIPT not in files),
+            'Report or publication receipt changed or failed verification. Preserve both; do not accept a mismatched receipt as staged testimony.')
     # The mutable manifest describes lifecycle status, not worker testimony. Pin it for deletion separately.
     work_pins = {k: v for k, v in files.items() if k not in ('manifest.json', 'close-evidence.json')}
     evidence = {'assignment_id': m['assignment_id'], 'session_id': m['session_id'], 'project_id': m['project_id'],
@@ -424,14 +433,24 @@ def _review(directory, m, app, review_path):
                 'receipts': {}, 'followups': {str(i): '' for i in range(len(report['open_questions']))},
                 'proposals': {p['proposal_id']: {'disposition': 'applied' if p['observed'] == 'applied' else '', 'reason': ''}
                               for p in proposals}}
+    if not verified:
+        template['report_disposition'] = ''
     # This file is private, not stdout, not a prompt, and never copied into the task or durable close receipt.
     save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template})
     if review_path is None:
-        raise ReviewNeeded(pin, 'Compare the private close-evidence.json with the journal, report, outputs and receipts. Fill its review_template in an owner-private file outside the case; rerun close with --review FILE.')
+        action = ('Compare the private close-evidence.json with the journal, report, outputs and receipts. '
+                  'Fill its review_template in an owner-private file outside the case; rerun close with --review FILE.')
+        if not verified:
+            action += ' This report has no publication receipt; use report_disposition=accept_as_testimony only if independently supported.'
+        raise ReviewNeeded(pin, action)
     path = _retained_path(directory, m, review_path)
     doc = read_private(path)
     if not (doc.get('evidence_sha256') == pin and set(doc) == set(template) and set(doc['entries']) == set(transcript)):
         raise ReviewNeeded(pin, 'Review the current evidence digest and every public interaction; the supplied review is stale or incomplete.')
+    if not verified:
+        require(doc['report_disposition'] == 'accept_as_testimony',
+                'No publication receipt: compare the staged or legacy report against the transcript, journal and outputs. '
+                'Only if supported, set report_disposition to accept_as_testimony. Otherwise keep the case incomplete.')
     receipts = doc['receipts']
     require(set(doc['proposals']) == set(refs) and set(doc['followups']) == set(template['followups']),
             'Review every pinned proposal and link each outstanding question to its follow-up task.')
@@ -514,8 +533,12 @@ def _review(directory, m, app, review_path):
         require(info.st_uid == os.getuid() and not info.st_mode & 0o077, 'Provide an owner-private protected receipt or status readback.')
         require(_pin(p) == receipt['sha256'], 'Recover or re-review the changed protected receipt.')
         retained[str(p)] = receipt['sha256']
+    # Carry forward the pins the leader actually adjudicated. Only our own
+    # generated review file changed in this snapshot.
+    files['close-evidence.json'] = _pin(directory / 'close-evidence.json')
     return {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc),
-            'sessions': ids, 'native': native, 'transient': _files(directory, m, proposals), 'retained': retained,
+            'report_publication': {**publication, 'disposition': 'published' if verified else doc['report_disposition']},
+            'sessions': ids, 'native': native, 'transient': files, 'retained': retained,
             'receipt_links': {k: str(_retained_path(directory, m, r['path'])) for k,r in receipts.items()},
             'resolutions': {k: row for k, row in doc['entries'].items() if row['events'] or row['decisions'] or row.get('receipt_id')},
             'decisions': decision_pins, 'proposals': proposals, 'followups': followups}
@@ -548,6 +571,9 @@ def _finish(directory, receipt, app, receipt_name):
         _task(app, m, marker, readback=True)
         _state(m, 'closed')  # Idempotent recovery if interrupted after the durable receipt.
         return {'status': 'closed', 'receipt': str(directory.parent / receipt_name), 'assignment_id': m['assignment_id']}
+    if receipt['phase'] == 'cleanup':
+        # Check before telling the leader to delete native evidence, even on a retry.
+        _task(app, m, closing=True)
     for p, h in receipt['retained'].items():
         require(_pin(_retained_path(directory, m, p)) == h, 'Retained output or receipt changed; recover the checked version before finalizing.')
     for ident, expected in receipt['decisions'].items():
@@ -557,7 +583,14 @@ def _finish(directory, receipt, app, receipt_name):
     for ref in receipt['proposals']:
         with app.local(m['cwd'], project_id=ref['project_id'], use_home=ref['use_home']) as store:
             _, stamp, entry = store.receipt_view('worker-proposal:' + ref['proposal_id'], ref['record_id'])
-            require((digest(entry) if entry else None) == ref['entry_sha256'] and stamp == ref['receipt'],
+            same_entry = (digest(entry) if entry else None) == ref['entry_sha256']
+            # A task can be both a proposal target and the destination of our
+            # final marker. After a lost final response, that verified write
+            # itself changed the task hash. Never excuse an unrelated edit.
+            own_marker = (not same_entry and receipt['phase'] == 'purging' and not os.path.lexists(directory)
+                          and ref['project_id'] == m['project_id'] and ref['record_id'] == m['assignment_id']
+                          and entry and entry['record'].get('data', {}).get('team_close') == marker)
+            require((same_entry or own_marker) and stamp == ref['receipt'],
                     'Proposal disposition or readback changed since review. Reassess its receipt; do not replay the write.')
     _lease(m, list(receipt['sessions']))
     require(team_launch.observe_terminal(m) in ('finished', 'absent'), 'The exact terminal is not finished; do not stop it.')
@@ -592,7 +625,6 @@ def _finish(directory, receipt, app, receipt_name):
             require(all(not os.path.lexists(p) and not os.path.lexists(Path(p).with_suffix('')) for p in receipt['sessions'].values()),
                     'Verify every exact root and child transcript and artifact directory has been removed natively.')
             if receipt['phase'] == 'cleanup':
-                _task(app, m)
                 receipt['phase'] = 'purging'
                 team_case.private_write(directory.parent, receipt_name, receipt)
             if not team_launch.all_terminals_absent(m):
@@ -612,7 +644,7 @@ def _finish(directory, receipt, app, receipt_name):
             directory.rmdir()
     require(receipt['phase'] == 'purging' and not os.path.lexists(directory) and team_launch.all_terminals_absent(m),
             'Resolve the interrupted cleanup; do not close a task with unverified removals.')
-    _task(app, m, marker)
+    _task(app, m, marker, closing=True)
     receipt['phase'] = 'closed'
     receipt.pop('next_action', None)
     team_case.private_write(directory.parent, receipt_name, receipt)
@@ -746,6 +778,8 @@ def close(args):
         receipt_name = record_uuid(directory.name) + '.close.json'
         record_uuid(directory.parent.name)
         with team_case.case_lock(directory.parent):
+            from .team_exit import active_holds
+            require(not active_holds(directory), 'Exit/close is on hold. Preserve this assignment until each issuing leader releases its hold.')
             if os.path.lexists(directory.parent / receipt_name):
                 receipt = json.loads(team_case.private_bytes(directory.parent, receipt_name, 32 * 1024 * 1024))
                 require(not args.resumable, 'Cleanup is already recorded; preserve the original reviewed evidence.')
@@ -762,7 +796,7 @@ def close(args):
                                 and all((directory / name).is_file() for name in receipt['transient']),
                                 'Part of the original evidence has been removed. Do not rebaseline a partial case.')
                         current = team_case.load_case(directory)
-                        _task(app, current)
+                        _task(app, current, closing=True)
                         revised = _review(directory, current, app, args.review)
                         require(receipt['sessions'].items() <= revised['sessions'].items(),
                                 'One of the originally reviewed native session identities changed; retain the case.')
@@ -791,7 +825,7 @@ def close(args):
                                         'maven-team resume --directory ' + shlex.quote(str(directory)))
                         return {'status': 'resumable', 'reason': args.reason, 'next_step': args.next_step, 'next_action': next_command,
                                 'worker_resume_target': m['session_file'], 'worker_profile': m['profile']}
-                    _task(app, m)
+                    _task(app, m, closing=True)
                     try:
                         # A premature close must not change the live worker's publishing state.
                         if team_launch.observe_terminal(m) == 'live':

@@ -477,7 +477,10 @@ class WorkerEvidenceTests(unittest.TestCase):
             self.assertEqual(self.cmd('report', incomplete)['status'], 'blocked')
         self.assertEqual(submit('report', draft)['status'], 'reported')
         final = (self.directory / 'report.json').stat()
+        receipt = self.directory / work.REPORT_RECEIPT
+        receipt_inode = receipt.stat().st_ino
         self.assertEqual(submit('report', draft)['status'], 'reported')
+        self.assertEqual(receipt.stat().st_ino, receipt_inode)
         self.assertEqual(submit('journal', evt)['status'], 'journaled')
         self.assertIn('different final report', self.cmd('report', report | {'summary': 'Rewritten.'})['next_action'])
         self.assertIn('final report', self.cmd('journal', self.event())['next_action'])
@@ -485,9 +488,94 @@ class WorkerEvidenceTests(unittest.TestCase):
         with patch.dict(os.environ, MAVEN_ROLE='leader'):
             result = self.cmd('checkin')
         self.assertEqual((result['status'], result['journal'], result['report']), ('checked_in', [event], report))
+        self.assertEqual(result['report_publication'], {'status': 'published', 'sha256':
+                         hashlib.sha256((self.directory / 'report.json').read_bytes()).hexdigest()})
         self.assertEqual((self.directory / draft).read_bytes(), payload(report))
         self.assertEqual(prepared_file.read_bytes(), prepared)
         self.assertEqual(result_file.read_bytes(), b'Already completed.')
+
+    def test_interrupted_publication_never_blesses_the_remaining_report_on_retry(self):
+        self.start()
+        report = self.report()
+        create = team_case.private_create
+
+        def stop_before_receipt(directory, name, doc):
+            if name == work.REPORT_RECEIPT:
+                raise OSError('private-value')
+            create(directory, name, doc)
+
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            pending = self.cmd('checkin')
+        self.assertEqual((pending['status'], pending['report_publication']),
+                         ('awaiting_report', {'status': 'absent', 'sha256': None}))
+        with patch.object(team_case, 'private_create', side_effect=stop_before_receipt):
+            stopped = self.cmd('report', report)
+        self.assertEqual(stopped['status'], 'blocked')
+        self.assertIn('checkin', stopped['next_action'])
+        self.assertNotIn('private-value', str(stopped))
+        self.assertEqual(self.cmd('report', report)['status'], 'blocked')
+        self.assertFalse((self.directory / work.REPORT_RECEIPT).exists())
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            staged = self.cmd('checkin')
+        self.assertEqual((staged['status'], staged['report']), ('report_unverified', report))
+        self.assertEqual(staged['report_publication'], {'status': 'unverified', 'reason': 'receipt_missing',
+                         'sha256': hashlib.sha256((self.directory / 'report.json').read_bytes()).hexdigest()})
+
+    def test_uncertain_publication_with_both_files_visible_allows_exact_retry(self):
+        self.start()
+        report = self.report()
+        create = team_case.private_create
+
+        def stop_after_receipt(directory, name, doc):
+            create(directory, name, doc)
+            if name == work.REPORT_RECEIPT:
+                raise OSError
+
+        with patch.object(team_case, 'private_create', side_effect=stop_after_receipt):
+            self.assertEqual(self.cmd('report', report)['status'], 'blocked')
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            self.assertEqual(self.cmd('checkin')['report_publication']['status'], 'published')
+        self.assertEqual(self.cmd('report', report)['status'], 'reported')
+        self.assertEqual(self.cmd('report', report | {'summary': 'Changed.'})['status'], 'blocked')
+
+    def test_receipt_requires_exact_scope_and_report_bytes(self):
+        self.start()
+        report = self.report()
+        self.assertEqual(self.cmd('report', report)['status'], 'reported')
+        path = self.directory / 'report.json'
+        receipt_path = self.directory / work.REPORT_RECEIPT
+        original = path.read_bytes()
+        receipt = receipt_path.read_bytes()
+        for field in work.IDS:
+            with self.subTest(field=field):
+                team_case.private_write(self.directory, receipt_path.name, json.loads(receipt) | {field: uid()})
+                with patch.dict(os.environ, MAVEN_ROLE='leader'):
+                    checked = self.cmd('checkin')
+                self.assertEqual((checked['status'], checked['report_publication']['reason'], checked['report']),
+                                 ('report_unverified', 'receipt_mismatch', report))
+                self.assertEqual(self.cmd('report', report)['status'], 'blocked')
+        receipt_path.write_bytes(b'{')
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            checked = self.cmd('checkin')
+            self.assertEqual((checked['report_publication']['reason'], checked['report']), ('receipt_mismatch', report))
+            receipt_path.chmod(0o644)
+            self.assertEqual(self.cmd('checkin')['report_publication']['reason'], 'receipt_unreadable')
+        receipt_path.chmod(0o600)
+        receipt_path.write_bytes(receipt)
+        # Same JSON testimony, different stored bytes (no terminating newline).
+        changed = original.removesuffix(b'\n')
+        path.write_bytes(changed)
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            checked = self.cmd('checkin')
+        self.assertEqual((checked['status'], checked['report']), ('report_unverified', report))
+        self.assertEqual(checked['report_publication'], {'status': 'unverified', 'reason': 'receipt_mismatch',
+                         'sha256': hashlib.sha256(changed).hexdigest()})
+        path.unlink()
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            self.assertEqual(self.cmd('checkin')['report_publication'], {'status': 'unverified', 'sha256': None,
+                                                                         'reason': 'report_missing'})
+        self.assertEqual(self.cmd('report', report)['status'], 'blocked')
+        self.assertFalse(path.exists())
 
     def test_publication_aliases_are_canonical_not_authority_or_looser_storage(self):
         self.start()
@@ -610,18 +698,30 @@ class WorkerEvidenceTests(unittest.TestCase):
         manifest = self.m | {'cwd': str(remote_root)}
         hello = team_case.private_read(self.directory, 'hello.json') | {'cwd': str(remote_root)}
         events = [self.event() for _ in range(3)]
+        for event in events:
+            self.assertEqual(self.cmd('journal', event)['status'], 'journaled')
+        report = self.report(actions=[e['event_id'] for e in events])
+        self.assertEqual(self.cmd('report', report)['status'], 'reported')
+        published = (self.directory / 'report.json').read_bytes()
+        receipt = (self.directory / work.REPORT_RECEIPT).read_bytes()
         files = {'manifest.json': [payload(manifest)], 'hello.json': [payload(hello)],
                  'journal.jsonl': list(map(payload, events))}
         calls = []
 
         def hc(argv, **unused):
             self.assertEqual(argv[:5], ['hc', 'file', 'read', '--on', 'routed-host'])
-            self.assertEqual((argv[5], argv[7], Path(argv[-1]).parent), ('--offset', '--limit', remote))
-            start, limit = int(argv[6]) - 1, int(argv[8])
+            self.assertEqual(Path(argv[-1]).parent, remote)
             name = Path(argv[-1]).name
-            calls.append((name, start, limit))
             lines = files.get(name)
-            return CompletedProcess(argv, 3 if lines is None else 0, b''.join((lines or [])[start:start + limit]), b'')
+            if name in ('report.json', work.REPORT_RECEIPT):
+                self.assertEqual(len(argv), 6)  # Pull the full file without line projection.
+                raw = b''.join(lines or [])
+            else:
+                self.assertEqual((argv[5], argv[7]), ('--offset', '--limit'))
+                start, limit = int(argv[6]) - 1, int(argv[8])
+                calls.append((name, start, limit))
+                raw = b''.join((lines or [])[start:start + limit])
+            return CompletedProcess(argv, 3 if lines is None else 0, raw, b'')
 
         self.run_hc.side_effect = hc
         with patch.dict(os.environ, MAVEN_ROLE='leader'):
@@ -638,6 +738,20 @@ class WorkerEvidenceTests(unittest.TestCase):
                          ('awaiting_report', 'herdr_file_pull', [events[1]], 3))
         self.assertIn(('journal.jsonl', 1, 2), calls)
         self.assertIn('next_action', result)
+        self.assertEqual(result['report_publication'], {'status': 'absent', 'sha256': None})
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            for raw, proof, expected in [(published, None, 'receipt_missing'), (published, b'{', 'receipt_mismatch'),
+                                         (published.rstrip(b'\n'), receipt, 'receipt_mismatch'), (published, receipt, None)]:
+                with self.subTest(expected=expected):
+                    files['report.json'] = [raw]
+                    if proof is not None:
+                        files[work.REPORT_RECEIPT] = [proof]
+                    page = self.cmd('checkin', None, *opts, directory=remote)
+                    self.assertEqual((page['status'], page['report'], page['journal']),
+                                     ('report_unverified' if expected else 'checked_in', report, [events[1]]))
+                    self.assertEqual(page['report_publication']['sha256'], hashlib.sha256(raw).hexdigest())
+                    self.assertEqual(page['report_publication'].get('reason'), expected)
+                    self.assertEqual(page['report_publication']['status'], 'unverified' if expected else 'published')
 
     def test_worker_checkin_is_denied_before_case_io(self):
         with patch.object(team_case, 'case_lock', side_effect=AssertionError('read another worker')):

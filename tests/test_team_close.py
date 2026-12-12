@@ -140,6 +140,7 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(response['status'],'incomplete',response)
         self.assertIn('evidence_file',response)
         review = read_private(Path(response['evidence_file']))['review_template']
+        review['report_disposition'] = 'accept_as_testimony'  # This fixture stages report bytes without publishing.
         for item in review['entries'].values():
             item['disposition'] = 'nonmaterial'
         review['entries'][self.child+':call:produce'].update(disposition='reported', events=[self.event['event_id']])
@@ -193,6 +194,61 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(self.invoke()['status'],'closed')
         self.removed.assert_called_once()
         self.assertEqual(worker_number(self.home,'machine',self.p,uid(),session=uid(),occupied=[]),1)
+
+    def test_independent_completion_preserves_results_after_explicit_testimony_review(self):
+        original = {**self.task_data(), 'state':'completed', 'results':['Verified by leader']}
+        self.write_record('task', self.a, original)
+        self.assertEqual(self.invoke('--resumable','--reason','test','--next-step','retry')['status'], 'incomplete')
+        review = self.review_doc()
+        review['report_disposition'] = ''
+        write_json(self.review, review)
+        self.assertIn('accept_as_testimony', self.invoke('--review', str(self.review))['next_action'])
+        self.assertEqual(self.task_data(), original)
+        self.assertFalse(self.receipt.exists())
+        review['report_disposition'] = 'accept_as_testimony'
+        write_json(self.review, review)
+        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
+        self.assertEqual(self.task_data(), original)
+        proof = read_private(self.receipt)['report_publication']
+        self.assertEqual((proof['status'], proof['disposition'], proof['sha256']),
+                         ('unverified', 'accept_as_testimony', hashlib.sha256((self.d/'report.json').read_bytes()).hexdigest()))
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'], 'closed')
+        data = self.task_data()
+        self.assertEqual(data.pop('team_close')['session_id'], self.s)
+        self.assertEqual(data, original)
+        self.assertEqual(self.invoke()['status'], 'closed')
+
+    def test_conflicting_marker_cancellation_and_replacement_never_authorize_cleanup(self):
+        original = self.task_data()
+        for change in ({'state':'cancelled'}, {'state':'completed','team_close':{'session_id':uid()}},
+                       {'state':'completed','team_assignment':{**original['team_assignment'], 'session_id':uid()}}):
+            with self.subTest(change=change):
+                self.write_record('task', self.a, {**original, **change})
+                self.assertNotIn('evidence_file', self.invoke())
+                self.assertTrue(self.session.exists())
+                self.assertFalse(self.receipt.exists())
+        self.write_record('task', self.a, original)
+        self.prepare()
+        self.write_record('task', self.a, {**original, 'state':'cancelled'})
+        self.assertEqual(self.invoke()['status'], 'incomplete')
+        self.assertTrue(self.session.exists())
+        self.removed.assert_not_called()
+
+    def test_report_with_broken_receipt_cannot_be_reviewed_as_legacy(self):
+        case.private_create(self.d, close.team_work.REPORT_RECEIPT, {'assignment_id': uid()})
+        self.assertEqual(self.invoke()['status'], 'incomplete')
+        self.assertFalse((self.d/'close-evidence.json').exists())
+        self.assertFalse(self.receipt.exists())
+        self.assertTrue(self.session.exists())
+
+    def test_hold_after_review_stops_cleanup(self):
+        self.prepare()
+        with patch('tools.team_exit.active_holds', return_value=('nexus-mac-leader',)):
+            self.assertIn('on hold', self.invoke()['next_action'])
+            self.assertTrue(self.d.exists())
+            self.removed.assert_not_called()
+        self.assertEqual(self.invoke()['status'], 'cleanup_pending')
 
     def test_resumable_holds_number_without_task_or_transcript_cleanup(self):
         answer = self.invoke('--resumable','--reason','Owner paused','--next-step','Collect remaining output')
@@ -397,6 +453,38 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(self.invoke()['status'],'closed')
         self.assertEqual(self.task_data(),before)
         self.removed.assert_called_once()
+
+    def test_separately_completed_proposal_target_survives_lost_final_response(self):
+        proposal = uid()
+        before = self.task_data()
+        doc = {'schema':1, 'project_id':self.p, 'assignment_id':self.a, 'session_id':self.s,
+               'proposal_id':proposal, 'record_id':self.a, 'use_home':False, 'kind':'task',
+               'expected_token':consult(self.app,self.root)['active']['token'],
+               'data':{**before,'state':'completed'}, 'reason':'Worker proposes completion'}
+        pin = team_proposals.prepare(json.dumps(doc).encode())['sha256']
+        self.report['proposals'] = [{'proposal_id':proposal, 'record_id':self.a, 'sha256':pin}]
+        case.private_write(self.d, 'report.json', self.report)
+        completed = {**before, 'state':'completed', 'results':'Leader separately confirmed the deliverable'}
+        self.write_record('task', self.a, completed)
+        self.assertEqual(team_proposals.settle(proposal, pin, self.root)['status'], 'conflict')
+        review = self.review_doc()
+        review['proposals'][proposal] = {'disposition':'declined','reason':'Not applied; independently recorded on the assignment.'}
+        write_json(self.review, review)
+        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
+        self.native_delete()
+        original = close._task
+        def disconnect(app, m, marker=None, **kwargs):
+            state = original(app, m, marker, **kwargs)
+            if marker and not kwargs.get('readback'):
+                raise OSError('Lost final response')
+            return state
+        with patch.object(close, '_task', side_effect=disconnect):
+            self.assertEqual(self.invoke()['status'], 'incomplete')
+        self.assertEqual(self.invoke()['status'], 'closed')
+        checked = self.task_data()
+        checked.pop('team_close')
+        self.assertEqual(checked, completed)
+        self.assertEqual(read_private(self.receipt)['proposals'][0]['disposition'], 'declined')
 
     def test_worker_refused_before_inspection(self):
         with patch.dict(os.environ,MAVEN_ROLE='worker'), self.assertRaises(WorkerRestricted):

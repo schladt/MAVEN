@@ -14,6 +14,10 @@ export default function fixture(pi) {
       if (fs.existsSync(marker('finish'))) {
         fs.unlinkSync(marker('finish'));
         pi.sendUserMessage('Finalize the synthetic fixture deliverable.');
+      } else if (fs.existsSync(marker('confirm'))) {
+        const request = fs.readFileSync(marker('confirm'), 'utf8');
+        fs.unlinkSync(marker('confirm'));
+        pi.sendUserMessage(`Confirm synthetic exit request ${request}.`);
       } else if (fs.existsSync(marker('exit'))) {
         ctx.shutdown();
       }
@@ -28,6 +32,7 @@ export default function fixture(pi) {
       const lastUser = context.messages.findLastIndex(m => m.role === 'user');
       const results = context.messages.slice(lastUser + 1).filter(m => m.role === 'toolResult');
       const finishing = JSON.stringify(context.messages[lastUser]).includes('Finalize the synthetic fixture');
+      const confirming = /Confirm synthetic exit request ([0-9a-f-]{36})\./.exec(JSON.stringify(context.messages[lastUser]));
       const dir = process.env.MAVEN_TEAM_DIRECTORY;
       const shellQuote = s => /^[a-zA-Z0-9_./-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
       let command;
@@ -37,6 +42,15 @@ export default function fixture(pi) {
         const prompts = context.messages.filter(m => m.role === 'user');
         if (JSON.stringify(prompts).includes('/callsign positional-fixture'))
           fs.writeFileSync(path.join(process.env.HOME, 'positional-model-turn'), 'model received prompt');
+      } else if (confirming) {
+        id = `confirm-${t}-${results.length}`;
+        if (!results.length)
+          command = `maven-team ready-to-exit --directory ${shellQuote(dir)} --request-id ${confirming[1]} --nothing-pending --composer-empty`;
+        else {
+          const m = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json')));
+          fs.writeFileSync(path.join(process.env.HOME, `confirmed-${m.session_id}-${t}`), results[0].content
+            .filter(block => block.type === 'text').map(block => block.text).join('\n'));
+        }
       } else if (finishing) {
         const m = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json')));
         const common = {schema:1,project_id:m.project_id,assignment_id:m.assignment_id,session_id:m.session_id};
@@ -66,7 +80,7 @@ export default function fixture(pi) {
         fs.writeFileSync(path.join(process.env.HOME, `released-${t}`), 'worker observed leader release');
       }
       const content = command ? [{type:'toolCall',id,name:'bash',arguments:{i:'Checking synthetic assignment',command}}]
-        : [{type:'text',text:`Offline fixture ${finishing ? 'report' : 'turn'} finished ${t}.`}];
+        : [{type:'text',text:`Offline fixture ${confirming ? 'confirmation' : finishing ? 'report' : 'turn'} finished ${t}.`}];
       const message = {role:'assistant',api:model.api,provider:model.provider,model:model.id,content,
         stopReason:command ? 'toolUse':'stop', timestamp:Date.now(), usage:{input:1,output:1,totalTokens:2,
         cacheRead:0,cacheWrite:0,cost:{input:0,output:0,total:0,cacheRead:0,cacheWrite:0}}};

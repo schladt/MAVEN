@@ -1,7 +1,8 @@
 """Opt-in macOS smoke: MAVEN_TEST_TEAM_HC_OMP=1 python -m unittest discover -s tests -p test_team_launch_live.py
 
 Requires installed hc, herdr-app, omp, sandbox-exec and the reviewed agent-collective 0.5.4 source package.
-No installation, real provider, live project, live socket, live registry, credentials or terminal input.
+No installation, real provider, live project, user socket, user registry or credentials.
+Only the confirmed synthetic resumed worker on the private core receives typed exit keys.
 """
 import json
 import os
@@ -87,9 +88,20 @@ class LiveSmoke(unittest.TestCase):
                   '--no-title','--no-pty','--no-lsp','--no-skills','--no-context-files','--no-rules','--offline','--only-mcp','maven']) + ' "$@"\n')
         (bindir/'omp').write_text(script)
         (bindir/'omp').chmod(0o700)
+        # sandbox-exec forbids executing setuid /bin/ps. The worker's guarded
+        # process observations must still query the real kernel, not a mock.
+        # Use the same ps executable, copied without privileges and ad-hoc signed.
+        process_tools = base/'process-tools'
+        process_tools.mkdir(mode=0o700)
+        ps = process_tools/'ps'
+        shutil.copyfile('/bin/ps', ps)
+        ps.chmod(0o700)
+        subprocess.run(['/usr/bin/codesign','--force','--sign','-','--timestamp=none',str(ps)],
+                       check=True, capture_output=True)
         def module(mod):
             python = str(Path(sys.executable).resolve())
-            bootstrap = f'import sys;sys.path[:0]={[str(source),str(packages)]!r};from {mod} import main;sys.exit(main())'
+            bootstrap = (f'import sys,os;os.defpath={str(process_tools)!r}+os.pathsep+os.defpath;'
+                         f'sys.path[:0]={[str(source),str(packages)]!r};from {mod} import main;sys.exit(main())')
             return [python,'-c',bootstrap]
         for binary, mod in (('maven-team','tools.team_cli'),('maven-mcp','tools.mcp.server')):
             launcher = bindir/binary
@@ -245,7 +257,29 @@ class LiveSmoke(unittest.TestCase):
         (home/f'finish-{session}-{new_terminal}').touch()
         hc_run('wait',new_terminal,'--output',f'Offline fixture report finished {new_terminal}.','--timeout','12',check=False)
         self.assertTrue((directory/'report.json').is_file(),read_screen(new_terminal))
-        stop_session(new_terminal)
+        # Sole input writer: no user, peers, pending messages or dialogs in this
+        # disposable core. Have the native worker attest from its own environment.
+        from tools import team_exit
+        import argparse
+        parser = argparse.ArgumentParser()
+        team_exit.register(parser.add_subparsers(dest='command', required=True))
+        def supervised(*args):
+            parsed = parser.parse_args(['exit', '--directory', str(directory), *args])
+            return parsed.run(parsed)
+        requested = supervised('--request')
+        self.assertEqual(requested['status'], 'exit_requested', requested)
+        confirmation = home/f'confirm-{session}-{new_terminal}'
+        confirmation.write_text(requested['request_id'])
+        hc_run('wait',new_terminal,'--output',f'Offline fixture confirmation finished {new_terminal}.','--timeout','12',check=False)
+        readiness = (home/f'confirmed-{session}-{new_terminal}').read_text()
+        self.assertIn('"status": "ready_to_exit"', readiness)
+        outcome = supervised('--request-id', requested['request_id'], '--confirm-exclusive-input', '--confirm-no-hold')
+        self.assertIn(outcome['status'], ('incomplete','finished'), outcome)
+        if outcome['status'] == 'incomplete':
+            hc_run('wait',new_terminal,'--output','never-emitted-exit-sentinel','--timeout','8',check=False)
+        finished = supervised('--verify')
+        self.assertEqual(finished['status'], 'finished', finished)
+        self.assertEqual(finished['terminal'], new_terminal)
         review = close()
         self.assertIn('evidence_file',review,review)
         evidence = json.loads(Path(review['evidence_file']).read_bytes())
@@ -255,6 +289,7 @@ class LiveSmoke(unittest.TestCase):
         # Account for the exact fixture-provider interactions. Never rubber-stamp new tool calls.
         expected = {f'startup-{t}-{i}' for t in (terminal,new_terminal) for i in (0,1)}
         expected |= {f'final-{new_terminal}-{i}' for i in range(3)}
+        expected.add(f'confirm-{new_terminal}-0')
         observed = set()
         for key,row in evidence['untrusted_evidence']['transcript'].items():
             disposition = template['entries'][key]
@@ -274,4 +309,4 @@ class LiveSmoke(unittest.TestCase):
         self.assertTrue(Path(cleanup['session_file']).is_file())
         self.assertEqual((project/'fixture-result.txt').read_text(),'synthetic success\n')
         self.assertEqual(launch.observe_terminal(m),'finished')
-        print('Native resume retained UUID/name and verified a fresh role; journal, report and close review reached native deletion handoff.')
+        print('Native resume, worker handback, typed /exit and exact finished state verified; close review reached native deletion handoff.')

@@ -29,6 +29,7 @@ MAX_EVENTS = 1024
 SESSION_LINE_LIMIT = 2 * 1024 * 1024
 SESSION_SCAN_LIMIT = 512 * 1024 * 1024
 IDS = ('project_id', 'assignment_id', 'session_id')
+REPORT_RECEIPT = 'report.receipt.json'
 BASE = {'schema', *IDS}
 ACTORS = ('owner', 'worker', 'leader')
 CONTEXT_TOOLS = ('mcp__maven_context', 'mcp__maven_maven_context', 'maven_context')
@@ -296,6 +297,35 @@ def _current_hello(doc, manifest):
     return validate_hello(doc, manifest)
 
 
+def _receipt(manifest, sha):
+    return {'schema': 1, **{k: manifest[k] for k in IDS}, 'sha256': sha}
+
+
+def _publication(raw, manifest, read_receipt):
+    """Private same-owner provenance, not a signature. Never infer acceptance from report contents alone."""
+    sha = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    try:
+        receipt = read_receipt()
+    except (OSError, subprocess.SubprocessError, case.TeamInputError, EvidenceError):
+        reason = 'receipt_unreadable'
+    else:
+        if raw is None and receipt is None:
+            return {'status': 'absent', 'sha256': None}
+        if raw is None:
+            reason = 'report_missing'
+        elif receipt is None:
+            reason = 'receipt_missing'
+        elif receipt == case._json(_receipt(manifest, sha)):
+            return {'status': 'published', 'sha256': sha}
+        else:
+            reason = 'receipt_mismatch'
+    return {'status': 'unverified', 'sha256': sha, 'reason': reason}
+
+
+def _local_publication(directory, raw, manifest):
+    return _publication(raw, manifest, lambda: _optional(directory, REPORT_RECEIPT, DOC_LIMIT))
+
+
 def read_evidence(directory, manifest):
     """Local, lock-held snapshot. A missing artifact is not a successful worker report."""
     _scope(directory, manifest)
@@ -305,7 +335,8 @@ def read_evidence(directory, manifest):
     events = _events(journal, manifest)
     report = _optional(directory, 'report.json', DOC_LIMIT)
     evidence = {'hello': _current_hello(_decode(hello) if hello is not None else None, manifest),
-                'journal': events, 'report': _report(_decode(report), manifest, events) if report is not None else None}
+                'journal': events, 'report': _report(_decode(report), manifest, events) if report is not None else None,
+                'report_publication': _local_publication(directory, report, manifest)}
     if 'revival_scope' in manifest:
         from . import team_revival
         evidence['revival'] = team_revival.summary(case.private_read(directory, team_revival.FILE), manifest)
@@ -533,8 +564,8 @@ def _submission(action, directory, input_file):
         _require(raw and not raw.isspace(), f'No {action} JSON on stdin. Redirect one UTF-8 JSON object into maven-team {action}, '
                               'or use --input-file NAME for a private draft in this case.')
     else:
-        _require(input_file not in ('journal.jsonl', 'report.json'),
-                 'Select an unpublished draft, not the official journal or report.')
+        _require(input_file not in ('journal.jsonl', 'report.json', REPORT_RECEIPT),
+                 'Select an unpublished draft, not the official journal, report or publication receipt.')
         try:
             raw = case.private_bytes(directory, input_file, DOC_LIMIT)
         except case.TeamInputError as exc:
@@ -659,8 +690,8 @@ def _worker_command(action, directory, *, input_file=None):
                 if old['event_id'] == doc['event_id']:
                     _require(old == doc, 'Event ID already names different testimony. Append a new event; do not replace it.')
                     return {'status': 'journaled', 'event_id': doc['event_id']}
-            _require(not os.path.lexists(directory / 'report.json'),
-                     'A final report already exists. Do not append or change testimony; use leader close-out.')
+            _require(not any(os.path.lexists(directory / name) for name in ('report.json', REPORT_RECEIPT)),
+                     'A final report or publication receipt already exists. Do not append or change testimony; use leader close-out.')
             line = (canonical(doc) + '\n').encode('utf-8')
             _require(len(line) <= DOC_LIMIT and len(journal) + len(line) <= JOURNAL_LIMIT and len(events) < MAX_EVENTS,
                      'Journal capacity reached. Preserve it and request leader close-out.')
@@ -670,22 +701,30 @@ def _worker_command(action, directory, *, input_file=None):
                 raise EvidenceError('Journal write not confirmed. Have the leader use checkin to inspect the original '
                                     'event_id and testimony before any resubmission. Never replay the underlying work.') from None
             return {'status': 'journaled', 'event_id': doc['event_id']}
-        payload = (canonical(doc) + '\n').encode('utf-8')
+        payload = case._json(doc)
         _require(len(payload) <= DOC_LIMIT, 'Encoded report exceeds 64 KiB. Use protected pointers and minimal summaries.')
         previous = _optional(directory, 'report.json', DOC_LIMIT)
         if previous is None:
+            _require(not os.path.lexists(directory / REPORT_RECEIPT),
+                     'A publication receipt exists without its report. Preserve the case; do not recreate the report.')
             try:
+                # Create the receipt last. A crash between files leaves inspectable testimony, not proof.
                 case.private_create(directory, 'report.json', doc)
+                case.private_create(directory, REPORT_RECEIPT, _receipt(m, hashlib.sha256(payload).hexdigest()))
             except OSError:
-                raise EvidenceError('Report write not confirmed. Have the leader use checkin to inspect the original final '
-                                    'report before any resubmission. Do not copy a draft over report.json or repeat work.') from None
+                raise EvidenceError('Report publication not confirmed. Have the leader use checkin to inspect the report '
+                                    'and its receipt. Do not copy a draft over report.json or repeat work.') from None
         else:
             _require(previous == payload, 'A different final report already exists. Preserve it for leader close-out; do not replace it.')
+            _require(_local_publication(directory, previous, m)['status'] == 'published',
+                     'The existing report has no matching publication receipt. Preserve it for explicit leader review; '
+                     'do not resubmit it as published.')
         return {'status': 'reported', 'verdict': doc['verdict']}
 
 
-def _remote_file(route, path, *, offset, limit, byte_limit, optional=False):
-    result = subprocess.run(['hc', 'file', 'read', '--on', route, '--offset', str(offset), '--limit', str(limit), str(path)],
+def _remote_file(route, path, *, byte_limit, optional=False, offset=None, limit=None):
+    page = ['--offset', str(offset), '--limit', str(limit)] if offset is not None else []
+    result = subprocess.run(['hc', 'file', 'read', '--on', route, *page, str(path)],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
     if result.returncode:
         if optional and result.returncode == 3:
@@ -723,29 +762,35 @@ def _remote(args, directory):
     if blocked := path_blocked(m):
         return blocked
     hello = _current_hello(document('hello.json', optional=True), m)
-    if hello is None:
-        return {'status': 'awaiting_hello', 'next_action': 'Verify startup on the selected worker machine; do not send input.'}
     raw = _remote_file(route, directory / 'journal.jsonl', offset=args.offset, limit=args.limit + 1,
-                       byte_limit=JOURNAL_LIMIT)
-    lines = raw.splitlines()
+                       byte_limit=JOURNAL_LIMIT, optional=hello is None)
+    lines = raw.splitlines() if raw is not None else []
     _require(len(lines) <= args.limit + 1 and args.offset - 1 + len(lines) <= MAX_EVENTS)
     more = len(lines) > args.limit
     entries = _events(b''.join(line + b'\n' for line in lines[:args.limit]), m)
-    report = document('report.json', optional=True)
-    if report is not None:
-        _report(report, m)  # A check-in page need not contain its report's entire action history.
+    # The digest covers the whole file, not parsed JSON or a reconstructed line page.
+    def whole(name):
+        return _remote_file(route, directory / name, byte_limit=DOC_LIMIT, optional=True)
+
+    report_raw = whole('report.json')
+    report = _report(_decode(report_raw), m) if report_raw is not None else None
+    publication = _publication(report_raw, m, lambda: whole(REPORT_RECEIPT))
     from . import team_revival
     revival = team_revival.summary(document(team_revival.FILE), m) if 'revival_scope' in m else None
-    return _page(m, hello, entries, report, args.offset, more, 'herdr_file_pull', revival)
+    return _page(m, hello, entries, report, publication, args.offset, more, 'herdr_file_pull', revival)
 
 
-def _page(m, hello, entries, report, offset, more, transport, revival):
+def _page(m, hello, entries, report, publication, offset, more, transport, revival):
     result = {**{k: m[k] for k in IDS}, 'status': 'checked_in', 'transport': transport, 'testimony_only': True,
-              'hello': hello, 'journal': entries, 'report': report, 'next_offset': offset + len(entries) if more else None}
+              'hello': hello, 'journal': entries, 'report': report, 'report_publication': publication,
+              'next_offset': offset + len(entries) if more else None}
     if revival is not None:
         from .team_revival import next_cue_at
         result['revival'] = {**revival, 'next_cue_at': next_cue_at(m, revival) if report is None else None}
-    if hello is None or report is None:
+    if publication['status'] == 'unverified':
+        result.update(status='report_unverified', next_action='Publication is unverified. Preserve the evidence for '
+                      'leader review; do not recreate a missing file, overwrite the report or replay work.')
+    elif hello is None or report is None:
         result.update(status='awaiting_report' if hello else 'awaiting_hello',
                       next_action='Consult the next file check-in after the worker publishes evidence; do not replay actions.')
     return result
@@ -800,7 +845,7 @@ def _run(args):
             if blocked := path_blocked(m):
                 return blocked
         start = args.offset - 1
-        return _page(m, ev['hello'], ev['journal'][start:start + args.limit], ev['report'], args.offset,
+        return _page(m, ev['hello'], ev['journal'][start:start + args.limit], ev['report'], ev['report_publication'], args.offset,
                      len(ev['journal']) > start + args.limit, 'local_files', ev.get('revival'))
     except WorkerRestricted as exc:
         return exc.response()
