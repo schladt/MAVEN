@@ -300,7 +300,7 @@ def _retained_path(directory, m, pointer):
     return path
 
 
-def _task(app, m, marker=None, *, readback=False):
+def _task(app, m, marker=None, *, readback=False, inspect_only=False):
     with app.local(m['cwd'], project_id=m['project_id']) as store:
         require(store.root == Path(m['cwd']) and all(store.binding.get(k) == m['binding'][k]
                 for k in ('instance_id', 'recovery_epoch')), 'The selected local project binding changed; inspect before continuing.')
@@ -313,17 +313,22 @@ def _task(app, m, marker=None, *, readback=False):
                 and assignment.get('directory') == str(team_case.assignment_path(m['cwd'], m['assignment_id'], m['session_id'])),
                 'The task no longer identifies this exact worker assignment; inspect the original record.')
         unaccepted = marker and marker.get('disposition') == 'never_started'
-        if marker and data.get('team_close') == marker and (data['state'] in ('open', 'blocked') if unaccepted else data['state'] == 'completed'):
-            return
+        if marker and data.get('team_close') == marker and (unaccepted or data['state'] == 'completed'):
+            return data['state']
         require(not readback, 'Inspect the closed task receipt; do not replay or overwrite a later task edit.')
-        require(data['state'] in ('open', 'in_progress', 'blocked') and 'team_close' not in data,
+        require((unaccepted or data['state'] in ('open', 'in_progress', 'blocked')) and 'team_close' not in data,
                 'Inspect the independently closed, cancelled or replaced task; do not overwrite it.')
-        if marker:
-            state = ('blocked' if data['state'] == 'blocked' else 'open') if unaccepted else 'completed'
-            updated = {**data, 'state': state, 'team_close': marker}
+        if marker and not inspect_only:
+            # This worker never accepted the work. Its handback owns only its
+            # receipt, not the task state (even in_progress may belong to a fallback).
+            updated = {**data, 'team_close': marker}
+            if not unaccepted:
+                updated['state'] = 'completed'
             result = local_write(store, token, 'task', updated, 'Verified local team close-out', record_id=m['assignment_id'])
             checked = store.lookup(m['assignment_id'], result['token'])
             require(checked and checked['record']['data'] == updated, 'Inspect the exact task readback without replaying the write.')
+            return updated['state']
+        return data['state']
 
 
 def _proposals(app, m, directory, refs):
@@ -697,9 +702,10 @@ def _never_started(directory, app, name, receipt, attestation):
         marker = {'disposition': 'never_started', 'session_id': m['session_id'], 'evidence_sha256': pin,
                   'receipt': str(directory.parent / name)}
         if not receipt:
-            _task(app, m)
+            state = _task(app, m, marker, inspect_only=True)
             if attestation != pin:
                 return {'status': 'review_required', 'evidence_sha256': pin, 'directory': str(directory),
+                        'assignment_id': m['assignment_id'], 'task_state': state, 'task_state_changed': False,
                         'next_action': ('Privately review this exact launch, native transcripts/artifacts, terminal history '
                                         'and any interrupted or external effects. Only if you can attest no successful hello, '
                                         'no ready/resume and assignment work was not accepted (bootstrap diagnostics may have run), use: '
@@ -720,9 +726,10 @@ def _never_started(directory, app, name, receipt, attestation):
         require(json.loads(team_case.private_bytes(directory.parent, name, 32 * 1024 * 1024)) == receipt and
                 team_case.load_case(directory) == {**m, 'state': 'never_started'},
                 'Inspect the retained manifest and close receipt before releasing the number.' + fallback)
-        _task(app, m, marker, readback=True)
+        state = _task(app, m, marker, readback=True)
         _state(m, 'closed')  # Existing/future collective claims are untouched and still constrain allocation.
-        return {'status': 'closed', **marker, 'assignment_id': m['assignment_id'], 'retained_directory': str(directory)}
+        return {'status': 'closed', **marker, 'assignment_id': m['assignment_id'], 'retained_directory': str(directory),
+                'task_state': state, 'task_state_changed': False}
 
 
 def close(args):

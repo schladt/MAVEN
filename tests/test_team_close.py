@@ -417,7 +417,7 @@ class CloseCase(unittest.TestCase):
         # Bootstrap shell probe interrupted before publishing a result: never claim zero shell calls.
         lines(self.session, [*self.rows[:2], call('probe','bash',command='command -v hc')])
 
-    def test_never_started_absent_retains_diagnostics_open_task_and_respects_collective(self):
+    def test_never_started_absent_retains_diagnostics_task_state_and_collective_reservation(self):
         self.pre_hello()
         self.terminal = 'absent'
         original = self.session.read_bytes()
@@ -430,7 +430,8 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(answer['disposition'], 'never_started')
         self.assertEqual(self.session.read_bytes(), original)
         self.assertTrue(self.publish_gate.is_file())
-        self.assertEqual(self.task_data()['state'], 'open')
+        self.assertEqual(self.task_data()['state'], 'in_progress')
+        self.assertEqual((answer['task_state'], answer['task_state_changed']), ('in_progress', False))
         self.assertEqual(self.task_data()['team_close']['evidence_sha256'], pin)
         self.assertEqual(self.invoke('--never-started'), answer)
         self.assertEqual(worker_number(self.home, 'machine', self.p, uid(), session=uid(), occupied=[1]), 2)
@@ -445,13 +446,41 @@ class CloseCase(unittest.TestCase):
         with patch.object(case, 'save_case', side_effect=OSError('interrupted')):
             self.assertEqual(self.invoke('--never-started','--attest-unaccepted',pin)['status'], 'incomplete')
         self.assertEqual(read_private(self.receipt)['phase'], 'reviewed')
-        self.assertEqual(self.task_data()['state'], 'open')
+        self.assertEqual(self.task_data()['state'], 'in_progress')
         self.assertEqual(self.held(), 'active')
         self.assertEqual(self.invoke('--never-started')['status'], 'closed')
         self.assertEqual(self.terminal, 'finished')
         self.assertEqual(self.held(), 'closed')
         self.leases.assert_called_with(self.m, [self.s])
         self.removed.assert_not_called()
+
+    def test_completed_fallback_task_can_hand_back_worker_without_reopening(self):
+        self.pre_hello()
+        data = {**self.task_data(), 'state': 'completed', 'results': 'Completed independently.'}
+        self.write_record('task', self.a, data)
+        review = self.invoke('--never-started')
+        self.assertEqual((review['status'], review['task_state']), ('review_required', 'completed'))
+        self.assertEqual(self.task_data(), data)
+        self.assertEqual(self.held(), 'active')
+        closed = self.invoke('--never-started', '--attest-unaccepted', review['evidence_sha256'])
+        self.assertEqual((closed['status'], closed['task_state'], closed['task_state_changed']), ('closed', 'completed', False))
+        result = self.task_data()
+        self.assertEqual(result.pop('team_close')['disposition'], 'never_started')
+        self.assertEqual(result, data)
+        self.assertEqual(self.held(), 'closed')
+
+    def test_handback_preserves_task_changes_between_review_attestation_and_replay(self):
+        self.pre_hello()
+        pin = self.invoke('--never-started')['evidence_sha256']
+        self.write_record('task', self.a, {**self.task_data(), 'state':'blocked', 'results':'Fallback awaiting input.'})
+        reply = self.invoke('--never-started', '--attest-unaccepted', pin)
+        self.assertEqual((reply['status'], reply['task_state']), ('closed', 'blocked'))
+        # Also covers leaders who manually restored their task after the older client reopened it.
+        data = {**self.task_data(), 'state':'in_progress'}
+        self.write_record('task', self.a, data)
+        replay = self.invoke('--never-started')
+        self.assertEqual((replay['status'], replay['task_state'], replay['task_state_changed']), ('closed', 'in_progress', False))
+        self.assertEqual(self.task_data(), data)
 
     def test_never_started_live_reused_lease_or_changed_pin(self):
         self.pre_hello()
