@@ -10,6 +10,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from team_home_fixture import configure_addresses
 from tools import team_launch as launch
 from tools import team_case as case
 from tools.memory.boundary import save_private
@@ -29,13 +30,14 @@ class LaunchTests(TestCase):
                                                  'MAVEN_ROLE': 'leader'}))
         save_private(self.cwd, '.maven/project.json', dict(root=str(self.cwd), project_id=self.project,
                      schema=2, instance_id=str(uuid4()), recovery_epoch=str(uuid4())))
+        configure_addresses(home, self.cwd, 'test')
         with LocalApplication().local(self.cwd, project_id=self.project) as store:
             local_write(store, store.orient()['token'], 'task', dict(title='Practice', state='open', added_on='2026-12-11'),
                         'Fixture scope', record_id=self.task)
         brief = self.base / 'brief'
         brief.write_text('Review synthetic shape')
         self.args = SimpleNamespace(cwd=str(self.cwd), project=self.project, assignment=self.task, machine='fake-core',
-                                    nickname='mac', slug='test', profile='sample', brief_file=str(brief))
+                                    nickname='mac', slug=None, profile='sample', brief_file=str(brief))
         self.owner_bin = self.base / '.local/bin'
         self.maven_bin = home / 'venv/bin'
         for directory in (self.owner_bin, self.maven_bin):
@@ -121,6 +123,28 @@ class LaunchTests(TestCase):
         self.assertEqual(self.assert_launch_path(directory, '--resume', old['session_file'])[0], str(caller_bin))
         new = case.load_case(directory)
         self.assertEqual((new['omp_environment'], new['session_id']), (old['omp_environment'], old['session_id']))
+
+    def test_first_spawn_claims_slug_from_binding_then_keeps_it_after_rename(self):
+        from tools.project import load_project, save_project_name
+        from tools.address_registry import SLUG_MAP, registry_id
+        from tools.home import load_home
+        binding = load_project(self.cwd)
+        save_project_name(self.cwd, binding, 'pairsoft')
+        self.args.slug = 'pairsoft'  # Previous launch scripts may pass the label unabridged.
+        first = case.load_case(Path(launch.spawn(self.args)['directory']))
+        self.assertEqual(first['name'], 'prsft-mac-worker-1')
+        home = self.base / 'install'
+        with LocalApplication(home=home).local(home, use_home=True) as store:
+            record = store.lookup(registry_id(load_home(home)['project_id'], SLUG_MAP), store.inventory()['token'])
+            self.assertEqual(record['record']['data']['projects'][self.project], 'prsft')
+        save_project_name(self.cwd, binding, 'renamed')
+        self.args.assignment = str(uuid4())
+        self.args.slug = None
+        with LocalApplication(home=home).local(self.cwd, project_id=self.project) as store:
+            local_write(store, store.orient()['token'], 'task', dict(title='Second fixture', state='open',
+                        added_on='2026-12-11'), 'Fixture scope', record_id=self.args.assignment)
+        second = case.load_case(Path(launch.spawn(self.args)['directory']))
+        self.assertEqual(second['name'], 'prsft-mac-worker-2')
 
     def test_lost_response_recovers_without_replaying_launch_or_guessing_a_name(self):
         first = launch.spawn(self.args)

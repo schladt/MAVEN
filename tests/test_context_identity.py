@@ -97,8 +97,10 @@ class ContextIdentityTests(unittest.IsolatedAsyncioTestCase):
         with LocalApplication(home=self.home).local(self.root) as store:
             local_write(store, store.orient()['token'], 'task', {'title': 'Practice', 'state': 'in_progress',
                         'added_on': '2026-12-11'}, 'Synthetic assignment', record_id=task)
-        directory, m = team_case.init_case(self.root, self.project, task, 'fixture-machine', 'wrk', 'demo',
-                                            'default', [], brief='Synthetic scope.')
+        from team_home_fixture import configure_addresses
+        configure_addresses(self.home, self.root, 'demo')
+        directory, m = team_case.init_case(self.root, self.project, task, 'fixture-machine', 'wrk',
+                                            'default', occupied=[], brief='Synthetic scope.')
         m.update(terminal=terminal, state='launched')
         team_case.save_case(directory, m)
         return directory, m

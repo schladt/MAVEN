@@ -73,6 +73,23 @@ def worker_number(home, machine, project, assignment, *, session=None, occupied)
         return _number(db, key, assignment, record_uuid(session) if session is not None else assignment, occupied)
 
 
+def worker_hold(home, machine, project, assignment, session, number):
+    """Inspect the original number without allocating or reopening a missing hold."""
+    key = machine_id(machine), record_uuid(project), record_uuid(assignment), record_uuid(session), number
+    home = Path(home)
+    root = home / 'runtime'
+    path = root / 'addressing.sqlite3'
+    _directory(home, private=True, create=False)
+    _directory(root, private=True, create=False)
+    _private_database(path, create=False)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        row = db.execute('SELECT state FROM workers WHERE machine=? AND project=? AND assignment=? AND session=? AND number=?',
+                         key).fetchone()
+        if row is None:
+            raise ValueError('No matching assignment/session number hold')
+        return row[0]
+
+
 def worker_state(home, machine, project, assignment, session, state):
     """Only 'closed' releases the number. A delayed update cannot reopen an old assignment."""
     if state not in ('active', 'resumable', 'incomplete', 'closed'):

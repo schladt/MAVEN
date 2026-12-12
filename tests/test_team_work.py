@@ -45,7 +45,9 @@ class WorkerEvidenceTests(unittest.TestCase):
         with LocalApplication().local(self.root, project_id=project) as store:
             local_write(store, store.orient()['token'], 'task', {'title': 'Practice', 'state': 'in_progress',
                         'added_on': '2026-12-11'}, 'Synthetic assignment', record_id=task)
-        self.directory, self.m = team_case.init_case(self.root, project, task, 'work-node', 'wrk', 'demo', 'fixture', [],
+        from team_home_fixture import configure_addresses
+        configure_addresses(self.home, self.root, 'demo')
+        self.directory, self.m = team_case.init_case(self.root, project, task, 'work-node', 'wrk', 'fixture', occupied=[],
                                                      brief='MAVEN-Team: {"required_clis":["fixture-review"]}\nOnly synthetic test files.')
         self.session_file = base / ('2026-12-11_' + self.m['session_id'] + '.jsonl')
         self.m.update(state='launched', terminal='t4')
@@ -70,15 +72,22 @@ class WorkerEvidenceTests(unittest.TestCase):
         with patch.object(sys, 'stdin', SimpleNamespace(buffer=BytesIO(data))):
             return args.run(args)
 
-    def entries(self, *, bridge=False):
+    def entries(self, *, bridge=False, receipt=False, call_id='call-1'):
         name = 'bash' if bridge else 'mcp__maven_context'
         args = {'command': 'mcp__maven_context ' + shlex.quote(str(self.root))} if bridge else {'cwd': str(self.root)}
         context = {'status': 'consulted', 'team_role': 'worker', 'active': {'root': str(self.root),
                    'project_id': self.m['project_id'], 'brief': 'private context must not be copied'}}
+        if receipt:
+            if bridge:
+                args['command'] += ' --view receipt'
+            else:
+                args['view'] = 'receipt'
+            context = {'status': 'partial', 'team_role': 'worker', 'project_id': self.m['project_id'],
+                       'root_sha256': hashlib.sha256(str(self.root).encode()).hexdigest()}
         return [{'type': 'session', 'cwd': str(self.root), 'id': self.m['session_id']},
                 {'type': 'message', 'message': {'role': 'assistant', 'content': [{'type': 'thinking',
-                 'thinking': 'not public testimony'}, {'type': 'toolCall', 'id': 'call-1', 'name': name, 'arguments': args}]}},
-                {'type': 'message', 'message': {'role': 'toolResult', 'toolName': name, 'toolCallId': 'call-1',
+                 'thinking': 'not public testimony'}, {'type': 'toolCall', 'id': call_id, 'name': name, 'arguments': args}]}},
+                {'type': 'message', 'message': {'role': 'toolResult', 'toolName': name, 'toolCallId': call_id,
                  'isError': False, 'content': [{'type': 'text', 'text': json.dumps(context)}]}}]
 
     def transcript(self, rows):
@@ -138,6 +147,7 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.assertEqual((blocked['status'], blocked['missing_clis']), ('blocked', ['fixture-review']))
         self.assertEqual(team_case.load_case(self.directory)['state'], 'launched')
         self.assertEqual((self.directory / 'hello.json').read_bytes(), original)
+        self.assertIs(team_case.load_case(self.directory)['ever_ready'], True)
         self.assertEqual(self.cmd('report', self.report())['status'], 'blocked')
         with patch.dict(os.environ, MAVEN_ROLE='leader'):
             self.assertEqual(self.cmd('checkin'), blocked)
@@ -235,12 +245,89 @@ class WorkerEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             work.verify_context(self.m, self.session_file, 'wrong-call')
 
+    def test_truncated_omp_display_is_not_proof_but_standalone_compact_retry_is(self):
+        rows = self.entries(bridge=True)
+        block = rows[-1]['message']['content'][0]
+        full = json.loads(block['text'])
+        full['active']['brief'] = 'x' * 98000
+        line = json.dumps(full)
+        # Native bash display, not the raw-output artifact. Its visible prefix includes the correct identity.
+        block['text'] = (line[:765] + '…\n\n[Some lines truncated to 768 bytes. '
+                         'Use local://1.log:raw:1-1 to read line 1 whole]')
+        self.transcript(rows)
+        failure = self.cmd('hello')
+        self.assertEqual(failure['status'], 'blocked')
+        self.assertIn('--view receipt', failure['next_action'])
+        self.assertFalse((self.directory / 'hello.json').exists())
+
+        retry = self.entries(bridge=True, receipt=True, call_id='fresh')[1:]
+        self.transcript(rows + retry)
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.assertEqual(team_case.private_read(self.directory, 'hello.json')['context_call_id'], 'fresh')
+        work.verify_context(self.m, self.session_file, 'fresh')
+        with self.assertRaises(ValueError):
+            work.verify_context(self.m, self.session_file, 'call-1')
+
+    def test_large_direct_context_and_opaque_rows_need_no_private_artifact(self):
+        rows = self.entries()
+        block = rows[-1]['message']['content'][0]
+        full = json.loads(block['text'])
+        full['active']['brief'] = 'x' * 98000
+        block['text'] = json.dumps(full)
+        self.transcript(rows)
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.assertNotIn(b'xxxx', (self.directory / 'hello.json').read_bytes())
+
+        oversized = self.entries(call_id='too-large')[1:]
+        full['active']['brief'] = 'x' * work.SESSION_LINE_LIMIT
+        oversized[-1]['message']['content'][0]['text'] = json.dumps(full)
+        opaque = {'type': 'message', 'message': {'role': 'user', 'content': full['active']['brief']}}
+        self.transcript(rows + oversized)
+        self.assertEqual(self.cmd('hello')['status'], 'blocked')  # No fallback to call-1.
+        retry = self.entries(receipt=True, call_id='after-opaque')[1:]
+        self.transcript(rows + oversized + [opaque] + retry)
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.assertEqual(team_case.private_read(self.directory, 'hello.json')['context_call_id'], 'after-opaque')
+
+    def test_later_invalid_receipt_cannot_fall_back_to_earlier_context(self):
+        good = self.entries()
+        for label in ('status', 'role', 'project', 'root', 'cwd', 'session-id', 'id', 'duplicate', 'failed',
+                      'filter', 'private', 'ambiguous-id'):
+            with self.subTest(label=label):
+                rows = self.entries(bridge=label in ('filter', 'ambiguous-id'), receipt=True, call_id='retry')[1:]
+                call, msg = rows[0]['message']['content'][1], rows[1]['message']
+                block = msg['content'][0]
+                result = json.loads(block['text'])
+                if label in ('status', 'role', 'project', 'root'):
+                    key = {'status': 'status', 'role': 'team_role', 'project': 'project_id', 'root': 'root_sha256'}[label]
+                    result[key] = 'wrong'
+                    block['text'] = json.dumps(result)
+                elif label == 'cwd':
+                    call['arguments']['cwd'] = str(self.home)
+                elif label == 'session-id':
+                    call['arguments']['session_id'] = uid()
+                elif label == 'id':
+                    msg['toolCallId'] = 'some-other-call'
+                elif label == 'duplicate':
+                    block['text'] = '{"team_role":"leader",' + block['text'][1:]
+                elif label == 'failed':
+                    msg['isError'] = True
+                elif label == 'filter':
+                    call['arguments']['command'] += ' | jq -c .'
+                elif label == 'ambiguous-id':
+                    rows[0]['message']['content'].append({**call, 'arguments': {'command': 'echo manufactured'}})
+                else:
+                    block['visibility'] = 'private'
+                self.transcript(good + rows)
+                self.assertEqual(self.cmd('hello')['status'], 'blocked')
+                self.assertFalse((self.directory / 'hello.json').exists())
+
     def test_resumed_hello_needs_new_call_and_result_after_the_pinned_eof(self):
         self.start()
         event = self.event()
         self.assertEqual(self.cmd('journal', event)['status'], 'journaled')
         old_hello = team_case.private_read(self.directory, 'hello.json')
-        rows = self.entries()
+        rows = self.entries(bridge=True, receipt=True)
         call = payload(rows[1]).replace(b'call-1', b'call-2')
         result = payload(rows[2]).replace(b'call-1', b'call-2')
         with self.session_file.open('ab') as f:

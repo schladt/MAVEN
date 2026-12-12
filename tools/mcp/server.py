@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from functools import wraps
+from hashlib import sha256
 from inspect import signature
 import json
 from pathlib import Path
@@ -150,9 +151,17 @@ def create_server(application=None):
 
     @server.tool(annotations=local_hint)
     @guarded
-    def maven_context(cwd: str, session_id: str | None = None) -> dict[str, Any]:
-        """Load local workspace and Nexus context plus the serving build. Optional session_id is your own current native OMP UUID for an existing enrollment, never a peer's. No team or Herdr required."""
+    def maven_context(cwd: str, session_id: str | None = None,
+                      view: Literal['full', 'receipt'] = 'full') -> dict[str, Any]:
+        """Load local workspace and Nexus context plus the serving build. For worker hello, view=receipt performs the same consult but returns only status, connection role and selected project/root proof. Optional session_id is your own current native OMP UUID for an existing enrollment, never a peer's. No team or Herdr required."""
         result = consult(app, cwd)
+        if view == 'receipt':
+            active = result['active']
+            if active is None:
+                return result  # Preserve the failed consultation and its recovery instruction.
+            return {**{k: result[k] for k in ('status', 'error', 'next_action') if k in result},
+                    'team_role': 'worker' if is_worker() else 'leader', 'project_id': active['project_id'],
+                    'root_sha256': sha256(active['root'].encode()).hexdigest()}
         result['serving_build'] = SERVING_BUILD
         identity = expected_identity(app.home, cwd, result, session_id)
         if identity is not None:

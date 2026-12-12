@@ -24,6 +24,8 @@ from tools.team_proposals import validate as validate_proposal
 DOC_LIMIT = 64 * 1024
 JOURNAL_LIMIT = 1024 * 1024
 MAX_EVENTS = 1024
+SESSION_LINE_LIMIT = 2 * 1024 * 1024
+SESSION_SCAN_LIMIT = 512 * 1024 * 1024
 IDS = ('project_id', 'assignment_id', 'session_id')
 BASE = {'schema', *IDS}
 ACTORS = ('owner', 'worker', 'leader')
@@ -282,16 +284,31 @@ def _public(block):
             and not block.get('hidden') and block.get('visibility') in (None, 'public'))
 
 
-def _is_context_call(block, cwd):
+def _context_request(block, m):
+    """None for unrelated calls, 'invalid' for a context call that cannot prove this scope."""
     name, args = block.get('name'), block.get('arguments')
-    if block.get('type') != 'toolCall' or not isinstance(args, dict):
-        return False
+    if not isinstance(args, dict):
+        return 'invalid' if name in CONTEXT_TOOLS else None
+    cwd = m['cwd']
     if name in CONTEXT_TOOLS:
-        return args == {'cwd': cwd}
-    # On omp installations exposing MCP via the tool-command bridge, accept only
-    # this exact standalone shell invocation. Never infer provenance from stdout.
-    return name == 'bash' and not args.get('async') and not args.get('pty') and not args.get('name') and \
-        args.get('command') == 'mcp__maven_context ' + shlex.quote(cwd)
+        view = args.get('view', 'full')
+        if (args.keys() <= {'cwd', 'session_id', 'view'} and args.get('cwd') == cwd and
+                args.get('session_id', m['session_id']) == m['session_id'] and view in ('full', 'receipt')):
+            return view
+        return 'invalid'
+    # Match the standalone bridge command, never a filter, wrapper or pasted output.
+    command = args.get('command')
+    if name != 'bash' or not isinstance(command, str) or not command.startswith('mcp__maven_context '):
+        return None
+    exact = 'mcp__maven_context ' + shlex.quote(cwd)
+    if (args.keys() <= {'i', 'command', 'async', 'pty', 'name', 'ready', 'notify', 'timeout'} and
+            not any(args.get(k) for k in ('async', 'pty', 'name', 'ready'))):
+        command = command.removesuffix(' --session-id ' + m['session_id'])
+        if command == exact or command == exact + ' --view full':
+            return 'full'
+        if command == exact + ' --view receipt':
+            return 'receipt'
+    return 'invalid'
 
 
 @contextmanager
@@ -322,7 +339,7 @@ def _session_stream(path):
 
 
 def _prefix(stream, start, size):
-    _require(type(size) is int and stream.tell() <= size <= 512 * 1024 * 1024,
+    _require(type(size) is int and stream.tell() <= size <= SESSION_SCAN_LIMIT,
              'Resume needs a bounded, complete prior session prefix.')
     stream.seek(start)
     remaining = size - start
@@ -347,6 +364,49 @@ def pin_resume_boundary(path):
         return {'size': info.st_size, 'dev': info.st_dev, 'ino': info.st_ino, 'sha256': sha}
 
 
+def _session_rows(stream, end):
+    """Read the snapshot in bounded pieces; an opaque row is a barrier, never evidence."""
+    pos = stream.tell()
+    limit = pos + SESSION_SCAN_LIMIT
+    opaque = False
+    while pos < end:
+        line = stream.readline(min(SESSION_LINE_LIMIT + 1, end - pos))
+        pos += len(line)
+        _require(pos <= limit, 'Worker hello exceeds the session inspection limit.')
+        if not line.endswith(b'\n'):
+            _require(line and pos < end, 'Worker session has a partial record.')
+            opaque = True
+        elif opaque or len(line) > SESSION_LINE_LIMIT:
+            opaque = False
+            yield None
+        else:
+            row = _decode(line)
+            _require(isinstance(row, dict))
+            yield row
+
+
+def _context_matches(text, view, m):
+    try:
+        result = decode_json(text)
+    except InvalidJSON:
+        # OMP can include an elision marker and a human-readable artifact footer.
+        # Never reconstruct the JSON, follow the artifact, or accept a partial projection.
+        return False
+    if (not isinstance(result, dict) or result.get('status') not in ('consulted', 'partial') or
+            result.get('team_role') != 'worker'):
+        return False
+    if view == 'receipt':
+        return (result.get('project_id') == m['project_id'] and
+                result.get('root_sha256') == hashlib.sha256(m['cwd'].encode()).hexdigest())
+    active = result.get('active')
+    return isinstance(active, dict) and active.get('project_id') == m['project_id'] and active.get('root') == m['cwd']
+
+
+_RECEIPT_RECOVERY = ('In the assigned worker connection call maven_context with the exact project cwd and view="receipt" '
+                     '(bash: mcp__maven_context <shell-quoted-project-root> --view receipt, with no pipe or wrapper), '
+                     'then rerun maven-team hello in that terminal.')
+
+
 def _worker_context(path, m, required_id=None):
     """Project only the correlated public tool result; never retain text or thinking blocks."""
     from tools.team_launch import same_cwd
@@ -365,17 +425,13 @@ def _worker_context(path, m, required_id=None):
             # result, even half of a matching pair, can attest the new worker.
         elif m.get('prior_launch'):
             raise EvidenceError('The resumed launch has no pinned transcript boundary.')
-        total = 0
+        # A pinned verification stops at the original receipt, not subsequent work.
         call = proof = None
-        while True:
-            line = stream.readline(2 * 1024 * 1024 + 1)
-            if not line:
-                break
-            total += len(line)
-            _require(len(line) <= 2 * 1024 * 1024 and total <= 32 * 1024 * 1024 and line.endswith(b'\n'),
-                     'Worker session is partial or exceeds the hello inspection limit.')
-            entry = _decode(line)
-            _require(isinstance(entry, dict))
+        seen_calls = set()
+        for entry in _session_rows(stream, info.st_size):
+            if entry is None:
+                call = proof = None  # An uninspected row could contain a newer or conflicting call.
+                continue
             if entry.get('type') != 'message' or not _public(entry):
                 continue
             msg = entry.get('message')
@@ -384,11 +440,20 @@ def _worker_context(path, m, required_id=None):
                 continue
             if msg.get('role') == 'assistant' and isinstance(msg.get('content'), list):
                 for block in msg['content']:
-                    if _public(block) and _is_context_call(block, m['cwd']):
-                        call = (_id(block.get('id')), block['name'])
+                    if not _public(block) or block.get('type') != 'toolCall':
+                        continue
+                    ident = block.get('id')
+                    if isinstance(ident, str) and 0 < len(ident) <= 192:
+                        if ident in seen_calls:
+                            call = proof = None  # A result with this ID cannot distinguish the two commands.
+                            continue
+                        seen_calls.add(ident)
+                    view = _context_request(block, m)
+                    if view is not None:
+                        call = None if view == 'invalid' else (_id(block.get('id')), block['name'], view)
                         proof = None
-            elif msg.get('role') == 'toolResult' and call and (msg.get('toolCallId'), msg.get('toolName')) == call:
-                call_id, _ = call
+            elif msg.get('role') == 'toolResult' and call and (msg.get('toolCallId'), msg.get('toolName')) == call[:2]:
+                call_id, _, view = call
                 call = None
                 content = msg.get('content')
                 if msg.get('isError') is not False or not isinstance(content, list) or len(content) != 1:
@@ -396,14 +461,11 @@ def _worker_context(path, m, required_id=None):
                 block = content[0]
                 if not _public(block) or block.get('type') != 'text' or not isinstance(block.get('text'), str):
                     continue
-                result = _decode(block['text'].encode('utf-8'))
-                if (isinstance(result, dict) and result.get('status') in ('consulted', 'partial') and
-                        result.get('team_role') == 'worker' and isinstance(result.get('active'), dict) and
-                        result['active'].get('project_id') == m['project_id'] and result['active'].get('root') == m['cwd']):
+                if _context_matches(block['text'], view, m):
                     proof = call_id
                     if proof == required_id:
                         return proof  # Do not inspect the worker's subsequent conversation.
-    _require(proof is not None, 'Run maven_context for the exact project in the actual worker connection, then submit hello.')
+    _require(proof is not None, _RECEIPT_RECOVERY)
     return proof
 
 
@@ -439,6 +501,8 @@ def _worker_command(action, directory):
             if missing:
                 check = {'resolved_clis': resolved, 'missing_clis': missing}
                 changed = m.get('worker_path_blocked') != check or m['state'] != 'launched'
+                if m['state'] == 'ready':
+                    m['ever_ready'] = True
                 m.update(worker_path_blocked=check, state='launched')
                 result = path_blocked(m)
                 if changed:
@@ -475,7 +539,7 @@ def _worker_command(action, directory):
                              'Existing hello is not the prior launch pinned by the leader.')
                     if resumed:
                         verify_context(m, obs['session_file'], previous['context_call_id'])
-                    if previous.get('resolved_clis') != resolved:
+                    if previous.get('resolved_clis') != resolved or previous['context_call_id'] != doc['context_call_id']:
                         case.private_write(directory, 'hello.json', doc)
             if 'worker_path_blocked' in m:
                 del m['worker_path_blocked']

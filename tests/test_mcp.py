@@ -1,5 +1,6 @@
 """Exercise the installed-protocol surface with actual stdio subprocesses and no cloud config."""
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 import json
 import sys
@@ -152,6 +153,8 @@ class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
             async with connect() as leader:
                 context = await call(leader, 'maven_context', {'cwd': str(root)})
                 self.assertNotIn('team_role', context)
+                leader_receipt = await call(leader, 'maven_context', {'cwd': str(root), 'view': 'receipt'})
+                self.assertEqual(leader_receipt['team_role'], 'leader')
                 write = {**selected, 'expected_token': context['active']['token'], 'kind': 'brief',
                          'data': {'purpose': 'Leader-authored fixture'}, 'reason': 'Synthetic project'}
                 saved = await call(leader, 'maven_local_write', write)
@@ -162,6 +165,15 @@ class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
                 context = await call(worker, 'maven_context', {'cwd': str(root)})
                 self.assertEqual(context['team_role'], 'worker')
                 self.assertEqual(context['active']['token'], saved['token'])
+                child = root / 'nested'
+                child.mkdir()
+                receipt = await call(worker, 'maven_context', {'cwd': str(child), 'view': 'receipt'})
+                self.assertEqual(receipt, {**{k: context[k] for k in ('status', 'error', 'next_action')},
+                                           'team_role': 'worker', 'project_id': project,
+                                           'root_sha256': sha256(str(root).encode()).hexdigest()})
+                unavailable = await call(worker, 'maven_context', {'cwd': str(ordinary), 'view': 'receipt'})
+                self.assertEqual(unavailable['status'], 'unavailable')
+                self.assertNotIn('root_sha256', unavailable)
                 orient = await call(worker, 'maven_orient', {'cwd': str(root)})
                 self.assertEqual(orient['brief']['data']['purpose'], 'Leader-authored fixture')
                 inventory = await call(worker, 'maven_local_read', {**selected, 'kind': 'brief'})

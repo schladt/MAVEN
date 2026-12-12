@@ -331,10 +331,10 @@ def _prepare(directory, m, path):
 def _launch_intent(directory, m, selector):
     argv = ['/bin/sh', '-c', 'umask 077; exec "$@"', 'maven-worker', m['worker_omp'],
             '--session-dir', m['session_dir'], *selector, '--no-title']
-    prompt = (f'Worker startup only. Call maven_context with exact cwd {m["cwd"]} '
-              f'(if exposed through bash, run exactly: mcp__maven_context {shlex.quote(m["cwd"])}). '
+    prompt = (f'Worker startup only. In this connection call maven_context with exact cwd {m["cwd"]} and view="receipt" '
+              f'(through bash, run exactly: mcp__maven_context {shlex.quote(m["cwd"])} --view receipt). '
               f'Then run maven-team hello --directory {shlex.quote(str(directory))}. '
-              'Until leader status is ready, do not perform the assignment. '
+              'Until leader status is ready, do not perform the assignment. Then load normal context before working. '
               f'Your staged brief is {directory / "brief.md"}. Do not use terminal input to rename yourself.')
     if m.get('prior_launch'):
         prompt += ' This is a resumed session: obtain a new worker context result; do not replay earlier actions.'
@@ -409,6 +409,8 @@ def _status(directory, m, call):
             prior['retired'] = True
     except (ValueError, OSError) as exc:
         updates = dict(state='launched', observed_name=name)
+        if m['state'] == 'ready':
+            updates['ever_ready'] = True
         if session:
             updates['session_file'] = session
         if any(m.get(k) != v for k, v in updates.items()):
@@ -416,7 +418,7 @@ def _status(directory, m, call):
             save_case(directory, m)
         return _hold(directory, m, exc) | {'terminal_status': terminal_status}
     if m.get('state') != 'ready' or m.get('session_file') != session or m.get('observed_name') != name:
-        m.update(state='ready', observed_name=name, session_file=session)
+        m.update(state='ready', ever_ready=True, observed_name=name, session_file=session)
         save_case(directory, m)
     return {k: m[k] for k in ('project_id','assignment_id','session_id','cwd','machine','profile','name','terminal','session_file')} | {
         'status': 'ready', 'directory': str(directory), 'observed_name': name, 'role': 'worker',
@@ -441,9 +443,8 @@ def spawn(args):
     with Path(args.brief_file).open('rb') as f:
         brief = f.read(65537).decode('utf-8')
     with _core(args.machine) as call:
-        occupied = _occupied(Path.home().resolve(strict=True), args.slug, args.nickname)
         directory, _ = init_case(Path(args.cwd), args.project, args.assignment, args.machine, args.nickname,
-                                 args.slug, args.profile, occupied, brief=brief, core=call)
+                                 args.profile, brief=brief, core=call, asserted_slug=args.slug)
         with case_lock(directory):
             m = load_case(directory)
             try:
@@ -509,8 +510,9 @@ def resume(args):
 
 def register(subparsers):
     launch = subparsers.add_parser('spawn', help='stage and start one fresh local OMP worker in Herdr')
-    for option in ('cwd','project','assignment','machine','nickname','slug','profile','brief-file'):
+    for option in ('cwd','project','assignment','machine','nickname','profile','brief-file'):
         launch.add_argument('--' + option, required=True)
+    launch.add_argument('--slug', help='optional assertion of the project label or stored slug; never overrides its address')
     launch.set_defaults(run=spawn)
     reopen = subparsers.add_parser('resume', help='resume one explicitly retained, stopped worker by its exact session file')
     reopen.add_argument('--directory', required=True)

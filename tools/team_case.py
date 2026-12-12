@@ -12,7 +12,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from .address_local import worker_number
-from .address_names import canonical_name, machine_id, machine_nickname, validate_slug
+from .address_names import canonical_name, machine_id, machine_nickname
+from .address_registry import stored_slug
 from .reconcile_records import record_uuid
 from .team_policy import leader_only
 from .turn_memory import LocalApplication
@@ -157,7 +158,7 @@ def _binding(cwd, project, task, *, starting, active=False):
             if active and row['data'].get('state') != 'in_progress':
                 raise TeamInputError('The assignment task is not in progress; use file check-in, not terminal input.')
             yield (str(app.home), {key: store.binding[key] for key in ('instance_id', 'recovery_epoch')},
-                   row['data'].get('team_assignment'))
+                   row['data'].get('team_assignment'), store.selection['label'])
     finally:
         app.close()
 
@@ -210,7 +211,7 @@ def bound_case(directory, *, _recover_preparation=False, active=False):
         raise TeamInputError('Assignment manifest does not identify this exact session directory.')
     _private_dir(directory.parent)
     _private_dir(directory.parent.parent)
-    with _binding(Path(m['cwd']), record_uuid(m['project_id']), m['assignment_id'], starting=False, active=active) as (home, binding, claim):
+    with _binding(Path(m['cwd']), record_uuid(m['project_id']), m['assignment_id'], starting=False, active=active) as (home, binding, claim, _):
         if home != m['home'] or binding != m['binding']:
             raise TeamInputError('Assignment no longer belongs to the selected installation and project binding.')
         if not (_recover_preparation and claim is None) and claim != _task_identity(directory, m):
@@ -227,7 +228,7 @@ def save_case(directory, manifest):
     private_write(directory, 'manifest.json', manifest)
 
 
-def init_case(cwd, project_id, assignment_id, machine, nick, slug, profile, occupied, *, brief, core=None):
+def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, core=None, occupied=None, asserted_slug=None):
     """Prepare exactly one fresh session per assignment; a retry recovers its UUID, not a second worker."""
     leader_only('spawn a team worker')
     root = _canonical(cwd)
@@ -237,10 +238,10 @@ def init_case(cwd, project_id, assignment_id, machine, nick, slug, profile, occu
     if not isinstance(brief, str) or not brief.strip() or len(brief.encode()) > 64 * 1024:
         raise TeamInputError('Supply a nonempty sanitized brief of at most 64 KiB.')
     scope = dict(cwd=str(root), project_id=record_uuid(project_id), assignment_id=assignment,
-                 machine=machine_id(machine), nickname=machine_nickname(nick), slug=validate_slug(slug),
+                 machine=machine_id(machine), nickname=machine_nickname(nick),
                  profile=machine_id(profile), brief_sha256=hashlib.sha256(brief.encode()).hexdigest())
     with _binding(root, project_id, assignment, starting=True) as snapshot:
-        home, binding, claim = snapshot
+        home, binding, claim, label = snapshot
     _private_dir(base, create=True)
     parent = _private_dir(base / assignment, create=True)
     with case_lock(parent):
@@ -268,7 +269,16 @@ def init_case(cwd, project_id, assignment_id, machine, nick, slug, profile, occu
                     raise TeamInputError('Prepared CLI requirements differ from the original brief; do not launch.')
             _claim_task(directory, previous)
             return directory, previous
-        m = dict(scope, schema=1, home=home, binding=binding, session_id=session, terminal=None, state='prepared')
+        # A prepared worker retains its actual address even after a project rename.
+        # Only a new assignment consults the UUID→slug registry; don't nest Home
+        # and project binding locks (the active project can itself be Home).
+        slug = stored_slug(Path(home), project_id, label)
+        if asserted_slug is not None and asserted_slug not in (slug, label):
+            raise TeamInputError(f'Bound project uses {slug!r}; omit --slug to use its stored address.')
+        if occupied is None:
+            from .team_launch import _occupied
+            occupied = _occupied(Path.home().resolve(strict=True), slug, nick)
+        m = dict(scope, slug=slug, schema=1, home=home, binding=binding, session_id=session, terminal=None, state='prepared')
         members = team_revival.stage(core, m, brief)
         if members is not None:
             m['revival_scope'] = members

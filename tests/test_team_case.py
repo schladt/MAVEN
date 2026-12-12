@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from team_home_fixture import configure_addresses
 from tools import team_case as case
 from tools import team_launch as launch
 from tools.memory.boundary import save_private
@@ -32,6 +33,7 @@ class TeamCaseTests(unittest.TestCase):
         self.binding = dict(root=str(self.root), project_id=self.project, schema=2,
                             instance_id=uid(), recovery_epoch=uid())
         save_private(self.root, '.maven/project.json', self.binding)
+        configure_addresses(self.home, self.root, 'test')
         with LocalApplication().local(self.root, project_id=self.project) as store:
             local_write(store, store.orient()['token'], 'task',
                         dict(title='Practice', state='in_progress', added_on='2026-12-11'),
@@ -39,7 +41,7 @@ class TeamCaseTests(unittest.TestCase):
 
     def start(self, **changes):
         args = dict(cwd=self.root, project_id=self.project, assignment_id=self.task, machine='node1',
-                    nick='mac', slug='test', profile='fixture', occupied={1}, brief='Check synthetic inputs only.')
+                    nick='mac', profile='fixture', occupied={1}, brief='Check synthetic inputs only.')
         return case.init_case(**(args | changes))
 
     def test_tool_only_brief_pins_requirements_without_requiring_revival(self):

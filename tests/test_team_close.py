@@ -403,3 +403,94 @@ class CloseCase(unittest.TestCase):
             self.invoke()
         self.observed.assert_not_called()
         self.leases.assert_not_called()
+
+    def pre_hello(self):
+        for name in ('hello.json', 'journal.jsonl', 'report.json'):
+            (self.d / name).unlink()
+        self.child_file.unlink()
+        self.artifacts.rmdir()
+        self.m.update(state='launched', observed_name=None, launch_argv=[
+            '/bin/sh', '-c', 'umask 077; exec "$@"', 'maven-worker', '/bin/omp', '--session-dir',
+            str(self.session.parent), '--session-id', self.s, '--no-title', '--', '/callsign demo-mac-worker-1', 'Bootstrap'])
+        self.m.pop('session_file')
+        case.save_case(self.d, self.m)
+        # Bootstrap shell probe interrupted before publishing a result: never claim zero shell calls.
+        lines(self.session, [*self.rows[:2], call('probe','bash',command='command -v hc')])
+
+    def test_never_started_absent_retains_diagnostics_open_task_and_respects_collective(self):
+        self.pre_hello()
+        self.terminal = 'absent'
+        original = self.session.read_bytes()
+        review = self.invoke('--never-started')
+        self.assertEqual(review['status'], 'review_required', review)
+        self.assertEqual(self.held(), 'active')
+        pin = review['evidence_sha256']
+        answer = self.invoke('--never-started','--attest-unaccepted',pin)
+        self.assertEqual(answer['status'], 'closed', answer)
+        self.assertEqual(answer['disposition'], 'never_started')
+        self.assertEqual(self.session.read_bytes(), original)
+        self.assertTrue(self.publish_gate.is_file())
+        self.assertEqual(self.task_data()['state'], 'open')
+        self.assertEqual(self.task_data()['team_close']['evidence_sha256'], pin)
+        self.assertEqual(self.invoke('--never-started'), answer)
+        self.assertEqual(worker_number(self.home, 'machine', self.p, uid(), session=uid(), occupied=[1]), 2)
+        self.assertEqual(worker_number(self.home, 'machine', self.p, uid(), session=uid(), occupied=[]), 1)
+        self.removed.assert_not_called()
+
+    def test_never_started_finished_empty_session_and_partial_receipt(self):
+        self.pre_hello()
+        self.session.unlink()
+        self.publish_gate.unlink()
+        pin = self.invoke('--never-started')['evidence_sha256']
+        with patch.object(case, 'save_case', side_effect=OSError('interrupted')):
+            self.assertEqual(self.invoke('--never-started','--attest-unaccepted',pin)['status'], 'incomplete')
+        self.assertEqual(read_private(self.receipt)['phase'], 'reviewed')
+        self.assertEqual(self.task_data()['state'], 'open')
+        self.assertEqual(self.held(), 'active')
+        self.assertEqual(self.invoke('--never-started')['status'], 'closed')
+        self.assertEqual(self.terminal, 'finished')
+        self.assertEqual(self.held(), 'closed')
+        self.leases.assert_called_with(self.m, [self.s])
+        self.removed.assert_not_called()
+
+    def test_never_started_live_reused_lease_or_changed_pin(self):
+        self.pre_hello()
+        self.terminal = 'live'
+        self.assertEqual(self.invoke('--never-started')['status'], 'incomplete')
+        self.observed.side_effect = ValueError('Herdr terminal identity changed')
+        self.assertEqual(self.invoke('--never-started')['status'], 'incomplete')
+        self.observed.side_effect = None
+        self.observed.return_value = 'absent'
+        self.leases.side_effect = close.Incomplete('Held or unknown lease')
+        self.assertEqual(self.invoke('--never-started')['status'], 'incomplete')
+        self.leases.side_effect = None
+        pin = self.invoke('--never-started')['evidence_sha256']
+        lines(self.session, self.rows[:2])
+        changed = self.invoke('--never-started','--attest-unaccepted',pin)
+        self.assertEqual(changed['status'], 'review_required')
+        self.assertNotEqual(changed['evidence_sha256'], pin)
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.held(), 'active')
+
+    def test_never_started_prior_ready_resume_or_recorded_work_refused(self):
+        self.pre_hello()
+        for changes in ({'state':'ready'}, {'state':'incomplete','ever_ready':True}, {'prior_launch':{}},
+                        {'resume_boundary':{}}, {'launch_history':[]}):
+            with self.subTest(changes=changes):
+                case.save_case(self.d, {**self.m, **changes})
+                self.assertEqual(self.invoke('--never-started')['status'], 'incomplete')
+        case.save_case(self.d, self.m)
+        for name in ('hello.json','report.json','journal.jsonl','unreviewed.json'):
+            with self.subTest(name=name):
+                case.private_create(self.d, name, self.event)
+                self.assertEqual(self.invoke('--never-started')['status'], 'incomplete')
+                self.assertFalse(self.receipt.exists())
+                (self.d / name).unlink()
+        for rows in ([call('change', 'write', path='output')], [
+                call('published', 'bash', command='maven-team hello --directory ...'),
+                result('published', 'bash', json.dumps({'status':'hello', 'session_id':self.s}))]):
+            lines(self.session, [*self.rows[:2], *rows])
+            self.assertEqual(self.invoke('--never-started')['status'], 'incomplete')
+            self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.task_data()['state'], 'in_progress')
+        self.assertEqual(self.held(), 'active')

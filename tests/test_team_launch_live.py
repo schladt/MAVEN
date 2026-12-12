@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
+from team_home_fixture import configure_addresses
 from tools import team_launch as launch
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
@@ -153,13 +154,14 @@ class LiveSmoke(unittest.TestCase):
         project_id,assignment = str(uuid4()),str(uuid4())
         save_private(project,'.maven/project.json',dict(schema=2,root=str(project),project_id=project_id,
                      instance_id=str(uuid4()),recovery_epoch=str(uuid4())))
+        configure_addresses(install, project, 'demo')
         with LocalApplication().local(project,project_id=project_id) as store:
             local_write(store,store.orient()['token'],'task',dict(title='Synthetic launch',state='open',added_on='2026-12-11'),
                         'Synthetic smoke only',record_id=assignment)
         brief=base/'brief'
         brief.write_text('Inspect the synthetic fixture only after a genuine ready status.')
         args=SimpleNamespace(cwd=str(project),project=project_id,assignment=assignment,machine=machine,nickname='box',
-                             slug='demo',profile='default',brief_file=brief)
+                             slug=None,profile='default',brief_file=brief)
         result=launch.spawn(args)
         self.assertEqual(result['status'],'hold',result)
         terminal=result['terminal']

@@ -73,6 +73,8 @@ class RevivalTests(unittest.TestCase):
         self.project, self.task, self.leader, self.partner = (uid() for _ in range(4))
         save_private(self.root, '.maven/project.json', {'schema': 2, 'root': str(self.root), 'project_id': self.project,
                                                        'instance_id': uid(), 'recovery_epoch': uid()})
+        from team_home_fixture import configure_addresses
+        configure_addresses(self.home, self.root, 'test')
         self.data = {'title': 'Disposable', 'state': 'in_progress', 'added_on': '2026-12-11'}
         with LocalApplication().local(self.root, project_id=self.project) as store:
             local_write(store, store.orient()['token'], 'task', self.data, 'Synthetic assignment', record_id=self.task)
@@ -88,7 +90,7 @@ class RevivalTests(unittest.TestCase):
         self.peer(103, 't3', self.partner, 'explicit-partner')
         meta = {'partners': [{'session_id': self.partner, 'terminal': 't3'}], 'recurring': {'cadence_seconds': 30, 'stop_at': 10300},
                 'required_clis': ['jq']}
-        self.d, self.m = case.init_case(self.root, self.project, self.task, 'machine', 'mac', 'test', 'fixture', [],
+        self.d, self.m = case.init_case(self.root, self.project, self.task, 'machine', 'mac', 'fixture', occupied=[],
                                          core=self.core, brief=revival.HEADER + json.dumps(meta) + '\nRead the files.')
         self.worker = self.m['session_id']
         self.peer(102, 't2', self.worker, self.m['name'])

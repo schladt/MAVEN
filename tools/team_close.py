@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from tools import team_case, team_launch, team_proposals, team_work
-from tools.address_local import worker_state
+from tools.address_local import worker_hold, worker_state
 from tools.memory.validation import MemoryError as UnsafeData, reject_secrets
 from tools.memory.boundary import BoundaryError
 from tools.reconcile import local_write
@@ -26,6 +26,8 @@ from tools.uninstall.common import checked_path, file_digest, read_private, save
 
 _FAILURES = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, UnsafeData, BoundaryError,
              SetupPending, sqlite3.Error, subprocess.SubprocessError)
+_HAND_BACK = (' Keep this case and number held for protected leader review; reconcile effects separately '
+              'and stage any remaining work on a distinct task. Do not remove evidence to qualify.')
 
 
 class Incomplete(ValueError):
@@ -215,7 +217,7 @@ def _gate_pin(path, *, remove_pin=None):
         os.close(fd)
 
 
-def _native(directory, m):
+def _native(directory, m, *, pre_hello=False):
     sessions = directory / 'sessions'
     root = Path(m.get('session_file') or '')
     require(m.get('session_dir') == str(sessions) and root.parent == sessions and root.name.endswith('_' + m['session_id'] + '.jsonl'),
@@ -243,7 +245,7 @@ def _native(directory, m):
     ids, parents, named, requested, evidence = {}, {}, set(), set(), {}
     for path in sorted(files, key=lambda p: (p != root, p)):
         header, entries, children, pin = _transcript(path, m, path == root)
-        require(entries, 'Recover the missing public interactions for the exact root or child session.')
+        require(entries or pre_hello, 'Recover the missing public interactions for the exact root or child session.')
         sid = header['id']
         require(sid not in ids, 'Inspect duplicate native session identities.')
         ids[sid] = str(path)
@@ -261,7 +263,7 @@ def _native(directory, m):
             seen.add(current)
             current = parents[current]
     require(requested <= named, 'Recover every child transcript named in the native task results.')
-    require(evidence, 'No public interaction evidence exists; recover the original session.')
+    require(evidence or pre_hello, 'No public interaction evidence exists; recover the original session.')
     _lease(m, list(ids))
     return evidence, pins, ids
 
@@ -310,13 +312,15 @@ def _task(app, m, marker=None, *, readback=False):
         require(all(assignment.get(k) == m[k] for k in ('assignment_id','session_id','project_id','machine','number','name','cwd','profile','nickname'))
                 and assignment.get('directory') == str(team_case.assignment_path(m['cwd'], m['assignment_id'], m['session_id'])),
                 'The task no longer identifies this exact worker assignment; inspect the original record.')
-        if marker and data.get('team_close') == marker and data['state'] == 'completed':
+        unaccepted = marker and marker.get('disposition') == 'never_started'
+        if marker and data.get('team_close') == marker and (data['state'] in ('open', 'blocked') if unaccepted else data['state'] == 'completed'):
             return
         require(not readback, 'Inspect the closed task receipt; do not replay or overwrite a later task edit.')
         require(data['state'] in ('open', 'in_progress', 'blocked') and 'team_close' not in data,
                 'Inspect the independently closed, cancelled or replaced task; do not overwrite it.')
         if marker:
-            updated = {**data, 'state': 'completed', 'team_close': marker}
+            state = ('blocked' if data['state'] == 'blocked' else 'open') if unaccepted else 'completed'
+            updated = {**data, 'state': state, 'team_close': marker}
             result = local_write(store, token, 'task', updated, 'Verified local team close-out', record_id=m['assignment_id'])
             checked = store.lookup(m['assignment_id'], result['token'])
             require(checked and checked['record']['data'] == updated, 'Inspect the exact task readback without replaying the write.')
@@ -615,8 +619,116 @@ def _command(directory):
     return 'maven-team close --directory ' + shlex.quote(str(directory))
 
 
+def _pre_hello_history(entries, m):
+    # A missing worker-side file cannot negate a positive publication receipt.
+    # Unstructured diagnostics are not proof of inactivity; the leader reviews them.
+    for entry in entries.values():
+        if entry['role'] != 'tool':
+            continue
+        if entry['name'] in ('write', 'edit', 'ast_edit', 'task'):
+            return False
+        for text in entry.get('result', {}).get('text', ()):
+            if '"status"' not in text:
+                continue
+            for line in text.splitlines():
+                if not line.lstrip().startswith('{'):
+                    continue
+                try:
+                    doc = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(doc, dict) and (doc.get('status') in ('journaled', 'reported') or
+                        doc.get('status') in ('hello', 'ready') and doc.get('session_id') == m['session_id']):
+                    return False
+    return True
+
+
+def _never_started(directory, app, name, receipt, attestation):
+    """A handback, not a purge or a claim that the worker executed no commands."""
+    from tools import team_revival
+
+    fallback = _HAND_BACK
+    with team_case.case_lock(directory):
+        current = team_case.load_case(directory)
+        m = receipt['manifest'] if receipt else current
+        require(current == m or receipt and current == {**m, 'state': 'never_started'},
+                'The retained manifest changed; inspect the pinned launch.' + fallback)
+        args = m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], m['number']
+        held = worker_hold(*args)
+        require(held in ('active', 'incomplete') or receipt and receipt['phase'] == 'closed' and held == 'closed',
+                'Inspect the exact allocator hold before disposition.' + fallback)
+        require(m['state'] in ('launched', 'incomplete') and not m.get('ever_ready')
+                and not any(k in m for k in ('prior_launch', 'resume_boundary', 'launch_history', 'launch_id')),
+                'A never-ready handback requires the original pre-hello launch, not a ready or resumed case.' + fallback)
+        argv = m['launch_argv']
+        require(isinstance(argv, list) and '--' in argv
+                and argv[:argv.index('--')][-5:] == ['--session-dir', m['session_dir'], '--session-id', m['session_id'], '--no-title']
+                and '--resume' not in argv[:argv.index('--')], 'Inspect the original fresh launch selector.' + fallback)
+        require(isinstance(m['terminal'], str) and re.fullmatch(r't[0-9a-z]+', m['terminal'])
+                and type(m['terminal_created_at']) is int and m['session_dir'] == str(directory / 'sessions'),
+                'Recover the exact launch terminal receipt and private session directory.' + fallback)
+        require(team_launch.observe_terminal(m) in ('finished', 'absent'),
+                'Wait for the exact terminal to stop; never kill a replacement.' + fallback)
+        allowed = {'manifest.json', 'brief.md', 'sessions', 'journal.jsonl'}
+        if 'revival_scope' in m:
+            allowed.add(team_revival.FILE)
+            require(team_case.private_read(directory, team_revival.FILE) == team_revival.new_journal(m),
+                    'The coordination journal shows activity.' + fallback)
+        require(all(p.name in allowed for p in directory.iterdir()),
+                'A hello, report, proposal, review or other case file exists.' + fallback)
+        if os.path.lexists(directory / 'journal.jsonl'):
+            require(not team_case.private_bytes(directory, 'journal.jsonl', team_work.JOURNAL_LIMIT),
+                    'The assignment journal records work.' + fallback)
+        pins = {p.name: _pin(p) for p in directory.iterdir() if p.name not in ('sessions', 'manifest.json')}
+        require(pins['brief.md'] == m['brief_sha256'], 'Inspect the changed assignment brief.' + fallback)
+        sessions = team_launch._safe_dir(directory / 'sessions')
+        require(not sessions.stat().st_mode & 0o077, 'Inspect the private session directory.' + fallback)
+        if any(sessions.iterdir()):
+            path = team_launch._session_file(m)
+            require(m.get('session_file') in (None, path), 'Inspect the changed session path.' + fallback)
+            entries, native, ids = _native(directory, {**m, 'session_file': path}, pre_hello=True)
+            require(_pre_hello_history(entries, m), 'Native history contains work or a positive worker receipt.' + fallback)
+            pins.update(native)
+        else:
+            require(not m.get('session_file'), 'A previously observed transcript is missing.' + fallback)
+            ids = {m['session_id']: None}
+            _lease(m, list(ids))
+        pin = digest({'manifest': m, 'files': pins, 'sessions': ids})
+        marker = {'disposition': 'never_started', 'session_id': m['session_id'], 'evidence_sha256': pin,
+                  'receipt': str(directory.parent / name)}
+        if not receipt:
+            _task(app, m)
+            if attestation != pin:
+                return {'status': 'review_required', 'evidence_sha256': pin, 'directory': str(directory),
+                        'next_action': ('Privately review this exact launch, native transcripts/artifacts, terminal history '
+                                        'and any interrupted or external effects. Only if you can attest no successful hello, '
+                                        'no ready/resume and assignment work was not accepted (bootstrap diagnostics may have run), use: '
+                                        + _command(directory) + ' --never-started --attest-unaccepted ' + pin
+                                        + '\nIf you cannot attest:' + fallback)}
+            receipt = {'schema': 1, 'disposition': 'never_started', 'phase': 'reviewed', 'manifest': m,
+                       'evidence_sha256': pin, 'retained_files': pins, 'sessions': ids, 'leader_attestation': attestation}
+            team_case.private_create(directory.parent, name, receipt)
+        require(receipt['schema'] == 1 and receipt['phase'] in ('reviewed', 'closed')
+                and receipt['evidence_sha256'] == receipt['leader_attestation'] == pin
+                and receipt['retained_files'] == pins and receipt['sessions'] == ids,
+                'The retained evidence differs from the scoped disposition.' + fallback)
+        if receipt['phase'] == 'reviewed':
+            _task(app, m, marker)
+            team_case.save_case(directory, {**m, 'state': 'never_started'})
+            receipt['phase'] = 'closed'
+            team_case.private_write(directory.parent, name, receipt)
+        require(json.loads(team_case.private_bytes(directory.parent, name, 32 * 1024 * 1024)) == receipt and
+                team_case.load_case(directory) == {**m, 'state': 'never_started'},
+                'Inspect the retained manifest and close receipt before releasing the number.' + fallback)
+        _task(app, m, marker, readback=True)
+        _state(m, 'closed')  # Existing/future collective claims are untouched and still constrain allocation.
+        return {'status': 'closed', **marker, 'assignment_id': m['assignment_id'], 'retained_directory': str(directory)}
+
+
 def close(args):
     leader_only('team close')
+    never_started = getattr(args, 'never_started', False)
+    attestation = getattr(args, 'attest_unaccepted', None)
     directory = Path(args.directory)
     app = LocalApplication()
     m = None
@@ -630,6 +742,10 @@ def close(args):
             if os.path.lexists(directory.parent / receipt_name):
                 receipt = json.loads(team_case.private_bytes(directory.parent, receipt_name, 32 * 1024 * 1024))
                 require(not args.resumable, 'Cleanup is already recorded; preserve the original reviewed evidence.')
+                if receipt.get('disposition') == 'never_started':
+                    require(not args.review and not args.resumable, 'Retry the retained never-started handback without other close modes.')
+                    return _never_started(directory, app, receipt_name, receipt, attestation)
+                require(not never_started and not attestation, 'Finish the existing regular close review without changing disposition.')
                 if args.review:
                     # Only supersede a review while every original session and artifact still exists.
                     _binding(directory, app, receipt)
@@ -646,6 +762,11 @@ def close(args):
                         team_case.private_write(directory.parent, receipt_name, revised)
                         receipt = revised
             else:
+                if never_started:
+                    require(not args.review and not args.resumable and not args.reason and not args.next_step,
+                            'Use --never-started separately from other close modes.')
+                    return _never_started(directory, app, receipt_name, None, attestation)
+                require(not attestation, 'Use a scoped attestation only with --never-started.')
                 with team_case.case_lock(directory):
                     m = team_case.load_case(directory)
                     if args.resumable:
@@ -671,6 +792,8 @@ def close(args):
                         receipt = _review(directory, m, app, args.review)
                     except _FAILURES as exc:
                         action = str(exc) if isinstance(exc, (Incomplete, team_work.EvidenceError)) else 'Inspect missing, malformed or unavailable local evidence and exact lease/terminal identity; recover it before retrying.'
+                        if m['state'] == 'ready':
+                            m['ever_ready'] = True
                         m.update(state='incomplete', next_step=action)
                         team_case.save_case(directory, m)
                         _state(m, 'incomplete')
@@ -692,6 +815,8 @@ def close(args):
         if isinstance(exc, ReviewNeeded):
             return {'status': 'incomplete', 'next_action': str(exc), 'evidence_sha256': exc.pin, 'evidence_file': str(directory / 'close-evidence.json')}
         action = str(exc) if isinstance(exc, Incomplete) else 'Inspect the original binding, held worker number, private case and durable receipt; fix the unavailable evidence and retry the same close command.'
+        if (never_started or isinstance(receipt, dict) and receipt.get('disposition') == 'never_started') and _HAND_BACK not in action:
+            action += _HAND_BACK
         return {'status': 'incomplete', 'next_action': action}
     finally:
         app.close()
@@ -701,6 +826,8 @@ def register(subparsers):
     parser = subparsers.add_parser('close', help='Reconcile and close one local assignment, or retain it for resume.')
     parser.add_argument('--directory', required=True)
     parser.add_argument('--review', help='Private leader adjudication, based on the current close-evidence.json review_template.')
+    parser.add_argument('--never-started', action='store_true', help='Retain and hand back an exact stopped, never-ready assignment.')
+    parser.add_argument('--attest-unaccepted', metavar='SHA256', help='Leader reviewed this pinned launch: no successful hello/ready or assignment work accepted.')
     parser.add_argument('--resumable', action='store_true')
     parser.add_argument('--reason')
     parser.add_argument('--next-step')

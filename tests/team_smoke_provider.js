@@ -58,7 +58,7 @@ export default function fixture(pi) {
           }
         }
       } else if (!results.length) {
-        command = 'mcp__maven_context ' + shellQuote(process.cwd());
+        command = 'mcp__maven_context ' + shellQuote(process.cwd()) + ' --view receipt';
       } else if (results.length === 1) {
         command = 'maven-team hello --directory ' + shellQuote(dir);
       }
