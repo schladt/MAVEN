@@ -60,7 +60,10 @@ export default function fixture(pi) {
       } else if (!results.length) {
         command = 'mcp__maven_context ' + shellQuote(process.cwd()) + ' --view receipt';
       } else if (results.length === 1) {
-        command = 'maven-team hello --directory ' + shellQuote(dir);
+        command = 'maven-team hello --wait-ready --directory ' + shellQuote(dir);
+      } else if (results.length === 2 && results[1].content.some(block =>
+        block.type === 'text' && /"status"\s*:\s*"ready"/.test(block.text))) {
+        fs.writeFileSync(path.join(process.env.HOME, `released-${t}`), 'worker observed leader release');
       }
       const content = command ? [{type:'toolCall',id,name:'bash',arguments:{i:'Checking synthetic assignment',command}}]
         : [{type:'text',text:`Offline fixture ${finishing ? 'report' : 'turn'} finished ${t}.`}];

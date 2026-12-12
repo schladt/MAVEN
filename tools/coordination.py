@@ -15,6 +15,10 @@ class CoordinationError(BoundaryError):
     pass
 
 
+class CoordinationBusy(CoordinationError):
+    """The bounded wait expired without acquiring the coordination lock."""
+
+
 LOCK_TIMEOUT = 10.0
 
 
@@ -44,7 +48,7 @@ def private_lock(root, relative, *, blocking=True, shared=False, timeout=None):
                 except BlockingIOError:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise CoordinationError('resource is busy; retry shortly') from None
+                        raise CoordinationBusy('resource is busy; retry shortly') from None
                     time.sleep(min(delay, remaining))
                     delay = min(delay * 2, 0.1)
         yield

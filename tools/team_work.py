@@ -9,17 +9,19 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 
 from tools import team_case as case
 from tools.address_local import read_routes
 from tools.address_names import canonical_name, machine_id
+from tools.coordination import CoordinationBusy
 from tools.memory.validation import MemoryError as InvalidJSON, decode_json, reject_secrets
 from tools.project import instance_home
 from tools.reconcile import select_project
 from tools.reconcile_records import canonical, record_uuid
 from tools.team_launch import required_clis
 from tools.team_policy import WorkerRestricted, leader_only
-from tools.team_proposals import validate as validate_proposal
+from tools.team_proposals import InvalidProposal, validate as validate_proposal
 
 DOC_LIMIT = 64 * 1024
 JOURNAL_LIMIT = 1024 * 1024
@@ -42,7 +44,14 @@ def _require(ok, message='Invalid worker evidence. Check the schema and selected
 
 
 def _fields(doc, required, optional=()):
-    _require(isinstance(doc, dict) and required <= doc.keys() <= required.union(optional))
+    _require(isinstance(doc, dict), 'Expected one JSON object, not an array, string or JSONL stream.')
+    missing = required - doc.keys()
+    if missing:
+        raise EvidenceError('Missing required fields: ' + ', '.join(sorted(missing)) + '.')
+    allowed = required.union(optional)
+    if not doc.keys() <= allowed:
+        # Keys, like values, may contain confidential text. List only our own schema names.
+        raise EvidenceError('Unexpected fields. Allowed fields: ' + ', '.join(sorted(allowed)) + '.')
 
 
 def _decode(raw):
@@ -52,39 +61,53 @@ def _decode(raw):
         raise EvidenceError('Expected bounded UTF-8 JSON with no duplicate fields.') from None
 
 
+def _uuid(value, field='ID'):
+    try:
+        return record_uuid(value)
+    except ValueError:
+        raise EvidenceError(f'{field} must be a full lowercase hyphenated UUID, not a name, prefix or tool-call ID.') from None
+
+
 def _base(doc, m):
-    _require(type(doc['schema']) is int and doc['schema'] == 1 and
-             all(record_uuid(doc[k]) == m[k] for k in IDS))
+    _require(type(doc['schema']) is int and doc['schema'] == 1, 'Set schema to the integer 1.')
+    for key in IDS:
+        _require(_uuid(doc[key], key) == m[key], f'{key} must match this assignment manifest exactly.')
     try:
         reject_secrets(doc)
     except InvalidJSON:
         raise EvidenceError('Credential-shaped material is not evidence. Use a protected receipt ID.') from None
 
 
-def _short(text, maximum=320):
-    _require(isinstance(text, str) and 0 < len(text) <= maximum and text.isprintable() and text.strip() == text)
+def _short(text, maximum=320, field='Text'):
+    _require(isinstance(text, str) and 0 < len(text) <= maximum and text.isprintable() and text.strip() == text,
+             f'{field} must be a nonempty printable single line, at most {maximum} characters, without surrounding whitespace.')
     _require(not re.search(r'(?i)\b(?:password|passwd|api[_ -]?key|access[_ -]?token|approval[_ -]?token|secret)\s*[:=]', text),
              'Use a sanitized summary or protected receipt ID, never raw material or tokens.')
     return text
 
 
-def _id(value):
-    _require(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:|@-]{0,191}', value))
+def _id(value, field='Identifier'):
+    _require(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:|@-]{0,191}', value),
+             f'{field} must start with an ASCII letter or digit and use only letters, digits or _.:|@- (192 characters max).')
     return value
 
 
-def _list(items, validator, *, key=None, limit=64):
-    _require(isinstance(items, list) and len(items) <= limit)
+def _list(items, validator, field, *, key=None, limit=64):
+    _require(isinstance(items, list) and len(items) <= limit, f'{field} must be a JSON array of at most {limit} items.')
     seen = set()
-    for item in items:
-        validator(item)
-        ident = item[key] if key else item
-        _require(ident not in seen, 'Duplicate evidence ID, path or summary.')
-        seen.add(ident)
+    for index, item in enumerate(items):
+        try:
+            validator(item)
+            ident = item[key] if key else item
+            _require(ident not in seen, 'Duplicate evidence ID, path or summary.')
+            seen.add(ident)
+        except EvidenceError as exc:
+            raise EvidenceError(f'{field}[{index}]: {exc}') from None
 
 
 def _pin(item):
-    _require(isinstance(item['sha256'], str) and re.fullmatch('[0-9a-f]{64}', item['sha256']))
+    _require(isinstance(item['sha256'], str) and re.fullmatch('[0-9a-f]{64}', item['sha256']),
+             'sha256 must contain the exact 64 lowercase hexadecimal digest characters.')
 
 
 def _output(item):
@@ -98,75 +121,79 @@ def _output(item):
 
 def _proposal(item):
     _fields(item, {'proposal_id', 'record_id', 'sha256'})
-    record_uuid(item['proposal_id'])
-    record_uuid(item['record_id'])
+    _uuid(item['proposal_id'], 'proposal_id')
+    _uuid(item['record_id'], 'record_id')
     _pin(item)
 
 
 def _artifacts(doc):
-    _list(doc['outputs'], _output, key='path')
-    _list(doc['proposals'], _proposal, key='proposal_id')
+    _list(doc['outputs'], _output, 'outputs', key='path')
+    _list(doc['proposals'], _proposal, 'proposals', key='proposal_id')
 
 
 def _event(doc, m):
     _fields(doc, BASE | {'event_id', 'scope', 'kind', 'actor', 'operation', 'operation_id', 'status', 'outputs', 'proposals'},
             {'owner_workflow_id', 'approval_excerpt', 'receipt_id', 'authority'})
     _base(doc, m)
-    record_uuid(doc['event_id'])
-    _require(doc['scope'] == m['assignment_id'] and doc['actor'] in ACTORS and
-             doc['kind'] in ('action', 'forwarded_proposal', 'owner_decision', 'milestone') and
-             doc['status'] in ('attempted', 'confirmed', 'unknown'))
-    _short(doc['operation'])
-    _id(doc['operation_id'])
+    _uuid(doc['event_id'], 'event_id')
+    _require(doc['scope'] == m['assignment_id'], 'scope must be the exact assignment_id.')
+    _require(doc['actor'] in ACTORS, 'actor must be owner, worker or leader. Only the verified worker’s own callsign '
+             'may be submitted in place of worker.')
+    _require(doc['kind'] in ('action', 'forwarded_proposal', 'owner_decision', 'milestone'),
+             'kind must be action, forwarded_proposal, owner_decision or milestone.')
+    _require(doc['status'] in ('attempted', 'confirmed', 'unknown'), 'status must be attempted, confirmed or unknown.')
+    _short(doc['operation'], field='operation')
+    _id(doc['operation_id'], 'operation_id')
     _artifacts(doc)
     if 'approval_excerpt' in doc:
-        _short(doc['approval_excerpt'], 120)
+        _short(doc['approval_excerpt'], 120, 'approval_excerpt')
     if 'receipt_id' in doc:
-        _id(doc['receipt_id'])
+        _id(doc['receipt_id'], 'receipt_id')
     if 'owner_workflow_id' in doc:
-        record_uuid(doc['owner_workflow_id'])
+        _uuid(doc['owner_workflow_id'], 'owner_workflow_id')
     if 'authority' in doc:
         authority = doc['authority']
         _fields(authority, {'actor', 'operation_id', 'interaction_id', 'receipt_id'})
-        _require(authority['actor'] in ACTORS)
+        _require(authority['actor'] in ACTORS, 'authority.actor must be owner, worker or leader.')
         for key in ('operation_id', 'interaction_id', 'receipt_id'):
-            _id(authority[key])
+            _id(authority[key], 'authority.' + key)
     return doc
 
 
 def _workflow(item):
     _fields(item, {'workflow_id', 'interaction_id', 'status', 'event_ids'})
-    record_uuid(item['workflow_id'])
-    _id(item['interaction_id'])
-    _require(item['status'] in ('active', 'handed_back', 'completed'))
-    _list(item['event_ids'], record_uuid)
+    _uuid(item['workflow_id'], 'workflow_id')
+    _id(item['interaction_id'], 'interaction_id')
+    _require(item['status'] in ('active', 'handed_back', 'completed'), 'status must be active, handed_back or completed.')
+    _list(item['event_ids'], _uuid, 'event_ids')
 
 
 def _decision(item):
     _fields(item, {'decision_id', 'proposal_id', 'interaction_id'})
     for key in ('decision_id', 'proposal_id'):
-        record_uuid(item[key])
-    _id(item['interaction_id'])
+        _uuid(item[key], key)
+    _id(item['interaction_id'], 'interaction_id')
 
 
 def _report(doc, m, events=None):
     lists = ('sources', 'observations', 'inferences', 'open_questions')
     _fields(doc, BASE | {'verdict', 'summary', 'outputs', 'proposals', 'actions', 'decisions', 'owner_workflows', *lists})
     _base(doc, m)
-    _require(doc['verdict'] in ('complete', 'incomplete', 'blocked'))
-    _short(doc['summary'], 512)
+    _require(doc['verdict'] in ('complete', 'incomplete', 'blocked'), 'verdict must be complete, incomplete or blocked.')
+    _short(doc['summary'], 512, 'summary')
     for key in lists:
-        _list(doc[key], _short, limit=32)
+        _list(doc[key], _short, key, limit=32)
     _artifacts(doc)
-    _list(doc['actions'], record_uuid, limit=MAX_EVENTS)
-    _list(doc['decisions'], _decision, key='decision_id')
-    _list(doc['owner_workflows'], _workflow, key='workflow_id')
+    _list(doc['actions'], _uuid, 'actions', limit=MAX_EVENTS)
+    _list(doc['decisions'], _decision, 'decisions', key='decision_id')
+    _list(doc['owner_workflows'], _workflow, 'owner_workflows', key='workflow_id')
     proposals = {p['proposal_id']: p['record_id'] for p in doc['proposals']}
     for item in doc['decisions']:
         _require(proposals.get(item['proposal_id']) == item['decision_id'], 'Decision lacks its exact proposed record.')
     if events is not None:
         by_id = {e['event_id']: e for e in events}
-        _require(all(e in by_id for e in doc['actions']), 'Action is missing its journal evidence.')
+        _require(all(e in by_id for e in doc['actions']),
+                 'actions must reference published journal event_id values. Journal the supported testimony first; do not replay the work.')
         for item in doc['owner_workflows']:
             _require(all(by_id.get(e, {}).get('owner_workflow_id') == item['workflow_id'] for e in item['event_ids']),
                      'Owner workflow references another workflow or an absent event.')
@@ -245,8 +272,14 @@ def _events(raw, m):
         return []
     _require(raw.endswith(b'\n'), 'The journal has a partial last record; preserve the file for recovery.')
     lines = raw.split(b'\n')[:-1]
-    _require(len(lines) <= MAX_EVENTS and all(0 < len(line) <= DOC_LIMIT for line in lines))
-    events = [_event(_decode(line), m) for line in lines]
+    _require(len(lines) <= MAX_EVENTS, 'Stored journal exceeds its event limit. Preserve it for leader review.')
+    events = []
+    for index, line in enumerate(lines, 1):
+        try:
+            _require(0 < len(line) <= DOC_LIMIT, 'Expected one nonempty JSON event of at most 64 KiB.')
+            events.append(_event(_decode(line), m))
+        except EvidenceError as exc:
+            raise EvidenceError(f'Stored journal record {index}: {exc} Preserve it for leader review; do not rewrite it.') from None
     _require(len({e['event_id'] for e in events}) == len(events), 'A journal event ID is reused.')
     return events
 
@@ -483,14 +516,56 @@ def _worker_terminal(directory, m):
 
 def _worker(m):
     from tools.team_launch import worker_observation
-    obs = worker_observation(m)
-    _require(obs['terminal'] == m['terminal'] and obs['observed_name'] == m['name'], 'Worker observation does not match.')
+    try:
+        obs = worker_observation(m)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        raise EvidenceError('Cannot verify the live terminal, collective grant and native session. Have the leader inspect '
+                            'maven-team status for this case; do not publish from another process or terminal.') from None
+    _require(obs['terminal'] == m['terminal'] and obs['observed_name'] == m['name'],
+             'Live terminal or granted worker name differs from this assignment; have the leader check maven-team status.')
     return obs
 
 
-def _worker_command(action, directory):
+def _submission(action, directory, input_file):
+    if input_file is None:
+        raw = sys.stdin.buffer.read(DOC_LIMIT + 1)
+        _require(len(raw) <= DOC_LIMIT, 'Evidence exceeds 64 KiB. Use protected pointers and minimal summaries.')
+        _require(raw and not raw.isspace(), f'No {action} JSON on stdin. Redirect one UTF-8 JSON object into maven-team {action}, '
+                              'or use --input-file NAME for a private draft in this case.')
+    else:
+        _require(input_file not in ('journal.jsonl', 'report.json'),
+                 'Select an unpublished draft, not the official journal or report.')
+        try:
+            raw = case.private_bytes(directory, input_file, DOC_LIMIT)
+        except case.TeamInputError as exc:
+            raise EvidenceError(f'--input-file: {exc}') from None
+        except OSError:
+            raise EvidenceError('--input-file must name an existing, readable, single-link private (0600) regular draft '
+                                'in the selected case directory, not a path or symlink.') from None
+        _require(raw and not raw.isspace(), f'The selected draft is empty. Supply one {action} JSON object, not an empty file.')
+    return _decode(raw)
+
+
+def _complete_report(doc, events):
+    # A final report cannot be revised to add omitted journal evidence at close-out.
+    _require(len(doc['actions']) == len(events), 'The final report must include every published event_id in actions.')
+    outputs = {o['path']: o['sha256'] for o in doc['outputs']}
+    refs = {p['proposal_id']: p for p in doc['proposals']}
+    for e in events:
+        _require(all(outputs.get(o['path']) == o['sha256'] for o in e['outputs']) and
+                 all(refs.get(p['proposal_id']) == p for p in e['proposals']),
+                 'Include the exact output and proposal pins from every journal event in the final report.')
+
+
+def _worker_command(action, directory, *, input_file=None):
     with case.case_lock(directory):
-        m = case.load_case(directory)
+        try:
+            m = case.load_case(directory)
+        except CoordinationBusy:
+            return {'status': 'blocked', 'error': 'worker_case_busy',
+                    'next_action': 'The bounded wait for the installation or project lock expired before publication. '
+                                   'This invocation published nothing. Let the current operation finish, then submit '
+                                   'the same command and unchanged evidence in the original worker; do not replay the work.'}
         states = ('launched', 'ready') if action == 'hello' else ('ready',)
         _require(m['state'] in states, 'Check launch status. Only a verified ready worker can publish evidence.')
         _scope(directory, m)
@@ -545,21 +620,37 @@ def _worker_command(action, directory):
                 del m['worker_path_blocked']
                 case.save_case(directory, m)
             return {'status': 'hello', **{k: m[k] for k in IDS}, 'resolved_clis': resolved}
-        hello = validate_hello(_decode(case.private_bytes(directory, 'hello.json', DOC_LIMIT)), m)
-        _require(hello['session_file'] == obs['session_file'])
-        raw = sys.stdin.buffer.read(DOC_LIMIT + 1)
-        _require(len(raw) <= DOC_LIMIT, 'Evidence exceeds 64 KiB. Use protected pointers and minimal summaries.')
-        doc = _decode(raw)
-        journal = case.private_bytes(directory, 'journal.jsonl', JOURNAL_LIMIT)
+        raw_hello = _optional(directory, 'hello.json', DOC_LIMIT)
+        _require(raw_hello is not None, 'The ready worker hello is missing. Preserve this case and have the leader inspect status.')
+        hello = validate_hello(_decode(raw_hello), m)
+        _require(hello['session_file'] == obs['session_file'],
+                 'The live native session differs from the verified worker hello. Preserve this case; do not publish.')
+        doc = _submission(action, directory, input_file)
+        # Accept explicit worker-authored spellings only here, after the live observation.
+        # Stored testimony and authority remain canonical and strictly validated.
+        if isinstance(doc, dict):
+            if action == 'journal' and doc.get('actor') == obs['observed_name']:
+                doc['actor'] = 'worker'
+            elif action == 'report' and doc.get('verdict') == 'completed':
+                doc['verdict'] = 'complete'
+        journal = _optional(directory, 'journal.jsonl', JOURNAL_LIMIT)
+        _require(journal is not None, 'The verified worker journal is missing. Preserve the case for review; do not recreate it.')
         events = _events(journal, m)
         if action == 'journal':
             _event(doc, m)
         else:
             _report(doc, m, events)
+            if doc['verdict'] == 'complete':
+                _complete_report(doc, events)
         decisions = {d['proposal_id'] for d in doc.get('decisions', [])}
-        for p in doc['proposals']:
-            _require(os.environ.get('MAVEN_PROPOSAL_DIR') == str(directory))
-            validated = validate_proposal(p['proposal_id'])
+        for index, p in enumerate(doc['proposals']):
+            _require(os.environ.get('MAVEN_PROPOSAL_DIR') == str(directory),
+                     'The worker proposal directory differs from this case. Use the original verified worker environment.')
+            try:
+                validated = validate_proposal(p['proposal_id'])
+            except (OSError, InvalidProposal):
+                raise EvidenceError(f'proposals[{index}]: cannot validate the private typed proposal. Use maven-proposal '
+                                    'validate --id with its full proposal UUID in the assigned worker; do not reapply it.') from None
             _require(all(validated[k] == p[k] for k in p) and all(validated[k] == m[k] for k in IDS) and
                      (p['proposal_id'] not in decisions or validated['kind'] == 'decision'),
                      'Proposal identity, record kind, or digest differs from the bound typed proposal.')
@@ -568,14 +659,28 @@ def _worker_command(action, directory):
                 if old['event_id'] == doc['event_id']:
                     _require(old == doc, 'Event ID already names different testimony. Append a new event; do not replace it.')
                     return {'status': 'journaled', 'event_id': doc['event_id']}
+            _require(not os.path.lexists(directory / 'report.json'),
+                     'A final report already exists. Do not append or change testimony; use leader close-out.')
             line = (canonical(doc) + '\n').encode('utf-8')
             _require(len(line) <= DOC_LIMIT and len(journal) + len(line) <= JOURNAL_LIMIT and len(events) < MAX_EVENTS,
                      'Journal capacity reached. Preserve it and request leader close-out.')
-            case.private_write_bytes(directory, 'journal.jsonl', journal + line)
+            try:
+                case.private_write_bytes(directory, 'journal.jsonl', journal + line)
+            except OSError:
+                raise EvidenceError('Journal write not confirmed. Have the leader use checkin to inspect the original '
+                                    'event_id and testimony before any resubmission. Never replay the underlying work.') from None
             return {'status': 'journaled', 'event_id': doc['event_id']}
         payload = (canonical(doc) + '\n').encode('utf-8')
-        _require(len(payload) <= DOC_LIMIT)
-        case.private_write_bytes(directory, 'report.json', payload)
+        _require(len(payload) <= DOC_LIMIT, 'Encoded report exceeds 64 KiB. Use protected pointers and minimal summaries.')
+        previous = _optional(directory, 'report.json', DOC_LIMIT)
+        if previous is None:
+            try:
+                case.private_create(directory, 'report.json', doc)
+            except OSError:
+                raise EvidenceError('Report write not confirmed. Have the leader use checkin to inspect the original final '
+                                    'report before any resubmission. Do not copy a draft over report.json or repeat work.') from None
+        else:
+            _require(previous == payload, 'A different final report already exists. Preserve it for leader close-out; do not replace it.')
         return {'status': 'reported', 'verdict': doc['verdict']}
 
 
@@ -646,6 +751,31 @@ def _page(m, hello, entries, report, offset, more, transport, revival):
     return result
 
 
+def _wait_for_leader(directory, hello, timeout=45):
+    """Observe the leader's verified release without holding the lock it needs."""
+    until = time.monotonic() + timeout
+    while True:
+        m = case.private_read(directory, 'manifest.json')
+        _worker_terminal(directory, m)
+        _require(all(m.get(key) == hello[key] for key in IDS),
+                 'Assignment identity changed during startup. Do not begin work.')
+        if m['state'] == 'ready':
+            # Validate the bound task is still active, not just an old ready marker.
+            with case.bound_case(directory, active=True) as current:
+                _worker_terminal(directory, current)
+                if current['state'] == 'ready':
+                    return {**hello, 'status': 'ready',
+                            'next_action': 'Load normal project context and carry out your staged brief now.'}
+        elif m['state'] != 'launched':
+            raise EvidenceError('This launch is no longer awaiting release. Do not begin work; check with the leader.')
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return {**hello, 'status': 'awaiting_leader',
+                    'next_action': 'Hello is saved. Ask the leader to check maven-team status for this directory; '
+                                   'rerun hello --wait-ready in this worker. Do not start on a timeout.'}
+        time.sleep(min(remaining, 0.5))
+
+
 def _run(args):
     try:
         action = args.work_action
@@ -655,7 +785,12 @@ def _run(args):
         _require(directory.is_absolute() and str(directory) == str(args.directory) and '..' not in directory.parts,
                  'Select the exact absolute assignment/session directory.')
         if action != 'checkin':
-            return _worker_command(action, directory)
+            input_file = getattr(args, 'input_file', None)
+            result = (_worker_command(action, directory, input_file=input_file) if input_file is not None
+                      else _worker_command(action, directory))
+            if action == 'hello' and getattr(args, 'wait_ready', False) and result['status'] == 'hello':
+                return _wait_for_leader(directory, result)
+            return result
         _require(1 <= args.offset <= MAX_EVENTS + 1 and 1 <= args.limit <= 64, 'Use a one-based offset and a limit of 1–64.')
         if any((args.machine, args.observer, args.cwd, args.assignment_id, args.session_id)):
             return _remote(args, directory)
@@ -672,17 +807,33 @@ def _run(args):
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, UnicodeError, InvalidJSON, RecursionError, ValueError) as exc:
         # Schemas, remote diagnostics, transcript text, paths and input cannot escape on error.
         return {'status': 'blocked', 'error': 'worker_evidence_unavailable',
-                'next_action': str(exc) if type(exc) is EvidenceError else
+                'next_action': str(exc) if isinstance(exc, (EvidenceError, case.TeamInputError)) else
                 'Check the exact launch identity, worker MCP context, private evidence and command schema before proceeding.'}
 
 
 def register(subparsers):
     for name, help_text in [('hello', 'Verify the worker PATH, MCP context, terminal, session and granted name.'),
-                            ('journal', 'Append one sanitized, scoped material event from stdin.'),
-                            ('report', 'Publish a sanitized, scoped worker report from stdin.'),
+                            ('journal', 'Append one sanitized, scoped material event.'),
+                            ('report', 'Publish the final sanitized, scoped worker report.'),
                             ('checkin', 'Read reported evidence only; no sends or execution.')]:
         parser = subparsers.add_parser(name, help=help_text)
         parser.add_argument('--directory', required=True, help='Exact absolute path to the assignment/session case.')
+        if name in ('journal', 'report'):
+            parser.add_argument('--input-file', metavar='NAME',
+                                help='Read one unpublished UTF-8 JSON object from this 0600 draft in the case directory '
+                                     '(basename only, at most 64 KiB). Default: read one JSON object from stdin.')
+            parser.description = ('Use the assigned ready worker terminal. Required: schema (integer 1), project_id, '
+                                  'assignment_id and session_id (exact manifest UUIDs), outputs [{path,sha256}], '
+                                  'proposals [{proposal_id,record_id,sha256}], and ' +
+                ('event_id (new UUID), scope (assignment_id), actor (owner/worker/leader), kind '
+                 '(action/forwarded_proposal/owner_decision/milestone), operation, operation_id, status '
+                 '(attempted/confirmed/unknown). The verified worker’s own callsign as actor is stored as worker.' if name == 'journal' else
+                 'verdict (complete/incomplete/blocked), summary, sources, observations, inferences, open_questions '
+                 '(arrays of single-line strings), actions (published event UUIDs), decisions, owner_workflows (arrays). '
+                 'The verdict completed is stored as complete. An unchanged final report is idempotent; a different '
+                 'report cannot replace it.'))
+        if name == 'hello':
+            parser.add_argument('--wait-ready', action='store_true', help='Wait for leader verification and start the brief when ready.')
         if name == 'checkin':
             parser.add_argument('--offset', type=int, default=1, help='First journal event (one-based).')
             parser.add_argument('--limit', type=int, default=16, help='At most 1–64 journal events per page.')

@@ -13,6 +13,7 @@ import subprocess
 import time
 from uuid import uuid4
 
+from . import team_placement
 from .address_names import occupied_workers
 from .project import instance_home
 from .team_case import TeamInputError, assignment_path, case_lock, init_case, load_case, private_bytes, private_read, save_case
@@ -130,7 +131,10 @@ def _match(row, m):
     if (not isinstance(row, dict) or not re.fullmatch(r't[0-9a-z]+', row.get('address', ''))
             or type(row.get('created_ms')) is not int or row.get('state') not in ('live', 'finished')
             or row.get('cwd') != m['cwd'] or row.get('name') != m['name']
-            or row.get('argv') != m['launch_argv'] or row.get('labels') != _labels(m)
+            or row.get('argv') != m['launch_argv'] or not isinstance(row.get('labels'), dict)
+            # Herdr views and other tools write display metadata (herdr.*, where).
+            # All and only MAVEN's own identity claims must match this generation.
+            or {k: v for k, v in row['labels'].items() if k.startswith('maven_')} != _labels(m)
             or m.get('terminal') and (m['terminal'], m.get('terminal_created_at')) != (row['address'], row['created_ms'])):
         raise ValueError('Herdr terminal identity changed; preserve it and inspect the original case')
     return row
@@ -331,11 +335,15 @@ def _prepare(directory, m, path):
 def _launch_intent(directory, m, selector):
     argv = ['/bin/sh', '-c', 'umask 077; exec "$@"', 'maven-worker', m['worker_omp'],
             '--session-dir', m['session_dir'], *selector, '--no-title']
-    prompt = (f'Worker startup only. In this connection call maven_context with exact cwd {m["cwd"]} and view="receipt" '
+    prompt = ('Use this omp worker terminal’s bash tool for maven-team, not an eval kernel or another shell. '
+              f'In this worker connection call maven_context with exact cwd {m["cwd"]} and view="receipt" '
               f'(through bash, run exactly: mcp__maven_context {shlex.quote(m["cwd"])} --view receipt). '
-              f'Then run maven-team hello --directory {shlex.quote(str(directory))}. '
-              'Until leader status is ready, do not perform the assignment. Then load normal context before working. '
-              f'Your staged brief is {directory / "brief.md"}. Do not use terminal input to rename yourself.')
+              f'Then run maven-team hello --wait-ready --directory {shlex.quote(str(directory))}. '
+              'Only when it returns ready, load normal context and immediately carry out your brief. '
+              'No separate start message is needed. Otherwise follow next_action; do not start on a timeout. '
+              f'Your staged brief is {directory / "brief.md"}. For journal/report use the team skill JSON examples: '
+              'actor="worker", kind="action" for an executed action, verdict="complete" for completed work; '
+              'list actual journal event IDs in report.actions. Do not use terminal input to rename yourself.')
     if m.get('prior_launch'):
         prompt += ' This is a resumed session: obtain a new worker context result; do not replay earlier actions.'
     m.update(launch_argv=[*argv, '--', '/callsign ' + m['name'], prompt], state='launching')
@@ -365,7 +373,7 @@ def _hold(directory, m, reason):
         action = 'Inspect the retained assignment or close-out receipt; do not start another session for this assignment.'
     return {'status': 'hold', 'state': m['state'], 'directory': str(directory), 'session_id': m['session_id'],
             'expected_name': m['name'], 'observed_name': m.get('observed_name'), 'terminal': m.get('terminal'),
-            'reason': str(reason), 'next_action': action}
+            'reason': str(reason), 'next_action': action, 'placement': m.get('placement_receipt')}
 
 
 def _status(directory, m, call):
@@ -385,6 +393,14 @@ def _status(directory, m, call):
         if not row or row['state'] != 'live':
             raise ValueError('Worker terminal absent or exited; inspect close-out evidence')
         terminal_status = (row.get('status') or {}).get('state')
+        if m.get('placement') and not m.get('placement_receipt'):
+            try:
+                m['placement_receipt'] = team_placement.place(call, m)
+            except (ValueError, OSError) as exc:
+                return _hold(directory, m, f'Herdr pane placement: {exc}') | {
+                    'next_action': 'Restore the original project layout on this core and rerun maven-team status '
+                                   'for this directory. Keep the existing terminal; do not spawn a replacement.'}
+            save_case(directory, m)
         name = _peer(m, row.get('pid'))
         if name != m['name']:
             raise ValueError(f'Collective granted {name!r}, not the expected address')
@@ -422,7 +438,7 @@ def _status(directory, m, call):
         save_case(directory, m)
     return {k: m[k] for k in ('project_id','assignment_id','session_id','cwd','machine','profile','name','terminal','session_file')} | {
         'status': 'ready', 'directory': str(directory), 'observed_name': name, 'role': 'worker',
-        'terminal_status': terminal_status}
+        'terminal_status': terminal_status, 'placement': m.get('placement_receipt')}
 
 
 def status(args):
@@ -449,6 +465,7 @@ def spawn(args):
             m = load_case(directory)
             try:
                 if m['state'] == 'prepared':
+                    m['placement'] = team_placement.plan(call, m, args.placement)
                     path = worker_path()
                     _prepare(directory, m, path)
                     _run_worker(call, directory, m, path)
@@ -490,13 +507,16 @@ def resume(args):
                     raise ValueError('No verified hello for the previous launch; retain the session for close-out.')
                 verify_context(m, session, hello['context_call_id'])
                 boundary = pin_resume_boundary(session)
+                target = team_placement.plan(call, m, m.get('placement', {}).get('mode', 'workers'))
                 # Prior launches are evidence, not mutable targets. Only the immediate predecessor
                 # can be awaiting retirement. Older receipts are never traversed for removal.
                 if m.get('prior_launch'):
                     m.setdefault('launch_history', []).append(m['prior_launch'])
                 m['prior_launch'] = {key:m[key] for key in ('terminal','terminal_created_at','launch_argv','reason','next_step')}
                 m['prior_launch'].update(hello=hello, retired=False, launch_id=m.get('launch_id'),
-                                         resume_boundary=m.get('resume_boundary'))
+                                         resume_boundary=m.get('resume_boundary'),
+                                         placement_receipt=m.pop('placement_receipt', None))
+                m['placement'] = target
                 path = worker_path()
                 m.pop('worker_path_blocked', None)  # An observation belongs to its launch, not the resumed shell.
                 m.update(launch_id=str(uuid4()), resume_boundary=boundary, terminal=None, terminal_created_at=None,
@@ -513,6 +533,8 @@ def register(subparsers):
     for option in ('cwd','project','assignment','machine','nickname','profile','brief-file'):
         launch.add_argument('--' + option, required=True)
     launch.add_argument('--slug', help='optional assertion of the project label or stored slug; never overrides its address')
+    launch.add_argument('--placement', choices=('workers', 'below-leader'), default='workers',
+                        help='place this terminal in the project workers tab (default), or split below this leader pane')
     launch.set_defaults(run=spawn)
     reopen = subparsers.add_parser('resume', help='resume one explicitly retained, stopped worker by its exact session file')
     reopen.add_argument('--directory', required=True)

@@ -7,7 +7,9 @@ The leader writes project memory on this machine. Workers use their own worker-r
 1. Select an **open or in-progress task** in the bound project; its UUID is the assignment ID. Use an unsynced local checkout. The private staging path `.maven/team/<assignment UUID>/<session UUID>/` must not be tracked. If Git is enabled it must be ignored. Set `MAVEN_SYNC_ROOTS` for additional synced directories the installation cannot recognize. Keep secrets, raw evidence, and approval tokens out of briefs, proposals and reports.
 2. Give the worker a sanitized brief: project, scope, expected output, permitted actions, who checks the work and when to report. Keep retained deliverables outside the transient assignment directory. Consult any domain skill’s team reference for stricter handling rules and leader-only commands.
 3. On the **worker host** run `maven-team spawn --cwd ROOT --project PROJECT_UUID --assignment TASK_UUID --machine CORE_ID --nickname NICK --profile PROFILE --brief-file FILE`. Spawn automatically claims the bound project's short name in configured Home (e.g. `pairsoft` → `prsft`) or uses its existing claim. Do not invent a shorter spelling. A fresh assignment gets its own terminal, omp session and worker MCP; keep the returned directory, assignment and session IDs. A `hold` response does not authorize another spawn.
-4. The worker loads its project context on its own MCP connection. For the identity check, run `mcp__maven_context "$ROOT" --view receipt` in that worker, then `maven-team hello --directory "$DIR"`. The compact result is a role/identity receipt, not a substitute for reading the project guidance. If output had been truncated, use the receipt on the same connection; no respawn is needed. The leader checks `maven-team status --directory "$DIR"`; only `ready` with the exact terminal, actual grant, project/session and verified worker role establishes readiness. Reconnect a stale worker MCP with its original worker role; do not use a leader server.
+4. In the worker, run `mcp__maven_context "$ROOT" --view receipt`, then `maven-team hello --wait-ready --directory "$DIR"`. The leader checks `maven-team status --directory "$DIR"` to verify the terminal, callsign, session and role. When that check returns `ready`, the waiting worker loads normal project context and starts its brief without a separate “start” message. `awaiting_leader` means the hello was saved but release was not observed: check leader status and repeat the wait in the same worker. Never start on a timeout or borrow another session's MCP.
+
+**Placement:** the default `--placement workers` puts the first worker in a `workers` tab in the project's Herdr space and later workers in panes of that tab. The leader keeps its own tab. For a watcher, pass `--placement below-leader` on that spawn. If the space or leader pane is ambiguous, resolve the indicated target rather than launching another worker. Do not use the currently focused pane as a guess.
 
 **Tools on the worker host.** Spawn and resume pass an explicit executable search path including the owner’s `~/.local/bin`, `/opt/homebrew/bin` and MAVEN’s `venv/bin`; they do not source login scripts or copy the leader’s credentials. To require additional tools, start the brief with `MAVEN-Team: {"required_clis":["anarlog","aws"]}`. Use literal command names, not shell fragments, arguments or paths. These requirements can share the same JSON object as `partners` and `recurring`.
 
@@ -22,6 +24,32 @@ The owner can talk directly to a worker. The worker records what was requested, 
 The leader checks `maven-team checkin --directory DIR` instead of interrupting a worker. For a remote file-only check-in add `--machine TARGET_CORE_ID --observer LOCAL_CORE_ID --cwd LOCAL_PROJECT --assignment-id TASK_UUID --session-id SESSION_UUID`. Use the absolute remote assignment path and follow `next_offset` with `--offset`. No reverse route is necessary for the leader to pull the files. If there’s no verified forward route, report it rather than guessing a peer.
 
 The worker finishes with `maven-team report --directory DIR` (JSON on stdin). Include the same four identity fields, `verdict`, `summary`, `sources`, `observations`, `inferences`, `open_questions`, `owner_workflows`, `outputs`, `actions` (event IDs), `proposals` and `decisions`. Distinguish facts from inferences and attempted work from confirmed results. Put owner decisions on their own interaction/record proposal. Preserve earlier evidence; the report is final, not an editable progress log.
+
+Run these commands in the assigned worker's **omp bash tool**, not an eval subprocess (which can lack its terminal identity). Use the exit code of `maven-team` itself; `jq` or `tee` after it can conceal a failure. Example for one completed action, with no outputs or proposals; replace the text with actual observations and add all real pins. `EVENT_ID` must be a stable UUID for this event; reuse it on retry. `CALL_ID` identifies the actual operation in the transcript.
+
+```sh
+set -o pipefail
+DIR="$MAVEN_TEAM_DIRECTORY"
+jq --arg event "$EVENT_ID" --arg call "$CALL_ID" --arg op "$OPERATION" \
+  '{schema:1,project_id,assignment_id,session_id,scope:.assignment_id,event_id:$event,
+    actor:"worker",kind:"action",operation:$op,operation_id:$call,status:"confirmed",outputs:[],proposals:[]}' \
+  "$DIR/manifest.json" | maven-team journal --directory "$DIR"
+```
+
+Only after `journaled`, publish the final report. `actions` names journal **event IDs**, not operation IDs. Add every other event, decision, workflow, output and proposal that belongs in the report; don't finalize a partial list.
+
+```sh
+jq --arg event "$EVENT_ID" --arg summary "$SUMMARY" \
+  '{schema:1,project_id,assignment_id,session_id,verdict:"complete",summary:$summary,
+    sources:[],observations:[],inferences:[],open_questions:[],owner_workflows:[],outputs:[],
+    actions:[$event],proposals:[],decisions:[]}' "$DIR/manifest.json" | maven-team report --directory "$DIR"
+```
+
+On a schema error, correct the named field, not the MCP connection. Use `kind:"forwarded_proposal"` for a proposal actually forwarded and `kind:"milestone"` for a milestone. A private staged draft in the exact assignment directory can be submitted by basename, e.g. `maven-team report --directory "$DIR" --input-file report-unsubmitted.json`; retain it separately if it must survive close. `worker_case_busy` means this invocation timed out acquiring a lock **before** publication. Let contention clear and submit the same event ID or identical report. If the write outcome is uncertain, inspect `checkin` before retrying.
+
+**Work finished, publication blocked:** keep the worker alive. `awaiting_report` means the leader has no accepted final report; it does not mean repeat the work. In that same worker, correct and submit the journal event first, using the IDs, output hashes and proposal pins from the work already done. Then submit the report with those journal event IDs in `actions`. Read the returned `next_action` on rejection. A staged JSON file is input, not proof of publication; do not rename it to `report.json` or have a leader impersonate the worker.
+
+The leader checks for `checked_in`, reads the report and verifies retained outputs against their hashes. Keep deliverables and any extra drafts that must survive **outside** `.maven/team/`; leave the native journal, conclusive report and proposal files in place for review. Review proposed changes individually; use `MAVEN_PROPOSAL_DIR="$DIR" maven-proposal status --cwd "$ROOT" --id "$ID" --sha256 "$SHA"` before retrying an uncertain apply. Only after handback, worker exit and review use normal `close`. `--never-started` is not a disposition for a worker that did the work.
 
 ## Assigned recurring work
 

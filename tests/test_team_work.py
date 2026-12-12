@@ -1,13 +1,14 @@
 """Offline synthetic worker/leader cases. Never open a live transcript or invoke hc/omp."""
 import argparse
 from copy import deepcopy
+from contextlib import redirect_stdout
 import hashlib
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
 import shlex
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, PIPE, Popen
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -15,8 +16,9 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from tools import team_case, team_proposals, team_work as work
+from tools import team_case, team_cli, team_proposals, team_work as work
 from tools.address_local import save_routes
+from tools.coordination import project_binding_lock
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.turn_memory import LocalApplication
@@ -109,6 +111,19 @@ class WorkerEvidenceTests(unittest.TestCase):
         return {**self.base, 'verdict': 'complete', 'summary': 'Synthetic output reviewed.', 'sources': ['receipt-7'],
                 'observations': ['Receipt was present.'], 'inferences': [], 'open_questions': [], 'actions': [],
                 'decisions': [], 'owner_workflows': [], 'proposals': [], 'outputs': [], **kw}
+
+    def test_start_wait_preserves_hello_on_timeout_and_observes_only_own_release(self):
+        self.transcript(self.entries(receipt=True))
+        with patch.object(work, 'time') as clock:
+            clock.monotonic.side_effect = [0, 46]
+            timed = self.cmd('hello', None, '--wait-ready')
+        self.assertEqual(timed['status'], 'awaiting_leader')
+        self.assertEqual(team_case.load_case(self.directory)['state'], 'launched')
+        self.assertTrue((self.directory / 'hello.json').is_file())
+        self.start()
+        with patch.dict(os.environ, HC_TERMINAL_ID='t9'):
+            self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'blocked')
+        self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'ready')
 
     def test_hello_reports_every_missing_executable_before_using_hc_and_recovers(self):
         self.transcript(self.entries())
@@ -390,6 +405,170 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.assertEqual(self.cmd('journal', self.event())['status'], 'blocked')
         self.assertEqual((self.directory / 'journal.jsonl').read_bytes().count(b'\n'), 1)
         self.assertEqual(json.loads((self.directory / 'journal.jsonl').read_bytes()), event)
+
+    def test_failed_publication_after_ready_is_not_a_receipt_failure(self):
+        self.start()
+        malformed = self.event(event_id='abbreviated-private-value')
+        self.assertIn('event_id', self.cmd('journal', malformed)['next_action'])
+        self.transcript(self.entries() + self.entries(receipt=True, call_id='fresh')[1:])
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.assertEqual(team_case.private_read(self.directory, 'hello.json')['context_call_id'], 'fresh')
+        for verb, doc, hint in (
+            ('journal', malformed, 'UUID'), ('journal', None, 'stdin'),
+            ('journal', self.event(scope='private-value'), 'assignment_id'),
+            ('journal', self.event(actor='private-value'), 'actor'),
+            ('journal', self.event(kind='collection'), 'kind'), ('journal', self.event(kind='proposal'), 'kind'),
+            ('journal', self.event(status='private-value'), 'confirmed'),
+            ('journal', self.event(operation='private-value\nanother line'), 'operation'),
+            ('report', {'private-value': 1}, 'Missing required fields'),
+            ('report', self.report() | {'private-value': 1}, 'Unexpected fields'),
+            ('report', self.report(actions=['private-value']), 'actions[0]'),
+            ('report', self.report(actions=[uid()]), 'published journal event_id'),
+            ('report', self.report(observations=[{'private-value': 1}]), 'observations[0]'),
+            ('report', self.report(verdict='private-value'), 'verdict'),
+            ('report', self.report(proposals=[{'proposal_id': uid(), 'record_id': uid(), 'sha256': 'f' * 64}]),
+             'maven-proposal validate'),
+        ):
+            with self.subTest(verb=verb, hint=hint):
+                result = self.cmd(verb, doc)
+                self.assertEqual(result['status'], 'blocked')
+                self.assertIn(hint, result['next_action'])
+                self.assertNotIn('private-value', json.dumps(result))
+        self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), b'')
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            self.assertEqual(self.cmd('checkin')['status'], 'awaiting_report')
+
+    def test_staged_recovery_requires_original_ready_worker_and_preserves_evidence(self):
+        self.start()
+        result_file = self.root / 'result'
+        result_file.write_bytes(b'Already completed.')
+        output = {'path': 'result', 'sha256': hashlib.sha256(result_file.read_bytes()).hexdigest()}
+        proposal = {**self.base, 'proposal_id': uid(), 'record_id': uid(), 'use_home': False,
+                    'expected_token': '0' * 64 + '.' + uid(), 'kind': 'risk', 'reason': 'Synthetic review',
+                    'data': {'title': 'Review after hand-back', 'state': 'open'}}
+        receipt = team_proposals.prepare(payload(proposal))
+        pin = {key: receipt[key] for key in ('proposal_id', 'record_id', 'sha256')}
+        prepared_file = self.directory / (pin['proposal_id'] + '.json')
+        prepared = prepared_file.read_bytes()
+        event = self.event(outputs=[output], proposals=[pin])
+        report = self.report(actions=[event['event_id']], outputs=[output], proposals=[pin])
+        evt, draft = 'event-draft.json', 'report-unsubmitted.json'
+        team_case.private_write_bytes(self.directory, evt, payload(event))
+        team_case.private_write_bytes(self.directory, draft, payload(report))
+
+        def submit(verb, name):
+            return self.cmd(verb, None, '--input-file', name)
+
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            self.assertIn('assigned worker terminal', submit('journal', evt)['next_action'])
+        with patch.dict(os.environ, HC_TERMINAL_ID='t7'):
+            self.assertIn('assigned worker terminal', submit('report', draft)['next_action'])
+        with patch.dict(self.obs, session_file=str(self.home / 'other-session')):
+            self.assertIn('native session', submit('journal', evt)['next_action'])
+        team_case.save_case(self.directory, self.m | {'state': 'launched'})
+        self.assertIn('ready', submit('journal', evt)['next_action'])
+        team_case.save_case(self.directory, self.m)
+        self.assertIn('published journal event_id', submit('report', draft)['next_action'])
+        self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), b'')
+        self.assertFalse((self.directory / 'report.json').exists())
+
+        self.assertEqual(submit('journal', evt), {'status': 'journaled', 'event_id': event['event_id']})
+        for incomplete in (self.report(), report | {'outputs': []}, report | {'proposals': []}):
+            self.assertEqual(self.cmd('report', incomplete)['status'], 'blocked')
+        self.assertEqual(submit('report', draft)['status'], 'reported')
+        final = (self.directory / 'report.json').stat()
+        self.assertEqual(submit('report', draft)['status'], 'reported')
+        self.assertEqual(submit('journal', evt)['status'], 'journaled')
+        self.assertIn('different final report', self.cmd('report', report | {'summary': 'Rewritten.'})['next_action'])
+        self.assertIn('final report', self.cmd('journal', self.event())['next_action'])
+        self.assertEqual((self.directory / 'report.json').stat().st_ino, final.st_ino)
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            result = self.cmd('checkin')
+        self.assertEqual((result['status'], result['journal'], result['report']), ('checked_in', [event], report))
+        self.assertEqual((self.directory / draft).read_bytes(), payload(report))
+        self.assertEqual(prepared_file.read_bytes(), prepared)
+        self.assertEqual(result_file.read_bytes(), b'Already completed.')
+
+    def test_publication_aliases_are_canonical_not_authority_or_looser_storage(self):
+        self.start()
+        event = self.event()
+        report = self.report(actions=[event['event_id']])
+        own = self.m['name']
+        foreign = own + '-other'
+        for change in ({'actor': foreign}, {'authority': {'actor': own, 'interaction_id': 'turn',
+                       'operation_id': 'op', 'receipt_id': 'claimed'}}):
+            self.assertIn('actor', self.cmd('journal', event | change)['next_action'])
+        self.assertEqual(self.cmd('journal', event | {'actor': own})['status'], 'journaled')
+        self.assertEqual(self.cmd('journal', event)['event_id'], event['event_id'])
+        self.assertEqual(self.cmd('report', report | {'verdict': 'completed'}), {'status': 'reported', 'verdict': 'complete'})
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            result = self.cmd('checkin')
+            self.assertEqual((result['journal'], result['report']), ([event], report))
+            # Alias handling is a worker submission feature, never a relaxation of the stored artifact schema.
+            team_case.private_write(self.directory, 'report.json', report | {'verdict': 'completed'})
+            self.assertIn('verdict', self.cmd('checkin')['next_action'])
+            team_case.private_write_bytes(self.directory, 'journal.jsonl', payload(event | {'actor': own}))
+            self.assertIn('Stored journal record 1', self.cmd('checkin')['next_action'])
+
+    def test_prepublication_lock_timeout_and_uncertain_write_have_distinct_recovery(self):
+        self.start()
+        event = self.event()
+        with project_binding_lock(self.home, self.root, shared=False), patch('tools.coordination.LOCK_TIMEOUT', 0):
+            blocked = self.cmd('journal', event)
+            self.assertEqual(blocked['error'], 'worker_case_busy')
+            self.assertIn('published nothing', blocked['next_action'])
+        self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), b'')
+
+        write = team_case.private_write_bytes
+        def fail_after_publication(*args):
+            write(*args)
+            raise OSError('private-value')
+        with patch.object(team_case, 'private_write_bytes', side_effect=fail_after_publication):
+            uncertain = self.cmd('journal', event)
+        self.assertIn('checkin', uncertain['next_action'])
+        self.assertNotIn('private-value', json.dumps(uncertain))
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            self.assertEqual(self.cmd('checkin')['journal'], [event])
+        self.assertEqual(self.cmd('journal', event)['status'], 'journaled')
+        self.assertEqual(self.cmd('report', self.report(actions=[event['event_id']]))['status'], 'reported')
+
+    def test_cli_exit_status_reports_blocked_even_with_json_stdout(self):
+        self.start()
+        argv = ['report', '--directory', str(self.directory)]
+        for data, hint in ((b'plain text', 'UTF-8 JSON'), (payload(self.report(actions=[uid()])), 'event_id')):
+            out = StringIO()
+            with redirect_stdout(out), patch.object(sys, 'stdin', SimpleNamespace(buffer=BytesIO(data))):
+                self.assertEqual(team_cli.main(argv), 2)
+            blocked = json.loads(out.getvalue())
+            self.assertEqual(blocked['status'], 'blocked')
+            self.assertIn(hint, blocked['next_action'])
+        # Actual process exit from the public entrypoint, outside the verified terminal (no live hc calls).
+        env = os.environ.copy()
+        del env['HC_TERMINAL_ID']
+        with Popen([sys.executable, '-m', 'tools.team_cli', *argv], env=env, stdin=PIPE, stdout=PIPE, stderr=PIPE) as proc:
+            stdout, stderr = proc.communicate(input=payload(self.report()), timeout=10)
+            self.assertEqual(proc.returncode, 2, stderr)
+            self.assertIn('assigned worker terminal', json.loads(stdout)['next_action'])
+
+    def test_draft_input_rejects_paths_nonprivate_files_and_invalid_json(self):
+        self.start()
+        draft = self.directory / 'draft.json'
+        team_case.private_write_bytes(self.directory, draft.name, payload(self.report()))
+        (self.directory / 'linked.json').symlink_to(draft)
+        for name in (str(draft), '../draft.json', 'missing.json', 'linked.json', 'report.json'):
+            with self.subTest(name=name):
+                self.assertEqual(self.cmd('report', None, '--input-file', name)['status'], 'blocked')
+        for raw, mode, hint in ((payload(self.report()), 0o644, '0600'),
+                                (payload(self.report()) * 2, 0o600, 'JSON'),
+                                (b'{"schema":1,"schema":1}', 0o600, 'duplicate'),
+                                (b'\xff', 0o600, 'UTF-8'), (b'', 0o600, 'empty'),
+                                (b' ' * (work.DOC_LIMIT + 1), 0o600, 'limit')):
+            with self.subTest(mode=mode, hint=hint):
+                draft.write_bytes(raw)
+                draft.chmod(mode)
+                result = self.cmd('report', None, '--input-file', draft.name)
+                self.assertIn(hint, result['next_action'])
+        self.assertFalse((self.directory / 'report.json').exists())
 
     def test_owner_decision_and_forwarded_proposal_are_not_execution(self):
         self.start()

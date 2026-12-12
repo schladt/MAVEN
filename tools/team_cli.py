@@ -38,7 +38,7 @@ def main(argv=None):
                   f'Check maven-team {args.command} --help, the selected project/task, and its original private session files.'}
     print(json.dumps(result, ensure_ascii=True))
     return 2 if result.get('status') in ('blocked', 'hold', 'unknown', 'incomplete', 'conflict', 'unavailable',
-                                        'cleanup_pending', 'review_required', 'error') else 0
+                                        'cleanup_pending', 'review_required', 'awaiting_leader', 'error') else 0
 
 
 if __name__ == '__main__':

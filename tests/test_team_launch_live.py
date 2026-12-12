@@ -12,6 +12,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -161,14 +162,40 @@ class LiveSmoke(unittest.TestCase):
         brief=base/'brief'
         brief.write_text('Inspect the synthetic fixture only after a genuine ready status.')
         args=SimpleNamespace(cwd=str(project),project=project_id,assignment=assignment,machine=machine,nickname='box',
-                             slug=None,profile='default',brief_file=brief)
+                             slug=None,profile='default',brief_file=brief,placement='workers')
+        # Disposable machine's shared layout only; no app, window or screen-local view.
+        tab = {'id':'tb1', 'name':'leader', 'root':{'id':'tb1', 'type':'row', 'children':[
+            {'id':'p1', 'type':'block', 'content':{'mod':'fixture'}}]}}
+        with launch._core(machine) as rpc:
+            before = rpc('doc.get', name='herdr-app')
+            self.assertIsNone(before['value'])
+            rpc('doc.set', name='herdr-app', version=before['version'], value={
+                'spaces':[{'id':'sp1', 'folder':str(project), 'name':'Practice', 'tabs':[tab]}]})
         result=launch.spawn(args)
         self.assertEqual(result['status'],'hold',result)
         terminal=result['terminal']
         self.assertIsNotNone(terminal,result)
+        def verify_placement(address):
+            with launch._core(machine) as rpc:
+                tabs = rpc('doc.get', name='herdr-app')['value']['spaces'][0]['tabs']
+            self.assertEqual(tabs[0], tab)
+            self.assertEqual(len(tabs), 2)
+            self.assertEqual(tabs[1]['name'], 'workers')
+            self.assertEqual([p['content']['terminal'] for p in tabs[1]['root']['children']], [address])
+        verify_placement(terminal)
         self.addCleanup(end_owned,terminal,{'maven_project':project_id,'maven_assignment':assignment,'maven_session':result['session_id']})
-        hc_run('wait',terminal,'--output',f'Offline fixture turn finished {terminal}.','--timeout','12',check=False)
-        status=launch.status(SimpleNamespace(directory=result['directory']))
+        def release_worker(address):
+            deadline = time.monotonic() + 15
+            while True:
+                state = launch.status(SimpleNamespace(directory=result['directory']))
+                if state['status'] == 'ready' or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.15)
+            self.assertEqual(state['status'], 'ready', state)
+            hc_run('wait',address,'--output',f'Offline fixture turn finished {address}.','--timeout','12',check=False)
+            self.assertTrue((home/f'released-{address}').is_file(), read_screen(address))
+            return state
+        status=release_worker(terminal)
         self.assertEqual(status['status'],'ready',(status,read_screen(terminal)))
         self.assertEqual((status['observed_name'],status['role'],status['cwd'],status['profile']),
                          ('demo-box-worker-1','worker',str(project),'default'))
@@ -193,10 +220,11 @@ class LiveSmoke(unittest.TestCase):
         self.assertEqual(resumed['status'],'hold',resumed)
         new_terminal = resumed['terminal']
         self.assertTrue(new_terminal and new_terminal != terminal,resumed)
+        verify_placement(new_terminal)
         m = launch.load_case(directory)
-        self.addCleanup(end_owned,new_terminal,launch._labels(m))
-        hc_run('wait',new_terminal,'--output',f'Offline fixture turn finished {new_terminal}.','--timeout','12',check=False)
-        ready = launch.status(SimpleNamespace(directory=directory))
+        cleanup_labels = launch._labels(m)
+        self.addCleanup(end_owned,new_terminal,cleanup_labels)
+        ready = release_worker(new_terminal)
         self.assertEqual(ready['status'],'ready',(ready,read_screen(new_terminal)))
         self.assertEqual((ready['session_id'],ready['session_file'],ready['observed_name']),
                          (session,status['session_file'],status['observed_name']))
@@ -205,6 +233,15 @@ class LiveSmoke(unittest.TestCase):
         self.assertNotEqual(json.loads((directory/'hello.json').read_bytes())['context_call_id'],old_hello['context_call_id'])
         self.assertTrue(m['prior_launch']['retired'])
         self.assertEqual(launch.observe_terminal(launch._predecessor(m)),'absent')
+        # Install the same mutable metadata as a visible/located worker, after ready.
+        # Only this identified disposable terminal is changed; neither a GUI nor terminal input is needed.
+        pane = m['placement_receipt']
+        metadata = {'herdr.space':pane['space'], 'herdr.tab':pane['tab'], 'herdr.seen':'1', 'where':'project'}
+        with launch._core(machine) as rpc:
+            launch._match(rpc('terminal.get',terminal=new_terminal),m)
+            rpc('terminal.label',terminal=new_terminal,labels=metadata)
+            cleanup_labels.update(metadata)
+            self.assertEqual(rpc('terminal.get',terminal=new_terminal)['labels'],cleanup_labels)
         (home/f'finish-{session}-{new_terminal}').touch()
         hc_run('wait',new_terminal,'--output',f'Offline fixture report finished {new_terminal}.','--timeout','12',check=False)
         self.assertTrue((directory/'report.json').is_file(),read_screen(new_terminal))

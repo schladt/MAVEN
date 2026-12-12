@@ -1,5 +1,6 @@
 """No live lookups: synthetic Herdr connection, collective claims and local transcript files."""
 from contextlib import nullcontext
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -37,7 +38,12 @@ class LaunchTests(TestCase):
         brief = self.base / 'brief'
         brief.write_text('Review synthetic shape')
         self.args = SimpleNamespace(cwd=str(self.cwd), project=self.project, assignment=self.task, machine='fake-core',
-                                    nickname='mac', slug=None, profile='sample', brief_file=str(brief))
+                                    nickname='mac', slug=None, profile='sample', brief_file=str(brief), placement='workers')
+        os.environ.pop('HC_TERMINAL_ID', None)  # Host shell must never identify a synthetic leader.
+        self.layout = {'spaces': [{'id':'sp1', 'folder':str(self.cwd), 'tabs':[
+            {'id':'tab1', 'name':'leader', 'root':{'id':'tab1', 'type':'row', 'children':[
+                {'id':'p1', 'type':'block', 'content':{'terminal':'t0'}}]}}]}]}
+        self.version = 1
         self.owner_bin = self.base / '.local/bin'
         self.maven_bin = home / 'venv/bin'
         for directory in (self.owner_bin, self.maven_bin):
@@ -58,6 +64,13 @@ class LaunchTests(TestCase):
         self.lose_reply = True
 
     def reply(self, op, **params):
+        if op == 'doc.get':
+            return {'version':self.version, 'value':deepcopy(self.layout)}
+        if op == 'doc.set':
+            self.assertEqual(params['version'], self.version)
+            self.version += 1
+            self.layout = deepcopy(params['value'])
+            return {'version':self.version}
         if op == 'terminal.run':
             self.launched += 1
             if self.row:
@@ -156,6 +169,49 @@ class LaunchTests(TestCase):
         self.row = None
         self.assertEqual(launch.spawn(self.args)['status'], 'hold')
         self.assertEqual(self.launched, 1)
+
+    def test_missing_layout_blocks_spawn_and_uncertain_pane_commit_recovers_without_relaunch(self):
+        self.lose_reply = False
+        layout = self.layout
+        self.layout = None
+        held = launch.spawn(self.args)
+        self.assertEqual((held['state'], self.launched), ('prepared', 0))
+        self.assertIn('Open the project root', held['reason'])
+        self.layout = layout
+        def lost_commit(op, **params):
+            result = self.reply(op, **params)
+            if op == 'doc.set':
+                raise OSError('lost pane acknowledgement')
+            return result
+        self.calls.side_effect = lost_commit
+        held = launch.spawn(self.args)
+        self.assertEqual((held['status'], held['terminal'], held['placement']), ('hold', 't1', None))
+        self.assertIn('rerun maven-team status', held['next_action'])
+        recovered = launch.status(SimpleNamespace(directory=held['directory']))
+        self.assertEqual(recovered['placement']['tab'], self.layout['spaces'][0]['tabs'][1]['id'])
+        self.assertEqual((self.launched, self.version), (1, 2))
+
+    def test_visible_worker_accepts_location_metadata_but_requires_exact_maven_generation(self):
+        self.lose_reply = False
+        manifest = case.load_case(Path(launch.spawn(self.args)['directory']))
+        metadata = {'herdr.seen':'3', 'herdr.space':'sp1', 'herdr.tab':'tb1', 'where':'project'}
+        original = self.row['labels'] | metadata
+        self.row['labels'] = original
+        self.assertEqual(launch.observe_terminal(manifest), 'live')
+        for key in ('maven_project', 'maven_session', 'maven_assignment'):
+            for labels in ({k:v for k,v in original.items() if k != key}, original | {key:str(uuid4())}):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'identity changed'):
+                    self.row['labels'] = labels
+                    launch.observe_terminal(manifest)
+        for extra in ('maven_launch', 'maven_other'):
+            self.row['labels'] = original | {extra:str(uuid4())}
+            with self.assertRaisesRegex(ValueError, 'identity changed'):
+                launch.observe_terminal(manifest)
+        generation = str(uuid4())
+        self.row['labels'] = original | {'maven_launch': generation}
+        self.assertEqual(launch.observe_terminal(manifest | {'launch_id': generation}), 'live')
+        with self.assertRaisesRegex(ValueError, 'identity changed'):
+            launch.observe_terminal(manifest | {'launch_id': str(uuid4())})
 
     def test_reused_terminal_must_not_be_observed_or_removed(self):
         self.lose_reply = False
@@ -271,6 +327,8 @@ class LaunchTests(TestCase):
         new = case.load_case(directory)
         self.assertEqual((old['session_id'],old['assignment_id'],old['number']),
                          (new['session_id'],new['assignment_id'],new['number']))
+        self.assertEqual(new['placement_receipt'], old['placement_receipt'])
+        self.assertEqual(self.layout['spaces'][0]['tabs'][1]['root']['children'][0]['content']['terminal'], 't2')
         index = new['launch_argv'].index('--resume')
         self.assertEqual(new['launch_argv'][index + 1],old['session_file'])
         self.assertNotIn('--session-id',new['launch_argv'])
