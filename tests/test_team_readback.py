@@ -43,6 +43,21 @@ class RoutineReadback(unittest.TestCase):
         self.assertFalse(routine(hello(response=REFUSED | {'status': 'ready'})))
         self.assertFalse(routine(hello(response=REFUSED | {'outputs': ['deliverable']})))
 
+    def test_wait_timeout_is_saved_hello_not_release_and_requires_corroboration(self):
+        saved = {'project_id':'project','assignment_id':DIRECTORY.parent.name,'session_id':DIRECTORY.name,
+                 'resolved_clis':{'omp':'/bin/omp'}}
+        result = {**saved, 'status':'awaiting_leader','next_action':team_work._AWAITING_LEADER_ACTION}
+        def eligible(call, proof=saved):
+            return policy.routine_nonmaterial(call, PLAIN, DIRECTORY, saved_hello=proof)
+        self.assertTrue(eligible(hello(response=result, suffix='\n\nCommand exited with code 2')))
+        self.assertTrue(eligible(hello('maven-team hello --directory "$MAVEN_TEAM_DIRECTORY" --wait-ready', response=result)))
+        self.assertFalse(eligible(hello(response=result), None))
+        self.assertFalse(eligible(hello(response=result | {'session_id':'other'})))
+        self.assertFalse(eligible(hello(response=result | {'project_id':'other'})))
+        self.assertFalse(eligible(hello(response=result | {'resolved_clis':{}})))
+        self.assertFalse(eligible(hello(COMMAND.replace(' --wait-ready',''), response=result)))
+        self.assertFalse(eligible(hello(COMMAND + '; true', response=result)))
+
     def test_unknown_and_postpublication_failures_stay_protected(self):
         for code, status, detail in (
             ('worker_evidence_unavailable', 'blocked', 'Check the exact launch identity, worker MCP context, private evidence and command schema before proceeding.'),

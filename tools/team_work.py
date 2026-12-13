@@ -887,6 +887,10 @@ def _page(m, hello, entries, report, publication, offset, more, transport, reviv
     return result
 
 
+_AWAITING_LEADER_ACTION = ('Hello is saved. Ask the leader to check maven-team status for this directory; '
+                           'rerun hello --wait-ready in this worker. Do not start on a timeout.')
+
+
 def _wait_for_leader(directory, hello, timeout=45):
     """Observe the leader's verified release without holding the lock it needs."""
     until = time.monotonic() + timeout
@@ -906,9 +910,7 @@ def _wait_for_leader(directory, hello, timeout=45):
             raise EvidenceError('This launch is no longer awaiting release. Do not begin work; check with the leader.')
         remaining = until - time.monotonic()
         if remaining <= 0:
-            return {**hello, 'status': 'awaiting_leader',
-                    'next_action': 'Hello is saved. Ask the leader to check maven-team status for this directory; '
-                                   'rerun hello --wait-ready in this worker. Do not start on a timeout.'}
+            return {**hello, 'status': 'awaiting_leader', 'next_action': _AWAITING_LEADER_ACTION}
         time.sleep(min(remaining, 0.5))
 
 

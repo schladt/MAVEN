@@ -3,7 +3,7 @@ from pathlib import PurePosixPath
 import shlex
 
 from tools.memory.validation import MemoryError as InvalidJSON, decode_json
-from tools.team_work import _RECEIPT_RECOVERY
+from tools.team_work import IDS, _AWAITING_LEADER_ACTION, _RECEIPT_RECOVERY
 
 
 def result_shape(blocks):
@@ -23,7 +23,7 @@ def result_shape(blocks):
     return 'text' if len(blocks) == 1 else None
 
 
-def _hello_args(args, directory, *, bound_result):
+def _hello_args(args, directory, *, bound_result, wait_only=False):
     # Compare source text to literal invocations. shlex.split loses whether a shell
     # would expand a quoted argument, and cannot prove absence of substitutions.
     if (args.keys() - {'i', 'command', 'timeout', 'pty', 'async', 'name', 'ready', 'notify'} or
@@ -42,11 +42,16 @@ def _hello_args(args, directory, *, bound_result):
         words.add("'" + path + "'")
     if not any(c in path for c in ('$', '`', '"', '\\', '!')):
         words.add('"' + path + '"')
-    return any(args.get('command') == 'maven-team hello ' + opts for w in words for opts in
-               ('--directory ' + w, '--wait-ready --directory ' + w, '--directory ' + w + ' --wait-ready'))
+    for word in words:
+        command = 'maven-team hello --directory ' + word
+        if args.get('command') in (command + ' --wait-ready', 'maven-team hello --wait-ready --directory ' + word):
+            return True
+        if not wait_only and args.get('command') == command:
+            return True
+    return False
 
 
-def _prepublication_error(text, args, directory):
+def _routine_hello(text, args, directory, saved_hello):
     # The CLI emits one JSON object and exits 2 on a blocked result. Some native
     # bash results append the shell tool's own exit line. No arbitrary log/prose.
     if len(text) > 8192:
@@ -55,7 +60,15 @@ def _prepublication_error(text, args, directory):
         error = decode_json(text.rstrip().removesuffix('\nCommand exited with code 2'))
     except InvalidJSON:
         return False
-    if not isinstance(error, dict) or error.get('status') != 'blocked':
+    if not isinstance(error, dict):
+        return False
+    if error.get('status') == 'awaiting_leader':
+        # Exit 2 here is AFTER publication. Match the independently validated
+        # hello rather than treating the wait timeout as no effect or release.
+        return (saved_hello is not None and error.keys() == {'status', *IDS, 'resolved_clis', 'next_action'}
+                and all(k in saved_hello and error[k] == saved_hello[k] for k in (*IDS, 'resolved_clis'))
+                and error['next_action'] == _AWAITING_LEADER_ACTION and _hello_args(args, directory, bound_result=True, wait_only=True))
+    if error.get('status') != 'blocked':
         return False
     code = error.get('error')
     if set(error) == {'status', 'error', 'next_action'}:
@@ -79,11 +92,11 @@ def _prepublication_error(text, args, directory):
             _hello_args(args, directory, bound_result=True))
 
 
-def routine_nonmaterial(item, row, directory):
+def routine_nonmaterial(item, row, directory, *, saved_hello=None):
     """Whether an otherwise nonmaterial leader-reviewed row has its own sufficient observation.
 
-    Only says what this native call observed: the CLI refused before hello publication,
-    or read returned one local image. It does not attest zero lock/bootstrap bookkeeping,
+    The CLI refused before publication, saved a corroborated hello and timed out waiting
+    for release, or read returned one local image. This does not attest release, zero bookkeeping,
     the meaning of an image, or any action, output, or authority inferred from either.
     """
     if item.get('role') != 'tool' or row != {'disposition': 'nonmaterial', 'events': [], 'decisions': []}:
@@ -103,4 +116,4 @@ def routine_nonmaterial(item, row, directory):
         return False
     texts = result.get('text')
     return (isinstance(texts, list) and len(texts) == 1 and isinstance(texts[0], str) and
-            _prepublication_error(texts[0], args, directory))
+            _routine_hello(texts[0], args, directory, saved_hello))

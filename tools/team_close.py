@@ -311,6 +311,18 @@ def _retained_path(directory, m, pointer):
     return path
 
 
+def _output_pin(path):
+    # Only a genuinely absent path is "missing"; never waive an unsafe path,
+    # non-regular file, permission error, or a file that races the digest.
+    checked_path(path, exists=False)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISREG(info.st_mode), 'Inspect the non-regular deliverable; do not treat it as missing or superseded.')
+    return file_digest(path)
+
+
 def _task(app, m, marker=None, *, readback=False, inspect_only=False, closing=False):
     with app.local(m['cwd'], project_id=m['project_id']) as store:
         require(store.root == Path(m['cwd']) and all(store.binding.get(k) == m['binding'][k]
@@ -445,8 +457,14 @@ def _review(directory, m, app, review_path):
     for event in events.values():
         require(all(outputs.get(o['path']) == o['sha256'] for o in event['outputs']) and
                 all(refs.get(r['proposal_id']) == r for r in event['proposals']), 'Reconcile journal and report output/proposal pins.')
-    retained = {str(_retained_path(directory, m, p)): h for p, h in outputs.items()}
-    require(all(_pin(Path(p)) == h for p, h in retained.items()), 'Inspect changed or missing deliverables and reconcile their hashes.')
+    observed, exceptions = {}, {}
+    for p, reported in outputs.items():
+        path = _retained_path(directory, m, p)
+        current = _output_pin(path)
+        observed[str(path)] = current
+        if current != reported:
+            exceptions[p] = {'reported_sha256': reported, 'current_sha256': current}
+    retained = {p: h for p, h in observed.items() if h is not None}
     proposals = _proposals(app, m, directory, list(refs.values()))
     files = _files(directory, m, proposals)
     require('journal.jsonl' in files and files.get('brief.md') == m['brief_sha256'], 'Recover the final journal and original pinned assignment brief.')
@@ -460,7 +478,7 @@ def _review(directory, m, app, review_path):
     work_pins = {k: v for k, v in files.items() if k not in ('manifest.json', 'close-evidence.json')}
     evidence = {'assignment_id': m['assignment_id'], 'session_id': m['session_id'], 'project_id': m['project_id'],
                 'transcript': transcript, 'worker_testimony': work, 'native_files': native, 'worker_files': work_pins,
-                'proposals': proposals, 'outputs': retained}
+                'proposals': proposals, 'outputs': observed}
     pin = digest(evidence)
     template = {'evidence_sha256': pin, 'entries': {k: {'disposition': '', 'events': [], 'decisions': []} for k in transcript},
                 'receipts': {}, 'followups': {str(i): '' for i in range(len(report['open_questions']))},
@@ -468,17 +486,21 @@ def _review(directory, m, app, review_path):
                               for p in proposals}}
     if not verified:
         template['report_disposition'] = ''
+    if exceptions:
+        template['output_disposition'] = {p: {'disposition': '', 'current_sha256': pins['current_sha256'], 'reason': ''}
+                                          for p, pins in exceptions.items()}
     operations = {entry['operation_id'] for entry in transcript.values()}
     unlinked = {eid: e for eid, e in events.items() if e['operation_id'] not in operations}
-    reviewable = {eid for eid, e in unlinked.items() if e['kind'] == 'action' and e['actor'] == 'worker'
+    reviewable = {eid for eid, e in unlinked.items() if e['actor'] == 'worker'
+                  and (e['kind'] == 'action' or e['kind'] == 'forwarded_proposal' and e['proposals'])
                   and not e.keys() & {'authority', 'approval_excerpt', 'owner_workflow_id'}}
     if reviewable:
         template['journal_disposition'] = {eid: {'disposition': '', 'reason': '', 'entries': []} for eid in sorted(reviewable)}
     # This file is private, not stdout, not a prompt, and never copied into the task or durable close receipt.
     save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template})
     if reviewable != unlinked.keys():
-        raise ReviewNeeded(pin, 'An unlinked journal item is not an ordinary worker action. Keep the private evidence '
-                                'for protected review; do not infer authority or change the journal.')
+        raise ReviewNeeded(pin, 'An unlinked item must be a worker action or forwarding with pinned proposals and no authority claim. '
+                                'Keep the private evidence for protected review; do not infer authority or change the journal.')
     if review_path is None:
         action = ('Compare the private close-evidence.json with the journal, report, outputs and receipts. '
                   'Fill its review_template in an owner-private file outside the case; rerun close with --review FILE.')
@@ -486,6 +508,8 @@ def _review(directory, m, app, review_path):
             action += ' This report has no publication receipt; use report_disposition=accept_as_testimony only if independently supported.'
         if unlinked:
             action += ' For each legacy unlinked action, review the exact calls and fill journal_disposition; do not edit the journal.'
+        if exceptions:
+            action += ' Review each changed or missing deliverable in output_disposition. Do not claim the original bytes were verified.'
         raise ReviewNeeded(pin, action)
     path = _retained_path(directory, m, review_path)
     doc = read_private(path)
@@ -495,6 +519,20 @@ def _review(directory, m, app, review_path):
         require(doc['report_disposition'] == 'accept_as_testimony',
                 'No publication receipt: compare the staged or legacy report against the transcript, journal and outputs. '
                 'Only if supported, set report_disposition to accept_as_testimony. Otherwise keep the case incomplete.')
+    dispositions = doc.get('output_disposition', {})
+    require(isinstance(dispositions, dict) and dispositions.keys() == exceptions.keys(),
+            'Give one output disposition per changed or missing path, and none for matching deliverables.')
+    for p, pins in exceptions.items():
+        row = dispositions[p]
+        expected = 'missing' if pins['current_sha256'] is None else 'superseded_by_leader'
+        require(isinstance(row, dict) and row.keys() == {'disposition', 'reason', 'current_sha256'}
+                and row['disposition'] == expected and row['current_sha256'] == pins['current_sha256'],
+                'Confirm the observed digest with superseded_by_leader only for your replacement, or missing with null '
+                'only for an absent output. Leave unexplained changes incomplete.')
+        reason = row['reason']
+        require(isinstance(reason, str) and reason.strip() and reason.isprintable() and len(reason) <= 512,
+                'Give a short sanitized reason for each output disposition.')
+        reject_secrets(reason)
     receipts = doc['receipts']
     require(set(doc['proposals']) == set(refs) and set(doc['followups']) == set(template['followups']),
             'Review every pinned proposal and link each outstanding question to its follow-up task.')
@@ -545,7 +583,7 @@ def _review(directory, m, app, review_path):
         rid = row.get('receipt_id')
         uncertain = item['role'] == 'tool' and (not item.get('result') or item['result']['is_error'] or not item['result']['text'])
         routine = ((uncertain or item.get('attachment')) and item['operation_id'] not in material_ids and key not in by_entry
-                   and team_readback.routine_nonmaterial(item, row, directory))
+                   and team_readback.routine_nonmaterial(item, row, directory, saved_hello=work['hello']))
         if item.get('attachment') and not routine:
             require(rid, 'Inspect the native public attachment and link a protected readback; its contents were not copied into the projection.')
         outcome = row.get('outcome')
@@ -599,9 +637,13 @@ def _review(directory, m, app, review_path):
     return {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc),
             'report_publication': {**publication, 'disposition': 'published' if verified else doc['report_disposition']},
             'sessions': ids, 'native': native, 'transient': files, 'retained': retained,
+            'output_disposition': {p: {**row, **exceptions[p]} for p, row in dispositions.items()},
             'receipt_links': {k: str(_retained_path(directory, m, r['path'])) for k,r in receipts.items()},
             'journal_disposition': {eid: {**v, 'original_operation_id': events[eid]['operation_id'],
-                                          'event_sha256': digest(events[eid])} for eid, v in testimony.items()},
+                                          'event_sha256': digest(events[eid]),
+                                          **({'proposal_ids': [p['proposal_id'] for p in events[eid]['proposals']]}
+                                             if events[eid]['kind'] == 'forwarded_proposal' else {})}
+                                    for eid, v in testimony.items()},
             'resolutions': {k: row for k, row in doc['entries'].items() if row['events'] or row['decisions'] or row.get('receipt_id')},
             'decisions': decision_pins, 'proposals': proposals, 'followups': followups}
 
@@ -636,6 +678,10 @@ def _finish(directory, receipt, app, receipt_name):
     if receipt['phase'] == 'cleanup':
         # Check before telling the leader to delete native evidence, even on a retry.
         _task(app, m, closing=True)
+    for p, row in receipt.get('output_disposition', {}).items():
+        if row['disposition'] == 'missing':
+            require(_output_pin(_retained_path(directory, m, p)) is None,
+                    'A reviewed missing deliverable has returned. Preserve it separately before continuing cleanup.')
     for p, h in receipt['retained'].items():
         require(_pin(_retained_path(directory, m, p)) == h, 'Retained output or receipt changed; recover the checked version before finalizing.')
     for ident, expected in receipt['decisions'].items():

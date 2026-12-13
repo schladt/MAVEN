@@ -222,6 +222,69 @@ class CloseCase(unittest.TestCase):
         self.removed.assert_called_once()
         self.assertEqual(worker_number(self.home,'machine',self.p,uid(),session=uid(),occupied=[]),1)
 
+    def test_two_merged_outputs_out_of_nineteen_keep_separate_reported_and_observed_hashes(self):
+        expected = self.event['outputs'][0]['sha256']
+        paths = [self.output] + [self.root/f'output-{n}' for n in range(1,19)]
+        for path in paths[1:]:
+            path.write_bytes(self.output.read_bytes())
+        self.report['outputs'] = [{'path':p.name, 'sha256':expected} for p in paths]
+        case.private_write(self.d, 'report.json', self.report)
+        original_report = (self.d/'report.json').read_bytes()
+        for p in paths[:2]:
+            p.write_bytes(p.name.encode())
+        doc = self.review_doc()
+        dispositions = doc['output_disposition']
+        self.assertEqual(set(dispositions), {p.name for p in paths[:2]})
+        for p in paths[:2]:
+            self.assertEqual(dispositions[p.name]['current_sha256'], hashlib.sha256(p.name.encode()).hexdigest())
+            dispositions[p.name].update(disposition='superseded_by_leader', reason='Leader merged the worker draft.')
+        write_json(self.review, doc)
+        paths[0].write_bytes(b'another revision')
+        self.assertIn('stale', self.invoke('--review',str(self.review))['next_action'])
+        paths[0].write_bytes(paths[0].name.encode())
+        self.assertEqual(self.invoke('--review',str(self.review))['status'], 'cleanup_pending')
+        self.assertEqual(original_report, (self.d/'report.json').read_bytes())
+        self.native_delete()
+        paths[0].write_bytes(b'unreviewed')
+        self.assertEqual(self.invoke()['status'], 'incomplete')
+        paths[0].write_bytes(paths[0].name.encode())
+        self.assertEqual(self.invoke()['status'], 'closed')
+        receipt = read_private(self.receipt)
+        self.assertEqual(receipt['output_disposition'], {p:{**v,'reported_sha256':expected} for p,v in dispositions.items()})
+        self.assertEqual(receipt['retained'], {str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths})
+
+    def test_missing_output_records_absence_not_verified_bytes_and_checks_returned_path(self):
+        self.output.unlink()
+        doc = self.review_doc()
+        row = doc['output_disposition'][self.output.name]
+        self.assertIsNone(row['current_sha256'])
+        for label, sha, reason in [('superseded_by_leader',None,'no file'), ('missing','0'*64,'no file'), ('missing',None,'')]:
+            row.update(disposition=label, current_sha256=sha, reason=reason)
+            write_json(self.review,doc)
+            self.assertEqual(self.invoke('--review',str(self.review))['status'], 'incomplete')
+            self.assertFalse(self.receipt.exists())
+        row.update(disposition='missing',current_sha256=None,reason='No copy available at handback review.')
+        write_json(self.review, doc)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'], 'cleanup_pending')
+        self.output.write_bytes(b'returned')
+        self.assertIn('returned', self.invoke()['next_action'])
+        self.assertEqual(self.output.read_bytes(), b'returned')
+        self.output.rename(self.scratch/'preserved-returned')
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'], 'closed')
+        receipt = read_private(self.receipt)
+        self.assertNotIn(str(self.output), receipt['retained'])
+        self.assertEqual(receipt['output_disposition'][self.output.name]['reported_sha256'], self.event['outputs'][0]['sha256'])
+
+    def test_dangling_link_and_directory_do_not_qualify_as_missing_outputs(self):
+        self.output.unlink()
+        self.output.symlink_to(self.root/'absent')
+        self.assertNotIn('evidence_file', self.invoke())
+        self.output.unlink()
+        self.output.mkdir()
+        self.assertIn('non-regular', self.invoke()['next_action'])
+        self.assertFalse(self.receipt.exists())
+
     def test_independent_completion_preserves_results_after_explicit_testimony_review(self):
         original = {**self.task_data(), 'state':'completed', 'results':['Verified by leader']}
         self.write_record('task', self.a, original)
@@ -337,6 +400,24 @@ class CloseCase(unittest.TestCase):
         self.removed.assert_not_called()
         self.assertNotEqual(self.held(),'closed')
 
+    def test_two_bound_awaiting_leader_timeouts_close_using_existing_saved_hello(self):
+        hello = case.private_read(self.d, 'hello.json')
+        hello['resolved_clis'] = {v:'/bin/'+v for v in close.team_work.required_clis(self.m)}
+        case.private_write(self.d, 'hello.json', hello)
+        answer = {key:hello[key] for key in (*close.team_work.IDS,'resolved_clis')}
+        # Produce the actual CLI payload, not hand-authored evidence of release.
+        with patch.object(case, 'private_read', return_value={**self.m,'state':'launched'}), \
+                patch.object(close.team_work, '_worker_terminal'):
+            reply = close.team_work._wait_for_leader(self.d, {**answer,'status':'hello'}, timeout=0)
+        for cid in ('wait-first','wait-again'):
+            cmd = 'maven-team hello --wait-ready --directory ' + shlex.quote(str(self.d))
+            err = result(cid,'bash',json.dumps(reply) + '\n\nCommand exited with code 2')
+            err['message']['isError'] = True
+            self.rows += [call(cid,'bash',command=cmd),err]
+        lines(self.session,self.rows)
+        self.prepare()
+        self.assertEqual(read_private(self.receipt)['receipt_links'], {})
+
     def test_nonmaterial_failed_hello_and_image_read_need_no_separate_receipts(self):
         err = {'status':'blocked','error':'worker_evidence_unavailable','next_action':close.team_work._RECEIPT_RECOVERY}
         hello = result('hello-first','bash',json.dumps(err) + '\n\nCommand exited with code 2')
@@ -418,6 +499,46 @@ class CloseCase(unittest.TestCase):
                 self.assertEqual(result['status'], 'incomplete')
                 self.assertIn('not grant approval', result['next_action'])
                 self.assertFalse(self.receipt.exists())
+
+    def test_legacy_forwarded_edit_and_separately_created_task_are_not_applied(self):
+        target = uid()
+        calls, refs = [], []
+        for i, record in enumerate((self.a, target)):
+            pid, cid = uid(), 'prepare-' + str(i)
+            data = {'title':'Worker suggestion', 'state':'open','added_on':'2026-12-01'}
+            doc = {'schema':1, 'project_id':self.p, 'assignment_id':self.a, 'session_id':self.s,
+                   'proposal_id':pid, 'record_id':record, 'expected_token':consult(self.app,self.root)['active']['token'],
+                   'use_home':False, 'kind':'task', 'data':data,'reason':'Synthetic test'}
+            pin = team_proposals.prepare(json.dumps(doc).encode(), self.root)['sha256']
+            refs.append({'proposal_id':pid,'record_id':record,'sha256':pin})
+            self.rows += [call(cid,'bash',command='maven-proposal prepare'), result(cid,'bash',json.dumps(refs[-1]))]
+            calls.append(self.s + ':call:' + cid)
+        lines(self.session,self.rows)
+        self.write_record('task',target,{'title':'Captured independently','state':'open','added_on':'2026-12-01'})
+        forward = {**self.event,'event_id':uid(),'kind':'forwarded_proposal','operation_id':uid(),'outputs':[],'proposals':refs}
+        lines(self.d/'journal.jsonl',[self.event,forward])
+        self.report.update(proposals=refs, actions=[self.event['event_id'],forward['event_id']])
+        case.private_write(self.d,'report.json',self.report)
+        review = self.review_doc()
+        review['journal_disposition'][forward['event_id']].update(
+            disposition='accept_as_testimony',reason='Both original proposals were prepared.',entries=calls)
+        for key in calls:
+            review['entries'][key]['disposition'] = 'reported'
+        for ref in refs:
+            review['proposals'][ref['proposal_id']].update(disposition='declined',reason='No proposal apply receipt.')
+        review['proposals'][refs[-1]['proposal_id']]['disposition'] = 'applied'
+        write_json(self.review, review)
+        self.assertIn('exact applied readback',self.invoke('--review',str(self.review))['next_action'])
+        review['proposals'][refs[-1]['proposal_id']].update(disposition='declined',reason='Captured independently.')
+        write_json(self.review, review)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'],'cleanup_pending')
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'],'closed')
+        receipt = read_private(self.receipt)
+        ids = [r['proposal_id'] for r in refs]
+        self.assertEqual(receipt['journal_disposition'][forward['event_id']]['proposal_ids'],ids)
+        self.assertEqual({p['proposal_id']:(p['sha256'],p['observed'],p['receipt']) for p in receipt['proposals']},
+                         {r['proposal_id']:(r['sha256'],'unapplied',None) for r in refs})
 
     def test_review_links_committed_decision_and_proposal_without_execution(self):
         proposal,decision,event = uid(),uid(),uid()
