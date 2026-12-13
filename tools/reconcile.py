@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 import stat
+from typing import NamedTuple
 from uuid import UUID, uuid4
 
 from tools.address_registry import registry_id, registry_type, validate_registry_change, validate_registry_record
@@ -71,6 +72,13 @@ def _by_id(inventory):
     return {item['id']: item for item in inventory['items']}
 
 
+class ProposalCapture(NamedTuple):
+    delivery_id: str
+    sha256: str
+    prior: dict | None  # From the same bound snapshot as the receipt/precondition check.
+    expected_target: str | None  # None retains the legacy project-token guard.
+
+
 def local_write(store, expected_token, kind, data, reason, *, record_id=None, erase=False, proposal=None):
     if not erase:
         validate_current_data(kind, data)
@@ -93,7 +101,7 @@ def local_write(store, expected_token, kind, data, reason, *, record_id=None, er
     if erase and (not record_id or kind is not None or data is not None):
         raise ValueError('erasure requires an existing exact ID and no kind or data')
     record_id = record_id or str(uuid4())
-    prior = store.lookup(record_id, expected_token)
+    prior = proposal.prior if proposal is not None else store.lookup(record_id, expected_token)
     if create_registry and prior:
         raise ValueError('address registry already exists; update it by exact record ID and token')
     if erase and prior is None:
@@ -102,11 +110,12 @@ def local_write(store, expected_token, kind, data, reason, *, record_id=None, er
         raise ValueError('erased records cannot be restored')
     entry = (tombstone(prior, record_id=record_id) if erase else
              make_change(prior, kind, data, reason, record_id=record_id))
-    journal = None
-    if proposal is not None:
-        delivery_id, pin = proposal
-        journal = (delivery_id, pin + ':' + digest(entry), [record_id])
-    result = store.apply([entry], expected_token, strict_current=True, handoff=journal)
+    if proposal is None:
+        result = store.apply([entry], expected_token, strict_current=True)
+    else:
+        journal = (proposal.delivery_id, proposal.sha256 + ':' + digest(entry), [record_id])
+        result = store.apply([entry], expected_token, strict_current=True, handoff=journal,
+                             expected_target=proposal.expected_target)
     return {'status': 'local', 'id': record_id, **result, 'cloud_checked': False}
 
 

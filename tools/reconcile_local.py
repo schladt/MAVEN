@@ -176,11 +176,23 @@ class LocalStore:
             self._guard(token, expected_token)
             return self._receipt_digest(db, handoff_id)
 
-    def receipt_view(self, delivery_id, record_id):
-        """Read the receipt and its exact effect at one current project token."""
+    def receipt_view(self, delivery_id, record_id, *, include_unreceipted=False):
+        """Read the receipt and optional capture base at one current project token."""
         with self._transaction() as (db, token):
             receipt = self._receipt_digest(db, delivery_id)
-            return token, receipt, self._lookup(db, record_id) if receipt is not None else None
+            entry = self._lookup(db, record_id) if receipt is not None or include_unreceipted else None
+            return token, receipt, entry
+
+    @staticmethod
+    def _proposal_target(db, record_id):
+        # summarize() indexes the full envelope digest, including history. Never mistake a tombstone for absence.
+        row = db.execute("SELECT kind, json_extract(item,'$.digest') FROM records WHERE id=?", (record_id,)).fetchone()
+        return ('erased' if row[0] == 'erased' else row[1]) if row else 'absent'
+
+    def proposal_target(self, record_id, expected_token):
+        with self._transaction() as (db, token):
+            self._guard(token, expected_token)
+            return self._proposal_target(db, record_id)
 
     def routing_records(self, expected_token):
         """Stream only routing inputs from one pinned SQLite snapshot, without history."""
@@ -271,7 +283,8 @@ class LocalStore:
                 result.append(envelope)
             return result
 
-    def apply(self, changes: list[dict], expected_token: str, *, strict_current=True, handoff=None) -> dict:
+    def apply(self, changes: list[dict], expected_token: str, *, strict_current=True, handoff=None,
+              expected_target=None) -> dict:
         _batch(changes)
         encoded = {}
         for envelope in changes:
@@ -281,7 +294,13 @@ class LocalStore:
                 raise ValueError("duplicate record ID")
             encoded[key] = (canonical(envelope["record"]), canonical(envelope["history"]), envelope)
         with self._transaction(write=True) as (db, token):
-            self._guard(token, expected_token)
+            if expected_target is None:
+                self._guard(token, expected_token)
+            else:
+                if len(encoded) != 1 or handoff is None or handoff[2] != [next(iter(encoded))]:
+                    raise ValueError("target guard requires one receipted proposal record")
+                if self._proposal_target(db, handoff[2][0]) != expected_target:
+                    raise StaleView("proposal target changed; review its exact version")
             if handoff is not None:
                 # This additive, content-free journal remains invisible to older
                 # clients. Its rows and ALL record effects commit or roll back together.

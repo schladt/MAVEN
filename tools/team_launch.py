@@ -251,25 +251,70 @@ def _occupied(home, slug, nick):
     return held
 
 
+class CollectiveError(ValueError):
+    """Only verified grants and fixed observation failures cross the worker CLI boundary."""
+    def __init__(self, code, reason, observed_name=None):
+        super().__init__(reason)
+        self.code = code
+        self.observed_name = observed_name
+
+    def diagnostic(self, directory, m):
+        name, terminal, profile = m['name'], m['terminal'], m['profile']
+        if self.code == 'collective_identity_conflict':
+            action = 'Inspect the selected profile, original session and terminal; do not rename or use the conflicting peer.'
+        elif self.code == 'collective_grant_mismatch':
+            action = (f'In that worker’s OMP, submit /callsign {name} and check the granted name. If it is suffixed, '
+                      'resolve the collision with the owner; do not displace another session or edit claim files.')
+        else:
+            action = (f'Check leader status again after OMP startup. If still unregistered, use the registered OMP '
+                      f'command /callsign {name} in that worker. If peers says the node is not running, /collective '
+                      'also starts it. If startup reports “could not start”, resolve that warning. If neither slash '
+                      'command is available, check agent-collective in this profile and retain the case: '
+                      '/reload-plugins does not load missing extension hooks into the running worker.')
+        return {'error': self.code, 'reason': str(self), 'expected_name': name, 'observed_name': self.observed_name,
+                'terminal': terminal, 'profile': profile, 'next_action':
+                f'Keep terminal {terminal} (profile {profile}); do not spawn another worker. {action} '
+                f'Once the exact grant is current, in the original worker bash tool run mcp__maven_context '
+                f'{shlex.quote(m["cwd"])} --view receipt, then maven-team hello --wait-ready --directory '
+                f'{shlex.quote(str(directory))}. Leader: maven-team status --directory {shlex.quote(str(directory))}.'}
+
+
 def _peer(m, terminal_pid):
-    scope = _safe_dir(Path(m['omp_environment']['HOME']) / '.agent-collective' / _profile(m['profile']))
-    names = _safe_dir(scope / 'names')
     # Presence files may survive a crash. Start with the exact live root process from
     # Herdr, not a name lookup or even a prior presence file with the same session ID.
     if type(terminal_pid) != int or terminal_pid <= 0:
         raise ValueError('No live root process bound to the Herdr terminal')
-    row = _record(scope / f'{terminal_pid}.json')
+    try:
+        scope = _safe_dir(Path(m['omp_environment']['HOME']) / '.agent-collective' / _profile(m['profile']))
+        row = _record(scope / f'{terminal_pid}.json')
+    except FileNotFoundError:
+        raise CollectiveError('collective_presence_missing',
+                              'Live terminal, but no collective presence for its process in the assigned profile.') from None
     name = row.get('callsign')
-    if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,23}', name)
+    where = row.get('where')
+    herdr = where.get('herdr') if isinstance(where, dict) else None
+    # The extension caps requested names at 24, then may append a numeric collision suffix.
+    if (not isinstance(name, str) or len(name) > 255
+            or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,23}(?:-[0-9]{3,})?', name)
             or row.get('sessionId') != m['session_id'] or row.get('v') != 2 or row.get('via') != 'omp'
             or row.get('pid') != terminal_pid or not same_cwd(row.get('cwd'), m['cwd'])
-            or row.get('where', {}).get('herdr', {}).get('terminal') != m['terminal']):
-        raise ValueError('Conflicting collective session, cwd or terminal observation')
-    claim = _record(names / name)  # exclusive claim: verify the granted, not just requested, name
+            or not isinstance(herdr, dict) or herdr.get('terminal') != m['terminal']):
+        raise CollectiveError('collective_identity_conflict', 'Collective presence does not identify this OMP session and terminal.')
+    try:
+        claim = _record(_safe_dir(scope / 'names') / name)
+    except FileNotFoundError:
+        raise CollectiveError('collective_claim_inactive', 'Collective presence exists, but its name claim is missing.') from None
     if (claim.get('left') or claim.get('via') != 'omp' or claim.get('sessionId') != m['session_id']
             or not same_cwd(claim.get('cwd'), m['cwd']) or claim.get('pid') != terminal_pid
             or claim.get('start') and _process_start(terminal_pid) != claim['start']):
-        raise ValueError('No current collective claim bound to this worker process')
+        raise CollectiveError('collective_claim_inactive', 'No current collective claim bound to this worker process.')
+    return name
+
+
+def _worker_grant(m, pid):
+    name = _peer(m, pid)
+    if name != m['name']:
+        raise CollectiveError('collective_grant_mismatch', f'Collective granted {name!r}, not the expected address.', name)
     return name
 
 
@@ -298,7 +343,7 @@ def worker_observation(manifest):
         row = _observed(call, manifest)
         if not row or row['state'] != 'live':
             raise ValueError('No verified live worker terminal')
-        return {'terminal': manifest['terminal'], 'observed_name': _peer(manifest, row.get('pid')),
+        return {'terminal': manifest['terminal'], 'observed_name': _worker_grant(manifest, row.get('pid')),
                 'session_file': _session_file(manifest)}
 
 
@@ -346,6 +391,8 @@ def _launch_intent(directory, m, selector):
               'list actual journal event IDs in report.actions. Do not use terminal input to rename yourself.')
     if m.get('prior_launch'):
         prompt += ' This is a resumed session: obtain a new worker context result; do not replay earlier actions.'
+    # OMP submits positionals in order after interactive startup; these must be separate messages.
+    # A loaded extension handles /callsign before the brief. Only its observed claim proves the grant.
     m.update(launch_argv=[*argv, '--', '/callsign ' + m['name'], prompt], state='launching')
     save_case(directory, m)  # durable BEFORE terminal.run, including its ambiguous-failure window
 
@@ -367,13 +414,13 @@ def _hold(directory, m, reason):
         action = 'Inspect the original case and use status to recover its labelled terminal. Do not replay the launch.'
     elif m['state'] in ('launched', 'ready'):
         action = ('Inspect this exact terminal; do not relaunch or act on the brief. If exited, inspect close-out evidence. '
-                  'If a grant differs, the owner can use /callsign at the worker’s own empty idle prompt. '
-                  'Resolve any dialog there; run worker context and hello, then recheck leader status.')
+                  'If still starting, resolve any startup dialog there; run worker context and hello, then recheck leader status.')
     else:
         action = 'Inspect the retained assignment or close-out receipt; do not start another session for this assignment.'
     return {'status': 'hold', 'state': m['state'], 'directory': str(directory), 'session_id': m['session_id'],
             'expected_name': m['name'], 'observed_name': m.get('observed_name'), 'terminal': m.get('terminal'),
-            'reason': str(reason), 'next_action': action, 'placement': m.get('placement_receipt')}
+            'reason': str(reason), 'next_action': action, 'placement': m.get('placement_receipt')} | (
+                reason.diagnostic(directory, m) if isinstance(reason, CollectiveError) else {})
 
 
 def _status(directory, m, call):
@@ -401,15 +448,16 @@ def _status(directory, m, call):
                     'next_action': 'Restore the original project layout on this core and rerun maven-team status '
                                    'for this directory. Keep the existing terminal; do not spawn a replacement.'}
             save_case(directory, m)
-        name = _peer(m, row.get('pid'))
-        if name != m['name']:
-            raise ValueError(f'Collective granted {name!r}, not the expected address')
+        name = _worker_grant(m, row.get('pid'))
         session = _session_file(m)
         from .team_work import path_blocked, validate_hello, verify_context
         blocked = path_blocked(m)
         if blocked:
             return _hold(directory, m, 'Required executables are missing from the worker shell.') | blocked
-        hello = private_read(directory, 'hello.json')
+        try:
+            hello = private_read(directory, 'hello.json')
+        except FileNotFoundError:
+            raise ValueError('The collective grant and native session match; waiting for the worker hello.') from None
         validate_hello(hello, {**m, 'observed_name': name, 'session_file': session})
         if hashlib.sha256(private_bytes(directory, 'brief.md', 65536)).hexdigest() != m['brief_sha256']:
             raise ValueError('Staged brief differs from the worker hello; preserve both and resolve the scope')
@@ -424,6 +472,8 @@ def _status(directory, m, call):
             worker_state(m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], 'active')
             prior['retired'] = True
     except (ValueError, OSError) as exc:
+        if isinstance(exc, CollectiveError):
+            name = exc.observed_name
         updates = dict(state='launched', observed_name=name)
         if m['state'] == 'ready':
             updates['ever_ready'] = True

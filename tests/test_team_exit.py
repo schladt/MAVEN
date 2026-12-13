@@ -29,7 +29,7 @@ class Core:
             raise AssertionError('Never resolve or operate on a second address')
         if method == 'terminal.get':
             return deepcopy(self.row)
-        if method != 'terminal.keys' or params != {'terminal':'t4', 'keys':['/', 'e', 'x', 'i', 't', 'enter']}:
+        if method != 'terminal.keys' or params != {'terminal':'t4', 'keys':['super+a', 'backspace', '/', 'e', 'x', 'i', 't', 'enter']}:
             raise AssertionError('Only exact literal named keys to the confirmed worker')
         if case.private_read(self.directory, 'manifest.json')['exit_request']['phase'] != 'attempted':
             raise AssertionError('Input before durable no-replay intent')
@@ -76,10 +76,10 @@ class ExitTests(unittest.TestCase):
         return result['request_id']
 
     def attest(self, request):
-        return self.invoke('ready-to-exit', '--request-id', request, '--nothing-pending', '--composer-empty')
+        return self.invoke('ready-to-exit', '--request-id', request, '--nothing-pending')
 
     def execute(self, request):
-        return self.leader('--request-id', request, '--confirm-exclusive-input', '--confirm-no-hold')
+        return self.leader('--request-id', request, '--confirm-no-dialog', '--confirm-no-hold')
 
     def ready(self):
         self.publish()
@@ -118,7 +118,7 @@ class ExitTests(unittest.TestCase):
             with self.subTest(edit=edit), patch.dict(self.core.row, edit):
                 self.assertEqual(self.execute(req)['status'], 'blocked')
         self.assertEqual(self.leader('--request-id', req, '--confirm-no-hold')['status'], 'blocked')
-        self.assertEqual(self.leader('--request-id', req, '--confirm-exclusive-input')['status'], 'blocked')
+        self.assertEqual(self.leader('--request-id', req, '--confirm-no-dialog')['status'], 'blocked')
         with patch.object(self.core, 'methods', {'terminal.get'}):
             self.assertEqual(self.execute(req)['status'], 'blocked')
         self.assertFalse(self.core.keys)
@@ -128,7 +128,7 @@ class ExitTests(unittest.TestCase):
         self.core.lose_reply = True
         # Threads share their process environment; set role once outside the race.
         with patch.dict(os.environ, MAVEN_ROLE='leader', HC_TERMINAL_ID='t1'), ThreadPoolExecutor(2) as pool:
-            flags = ('exit','--request-id',req,'--confirm-exclusive-input','--confirm-no-hold')
+            flags = ('exit','--request-id',req,'--confirm-no-dialog','--confirm-no-hold')
             results = [f.result(timeout=10) for f in [pool.submit(self.invoke, *flags), pool.submit(self.invoke, *flags)]]
         self.assertCountEqual([r['status'] for r in results], ['unknown','blocked'])
         self.assertEqual(len(self.core.keys), 1)

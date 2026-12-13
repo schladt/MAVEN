@@ -6,12 +6,29 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export default function fixture(pi) {
   const t = process.env.HC_TERMINAL_ID;
+  // Observe only a submitted input in the disposable probe, not auxiliary
+  // provider requests (OMP also calls the model for composer predictions).
+  pi.on('input', event => {
+    if (fs.existsSync(path.join(process.env.HOME, `capture-${t}`)))
+      fs.writeFileSync(path.join(process.env.HOME, `received-${t}`), event.text);
+  });
   pi.on('session_start', (_ev, ctx) => {
-    if (!process.env.MAVEN_TEAM_DIRECTORY) return;
     const marker = name => path.join(process.env.HOME, `${name}-${ctx.sessionManager.getSessionId()}-${t}`);
     ctx.setInterval(() => {
       if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
-      if (fs.existsSync(marker('finish'))) {
+      if (fs.existsSync(marker('open-modal'))) {
+        fs.unlinkSync(marker('open-modal'));
+        ctx.ui.select(`Fixture modal ${t}`, ['Do not choose this']).then(() => fs.writeFileSync(marker('modal-answered'), 'yes'));
+        fs.writeFileSync(marker('modal-open'), 'yes');
+      } else if (fs.existsSync(marker('prime'))) {
+        fs.unlinkSync(marker('prime'));
+        const seed = 'previous first line\nnever submit this fixture text';
+        ctx.ui.setEditorText(seed);
+        if (ctx.ui.getEditorText() === seed) {
+          fs.writeFileSync(marker('primed'), 'yes');
+          ctx.ui.notify(`Fixture editor primed ${t}.`, 'info');
+        }
+      } else if (fs.existsSync(marker('finish'))) {
         fs.unlinkSync(marker('finish'));
         pi.sendUserMessage('Finalize the synthetic fixture deliverable.');
       } else if (fs.existsSync(marker('confirm'))) {
@@ -45,7 +62,7 @@ export default function fixture(pi) {
       } else if (confirming) {
         id = `confirm-${t}-${results.length}`;
         if (!results.length)
-          command = `maven-team ready-to-exit --directory ${shellQuote(dir)} --request-id ${confirming[1]} --nothing-pending --composer-empty`;
+          command = `maven-team ready-to-exit --directory ${shellQuote(dir)} --request-id ${confirming[1]} --nothing-pending`;
         else {
           const m = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json')));
           fs.writeFileSync(path.join(process.env.HOME, `confirmed-${m.session_id}-${t}`), results[0].content

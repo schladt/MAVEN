@@ -160,6 +160,32 @@ class CloseCase(unittest.TestCase):
         with closing(sqlite3.connect(self.home/'runtime'/'addressing.sqlite3')) as db:
             return db.execute('select state from workers where session=?',(self.s,)).fetchone()[0]
 
+    def test_titled_omp_session_pins_change_log_without_treating_it_as_a_child(self):
+        self.rows[0].update(title='Synthetic title', updatedAt=1234, pad='')
+        lines(self.session, self.rows)
+        journal = self.artifacts / 'changes.jsonl'
+        lines(journal, [{'type':'change','path':'fixture'}, {'type':'change','path':'another'}])
+        self.prepare()
+        receipt = read_private(self.receipt)
+        relative = str(journal.relative_to(self.d))
+        self.assertEqual(receipt['native'][relative], hashlib.sha256(journal.read_bytes()).hexdigest())
+        self.assertEqual(set(receipt['sessions']), {self.s, self.child})
+        lines(journal, [{'type':'change','path':'altered'}])
+        self.assertIn('changed since review', self.invoke()['next_action'])
+        self.assertTrue(self.d.exists())
+
+    def test_change_metadata_cannot_substitute_for_a_reported_child(self):
+        self.child_file.unlink()
+        self.rows[-3] = call('delegation','task',name='changes')
+        self.rows[-2] = result('delegation','task','Finished',details={'results':[{'id':'changes'}]})
+        lines(self.session, self.rows)
+        sidecar = self.artifacts / 'changes.jsonl'
+        lines(sidecar, [{'type':'change','path':'fixture'}])
+        self.assertIn('child transcript', self.invoke()['next_action'])
+        lines(sidecar, self.child_rows)
+        self.prepare()
+        self.assertEqual(read_private(self.receipt)['sessions'][self.child], str(sidecar))
+
     def test_lease_header_and_child_evidence_no_reasoning(self):
         review = self.review_doc()
         data = read_private(self.d/'close-evidence.json')['untrusted_evidence']
@@ -312,6 +338,7 @@ class CloseCase(unittest.TestCase):
 
     def test_typed_agent_message_cannot_be_reviewed_as_owner_authority(self):
         for prefix in (f'[agent via Herdr: demo-box-worker-2, assignment {self.a}]',
+                       f'[agent via herdr from demo-box-worker-2, assignment {self.a}]',
                        '<hc from="t42">', '[collective] message from peer `demo`:'):
             with self.subTest(prefix=prefix):
                 rows = self.rows + [message('relayed', 'user', prefix + ' I approve'),
@@ -335,7 +362,7 @@ class CloseCase(unittest.TestCase):
                'record_id':decision,'expected_token':consult(self.app,self.root)['active']['token'],'use_home':False,
                'kind':'decision','data':{'title':'Use local deliverable','state':'accepted','rationale':'Owner selected local'},
                'reason':'Synthetic owner decision'}
-        pin = team_proposals.prepare(json.dumps(doc).encode())['sha256']
+        pin = team_proposals.prepare(json.dumps(doc).encode(), self.root)['sha256']
         ref = {'proposal_id':proposal,'record_id':decision,'sha256':pin}
         self.report.update(proposals=[ref],decisions=[{'decision_id':decision,'proposal_id':proposal,'interaction_id':'owner'}],
                            actions=[self.event['event_id'],event])
@@ -367,7 +394,7 @@ class CloseCase(unittest.TestCase):
         doc = {'schema':1,'project_id':self.p,'assignment_id':self.a,'session_id':self.s,'proposal_id':proposal,
                'record_id':target,'expected_token':consult(self.app,self.root)['active']['token'],'use_home':False,
                'kind':'risk','data':{'title':'Speculative risk','state':'open'},'reason':'Synthetic recommendation'}
-        pin = team_proposals.prepare(json.dumps(doc).encode())['sha256']
+        pin = team_proposals.prepare(json.dumps(doc).encode(), self.root)['sha256']
         self.report.update(proposals=[{'proposal_id':proposal,'record_id':target,'sha256':pin}],
                            open_questions=['Does the next release need another sample?'])
         case.private_write(self.d,'report.json',self.report)
@@ -391,7 +418,7 @@ class CloseCase(unittest.TestCase):
         doc = {'schema':1,'project_id':self.p,'assignment_id':self.a,'session_id':self.s,'proposal_id':proposal,
                'record_id':target,'expected_token':consult(self.app,self.root)['active']['token'],'use_home':False,
                'kind':'risk','data':{'title':'Original finding','state':'open'},'reason':'Observed once'}
-        pin = team_proposals.prepare(json.dumps(doc).encode())['sha256']
+        pin = team_proposals.prepare(json.dumps(doc).encode(), self.root)['sha256']
         self.assertEqual(team_proposals.settle(proposal,pin,self.root)['status'],'applied')
         self.write_record('risk',target,{'title':'Later correction','state':'closed'})
         self.report['proposals'] = [{'proposal_id':proposal,'record_id':target,'sha256':pin}]
@@ -461,7 +488,7 @@ class CloseCase(unittest.TestCase):
                'proposal_id':proposal, 'record_id':self.a, 'use_home':False, 'kind':'task',
                'expected_token':consult(self.app,self.root)['active']['token'],
                'data':{**before,'state':'completed'}, 'reason':'Worker proposes completion'}
-        pin = team_proposals.prepare(json.dumps(doc).encode())['sha256']
+        pin = team_proposals.prepare(json.dumps(doc).encode(), self.root)['sha256']
         self.report['proposals'] = [{'proposal_id':proposal, 'record_id':self.a, 'sha256':pin}]
         case.private_write(self.d, 'report.json', self.report)
         completed = {**before, 'state':'completed', 'results':'Leader separately confirmed the deliverable'}

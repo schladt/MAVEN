@@ -22,6 +22,8 @@ from uuid import uuid4
 from tools.address_registry import validate_registry_record
 from tools.memory.boundary import BoundaryError
 from tools.memory.validation import MemoryError as InvalidJSON, decode_json, reject_secrets
+from tools.reconcile import ProposalCapture
+from tools.reconcile_local import StaleView
 from tools.reconcile_records import canonical, digest, record_uuid, validate_project_envelope
 from tools.setup_common import SetupPending
 from tools.team_policy import WorkerRestricted, leader_only
@@ -31,6 +33,11 @@ MAX_BYTES = 64 * 1024
 _IDS = ('project_id', 'assignment_id', 'session_id', 'proposal_id', 'record_id')
 _FIELDS = {'schema', *_IDS, 'use_home', 'expected_token', 'reason', 'kind', 'data'}
 _SHA = re.compile('[0-9a-f]{64}')
+_LEGACY_RECOVERY = ('This v1 proposal has no target-version evidence and its original token is stale. '
+                    'Keep the original file and report. For an explicitly reviewed create only, apply these same '
+                    'bytes with --if-absent. For an edit, separately review the current target and use normal '
+                    'conditional leader capture outside the old report. Decline the old proposal if confirmed '
+                    'not applied; keep it held if uncertain.')
 
 
 class InvalidProposal(ValueError):
@@ -42,9 +49,14 @@ def _document(raw):
         raise InvalidProposal('Proposal exceeds 64 KiB.')
     try:
         doc = decode_json(raw.decode('utf-8'))
-        if (not isinstance(doc, dict) or doc.keys() != _FIELDS or type(doc['schema']) is not int
-                or doc['schema'] != 1 or type(doc['use_home']) is not bool):
-            raise InvalidProposal('Expected an exact v1 proposal document; see prepare --help.')
+        if (not isinstance(doc, dict) or type(doc.get('schema')) is not int or doc['schema'] not in (1, 2)
+                or doc.keys() != (_FIELDS if doc['schema'] == 1 else _FIELDS | {'expected_target'})
+                or type(doc['use_home']) is not bool):
+            raise InvalidProposal('Expected an exact proposal document; see prepare --help.')
+        if doc['schema'] == 2:
+            target = doc['expected_target']
+            if not isinstance(target, str) or target != 'absent' and not _SHA.fullmatch(target):
+                raise InvalidProposal('Invalid proposal target pin.')
         for field in _IDS:
             record_uuid(doc[field])
         token = doc['expected_token']
@@ -123,11 +135,32 @@ def _report(doc, pin, status):
             'sha256': pin, 'status': status, 'cloud_checked': False}
 
 
-def prepare(raw):
+def _destination(doc):
+    return {k: doc[k] for k in ('project_id', 'use_home', 'kind', 'data', 'record_id', 'reason')}
+
+
+def _observe(doc, cwd):
+    app = LocalApplication()
+    try:
+        with capture_destination(app, cwd, **_destination(doc)) as (store, binding, _):
+            scope, token = doc['expected_token'].split('.')
+            if scope != binding:
+                raise InvalidProposal('The supplied context token is not bound to this destination.')
+            target = store.proposal_target(doc['record_id'], token)
+            if target == 'erased':
+                raise InvalidProposal('The target is erased; do not recreate it.')
+            return target
+    except StaleView:
+        raise InvalidProposal('Context changed before the target could be pinned. Read the exact target again, '
+                              'reconsider the draft and supply the matching fresh destination token.') from None
+    finally:
+        app.close()
+
+
+def prepare(raw, cwd):
     doc = _document(raw)
-    payload = (canonical(doc) + '\n').encode('utf-8')
-    if len(payload) > MAX_BYTES:
-        raise InvalidProposal('Encoded proposal exceeds 64 KiB.')
+    if doc['schema'] != 1:
+        raise InvalidProposal('Supply a v1 draft; prepare derives the target pin from the selected destination.')
     name = doc['proposal_id'] + '.json'
     with _directory() as (fd, scope):
         _check_session(doc, scope)
@@ -135,6 +168,10 @@ def prepare(raw):
         try:
             previous = _read_file(fd, name)
         except FileNotFoundError:
+            doc = {**doc, 'schema': 2, 'expected_target': _observe(doc, cwd)}
+            payload = (canonical(doc) + '\n').encode('utf-8')
+            if len(payload) > MAX_BYTES:
+                raise InvalidProposal('Encoded proposal exceeds 64 KiB.')
             # Publish only a complete file; concurrent preparers use this directory lock.
             temp = '.proposal-' + str(uuid4())
             source = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
@@ -152,6 +189,11 @@ def prepare(raw):
                 except FileNotFoundError:
                     pass
         else:
+            # Retries (including v1) return the original bytes, never repin to a later target.
+            saved = _document(previous)
+            if saved['schema'] == 2:
+                doc = {**doc, 'schema': 2, 'expected_target': saved['expected_target']}
+            payload = (canonical(doc) + '\n').encode('utf-8')
             if previous != payload:
                 raise InvalidProposal('This proposal ID already names different content; do not replace it.')
     return _report(doc, hashlib.sha256(payload).hexdigest(), 'prepared')
@@ -176,7 +218,7 @@ def validate(proposal_id):
     return _report(doc, pin, 'validated')
 
 
-def settle(proposal_id, sha256, cwd, *, inspect_only=False):
+def settle(proposal_id, sha256, cwd, *, inspect_only=False, if_absent=False):
     """Apply one exact reviewed file, or inspect its receipt without replaying it."""
     leader_only('maven-proposal ' + ('status' if inspect_only else 'apply'))
     record_uuid(proposal_id)
@@ -190,22 +232,30 @@ def settle(proposal_id, sha256, cwd, *, inspect_only=False):
     if doc is None:
         return {'proposal_id': proposal_id, 'status': 'conflict', 'cloud_checked': False,
                 'next_action': 'The private file changed. Review its actual contents and digest.'}
+    if if_absent and (inspect_only or doc['schema'] != 1):
+        raise InvalidProposal('--if-absent is only for an explicitly reviewed v1 create on apply.')
     delivery = 'worker-proposal:' + proposal_id  # Disjoint from canonical UUID communication handoffs.
     target = doc['record_id']
-    opts = {k: doc[k] for k in ('project_id', 'use_home', 'kind', 'data', 'record_id', 'reason')}
+    target_pin = 'absent' if if_absent else doc.get('expected_target')
+    stale_legacy = False
     app = LocalApplication()
     try:
-        with capture_destination(app, cwd, **opts) as (store, binding, write):
+        with capture_destination(app, cwd, **_destination(doc)) as (store, binding, write):
             expected = doc['expected_token']
             if not expected.startswith(binding + '.'):
                 status = 'conflict'
             else:
-                token, receipt, entry = store.receipt_view(delivery, target)
+                token, receipt, entry = store.receipt_view(delivery, target, include_unreceipted=not inspect_only)
+                current = binding + '.' + token
+                stale_legacy = receipt is None and target_pin is None and expected != current
                 just_wrote = False
-                if receipt is None and not inspect_only and expected == binding + '.' + token:
-                    write(expected, proposal=(delivery, pin))
-                    just_wrote = True
-                    _, receipt, entry = store.receipt_view(delivery, target)
+                if receipt is None and not inspect_only:
+                    matches = (expected == current if target_pin is None else
+                               target_pin == (digest(entry) if entry else 'absent'))
+                    if matches:
+                        write(current, proposal=ProposalCapture(delivery, pin, entry, target_pin))
+                        just_wrote = True
+                        _, receipt, entry = store.receipt_view(delivery, target)
                 if receipt is None:
                     status = 'unknown' if inspect_only or just_wrote else 'conflict'
                 elif (entry is not None and receipt == pin + ':' + digest(entry)
@@ -225,6 +275,8 @@ def settle(proposal_id, sha256, cwd, *, inspect_only=False):
         result['next_action'] = 'Review the current binding and exact record; do not replay or replace a later edit.'
     if status == 'unknown':
         result['next_action'] = 'Inspect this exact proposal with status and check the local record before deciding.'
+    if stale_legacy:
+        result['next_action'] = _LEGACY_RECOVERY
     return result
 
 
@@ -237,30 +289,35 @@ class _Parser(argparse.ArgumentParser):
 def main(argv=None):
     parser = _Parser(prog='maven-proposal', description=__doc__)
     commands = parser.add_subparsers(dest='op', required=True)
-    commands.add_parser('prepare', help='validate and privately persist one sanitized JSON document from stdin',
-                        description='Required JSON keys: schema (1), project_id, assignment_id, session_id, '
-                                    'proposal_id, record_id (canonical UUIDs), use_home (boolean), expected_token '
-                                    '(destination context token), reason, kind and data. Limit: 64 KiB.')
+    prep = commands.add_parser('prepare', help='pin the observed target and privately persist one sanitized draft',
+                               description='Required stdin JSON keys: schema (1), project_id, assignment_id, session_id, '
+                                           'proposal_id, record_id (canonical UUIDs), use_home (boolean), expected_token '
+                                           '(observed destination context token), reason, kind and data. Limit: 64 KiB.')
+    prep.add_argument('--cwd', default=None, help='absolute workspace for the retained token (default: current directory)')
     for op, help_text in [('validate', 'validate a private document and return its pin; never returns a body'),
                           ('apply', 'leader only: capture exactly the selected private document locally'),
                           ('status', 'leader only: inspect the exact receipt and record without replay')]:
         command = commands.add_parser(op, help=help_text)
         command.add_argument('--id', required=True, help='exact proposal UUID, never a path')
+        if op == 'apply':
+            command.add_argument('--if-absent', action='store_true',
+                                 help='v1 only: explicitly reviewed create, never overwrite an existing or erased ID')
         if op != 'validate':
             command.add_argument('--sha256', required=True, help='digest of the reviewed file bytes')
             command.add_argument('--cwd', required=True, help='absolute selected workspace directory')
     args = parser.parse_args(argv)
     try:
         if args.op == 'prepare':
-            result = prepare(sys.stdin.buffer.read(MAX_BYTES + 1))
+            result = prepare(sys.stdin.buffer.read(MAX_BYTES + 1), args.cwd or Path.cwd())
         elif args.op == 'validate':
             result = validate(args.id)
         else:
-            result = settle(args.id, args.sha256, args.cwd, inspect_only=args.op == 'status')
+            result = settle(args.id, args.sha256, args.cwd, inspect_only=args.op == 'status',
+                            if_absent=args.op == 'apply' and args.if_absent)
     except WorkerRestricted as exc:
         print(json.dumps(exc.response()), file=sys.stderr)
         return 2
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, sqlite3.Error, BoundaryError, SetupPending) as exc:
         reason = str(exc) if isinstance(exc, InvalidProposal) else 'Private proposal or identifier unavailable or unsafe.'
         print(json.dumps({'status': 'blocked', 'reason': reason,
                           'next_action': 'Check the private assignment directory, IDs, and sanitized proposal grammar.'}),

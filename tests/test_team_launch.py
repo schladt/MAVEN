@@ -241,23 +241,56 @@ class LaunchTests(TestCase):
             claim('sample',3,0,103,False)
             self.assertEqual(launch._occupied(self.base,'test','mac'), {1,3})
 
-    def test_stale_or_suffixed_grant_cannot_make_worker_ready(self):
+    def test_late_registration_recovers_same_worker_only_with_current_exact_grant_and_hello(self):
+        from tools import team_work
         self.lose_reply = False
         initial = launch.spawn(self.args)
         directory = Path(initial['directory'])
         m = case.load_case(directory)
+        args = SimpleNamespace(directory=str(directory), work_action='hello')
+        def hello():
+            with patch.dict(os.environ, MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(directory),
+                            HC_TERMINAL_ID=m['terminal'], PATH=launch.worker_path()):
+                return team_work._run(args)
+
+        self.assertEqual((initial['status'], initial['error']), ('hold', 'collective_presence_missing'))
+        self.assertIn('/collective', initial['next_action'])
+        self.assertEqual(hello()['error'], 'collective_presence_missing')
+
         scope = self.base / '.agent-collective' / 'sample'
         names = scope / 'names'
         names.mkdir(parents=True)
-        name = m['name'] + '-002'
         claim = {'pid':101,'via':'omp','sessionId':m['session_id'],'start':'now','cwd':str(self.cwd)}
-        (names/name).write_text(json.dumps(claim))
-        (scope/'101.json').write_text(json.dumps(claim | {'v':2,'callsign':name,'where':{'herdr':{'terminal':'t1'}}}))
-        with patch.object(launch, '_process_start',return_value='now'):
-            result = launch.status(SimpleNamespace(directory=directory))
-            self.assertEqual((result['status'],result['observed_name']),('hold',name))
-        with patch.object(launch, '_process_start',return_value='reused'):
-            self.assertIsNone(launch.status(SimpleNamespace(directory=directory))['observed_name'])
+        row = claim | {'v':2, 'where':{'herdr':{'terminal':m['terminal']}}}
+        def presence(name, **changes):
+            (scope/'101.json').write_text(json.dumps(row | {'callsign':name} | changes))
+
+        # A real extension can suffix even a maximum-length requested name.
+        other = 'abcdefghijklmnopqrstuvwx-002'
+        presence(other)
+        (names/other).write_text(json.dumps(claim))
+        with patch.object(launch, '_process_start', return_value='now'):
+            for result in (launch.status(args), hello()):
+                self.assertEqual((result['error'], result['observed_name']), ('collective_grant_mismatch', other))
+                self.assertIn('/callsign ' + m['name'], result['next_action'])
+
+        presence(m['name'], sessionId=str(uuid4()))
+        self.assertEqual(launch.status(args)['error'], 'collective_identity_conflict')
+        presence(m['name'])
+        self.assertEqual(hello()['error'], 'collective_claim_inactive')  # Presence alone, no claim.
+        (names/m['name']).write_text(json.dumps(claim))
+        with patch.object(launch, '_process_start', return_value='reused'):
+            stale = launch.status(args)
+            self.assertEqual((stale['error'], stale['observed_name']), ('collective_claim_inactive', None))
+        self.assertFalse((directory/'hello.json').exists())
+
+        self.native_session(m)
+        with patch.object(launch, '_process_start', return_value='now'):
+            self.assertIn('waiting for the worker hello', launch.status(args)['reason'])
+            self.assertEqual(hello()['status'], 'hello')
+            ready = launch.status(args)
+        self.assertEqual((ready['status'], ready['observed_name']), ('ready', m['name']))
+        self.assertEqual((ready['session_id'], ready['terminal'], self.launched), (initial['session_id'], initial['terminal'], 1))
 
     def test_transcript_must_bind_header_not_filename_or_user_text(self):
         self.lose_reply = False
@@ -288,11 +321,8 @@ class LaunchTests(TestCase):
         self.assertEqual((result['status'],result['observed_name']),('hold',m['name']))
         self.assertIn('maven_context',result['reason'])
 
-    def resumable_case(self):
-        self.lose_reply = False
-        directory = Path(launch.spawn(self.args)['directory'])
-        m = case.load_case(directory)
-        path = Path(m['session_dir']) / ('stopped_' + m['session_id'] + '.jsonl')
+    def native_session(self, m):
+        path = Path(m['session_dir']) / ('fixture_' + m['session_id'] + '.jsonl')
         rows = [
             {'type':'session','version':3,'id':m['session_id'],'cwd':m['cwd']},
             {'type':'message','id':'call','message':{'role':'assistant','content':[{'type':'toolCall','id':'old-context',
@@ -302,6 +332,13 @@ class LaunchTests(TestCase):
                     {'status':'consulted','team_role':'worker','active':{'root':m['cwd'],'project_id':m['project_id']}})}]}}]
         path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
         path.chmod(0o600)
+        return path
+
+    def resumable_case(self):
+        self.lose_reply = False
+        directory = Path(launch.spawn(self.args)['directory'])
+        m = case.load_case(directory)
+        path = self.native_session(m)
         m.update(state='resumable',reason='Paused',next_step='Review results',observed_name=m['name'],session_file=str(path))
         case.save_case(directory,m)
         hello = {key:m[key] for key in ('schema','project_id','assignment_id','session_id','machine','profile','cwd',

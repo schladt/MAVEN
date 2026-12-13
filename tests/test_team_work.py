@@ -446,7 +446,8 @@ class WorkerEvidenceTests(unittest.TestCase):
         proposal = {**self.base, 'proposal_id': uid(), 'record_id': uid(), 'use_home': False,
                     'expected_token': '0' * 64 + '.' + uid(), 'kind': 'risk', 'reason': 'Synthetic review',
                     'data': {'title': 'Review after hand-back', 'state': 'open'}}
-        receipt = team_proposals.prepare(payload(proposal))
+        team_case.private_write_bytes(self.directory, proposal['proposal_id'] + '.json', payload(proposal))
+        receipt = team_proposals.validate(proposal['proposal_id'])
         pin = {key: receipt[key] for key in ('proposal_id', 'record_id', 'sha256')}
         prepared_file = self.directory / (pin['proposal_id'] + '.json')
         prepared = prepared_file.read_bytes()
@@ -664,7 +665,9 @@ class WorkerEvidenceTests(unittest.TestCase):
         proposal = {**self.base, 'proposal_id': proposal_id, 'record_id': record_id, 'use_home': False,
                     'expected_token': '0' * 64 + '.' + uid(), 'kind': 'decision', 'reason': 'Synthetic scope decision',
                     'data': {'title': 'Separate review', 'rationale': 'Keep the synthetic review separate.', 'state': 'accepted'}}
-        pin = {k: v for k, v in team_proposals.prepare(payload(proposal)).items() if k in ('proposal_id', 'record_id', 'sha256')}
+        team_case.private_write_bytes(self.directory, proposal_id + '.json', payload(proposal))
+        receipt = team_proposals.validate(proposal_id)
+        pin = {k: receipt[k] for k in ('proposal_id', 'record_id', 'sha256')}
         owner = self.event(kind='owner_decision', actor='owner', operation_id='turn-owner', owner_workflow_id=workflow_id)
         forwarded = self.event(kind='forwarded_proposal', status='attempted', owner_workflow_id=workflow_id, proposals=[pin],
                                authority={'actor': 'leader', 'interaction_id': 'turn-owner', 'operation_id': 'op-review',

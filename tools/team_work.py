@@ -19,7 +19,7 @@ from tools.memory.validation import MemoryError as InvalidJSON, decode_json, rej
 from tools.project import instance_home
 from tools.reconcile import select_project
 from tools.reconcile_records import canonical, record_uuid
-from tools.team_launch import required_clis
+from tools.team_launch import CollectiveError, required_clis
 from tools.team_policy import WorkerRestricted, leader_only
 from tools.team_proposals import InvalidProposal, validate as validate_proposal
 
@@ -545,18 +545,6 @@ def _worker_terminal(directory, m):
              'Run this inside the assigned worker terminal with its launch environment.')
 
 
-def _worker(m):
-    from tools.team_launch import worker_observation
-    try:
-        obs = worker_observation(m)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        raise EvidenceError('Cannot verify the live terminal, collective grant and native session. Have the leader inspect '
-                            'maven-team status for this case; do not publish from another process or terminal.') from None
-    _require(obs['terminal'] == m['terminal'] and obs['observed_name'] == m['name'],
-             'Live terminal or granted worker name differs from this assignment; have the leader check maven-team status.')
-    return obs
-
-
 def _submission(action, directory, input_file):
     if input_file is None:
         raw = sys.stdin.buffer.read(DOC_LIMIT + 1)
@@ -614,7 +602,14 @@ def _worker_command(action, directory, *, input_file=None):
                 if changed:
                     case.save_case(directory, m)
                 return result
-        obs = _worker(m)
+        from tools.team_launch import worker_observation
+        try:
+            obs = worker_observation(m)
+        except CollectiveError as exc:
+            return {'status': 'blocked', **{k: m[k] for k in IDS}, **exc.diagnostic(directory, m)}
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            raise EvidenceError('Cannot verify the live terminal, collective grant and native session. Have the leader inspect '
+                                'maven-team status for this case; do not publish from another process or terminal.') from None
         if action == 'hello':
             resumed = 'resume_boundary' in m
             raw = _optional(directory, 'hello.json', DOC_LIMIT)

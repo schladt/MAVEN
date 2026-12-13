@@ -114,10 +114,19 @@ def _transcript(path, m, root):
             hashed.update(raw)
             row = json.loads(raw, object_pairs_hook=_object)
             require(isinstance(row, dict), 'Inspect the malformed transcript line.')
+            # OMP keeps its file-change journal beside task sidecars. Pin the
+            # original bytes for review/cleanup; it is not a child conversation.
+            # A child actually named "changes" still has a native header.
+            if not root and line_no == 1 and path.name == 'changes.jsonl' and row.get('type') == 'change':
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    hashed.update(chunk)
+                return None, {}, set(), hashed.hexdigest()
             if line_no == 1 and row.get('type') == 'title' and row.get('v') == 1:
                 continue  # Native 256-byte physical title slot before the logical header.
             if header is None:
-                require(row.get('type') == 'session' and row.get('version') == 3, 'Recover the exact supported omp session header.')
+                require(row.get('type') == 'session' and row.get('version') == 3,
+                        ('Inspect the exact root transcript' if root else 'Inspect the JSONL sidecar in the native artifact directory')
+                        + ': expected an optional v1 title slot followed by the v3 session header. Preserve the original files.')
                 sid = record_uuid(row.get('id'))
                 if root:
                     require(sid == m['session_id'] and team_launch.same_cwd(row.get('cwd'), m['cwd']) and not row.get('parentSession'),
@@ -170,7 +179,8 @@ def _transcript(path, m, root):
                 require(key not in entries, 'Inspect duplicate transcript entry IDs.')
                 # Herdr delivers typed agent messages as native user turns. They are
                 # evidence of communication, never a person granting authority.
-                if role == 'user' and any(text.lstrip().startswith(('[agent via Herdr:', '<hc from=', '[collective] message from peer '))
+                if role == 'user' and any(text.lstrip().startswith(('[agent via Herdr:', '[agent via herdr from ',
+                                                                     '<hc from=', '[collective] message from peer '))
                                           for text in texts):
                     role = 'agent'
                 entries[key] = {'role': role, 'operation_id': eid, 'text': texts}
@@ -245,6 +255,9 @@ def _native(directory, m, *, pre_hello=False):
     ids, parents, named, requested, evidence = {}, {}, set(), set(), {}
     for path in sorted(files, key=lambda p: (p != root, p)):
         header, entries, children, pin = _transcript(path, m, path == root)
+        pins[str(path.relative_to(directory))] = pin
+        if header is None:  # Pinned change journal, not a session or a held lease.
+            continue
         require(entries or pre_hello, 'Recover the missing public interactions for the exact root or child session.')
         sid = header['id']
         require(sid not in ids, 'Inspect duplicate native session identities.')
@@ -254,10 +267,8 @@ def _native(directory, m, *, pre_hello=False):
             named.add((header['parent'], path.stem))
         requested.update((str(path), child) for child in children)
         evidence.update({sid + ':' + key: item for key, item in entries.items()})
-        pins[str(path.relative_to(directory))] = pin
-    for child in files[1:]:
+    for current in parents:
         seen = set()
-        current = str(child)
         while current != str(root):
             require(current not in seen and current in parents, 'Inspect the unrelated or cyclic child session link.')
             seen.add(current)

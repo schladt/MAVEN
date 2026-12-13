@@ -23,37 +23,31 @@ def uid():
 
 
 class SyntheticCore:
-    methods = {'terminal.get', 'terminal.send', revival.ATOMIC_METHOD}
-    features = frozenset()  # Today's core: idle is not proof of an empty prompt.
+    methods = {'terminal.get', 'terminal.keys'}
 
     def __init__(self):
         self.rows = {}
-        self.sessions = {}
         self.sent = []
         self.submissions = 0
-        self.input = 'empty'
+        self.editor = 'prepopulated\nnot an instruction'
         self.lose_reply = False
 
     def __call__(self, method, **args):
         row = self.rows[args['terminal']]
         if method == 'terminal.get':
             return deepcopy(row)
-        if method != revival.ATOMIC_METHOD or set(args) != {'expected', 'expires_at', 'request_id', 'caller', 'terminal', 'text'}:
+        if method != 'terminal.keys' or set(args) != {'terminal', 'keys'} or 'terminal.keys' not in self.methods:
             raise AssertionError('Unexpected or unsafe delivery method')
-        if revival.ATOMIC_IDLE not in self.features:
-            raise AssertionError('Legacy Herdr send would wait on drafts')
         self.submissions += 1
-        live = {'created_ms': row['created_ms'], 'pid': row['pid'], 'start': f"start {row['pid']}",
-                'session_id': self.sessions[args['terminal']], 'profile': 'fixture'}
-        if args['expected'] != live or args['expires_at'] is not None and revival.time.time() >= args['expires_at']:
-            raise launch.CoreError('precondition_failed')
-        if self.input != 'empty' or row['status']['state'] != 'idle':
-            raise launch.CoreError('blocked')  # Refuse at delivery, even AFTER an idle observation.
-        self.before_delivery(args['request_id'])
-        self.sent.append(dict(args))
+        keys = args['keys']
+        if keys[:2] != ['super+a', 'backspace'] or keys[-1] != 'enter':
+            raise AssertionError('Do not submit the previous contents of the editor')
+        self.editor = ''.join(' ' if k == 'space' else k for k in keys[2:-1])
+        self.before_delivery(self.editor)
+        self.sent.append({'terminal':args['terminal'], 'text':self.editor})
         if self.lose_reply:
             raise OSError('lost reply after submission')
-        return {'sent': True, 'request_id': args['request_id'], 'session_id': live['session_id'], 'turn': len(self.sent)}
+        return {'turn': len(self.sent)}
 
 
 class StagingProcessTests(unittest.TestCase):
@@ -113,10 +107,9 @@ class RevivalTests(unittest.TestCase):
         case.private_create(self.d, 'hello.json', {**hello, 'role': 'worker', 'context_call_id': 'ctx',
                                                   'resolved_clis': {n:'/fixture/'+n for n in self.m['required_clis']}})
         case.private_write_bytes(self.d, 'journal.jsonl', b'')
-        def reserved(request):
-            journal = self.journal()
-            receipts = [*journal['attempts'], journal['last_cue']]
-            self.assertEqual([a['result'] for a in receipts if a and a['request_id'] == request], ['unknown'])
+        def reserved(text):
+            attempt = self.journal()['attempts'][-1]
+            self.assertEqual((attempt['text'], attempt['result']), (text, 'unknown'))
         self.core.before_delivery = reserved
         self.parser = argparse.ArgumentParser()
         sub = self.parser.add_subparsers(dest='command'); revival.register(sub); team_work.register(sub)
@@ -130,7 +123,6 @@ class RevivalTests(unittest.TestCase):
         self.assertEqual(m['required_clis'], [*launch.REQUIRED_CLIS, 'jq'])
 
     def peer(self, pid, terminal, session, name):
-        self.core.sessions[terminal] = session
         self.core.rows[terminal] = {'pid': pid, 'address': terminal, 'created_ms': pid, 'state': 'live',
                                     'status': {'state': 'idle'}, 'foreground': {'pid': pid}, 'cwd': str(self.root)}
         scope = self.base / '.agent-collective' / 'fixture'
@@ -147,20 +139,21 @@ class RevivalTests(unittest.TestCase):
         args = self.parser.parse_args([command, '--directory', str(self.d), *opts])
         return args.run(args)
 
-    def send(self, to=None, request=None, due=None):
-        options = [] if due is None else ['--due-at', str(due)]
+    def send(self, to=None, request=None, due=None, no_dialog=True):
+        options = ['--confirm-no-dialog'] if no_dialog else []
+        if due is not None:
+            options.extend(['--due-at', str(due)])
         return self.cmd('revive', '--to', to or self.worker, '--request-id', request or uid(), *options)
 
     def test_shared_limit_literal_prefix_and_checkin_notice(self):
-        self.core.features = {revival.ATOMIC_IDLE}
         self.assertEqual(self.send()['status'], 'sent')
-        expected = f'[agent via Herdr: lead, assignment {self.task}] '
+        expected = f'[agent via herdr from lead, assignment {self.task}] '
         self.assertTrue(self.core.sent[0]['text'].startswith(expected))
         self.caller = 103
         with patch.dict(os.environ, HC_TERMINAL_ID='t3', MAVEN_ROLE='outsider-label'):
             sent = self.send()
         self.assertEqual((sent['status'], sent['owner_authority']), ('sent', False))
-        self.assertTrue(self.core.sent[1]['text'].startswith(f'[agent via Herdr: explicit-partner, assignment {self.task}] '))
+        self.assertTrue(self.core.sent[1]['text'].startswith(f'[agent via herdr from explicit-partner, assignment {self.task}] '))
         self.caller = 101
         third = self.send(self.partner)
         self.assertEqual((third['status'], third['outcome'], third['used'], self.core.submissions), ('blocked', 'limit', 2, 2))
@@ -169,14 +162,15 @@ class RevivalTests(unittest.TestCase):
         self.assertIn('file check-in', checkin['leader_action']); self.assertEqual(checkin['outcomes'], ['sent', 'sent'])
         self.assertIn(revival.FILE, team_close._files(self.d, self.m, []))
 
-    def test_no_invented_capability_or_send_on_current_core(self):
+    def test_no_fallback_to_legacy_paste_or_input_without_dialog_check(self):
         self.core.methods = {'terminal.get', 'terminal.send'}
         result = self.send(self.partner)
         self.assertEqual((result['status'], result['outcome'], self.core.sent), ('blocked', 'file_only', []))
         self.assertEqual(Path(result['notice_file']), self.d / revival.FILE)
         self.assertEqual(self.cmd('checkin')['revival']['notice'], 'file_only')
-        self.core.features = {revival.ATOMIC_IDLE}  # A feature name without its guarded method cannot enable legacy send.
-        self.assertEqual(self.send()['outcome'], 'file_only')
+        self.core.methods.add('terminal.keys')
+        self.assertEqual(self.send(no_dialog=False)['outcome'], 'file_only')
+        self.assertFalse(self.core.sent)
 
     def test_untrusted_sender_unnamed_recipient_and_modified_staged_metadata(self):
         with self.assertRaisesRegex(case.TeamInputError, 'Recipient'):
@@ -192,23 +186,21 @@ class RevivalTests(unittest.TestCase):
             self.send(self.partner)
         self.assertEqual((self.journal()['attempts'], self.core.sent), ([], []))
 
-    def test_busy_and_dialog_opened_after_inspection_never_paste(self):
-        self.core.features = {revival.ATOMIC_IDLE}
+    def test_busy_or_reported_dialog_never_types(self):
         self.core.rows['t2']['status']['state'] = 'working'
         self.assertEqual(self.send()['outcome'], 'not_idle'); self.assertEqual(self.core.submissions, 0)
-        self.core.rows['t2']['status']['state'] = 'idle'; self.core.input = 'dialog'
-        self.assertEqual(self.send()['outcome'], 'input_refused'); self.assertEqual(self.core.sent, [])
+        self.core.rows['t2']['status'] = {'state': 'idle', 'kind': 'permission'}
+        self.assertEqual(self.send()['outcome'], 'not_idle'); self.assertEqual(self.core.sent, [])
 
-    def test_draft_and_unknown_input_are_not_queued(self):
-        self.core.features = {revival.ATOMIC_IDLE}
-        for state in ('draft', 'unknown'):
-            self.core.input = state
-            self.assertEqual(self.send()['outcome'], 'input_refused')
-        self.core.input = 'empty'
-        self.assertFalse(self.core.sent)
+    def test_prepopulated_composer_submits_only_the_fixed_notice_to_the_bound_recipient(self):
+        self.core.editor = '/callsign not-authorized'
+        self.assertEqual(self.send(self.partner)['outcome'], 'sent')
+        self.assertEqual(self.core.sent, [{'terminal':'t3', 'text':self.journal()['attempts'][0]['text']}])
+        self.assertNotIn('not-authorized', self.core.editor)
+        self.assertIn(f'.maven/team/{self.task}/{self.worker}', self.core.editor)
 
     def test_uncertain_and_duplicate_requests_never_send_again(self):
-        self.core.features = {revival.ATOMIC_IDLE}; self.core.lose_reply = True
+        self.core.lose_reply = True
         req = uid()
         self.assertEqual(self.send(request=req)['status'], 'unknown')
         self.assertTrue(self.send(request=req)['duplicate_request'])
@@ -222,7 +214,7 @@ class RevivalTests(unittest.TestCase):
                 self.send(due=10030)
             self.clock += 1
             self.assertEqual(self.send(due=10030)['outcome'], 'file_only')
-            self.assertTrue(self.journal()['last_cue']['text'].startswith(f"[agent via Herdr: {self.m['name']}, assignment {self.task}]"))
+            self.assertTrue(self.journal()['last_cue']['text'].startswith(f"[agent via herdr from {self.m['name']}, assignment {self.task}]"))
             self.cmd('pause-revivals'); self.clock += 60
             self.assertEqual(self.send(due=self.clock)['outcome'], 'paused')
             self.assertEqual(self.journal()['last_cue']['due_at'], 10030)
@@ -232,40 +224,46 @@ class RevivalTests(unittest.TestCase):
             self.send()
 
     def test_recurring_worker_can_begin_three_cycles_without_spending_revival_budget(self):
-        self.core.features = {revival.ATOMIC_IDLE}
         self.caller = 102
         with patch.dict(os.environ, HC_TERMINAL_ID='t2', MAVEN_ROLE='worker'):
             for due in (10030, 10060, 10090):
                 self.clock = due
-                self.assertEqual(self.send(due=due)['status'], 'sent')
+                self.assertEqual(self.send(due=due)['outcome'], 'file_only')
                 self.assertEqual(self.send(due=due)['outcome'], 'cycle_already_used')
             with self.assertRaisesRegex(case.TeamInputError, 'stale'):
                 self.send(due=10030)
         self.caller = 101
         summary = self.cmd('checkin')['revival']
         self.assertEqual((summary['used'], summary['last_cue']['due_at'], summary['next_cue_at']), (0, 10090, 10120))
-        self.assertEqual(len(self.core.sent), 3)
+        self.assertFalse(self.core.sent)
         self.assertEqual(self.send()['status'], 'sent'); self.assertEqual(self.send()['status'], 'sent')
         self.assertEqual(self.send()['outcome'], 'limit')
 
     def test_uncertain_self_cue_is_not_retried_in_a_new_slot(self):
-        self.core.features = {revival.ATOMIC_IDLE}
-        self.core.lose_reply = True
+        # A prior journal can contain an uncertain timed submission. Do not
+        # downgrade or reissue it after updating to a core with file-only cues.
         self.caller = 102
         with patch.dict(os.environ, HC_TERMINAL_ID='t2', MAVEN_ROLE='worker'):
-            self.assertEqual(self.send(due=self.clock)['outcome'], 'unknown')
+            self.assertEqual(self.send(due=self.clock)['outcome'], 'file_only')
+            journal = self.journal()
+            journal['last_cue']['result'] = 'unknown'
+            case.private_write(self.d, revival.FILE, journal)
             self.clock += 30
             self.assertEqual(self.send(due=self.clock)['outcome'], 'unknown')
-        self.assertEqual(len(self.core.sent), 1)
+        self.assertFalse(self.core.sent)
 
-    def test_session_replaced_between_observation_and_guarded_submission(self):
-        self.core.features = {revival.ATOMIC_IDLE}
-        self.core.sessions['t2'] = uid()  # Old observation still matches; actual recipient at submission does not.
-        self.assertEqual(self.send()['outcome'], 'input_refused')
+    def test_foreground_change_at_final_observation_never_types(self):
+        observed = revival._observed
+        def changing(call, directory, manifest, session, **opts):
+            result = observed(call, directory, manifest, session, **opts)
+            if session == self.worker:
+                self.core.rows['t2']['foreground']['pid'] += 1
+            return result
+        with patch.object(revival, '_observed', side_effect=changing):
+            self.assertEqual(self.send()['outcome'], 'endpoint_unavailable')
         self.assertFalse(self.core.sent)
 
     def test_unknown_foreground_and_stopped_task_refuse_before_delivery(self):
-        self.core.features = {revival.ATOMIC_IDLE}
         self.core.rows['t2']['foreground'] = None
         self.assertEqual(self.send()['outcome'], 'input_unknown')
         with LocalApplication().local(self.root, project_id=self.project) as store:
@@ -285,7 +283,6 @@ class RevivalTests(unittest.TestCase):
         self.assertFalse(self.core.sent)
 
     def test_concurrent_callers_cannot_exceed_shared_budget(self):
-        self.core.features = {revival.ATOMIC_IDLE}
         with ThreadPoolExecutor(max_workers=3) as pool:
             results = list(pool.map(lambda _: self.send()['outcome'], range(3)))
         self.assertCountEqual(results, ['sent', 'sent', 'limit'])

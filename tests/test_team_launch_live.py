@@ -2,7 +2,7 @@
 
 Requires installed hc, herdr-app, omp, sandbox-exec and the reviewed agent-collective 0.5.4 source package.
 No installation, real provider, live project, user socket, user registry or credentials.
-Only the confirmed synthetic resumed worker on the private core receives typed exit keys.
+Only disposable OMP editors on the private core receive keys, including the confirmed resumed worker's exit.
 """
 import json
 import os
@@ -163,6 +163,29 @@ class LiveSmoke(unittest.TestCase):
         self.assertEqual(len(observed),1,read_screen(pos))
         self.assertTrue(observed==['positional-fixture'] or (home/'positional-model-turn').is_file(),read_screen(pos))
         print('Positional /callsign:', 'granted' if observed==['positional-fixture'] else 'model input only')
+        def prime_editor(session, address):
+            (home/f'prime-{session}-{address}').touch()
+            hc_run('wait',address,'--output',f'Fixture editor primed {address}.','--timeout','5',check=False)
+            self.assertTrue((home/f'primed-{session}-{address}').is_file(), 'Disposable multiline editor did not initialize')
+        prime_editor(probe_id, pos)
+        (home/f'capture-{pos}').touch()
+        from tools import team_revival
+        notice = f'[agent via herdr from fixture, assignment {probe_id}] consult the assignment files. do not reply.'
+        with launch._core(machine) as rpc:
+            observed = rpc('terminal.get', terminal=pos)
+            self.assertEqual((observed['labels'], observed['address'], observed['cwd']), (labels, pos, str(project)))
+            target = {'terminal':pos, 'start':launch._process_start(observed['pid'])}
+            self.assertEqual(team_revival._deliver(rpc, target, observed, {'text':notice}, no_dialog=True, expires=None), 'sent')
+        hc_run('wait',pos,'--output',f'Offline fixture turn finished {pos}.','--timeout','5',check=False)
+        self.assertEqual((home/f'received-{pos}').read_text(), notice)
+        (home/f'open-modal-{probe_id}-{pos}').touch()
+        hc_run('wait',pos,'--output',f'Fixture modal {pos}','--timeout','5',check=False)
+        self.assertTrue((home/f'modal-open-{probe_id}-{pos}').is_file())
+        with launch._core(machine) as rpc:
+            observed = rpc('terminal.get', terminal=pos)
+            self.assertIn(team_revival._deliver(rpc, target, observed, {'text':notice}, no_dialog=False, expires=None),
+                          ('not_idle', 'file_only'))
+        self.assertFalse((home/f'modal-answered-{probe_id}-{pos}').exists())
         end_owned(pos,labels)
         project_id,assignment = str(uuid4()),str(uuid4())
         save_private(project,'.maven/project.json',dict(schema=2,root=str(project),project_id=project_id,
@@ -273,7 +296,8 @@ class LiveSmoke(unittest.TestCase):
         hc_run('wait',new_terminal,'--output',f'Offline fixture confirmation finished {new_terminal}.','--timeout','12',check=False)
         readiness = (home/f'confirmed-{session}-{new_terminal}').read_text()
         self.assertIn('"status": "ready_to_exit"', readiness)
-        outcome = supervised('--request-id', requested['request_id'], '--confirm-exclusive-input', '--confirm-no-hold')
+        prime_editor(session, new_terminal)
+        outcome = supervised('--request-id', requested['request_id'], '--confirm-no-dialog', '--confirm-no-hold')
         self.assertIn(outcome['status'], ('incomplete','finished'), outcome)
         if outcome['status'] == 'incomplete':
             hc_run('wait',new_terminal,'--output','never-emitted-exit-sentinel','--timeout','8',check=False)

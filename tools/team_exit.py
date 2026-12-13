@@ -1,4 +1,4 @@
-"""A supervised, one-terminal OMP handback. Herdr keys are not an atomic composer guard."""
+"""A supervised, one-terminal OMP handback. Named keys do not reserve the terminal."""
 import json
 import os
 from pathlib import Path
@@ -144,26 +144,25 @@ def _sequence(args, directory, m, call, revision, task_pin):
     require(request['target'] == target, 'The session, launch, role hello or published report changed. Reassess with a new request.')
     state, turn = _terminal_turn(row)
     if ready:
-        require(args.nothing_pending and args.composer_empty, 'Confirm work stopped, all pending work handed back and the composer empty; otherwise stay live.')
+        require(args.nothing_pending, 'Confirm work stopped and all pending work was handed back; otherwise stay live.')
         # Herdr increments turn on departure from working. A worker's final bash
         # call normally runs before that transition. Do not accept a later turn.
         settled = turn + (state == 'working')
         require(request['phase'] == 'requested' or request['phase'] == 'ready' and request['settled_turn'] == settled,
                 'That readiness is stale. Ask the leader for a new request; do not renew it silently.')
         if request['phase'] == 'requested':
-            request.update(phase='ready', settled_turn=settled, nothing_pending=True, composer_empty=True)
+            request.update(phase='ready', settled_turn=settled, nothing_pending=True)
             case.save_case(directory, m)
         return {'status': 'ready_to_exit', 'request_id': request['id'], 'terminal': m['terminal'],
                 'report_sha256': target['report_sha256'], 'next_action': 'End this turn. Do not type or take new work; tell the leader immediately if anything changes.'}
     if checking and request['phase'] == 'requested':
         return {'status': 'incomplete', 'request_id': request['id'], 'next_action':
                 'The worker has not confirmed this request. Wait without typing. Recheck exit --status.'}
-    require(request['phase'] == 'ready' and request['nothing_pending'] is True and request['composer_empty'] is True,
+    require(request['phase'] == 'ready' and request['nothing_pending'] is True,
             'Wait for the exact worker’s ready-to-exit confirmation before attempting input.')
     if not checking:
-        require(args.confirm_exclusive_input and args.confirm_no_hold,
-                'Stop unless you personally checked both hold sources and have exclusive input to this exact OMP composer, visibly empty and dialog-free. '
-                'Coordinate all other writers first. Herdr keys has no atomic empty-composer guard.')
+        require(args.confirm_no_dialog and args.confirm_no_hold,
+                'Check both hold sources and confirm the regular OMP editor has focus with no dialog. Prompt text is not owner input.')
     # Same verified core connection throughout. We cannot exclude an external key,
     # message, or dialog between get and keys. The supervising leader must do so.
     row = launch._observed(call, m)
@@ -173,13 +172,13 @@ def _sequence(args, directory, m, call, revision, task_pin):
             'The worker changed turns, is busy, or lost foreground. Do not type. Reassess and obtain fresh worker readiness.')
     if checking:
         return {'status': 'ready_to_exit', 'request_id': request['id'], 'terminal': m['terminal'],
-                'report_sha256': target['report_sha256'], 'next_action': 'Check for both named holds and supervise the empty composer before issuing exit. No input was sent.'}
+                'report_sha256': target['report_sha256'], 'next_action': 'Check for both named holds and a dialog before issuing exit. No input was sent.'}
     require('terminal.keys' in call.methods, 'This core did not advertise named keys. No input was attempted. '
             'Use a supported Herdr core with the original worker, or supervise the exact idle OMP prompt in person after fresh readiness and no holds.')
     request['phase'] = 'attempted'  # fsync BEFORE any terminal input, including a lost response.
     case.save_case(directory, m)
     try:
-        call('terminal.keys', terminal=m['terminal'], keys=['/', 'e', 'x', 'i', 't', 'enter'])
+        call('terminal.keys', terminal=m['terminal'], keys=revival.editor_keys('/exit'))
         return _observe(directory, m, call)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {'status': 'unknown', 'terminal': m['terminal'], 'next_action':
@@ -218,17 +217,16 @@ def register(subparsers):
     leader.add_argument('--directory', required=True)
     mode = leader.add_mutually_exclusive_group(required=True)
     mode.add_argument('--request', action='store_true', help='Stage a fresh file-only request; invalidates prior readiness.')
-    mode.add_argument('--request-id', help='Supervise one confirmed request: type / e x i t enter once.')
+    mode.add_argument('--request-id', help='Supervise one confirmed request: replace editor text and type /exit once.')
     mode.add_argument('--status', action='store_true', help='Check current request, worker confirmation and settled state without typing.')
     mode.add_argument('--verify', action='store_true', help='Read-only: only finished permits normal close.')
     mode.add_argument('--hold', choices=SOURCES, help='Record a received stop from this source; do not infer release.')
     mode.add_argument('--release-hold', choices=SOURCES, help='Relay an explicit release from this exact issuer; requires fresh readiness.')
-    leader.add_argument('--confirm-exclusive-input', action='store_true', help='I see the exact empty, idle OMP composer with no dialog and have excluded all other input.')
+    leader.add_argument('--confirm-no-dialog', action='store_true', help=revival.NO_DIALOG)
     leader.add_argument('--confirm-no-hold', action='store_true', help='I checked for current Nexus and maven-code holds; neither has stopped this sequence.')
     worker = subparsers.add_parser('ready-to-exit', help='Confirm one final published handback from inside the exact worker.')
     worker.add_argument('--directory', required=True)
     worker.add_argument('--request-id', required=True)
     worker.add_argument('--nothing-pending', action='store_true', required=True)
-    worker.add_argument('--composer-empty', action='store_true', required=True)
     for parser in (leader, worker):
         parser.set_defaults(run=_run)

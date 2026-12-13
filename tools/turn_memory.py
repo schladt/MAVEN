@@ -158,12 +158,12 @@ def _capture_at(store, binding, active, expected_token, reason, kind, data, reco
     if not isinstance(expected_token, str) or not expected_token.startswith(prefix):
         raise StaleView('workspace context is not bound to this destination; reload context')
     token = expected_token[len(prefix):]
+    if record_id and (not active and kind == 'reference' or not erase and kind == 'preference'):
+        previous = proposal.prior if proposal is not None else store.lookup(record_id, token)
     if not active and kind == 'reference' and record_id:
-        previous = store.lookup(record_id, token)
         if previous and previous['record'].get('kind') != 'reference':
             raise ProjectError('only an existing Home reference may be edited across project boundaries')
     if record_id and not erase and kind == 'preference':
-        previous = store.lookup(record_id, token)
         if previous is not None:
             old = previous['record']
             if old.get('erased'):

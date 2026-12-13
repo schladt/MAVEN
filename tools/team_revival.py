@@ -1,5 +1,4 @@
 """Assignment-local, one-way coordination. No message or receipt is owner authority."""
-import json
 import os
 from pathlib import Path
 import re
@@ -14,13 +13,8 @@ from .reconcile_records import record_uuid
 FILE = 'revival.json'
 HEADER = 'MAVEN-Team: '
 LIMIT = 2
-# Proposed guarded RPC, NOT an API of hc 0.1.23. Both advertisements are
-# required on the same connection. No alias to terminal.send: an old core
-# ignoring an extra parameter must never be able to perform an unsafe paste.
-# The contract compares the exact foreground OMP session/process generation
-# and expiry at submission, and refuses busy/draft/dialog/unknown immediately.
-ATOMIC_METHOD = 'terminal.send_if_unchanged'
-ATOMIC_IDLE = 'terminal.send_if_unchanged.omp_idle_empty_no_dialog.v1'
+NO_DIALOG = ('I see the regular foreground OMP editor, with its standard Select All, Backspace and Enter bindings, '
+             'and no dialog. Prompt text does not matter.')
 NOTICE = 'Leader: inspect the assignment files and continue by file check-in; do not send a reply or retry delivery.'
 OUTCOMES = {'unknown', 'sent', 'file_only', 'input_unknown', 'not_idle', 'input_refused', 'endpoint_unavailable', 'cycle_stopped'}
 
@@ -196,29 +190,45 @@ def _sender(call, directory, m):
     return _observed(call, directory, m, matches[0]['session_id'], caller=True)[0]
 
 
-def _deliver(call, sender, target, row, attempt, expires):
+def editor_keys(text):
+    # OMP 19.5's default Select All is Super+A, not Ctrl+A (line start).
+    # One batch, with no intermediate Enter, Tab, Escape or interrupt. Herdr
+    # key names are case-insensitive; do not silently change any literal.
+    require(re.fullmatch(r'[-a-z0-9., /\[\]]+', text), 'Notice contains a character outside the supported literal key alphabet.')
+    return ['super+a', 'backspace', *('space' if c == ' ' else c for c in text), 'enter']
+
+
+def _deliver(call, target, row, attempt, *, no_dialog, expires):
     status, foreground = row.get('status'), row.get('foreground')
     if (not isinstance(status, dict) or status.get('state') not in ('idle', 'working', 'blocked', 'done', 'error')
             or not isinstance(foreground, dict) or foreground.get('pid') != row['pid']):
         return 'input_unknown'
-    if status['state'] != 'idle' or status.get('kind'):
+    if status['state'] not in ('idle', 'done') or status.get('kind'):
         return 'not_idle'
-    # Never infer atomic input safety from status, screen, a version number,
-    # a client-side schema, or a caller-controlled CLI or environment option.
-    if ATOMIC_IDLE not in call.features or ATOMIC_METHOD not in call.methods:
+    # keys does not inspect the editor or wait on its contents. It does wait
+    # for keyboard quiet, cannot atomically exclude a modal, and has no
+    # delivery deadline. Never queue it on behalf of an expiring timer.
+    if not no_dialog or expires is not None or 'terminal.keys' not in call.methods:
         return 'file_only'
+    current = call('terminal.get', terminal=target['terminal'])
+    if any(current.get(k) != row.get(k) for k in ('address', 'created_ms', 'pid', 'argv', 'cwd', 'state', 'turn')) or (
+            (current.get('foreground') or {}).get('pid') != row['pid'] or
+            {k:v for k,v in (current.get('labels') or {}).items() if k.startswith('maven_')} !=
+            {k:v for k,v in (row.get('labels') or {}).items() if k.startswith('maven_')}):
+        return 'endpoint_unavailable'
+    latest = current.get('status') or {}
+    if latest.get('state') not in ('idle', 'done') or latest.get('kind'):
+        return 'not_idle'
+    if launch._process_start(row['pid']) != target['start']:
+        return 'endpoint_unavailable'
     try:
-        expected = {'created_ms': row['created_ms'], 'pid': row['pid'], 'start': target['start'],
-                    'session_id': target['session_id'], 'profile': target['profile']}
-        receipt = call(ATOMIC_METHOD, terminal=target['terminal'], caller=sender['terminal'], text=attempt['text'],
-                       expected=expected, expires_at=expires, request_id=attempt['request_id'])
+        receipt = call('terminal.keys', terminal=target['terminal'], keys=editor_keys(attempt['text']))
     except launch.CoreError as exc:
         if exc.kind in ('blocked', 'status_mismatch', 'finished', 'not_found', 'precondition_failed'):
             return 'input_refused'
         raise
-    # A send receipt proves submission, not processing, owner intent or approval.
-    if (isinstance(receipt, dict) and receipt.get('sent') is True and receipt.get('request_id') == attempt['request_id']
-            and receipt.get('session_id') == target['session_id'] and type(receipt.get('turn')) is int and receipt['turn'] >= 0):
+    # A keys receipt is not proof of processing, owner intent or approval.
+    if isinstance(receipt, dict) and type(receipt.get('turn')) is int and receipt['turn'] >= 0:
         attempt['turn'] = receipt['turn']
         return 'sent'
     return 'unknown'
@@ -282,9 +292,12 @@ def _run(args):
                 if last_cue and last_cue['due_at'] >= due:
                     return _result(directory, journal, 'cycle_already_used')
                 expires = min(due + cadence, loop['stop_at'])
-            prefix = f"[agent via Herdr: {sender['name']}, assignment {m['assignment_id']}]"
-            text = (prefix + ' Consult the staged assignment files at ' + json.dumps(str(directory), ensure_ascii=True)
-                    + '. Agent notice only; no owner instruction or approval. Do not reply.')
+            # Use the verified UUID rather than mis-type a callsign whose
+            # characters Herdr cannot encode literally. No display-name lookup.
+            source = sender['name'] if re.fullmatch('[a-z0-9.-]+', sender['name']) else sender['session_id']
+            prefix = f"[agent via herdr from {source}, assignment {m['assignment_id']}]"
+            text = (prefix + f" consult .maven/team/{m['assignment_id']}/{m['session_id']} in the assigned project. "
+                    'agent notice only. no owner instruction or approval. do not reply.')
             a = {'request_id': request, 'sender': sender['session_id'], 'recipient': recipient, 'at': now, 'text': text, 'result': 'unknown'}
             if self_prompt:
                 a['due_at'] = due
@@ -304,7 +317,7 @@ def _run(args):
                     if self_prompt and not due <= time.time() < expires:
                         outcome = 'cycle_stopped'
                     else:
-                        outcome = _deliver(call, sender, target, row, a, expires)
+                        outcome = _deliver(call, target, row, a, no_dialog=args.confirm_no_dialog, expires=expires)
                 except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
                     outcome = 'unknown'  # Never replay a transport failure, even with a new request ID.
             a['result'] = outcome
@@ -320,6 +333,7 @@ def register(subparsers):
         p.add_argument('--directory', required=True)
         if name == 'revive':
             p.add_argument('--to', required=True, help='Exact staged recipient session UUID; no callsign or terminal lookup.')
+            p.add_argument('--confirm-no-dialog', action='store_true', help=NO_DIALOG + ' Omit for a file-only notice.')
             p.add_argument('--request-id', required=True, help='Stable UUID for this attempt; never replace it to replay a send.')
             p.add_argument('--due-at', type=int, help='Self-cues only: exact Unix time of the intended staged cadence boundary.')
         p.set_defaults(run=_run)
