@@ -79,7 +79,7 @@ export default function fixture(pi) {
           const output = {path:file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')};
           const submit = (verb, doc) => `printf '%s' ${shellQuote(JSON.stringify(doc))} | maven-team ${verb} --directory ${shellQuote(dir)}`;
           if (results.length === 1) command = submit('journal',{...common,event_id:randomUUID(),scope:m.assignment_id,
-            kind:'action',actor:'worker',operation:'Create the synthetic deliverable',operation_id:`final-${t}-0`,
+            kind:'action',actor:'worker',operation:'Create the synthetic deliverable',operation_id:results[0].toolCallId,
             status:'confirmed',outputs:[output],proposals:[]});
           if (results.length === 2) {
             const event = JSON.parse(fs.readFileSync(path.join(dir,'journal.jsonl'),'utf8').trim());

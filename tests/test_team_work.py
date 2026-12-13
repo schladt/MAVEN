@@ -86,10 +86,10 @@ class WorkerEvidenceTests(unittest.TestCase):
                 args['view'] = 'receipt'
             context = {'status': 'partial', 'team_role': 'worker', 'project_id': self.m['project_id'],
                        'root_sha256': hashlib.sha256(str(self.root).encode()).hexdigest()}
-        return [{'type': 'session', 'cwd': str(self.root), 'id': self.m['session_id']},
-                {'type': 'message', 'message': {'role': 'assistant', 'content': [{'type': 'thinking',
+        return [{'type': 'session', 'version': 3, 'cwd': str(self.root), 'id': self.m['session_id']},
+                {'type': 'message', 'id': 'message-' + call_id, 'message': {'role': 'assistant', 'content': [{'type': 'thinking',
                  'thinking': 'not public testimony'}, {'type': 'toolCall', 'id': call_id, 'name': name, 'arguments': args}]}},
-                {'type': 'message', 'message': {'role': 'toolResult', 'toolName': name, 'toolCallId': call_id,
+                {'type': 'message', 'id': 'result-' + call_id, 'message': {'role': 'toolResult', 'toolName': name, 'toolCallId': call_id,
                  'isError': False, 'content': [{'type': 'text', 'text': json.dumps(context)}]}}]
 
     def transcript(self, rows):
@@ -97,7 +97,12 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.session_file.chmod(0o600)
 
     def start(self):
-        self.transcript(self.entries())
+        self.transcript(self.entries() + [
+            {'type': 'message', 'id': 'turn-owner', 'message': {'role': 'user', 'content': 'Check the fixture.'}},
+            {'type': 'message', 'id': 'call-only-turn', 'message': {'role': 'assistant', 'content': [
+                {'type': 'toolCall', 'id': 'call-review', 'name': 'read', 'arguments': {'path': 'fixture-result'}}]}},
+            {'type': 'message', 'id': 'result-review', 'message': {'role': 'toolResult', 'toolName': 'read',
+             'toolCallId': 'call-review', 'isError': False, 'content': [{'type': 'text', 'text': 'some-result-text'}]}}])
         self.assertEqual(self.cmd('hello')['status'], 'hello')
         self.m.update(state='ready', session_file=str(self.session_file), observed_name=self.m['name'])
         team_case.save_case(self.directory, self.m)
@@ -405,6 +410,98 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.assertEqual(self.cmd('journal', self.event())['status'], 'blocked')
         self.assertEqual((self.directory / 'journal.jsonl').read_bytes().count(b'\n'), 1)
         self.assertEqual(json.loads((self.directory / 'journal.jsonl').read_bytes()), event)
+
+    def test_new_journal_ids_are_visible_native_operations_not_labels_or_result_rows(self):
+        self.start()
+        call = {'type': 'toolCall', 'id': 'actual-delegation', 'name': 'task', 'arguments': {'name': 'Child'}}
+        noise = [
+            {'type': 'message', 'id': 'private-turn', 'hidden': True,
+             'message': {'role': 'user', 'content': 'private-text'}},
+            {'type': 'message', 'id': 'thinking-turn', 'message': {'role': 'assistant',
+             'content': [{'type': 'thinking', 'text': 'private-thought'}, call | {'id': 'private-call', 'channel': 'analysis'}]}},
+            {'type': 'message', 'id': 'hidden-user-blocks', 'message': {'role': 'user',
+             'content': [{'type': 'text', 'visibility': 'private', 'text': 'private-user'}]}},
+            {'type': 'message', 'id': 'hidden-msg', 'message': {'role': 'assistant', 'hidden': True,
+             'content': [call | {'id': 'hidden-message-call'}]}},
+            {'type': 'message', 'message': {'role': 'assistant', 'content': [call | {'id': 'not-a-native-row'}]}},
+            {'type': 'message', 'id': 'delegate-turn', 'message': {'role': 'assistant', 'content': [call]}},
+            {'type': 'message', 'id': 'assistant-reply', 'message': {'role': 'assistant', 'content': 'raw-visible-label'}},
+            {'type': 'message', 'id': 'ambiguous-turn', 'message': {'role': 'assistant',
+             'content': [call | {'id': 'duplicate'}, call | {'id': 'duplicate'}]}}]
+        with self.session_file.open('ab') as out:
+            for row in noise:
+                out.write(payload(row))
+        child = self.session_file.with_suffix('')
+        child.mkdir()
+        (child / 'Child.jsonl').write_bytes(payload({'type': 'session', 'version': 3, 'id': uid(),
+            'cwd': str(self.root), 'parentSession': str(self.session_file), 'forkTrigger': 'task'}) +
+            payload({'type': 'message', 'id': 'child-turn', 'message': {'role': 'assistant',
+                    'content': [call | {'id': 'child-only'}]}}))
+        listed = self.cmd('journal-ids')['operations']
+        self.assertIn({'operation_id': 'actual-delegation', 'role': 'tool', 'tool_name': 'task'}, listed)
+        self.assertIn({'operation_id': 'assistant-reply', 'role': 'assistant'}, listed)
+        for ident in ('private-turn', 'thinking-turn', 'private-call', 'hidden-user-blocks', 'hidden-message-call',
+                      'result-review', 'call-only-turn', 'delegate-turn', 'child-only', 'not-a-native-row', 'fixture-result',
+                      'some-result-text', 'raw-visible-label'):
+            with self.subTest(ident=ident):
+                self.assertNotIn(ident, str(listed))
+                rejected = self.cmd('journal', self.event(operation_id=ident))
+                self.assertIn('journal-ids', rejected['next_action'])
+                self.assertNotIn(ident, str(rejected))
+        self.assertIn('journal-ids', self.cmd('journal', self.event(operation_id='duplicate'))['next_action'])
+        self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), b'')
+        for ident in ('assistant-reply', 'actual-delegation'):
+            self.assertEqual(self.cmd('journal', self.event(operation_id=ident))['status'], 'journaled')
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            self.assertEqual(self.cmd('journal-ids')['status'], 'blocked')
+
+    def test_journal_id_pages_and_validation_use_same_root_without_disclosing_message_text(self):
+        self.start()
+        with self.session_file.open('ab') as out:
+            for idx in range(40):
+                out.write(payload({'type': 'message', 'id': 'turn-' + str(idx),
+                                   'message': {'role': 'user', 'content': 'not for diagnostic stdout'}}))
+        page = self.cmd('journal-ids')['operations']
+        self.assertEqual(page, [{'role': 'user', 'operation_id': f'turn-{i}'} for i in range(8, 40)])
+        older = self.cmd('journal-ids', None, '--before', 'turn-8')['operations']
+        self.assertEqual(older[-1], {'role': 'user', 'operation_id': 'turn-7'})
+        self.assertEqual(self.cmd('journal', self.event(operation_id='turn-0'))['status'], 'journaled')
+        root = self.entries()
+        for change in ({'id': uid()}, {'parentSession': str(self.session_file)}, {'cwd': str(self.home)}, {'version': 2}):
+            with self.subTest(fields=list(change)):
+                self.transcript([root[0] | change, *root[1:]])
+                self.assertEqual(self.cmd('journal', self.event(operation_id='call-1'))['status'], 'blocked')
+                self.assertEqual(self.cmd('journal-ids')['status'], 'blocked')
+        self.transcript(root + [root[0] | {'id': uid()}, *root[1:]])
+        self.assertEqual(self.cmd('journal', self.event(operation_id='call-1'))['status'], 'blocked')
+
+    def test_journal_agent_notice_is_communication_not_owner_authority(self):
+        self.start()
+        for idx, prefix in enumerate(('[agent via Herdr:', '[agent via herdr from ', '<hc from=',
+                                      '[collective] message from peer ')):
+            ident = f'notice-{idx}'
+            with self.session_file.open('ab') as out:
+                out.write(payload({'type': 'message', 'id': ident, 'message': {'role': 'user', 'content': [
+                    {'type': 'text', 'text': '  ' + prefix + 'synthetic] acknowledged'}]}}))
+            for fields in ({'operation_id': ident, 'actor': 'owner'}, {'operation_id': ident, 'kind': 'owner_decision'},
+                           {'operation_id': ident, 'approval_excerpt': 'acknowledged'},
+                           {'authority': {'actor': 'owner', 'interaction_id': ident, 'operation_id': 'call-review',
+                                          'receipt_id': 'protected'}}):
+                with self.subTest(idx=idx, fields=list(fields)):
+                    self.assertEqual(self.cmd('journal', self.event(**fields))['status'], 'blocked')
+            self.assertEqual(self.cmd('journal', self.event(kind='milestone', operation_id=ident))['status'], 'journaled')
+        self.assertEqual(self.cmd('journal', self.event(operation_id='call-review', kind='owner_decision'))['status'], 'blocked')
+
+    def test_legacy_label_retry_is_idempotent_but_not_valid_for_a_new_event(self):
+        self.start()
+        legacy = self.event(operation_id='historical-worker-label')
+        original = payload(legacy)
+        team_case.private_write_bytes(self.directory, 'journal.jsonl', original)
+        self.assertEqual(self.cmd('journal', legacy), {'status': 'journaled', 'event_id': legacy['event_id']})
+        self.assertEqual(self.cmd('journal', legacy | {'event_id': uid()})['status'], 'blocked')
+        self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), original)
+        with patch.dict(os.environ, MAVEN_ROLE='leader'):
+            self.assertEqual(self.cmd('checkin')['journal'], [legacy])
 
     def test_failed_publication_after_ready_is_not_a_receipt_failure(self):
         self.start()

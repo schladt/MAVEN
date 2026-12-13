@@ -1,4 +1,5 @@
 """Worker testimony, not execution authority. Check-ins read files; they never send messages."""
+from collections import deque
 from contextlib import contextmanager
 import hashlib
 import os
@@ -87,8 +88,12 @@ def _short(text, maximum=320, field='Text'):
     return text
 
 
+def _usable_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:|@-]{0,191}', value) is not None
+
+
 def _id(value, field='Identifier'):
-    _require(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:|@-]{0,191}', value),
+    _require(_usable_id(value),
              f'{field} must start with an ASCII letter or digit and use only letters, digits or _.:|@- (192 characters max).')
     return value
 
@@ -428,25 +433,113 @@ def pin_resume_boundary(path):
         return {'size': info.st_size, 'dev': info.st_dev, 'ino': info.st_ino, 'sha256': sha}
 
 
-def _session_rows(stream, end):
+def _session_rows(stream, end, *, line_limit=SESSION_LINE_LIMIT):
     """Read the snapshot in bounded pieces; an opaque row is a barrier, never evidence."""
     pos = stream.tell()
     limit = pos + SESSION_SCAN_LIMIT
     opaque = False
     while pos < end:
-        line = stream.readline(min(SESSION_LINE_LIMIT + 1, end - pos))
+        line = stream.readline(min(line_limit + 1, end - pos))
         pos += len(line)
-        _require(pos <= limit, 'Worker hello exceeds the session inspection limit.')
+        _require(pos <= limit, 'Worker session exceeds the bounded inspection limit.')
         if not line.endswith(b'\n'):
             _require(line and pos < end, 'Worker session has a partial record.')
             opaque = True
-        elif opaque or len(line) > SESSION_LINE_LIMIT:
+        elif opaque or len(line) > line_limit:
             opaque = False
             yield None
         else:
             row = _decode(line)
             _require(isinstance(row, dict))
             yield row
+
+
+def agent_notice(texts):
+    """Typed agent transport can appear as a native user turn; it is not owner authority."""
+    return any(text.lstrip().startswith(('[agent via Herdr:', '[agent via herdr from ',
+                                         '<hc from=', '[collective] message from peer ')) for text in texts)
+
+
+def _journal_operations(path, m):
+    """Project only identifiers from the independently observed root, never arguments, prose or result rows."""
+    from tools.team_launch import same_cwd
+    with _session_stream(path) as (stream, info, _, header):
+        _require(header.get('version') == 3 and header.get('id') == m['session_id'] and
+                 same_cwd(header.get('cwd'), m['cwd']) and not header.get('parentSession'),
+                 'Native root session does not match this assignment.')
+        _require(info.st_size - stream.tell() <= SESSION_SCAN_LIMIT, 'Worker session exceeds the bounded inspection limit.')
+        for row in _session_rows(stream, info.st_size, line_limit=16 * 1024 * 1024):
+            _require(row is not None and row.get('type') != 'session',
+                     'Cannot identify journal operations in oversized or mixed-session evidence. Preserve the native files.')
+            msg = row.get('message')
+            if row.get('type') != 'message' or not _public(row) or not _public(msg):
+                continue
+            role = msg.get('role')
+            if role not in ('assistant', 'user') or not _usable_id(row.get('id')):
+                continue
+            content = msg.get('content')
+            if isinstance(content, str):
+                content = ({'type': 'text', 'text': content},)
+            elif not isinstance(content, list):
+                continue
+            interaction = agent = False
+            for block in content:
+                if not _public(block):
+                    continue
+                kind = block.get('type')
+                if kind == 'text' and isinstance(block.get('text'), str):
+                    interaction = True
+                    if role == 'user' and not agent:
+                        agent = agent_notice((block['text'],))
+                elif kind in ('image', 'audio', 'file'):
+                    interaction = True
+                elif (role == 'assistant' and kind == 'toolCall' and _usable_id(block.get('id'))
+                      and isinstance(block.get('arguments'), dict) and _usable_id(block.get('name'))):
+                    yield block['id'], 'tool', block['name']
+            if interaction:
+                yield row['id'], 'agent' if agent else role, None
+
+
+def _journal_ids(path, m, before):
+    recent = deque(maxlen=32)
+    if before is not None:
+        _id(before, '--before')
+    for ident, role, name in _journal_operations(path, m):
+        if ident == before:
+            break
+        item = {'operation_id': ident, 'role': role}
+        if name is not None:
+            item['tool_name'] = name
+        try:
+            reject_secrets(item)
+        except InvalidJSON:
+            continue  # Never print credential-shaped metadata.
+        recent.append(item)
+    else:
+        _require(before is None, 'Use an exact listed operation_id for --before.')
+    return {'status': 'journal_ids', 'operations': list(recent)}
+
+
+def _verify_journal_operation(path, m, doc):
+    authority = doc.get('authority', {})
+    ident, source = doc['operation_id'], authority.get('interaction_id')
+    roles = {}
+    for key, role, _ in _journal_operations(path, m):
+        if key == ident or key == source:
+            roles[key] = 'ambiguous' if key in roles else role
+    role = roles.get(ident)
+    _require(role and role != 'ambiguous',
+             'operation_id must identify one visible native tool call or public interaction in this worker session. '
+             'Use maven-team journal-ids --directory "$MAVEN_TEAM_DIRECTORY"; for delegated work cite the actual '
+             'root task call and describe what it established. Do not replay work or invent a label.')
+    _require((doc['actor'] != 'owner' and doc['kind'] != 'owner_decision') or role == 'user',
+             'Owner testimony must cite a genuine public owner interaction, not an agent message or a tool call.')
+    _require(role != 'agent' or 'approval_excerpt' not in doc,
+             'An agent notice cannot supply owner approval.')
+    if authority:
+        _require(roles.get(source) not in ('agent', 'ambiguous') and
+                 (authority['actor'] != 'owner' or roles.get(source) == 'user'),
+                 'Use the genuine authority interaction; an agent notice is not owner authority.')
 
 
 def _context_matches(text, view, m):
@@ -576,7 +669,7 @@ def _complete_report(doc, events):
                  'Include the exact output and proposal pins from every journal event in the final report.')
 
 
-def _worker_command(action, directory, *, input_file=None):
+def _worker_command(action, directory, *, input_file=None, before=None):
     with case.case_lock(directory):
         try:
             m = case.load_case(directory)
@@ -651,6 +744,8 @@ def _worker_command(action, directory, *, input_file=None):
         hello = validate_hello(_decode(raw_hello), m)
         _require(hello['session_file'] == obs['session_file'],
                  'The live native session differs from the verified worker hello. Preserve this case; do not publish.')
+        if action == 'journal-ids':
+            return _journal_ids(obs['session_file'], m, before)
         doc = _submission(action, directory, input_file)
         # Accept explicit worker-authored spellings only here, after the live observation.
         # Stored testimony and authority remain canonical and strictly validated.
@@ -690,6 +785,7 @@ def _worker_command(action, directory, *, input_file=None):
             line = (canonical(doc) + '\n').encode('utf-8')
             _require(len(line) <= DOC_LIMIT and len(journal) + len(line) <= JOURNAL_LIMIT and len(events) < MAX_EVENTS,
                      'Journal capacity reached. Preserve it and request leader close-out.')
+            _verify_journal_operation(obs['session_file'], m, doc)
             try:
                 case.private_write_bytes(directory, 'journal.jsonl', journal + line)
             except OSError:
@@ -826,8 +922,7 @@ def _run(args):
                  'Select the exact absolute assignment/session directory.')
         if action != 'checkin':
             input_file = getattr(args, 'input_file', None)
-            result = (_worker_command(action, directory, input_file=input_file) if input_file is not None
-                      else _worker_command(action, directory))
+            result = _worker_command(action, directory, input_file=input_file, before=getattr(args, 'before', None))
             if action == 'hello' and getattr(args, 'wait_ready', False) and result['status'] == 'hello':
                 return _wait_for_leader(directory, result)
             return result
@@ -854,6 +949,7 @@ def _run(args):
 def register(subparsers):
     for name, help_text in [('hello', 'Verify the worker PATH, MCP context, terminal, session and granted name.'),
                             ('journal', 'Append one sanitized, scoped material event.'),
+                            ('journal-ids', 'List the latest 32 public root interaction and tool-call IDs, oldest first; no contents.'),
                             ('report', 'Publish the final sanitized, scoped worker report.'),
                             ('checkin', 'Read reported evidence only; no sends or execution.')]:
         parser = subparsers.add_parser(name, help=help_text)
@@ -867,11 +963,14 @@ def register(subparsers):
                                   'proposals [{proposal_id,record_id,sha256}], and ' +
                 ('event_id (new UUID), scope (assignment_id), actor (owner/worker/leader), kind '
                  '(action/forwarded_proposal/owner_decision/milestone), operation, operation_id, status '
-                 '(attempted/confirmed/unknown). The verified worker’s own callsign as actor is stored as worker.' if name == 'journal' else
+                 '(attempted/confirmed/unknown). Use journal-ids for the native tool-call or public interaction ID; '
+                 'do not invent a label. The verified worker’s own callsign as actor is stored as worker.' if name == 'journal' else
                  'verdict (complete/incomplete/blocked), summary, sources, observations, inferences, open_questions '
                  '(arrays of single-line strings), actions (published event UUIDs), decisions, owner_workflows (arrays). '
                  'The verdict completed is stored as complete. An unchanged final report is idempotent; a different '
                  'report cannot replace it.'))
+        if name == 'journal-ids':
+            parser.add_argument('--before', metavar='ID', help='List the preceding page ending just before this native ID.')
         if name == 'hello':
             parser.add_argument('--wait-ready', action='store_true', help='Wait for leader verification and start the brief when ready.')
         if name == 'checkin':

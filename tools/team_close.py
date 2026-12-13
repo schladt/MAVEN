@@ -12,7 +12,7 @@ import stat
 import subprocess
 import sys
 
-from tools import team_case, team_launch, team_proposals, team_work
+from tools import team_case, team_launch, team_proposals, team_readback, team_work
 from tools.address_local import worker_hold, worker_state
 from tools.memory.validation import MemoryError as UnsafeData, reject_secrets
 from tools.memory.boundary import BoundaryError
@@ -163,6 +163,8 @@ def _transcript(path, m, root):
                         'Reconcile the orphan, duplicate or mismatched native tool result.')
                 require(type(msg.get('isError')) is bool, 'Recover the native tool result with its error status.')
                 call['result'] = {'entry_id': eid, 'text': texts, 'is_error': msg['isError']}
+                if shape := team_readback.result_shape(blocks):
+                    call['result']['readback_shape'] = shape
                 if attachment:
                     call['attachment'] = True
                 if call['name'] == 'task':
@@ -179,9 +181,7 @@ def _transcript(path, m, root):
                 require(key not in entries, 'Inspect duplicate transcript entry IDs.')
                 # Herdr delivers typed agent messages as native user turns. They are
                 # evidence of communication, never a person granting authority.
-                if role == 'user' and any(text.lstrip().startswith(('[agent via Herdr:', '[agent via herdr from ',
-                                                                     '<hc from=', '[collective] message from peer '))
-                                          for text in texts):
+                if role == 'user' and team_work.agent_notice(texts):
                     role = 'agent'
                 entries[key] = {'role': role, 'operation_id': eid, 'text': texts}
                 if attachment:
@@ -404,6 +404,28 @@ def _files(directory, m, proposals):
     return pins
 
 
+def _testimony_links(dispositions, eligible, transcript):
+    """Leader's crosswalk, never a change to what the worker said or approved."""
+    require(isinstance(dispositions, dict) and dispositions.keys() == eligible.keys(),
+            'Review each legacy unlinked worker action exactly once in journal_disposition.')
+    by_entry = {}
+    for eid, review in dispositions.items():
+        require(isinstance(review, dict) and review.keys() == {'disposition', 'reason', 'entries'}
+                and review['disposition'] == 'accept_as_testimony',
+                'Only accept_as_testimony is supported; leave the case incomplete if the action cannot be corroborated.')
+        reason, keys = review['reason'], review['entries']
+        require(isinstance(reason, str) and reason.strip() and len(reason) <= 512 and reason.isprintable(),
+                'Explain briefly why the cited native calls support this journal event; do not include private content.')
+        reject_secrets(reason)
+        require(isinstance(keys, list) and 0 < len(keys) <= len(transcript)
+                and all(isinstance(k, str) and k in transcript and transcript[k]['role'] == 'tool' for k in keys)
+                and len(set(keys)) == len(keys),
+                'Link distinct exact tool-call entry keys from this evidence; a message, label or unknown ID cannot corroborate an action.')
+        for k in keys:
+            by_entry.setdefault(k, []).append(eid)
+    return by_entry
+
+
 def _review(directory, m, app, review_path):
     require(team_launch.observe_terminal(m) == 'finished', 'Hand back owner work and exit the exact worker normally; keep its finished terminal for inspection.')
     _lease(m, [m['session_id']])
@@ -446,13 +468,24 @@ def _review(directory, m, app, review_path):
                               for p in proposals}}
     if not verified:
         template['report_disposition'] = ''
+    operations = {entry['operation_id'] for entry in transcript.values()}
+    unlinked = {eid: e for eid, e in events.items() if e['operation_id'] not in operations}
+    reviewable = {eid for eid, e in unlinked.items() if e['kind'] == 'action' and e['actor'] == 'worker'
+                  and not e.keys() & {'authority', 'approval_excerpt', 'owner_workflow_id'}}
+    if reviewable:
+        template['journal_disposition'] = {eid: {'disposition': '', 'reason': '', 'entries': []} for eid in sorted(reviewable)}
     # This file is private, not stdout, not a prompt, and never copied into the task or durable close receipt.
     save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template})
+    if reviewable != unlinked.keys():
+        raise ReviewNeeded(pin, 'An unlinked journal item is not an ordinary worker action. Keep the private evidence '
+                                'for protected review; do not infer authority or change the journal.')
     if review_path is None:
         action = ('Compare the private close-evidence.json with the journal, report, outputs and receipts. '
                   'Fill its review_template in an owner-private file outside the case; rerun close with --review FILE.')
         if not verified:
             action += ' This report has no publication receipt; use report_disposition=accept_as_testimony only if independently supported.'
+        if unlinked:
+            action += ' For each legacy unlinked action, review the exact calls and fill journal_disposition; do not edit the journal.'
         raise ReviewNeeded(pin, action)
     path = _retained_path(directory, m, review_path)
     doc = read_private(path)
@@ -485,6 +518,8 @@ def _review(directory, m, app, review_path):
         reject_secrets(reason)
         p.update(disposition=expected, reason=reason)
     used_receipts, linked, decision_pins = set(), set(), {}
+    testimony = doc.get('journal_disposition', {})
+    by_entry = _testimony_links(testimony, unlinked, transcript)
     decision_events = {}
     for decision in report['decisions']:
         require(refs[decision['proposal_id']]['record_id'] == decision['decision_id'], 'Inspect the proposed decision record ID.')
@@ -492,6 +527,11 @@ def _review(directory, m, app, review_path):
             decision_events.setdefault(decision['interaction_id'], set()).add(decision['decision_id'])
         # A declined/superseded proposal isn't the decision. Its owner_decision event must
         # still link an accepted record; never force applying the rejected wording.
+    material_ids = {event['operation_id'] for event in events.values()}
+    for event in events.values():
+        if 'authority' in event:
+            material_ids.update((event['authority']['operation_id'], event['authority']['interaction_id']))
+    material_ids.update(item['interaction_id'] for item in (*report['owner_workflows'], *report['decisions']))
     for key, item in transcript.items():
         row = doc['entries'][key]
         require(isinstance(row, dict) and {'disposition','events','decisions'} <= row.keys() <= {'disposition','events','decisions','receipt_id','outcome'}
@@ -503,7 +543,10 @@ def _review(directory, m, app, review_path):
                 and 'approval_excerpt' not in events[e] for e in cited),
                 'An agent message can report work, not grant approval or record an owner decision.')
         rid = row.get('receipt_id')
-        if item.get('attachment'):
+        uncertain = item['role'] == 'tool' and (not item.get('result') or item['result']['is_error'] or not item['result']['text'])
+        routine = ((uncertain or item.get('attachment')) and item['operation_id'] not in material_ids and key not in by_entry
+                   and team_readback.routine_nonmaterial(item, row, directory))
+        if item.get('attachment') and not routine:
             require(rid, 'Inspect the native public attachment and link a protected readback; its contents were not copied into the projection.')
         outcome = row.get('outcome')
         require(outcome is None or rid and outcome in ('confirmed', 'no_effect'), 'Unknown effects cannot be closed; inspect independent status.')
@@ -511,15 +554,22 @@ def _review(directory, m, app, review_path):
             require(not cited and item['role'] == 'tool' and rid and outcome,
                     'For an unjournaled action, link an independent protected readback and its verified outcome. Do not rewrite worker testimony.')
         else:
-            require(row['disposition'] in ('nonmaterial', 'reported') and (row['disposition'] == 'reported') == bool(cited or row['decisions']),
+            require(row['disposition'] in ('nonmaterial', 'reported') and
+                    (row['disposition'] == 'reported') == bool(cited or row['decisions'] or key in by_entry),
                     'Classify each interaction as nonmaterial, reported or recovered; link material actions and decisions.')
         operation = item['operation_id']
-        if item['role'] == 'tool' and (not item.get('result') or item['result']['is_error'] or not item['result']['text']):
+        if uncertain and not routine:
             require(rid and outcome, 'A call has no successful recorded result: inspect independent status and link a protected readback and outcome, never replay it.')
         for event_id in cited:
-            event = events.get(event_id)
-            require(event and event_id not in linked and event['operation_id'] == operation,
-                    'A journal event must match one exact transcript operation or interaction ID.')
+            require(event_id in events and event_id not in linked and event_id not in unlinked
+                    and events[event_id]['operation_id'] == operation,
+                    'A directly cited journal event must match the exact recorded operation ID; do not rewrite or double-count testimony.')
+            linked.add(event_id)
+        for event_id in [*cited, *by_entry.get(key, ())]:
+            event = events[event_id]
+            require(row['disposition'] == 'reported', 'Mark each tool call supporting journal testimony as reported.')
+            if event_id in unlinked and event['status'] == 'confirmed':
+                require(outcome != 'no_effect', 'A no-effect readback cannot corroborate testimony claiming a confirmed effect.')
             if event['kind'] == 'action' and (event['status'] != 'confirmed' or item['role'] != 'tool'):
                 require(rid and outcome, 'Inspect independent status for an attempted, unknown or unobserved action and link the protected readback and outcome.')
             if event.get('receipt_id'):
@@ -528,14 +578,13 @@ def _review(directory, m, app, review_path):
                 used_receipts.add(event['authority']['receipt_id'])
             if event['kind'] == 'owner_decision':
                 require(row['decisions'], 'Link the accepted local decision for this owner interaction.')
-            linked.add(event_id)
         require(decision_events.get(operation, set()) <= set(row['decisions']), 'Link the committed decision for this exact owner interaction.')
         for ident in row['decisions']:
             if ident not in decision_pins:
                 decision_pins[ident] = _decision(app, m, ident)
         if rid:
             used_receipts.add(rid)
-    require(linked == set(events) and set(receipts) == used_receipts and
+    require(linked | unlinked.keys() == events.keys() and set(receipts) == used_receipts and
             all(ds <= set(decision_pins) for ds in decision_events.values()), 'Reconcile every event, decision and protected receipt with its source.')
     for rid, receipt in receipts.items():
         require(set(receipt) == {'path', 'sha256'} and _sha(receipt['sha256']), 'Link each inspected protected receipt by retained path and SHA-256.')
@@ -551,6 +600,8 @@ def _review(directory, m, app, review_path):
             'report_publication': {**publication, 'disposition': 'published' if verified else doc['report_disposition']},
             'sessions': ids, 'native': native, 'transient': files, 'retained': retained,
             'receipt_links': {k: str(_retained_path(directory, m, r['path'])) for k,r in receipts.items()},
+            'journal_disposition': {eid: {**v, 'original_operation_id': events[eid]['operation_id'],
+                                          'event_sha256': digest(events[eid])} for eid, v in testimony.items()},
             'resolutions': {k: row for k, row in doc['entries'].items() if row['events'] or row['decisions'] or row.get('receipt_id')},
             'decisions': decision_pins, 'proposals': proposals, 'followups': followups}
 

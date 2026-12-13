@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 from contextlib import closing
 import sqlite3
 import tempfile
@@ -335,6 +336,68 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(protected.read_text(),'Domain material')
         self.removed.assert_not_called()
         self.assertNotEqual(self.held(),'closed')
+
+    def test_nonmaterial_failed_hello_and_image_read_need_no_separate_receipts(self):
+        err = {'status':'blocked','error':'worker_evidence_unavailable','next_action':close.team_work._RECEIPT_RECOVERY}
+        hello = result('hello-first','bash',json.dumps(err) + '\n\nCommand exited with code 2')
+        hello['message']['isError'] = True
+        image = message('picture-result', 'toolResult', [{'type':'image','mimeType':'image/png','data':'ZmFrZQ=='}],
+                        toolCallId='picture', toolName='read', isError=False)
+        self.rows += [call('hello-first','bash',command='maven-team hello --wait-ready --directory ' + shlex.quote(str(self.d))),
+                      hello, call('picture','read',path=str(self.root / 'sample.png')), image]
+        lines(self.session, self.rows)
+        self.prepare()
+        self.assertEqual(read_private(self.receipt)['receipt_links'], {})
+        self.assertNotIn('ZmFrZQ==', (self.d/'close-evidence.json').read_text())
+
+    def test_legacy_action_is_reviewed_against_real_calls_without_altering_testimony(self):
+        self.event['operation_id'] = 'synthetic-batch-label'
+        journal = self.d/'journal.jsonl'
+        lines(journal, [self.event])
+        original = journal.read_bytes()
+        self.child_rows += [call('verify-output','read',path='deliverable'), result('verify-output','read','Verified')]
+        lines(self.child_file, self.child_rows)
+        doc = self.review_doc()
+        eid = self.event['event_id']
+        produce, verify = (self.child + ':call:' + v for v in ('produce', 'verify-output'))
+        doc['entries'][produce]['events'] = []
+        doc['entries'][verify]['disposition'] = 'reported'
+        item = doc['journal_disposition'][eid]
+        item.update(disposition='accept_as_testimony', reason='Artifact creation and inspection support the reported work.')
+        for bad in ([], ['not-an-entry'], [produce, produce], [self.s + ':message:owner']):
+            with self.subTest(entries=bad):
+                item['entries'] = bad
+                write_json(self.review,doc)
+                self.assertIn('distinct exact tool-call', self.invoke('--review',str(self.review))['next_action'])
+                self.assertFalse(self.receipt.exists())
+        item['entries'] = [produce, verify]
+        write_json(self.review,doc)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'], 'cleanup_pending')
+        self.assertEqual(journal.read_bytes(), original)
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'], 'closed')
+        adjudicated = read_private(self.receipt)['journal_disposition'][eid]
+        self.assertEqual(adjudicated, {**item, 'original_operation_id': self.event['operation_id'], 'event_sha256':digest(self.event)})
+
+    def test_testimony_cannot_replace_authority_or_prove_a_failed_action(self):
+        self.event.update(operation_id='batch-label', approval_excerpt='Proceed')
+        lines(self.d/'journal.jsonl', [self.event])
+        self.assertIn('do not infer authority', self.invoke()['next_action'])
+        del self.event['approval_excerpt']
+        lines(self.d/'journal.jsonl', [self.event])
+        self.child_rows[-1]['message']['isError'] = True
+        lines(self.child_file, self.child_rows)
+        doc = self.review_doc()
+        key = self.child + ':call:produce'
+        doc['entries'][key]['events'] = []
+        doc['journal_disposition'][self.event['event_id']].update(
+            disposition='accept_as_testimony', entries=[key], reason='Reviewed the tool invocation.')
+        write_json(self.review,doc)
+        self.assertIn('readback', self.invoke('--review', str(self.review))['next_action'])
+        doc['entries'][key].update(receipt_id='check',outcome='no_effect')
+        write_json(self.review,doc)
+        self.assertIn('no-effect', self.invoke('--review', str(self.review))['next_action'])
+        self.assertFalse(self.receipt.exists())
 
     def test_typed_agent_message_cannot_be_reviewed_as_owner_authority(self):
         for prefix in (f'[agent via Herdr: demo-box-worker-2, assignment {self.a}]',
