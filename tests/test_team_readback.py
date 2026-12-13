@@ -22,7 +22,7 @@ def item(name, args, blocks, error):
                        'readback_shape': policy.result_shape(blocks), 'is_error': error}}
 
 
-def hello(command=COMMAND, *, response=REFUSED, suffix='', **args):
+def hello(command=COMMAND, *, response=REFUSED, suffix='\n[exit code 2]', **args):
     return item('bash', {'command': command, **args}, [{'type': 'text', 'text': json.dumps(response) + suffix}], True)
 
 
@@ -50,6 +50,14 @@ class RoutineReadback(unittest.TestCase):
         def eligible(call, proof=saved):
             return policy.routine_nonmaterial(call, PLAIN, DIRECTORY, saved_hello=proof)
         self.assertTrue(eligible(hello(response=result, suffix='\n\nCommand exited with code 2')))
+        for suffix in ('\n\n[took 45.26s]\n\n[exit code 2]', '\n\n[exit code 2]\n\n[took 45.26s]'):
+            with self.subTest(suffix=suffix):
+                self.assertTrue(eligible(hello(response=result, suffix=suffix)))
+        for suffix in ('', '\n[took 45.26s]', '\n[took 45.26s]\n[exit code 1]',
+                       '\n[exit code 2]\n[exit code 1]', '\n[exit code 2]\n[exit code 2]',
+                       '\n{}\n[exit code 2]', '\ntrailing output\n[exit code 2]'):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(eligible(hello(response=result, suffix=suffix)))
         self.assertTrue(eligible(hello('maven-team hello --directory "$MAVEN_TEAM_DIRECTORY" --wait-ready', response=result)))
         self.assertFalse(eligible(hello(response=result), None))
         self.assertFalse(eligible(hello(response=result | {'session_id':'other'})))

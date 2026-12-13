@@ -409,9 +409,10 @@ class CloseCase(unittest.TestCase):
         with patch.object(case, 'private_read', return_value={**self.m,'state':'launched'}), \
                 patch.object(close.team_work, '_worker_terminal'):
             reply = close.team_work._wait_for_leader(self.d, {**answer,'status':'hello'}, timeout=0)
-        for cid in ('wait-first','wait-again'):
+        for cid, footer in (('wait-first', '\n\nCommand exited with code 2'),
+                            ('wait-again', '\n\n[took 45.26s]\n\n[exit code 2]')):
             cmd = 'maven-team hello --wait-ready --directory ' + shlex.quote(str(self.d))
-            err = result(cid,'bash',json.dumps(reply) + '\n\nCommand exited with code 2')
+            err = result(cid,'bash',json.dumps(reply) + footer)
             err['message']['isError'] = True
             self.rows += [call(cid,'bash',command=cmd),err]
         lines(self.session,self.rows)

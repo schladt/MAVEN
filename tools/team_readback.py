@@ -1,5 +1,6 @@
 """Narrow exceptions to *additional* protected readback, not evidence of authority or execution."""
 from pathlib import PurePosixPath
+import re
 import shlex
 
 from tools.memory.validation import MemoryError as InvalidJSON, decode_json
@@ -51,13 +52,28 @@ def _hello_args(args, directory, *, bound_result, wait_only=False):
     return False
 
 
+_TOOK = re.compile(r'\[took [0-9]+(?:\.[0-9]+)?s\]')
+_EXIT_TWO = ('[exit code 2]', 'Command exited with code 2')
+
+
 def _routine_hello(text, args, directory, saved_hello):
-    # The CLI emits one JSON object and exits 2 on a blocked result. Some native
-    # bash results append the shell tool's own exit line. No arbitrary log/prose.
+    # Keep the strict JSON decoder. Outside the object accept only the shell's
+    # exit-2 line and, optionally, its elapsed-time line in either position.
     if len(text) > 8192:
         return False
+    end = text.rfind('}') + 1
+    suffix = text[end:]
+    if not suffix.startswith(('\n', '\r\n')):
+        return False
+    footer = [line for line in suffix.splitlines() if line]
+    if len(footer) == 2 and _TOOK.fullmatch(footer[0]):
+        footer.pop(0)
+    elif len(footer) == 2 and _TOOK.fullmatch(footer[1]):
+        footer.pop()
+    if len(footer) != 1 or footer[0] not in _EXIT_TWO:
+        return False
     try:
-        error = decode_json(text.rstrip().removesuffix('\nCommand exited with code 2'))
+        error = decode_json(text[:end])
     except InvalidJSON:
         return False
     if not isinstance(error, dict):
