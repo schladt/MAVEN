@@ -419,12 +419,12 @@ def _files(directory, m, proposals):
 def _testimony_links(dispositions, eligible, transcript):
     """Leader's crosswalk, never a change to what the worker said or approved."""
     require(isinstance(dispositions, dict) and dispositions.keys() == eligible.keys(),
-            'Review each legacy unlinked worker action exactly once in journal_disposition.')
+            'Review each legacy unlinked worker event exactly once in journal_disposition.')
     by_entry = {}
     for eid, review in dispositions.items():
         require(isinstance(review, dict) and review.keys() == {'disposition', 'reason', 'entries'}
                 and review['disposition'] == 'accept_as_testimony',
-                'Only accept_as_testimony is supported; leave the case incomplete if the action cannot be corroborated.')
+                'Only accept_as_testimony is supported; leave the case incomplete if the event cannot be corroborated.')
         reason, keys = review['reason'], review['entries']
         require(isinstance(reason, str) and reason.strip() and len(reason) <= 512 and reason.isprintable(),
                 'Explain briefly why the cited native calls support this journal event; do not include private content.')
@@ -432,7 +432,7 @@ def _testimony_links(dispositions, eligible, transcript):
         require(isinstance(keys, list) and 0 < len(keys) <= len(transcript)
                 and all(isinstance(k, str) and k in transcript and transcript[k]['role'] == 'tool' for k in keys)
                 and len(set(keys)) == len(keys),
-                'Link distinct exact tool-call entry keys from this evidence; a message, label or unknown ID cannot corroborate an action.')
+                'Link distinct exact tool-call entry keys from this evidence; a message, label or unknown ID cannot corroborate testimony.')
         for k in keys:
             by_entry.setdefault(k, []).append(eid)
     return by_entry
@@ -491,15 +491,17 @@ def _review(directory, m, app, review_path):
                                           for p, pins in exceptions.items()}
     operations = {entry['operation_id'] for entry in transcript.values()}
     unlinked = {eid: e for eid, e in events.items() if e['operation_id'] not in operations}
-    reviewable = {eid for eid, e in unlinked.items() if e['actor'] == 'worker'
-                  and (e['kind'] == 'action' or e['kind'] == 'forwarded_proposal' and e['proposals'])
-                  and not e.keys() & {'authority', 'approval_excerpt', 'owner_workflow_id'}}
+    # Journal grammar is already validated. Eligibility turns on authority,
+    # not a second list of event kinds; forwarding still needs actual pins.
+    reviewable = {eid for eid, e in unlinked.items() if e['actor'] == 'worker' and e['kind'] != 'owner_decision'
+                  and not e.keys() & {'authority', 'approval_excerpt', 'owner_workflow_id'}
+                  and (e['kind'] != 'forwarded_proposal' or e['proposals'])}
     if reviewable:
         template['journal_disposition'] = {eid: {'disposition': '', 'reason': '', 'entries': []} for eid in sorted(reviewable)}
     # This file is private, not stdout, not a prompt, and never copied into the task or durable close receipt.
     save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template})
     if reviewable != unlinked.keys():
-        raise ReviewNeeded(pin, 'An unlinked item must be a worker action or forwarding with pinned proposals and no authority claim. '
+        raise ReviewNeeded(pin, 'Only non-authority worker testimony can be corroborated this way; forwarded proposals need file pins. '
                                 'Keep the private evidence for protected review; do not infer authority or change the journal.')
     if review_path is None:
         action = ('Compare the private close-evidence.json with the journal, report, outputs and receipts. '
@@ -507,7 +509,7 @@ def _review(directory, m, app, review_path):
         if not verified:
             action += ' This report has no publication receipt; use report_disposition=accept_as_testimony only if independently supported.'
         if unlinked:
-            action += ' For each legacy unlinked action, review the exact calls and fill journal_disposition; do not edit the journal.'
+            action += ' For each legacy unlinked event, review the exact calls and fill journal_disposition; do not edit the journal.'
         if exceptions:
             action += ' Review each changed or missing deliverable in output_disposition. Do not claim the original bytes were verified.'
         raise ReviewNeeded(pin, action)

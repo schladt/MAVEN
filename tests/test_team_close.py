@@ -460,6 +460,53 @@ class CloseCase(unittest.TestCase):
         adjudicated = read_private(self.receipt)['journal_disposition'][eid]
         self.assertEqual(adjudicated, {**item, 'original_operation_id': self.event['operation_id'], 'event_sha256':digest(self.event)})
 
+    def test_unlinked_build_milestone_with_nine_outputs_and_five_leader_edits(self):
+        paths = [self.root/f'build-{n}' for n in range(8)] + [self.root/'message-draft']
+        outputs = []
+        for p in paths:
+            p.write_bytes(p.name.encode())
+            outputs.append({'path':p.name, 'sha256':hashlib.sha256(p.read_bytes()).hexdigest()})
+        self.event.update(kind='milestone', operation='Build completed; message drafted, not sent',
+                          operation_id='synthetic-build-label', outputs=outputs)
+        lines(self.d/'journal.jsonl', [self.event])
+        self.report['outputs'] = outputs
+        case.private_write(self.d,'report.json',self.report)
+        self.child_rows += [call('draft','write', path=paths[-1].name), result('draft','write','Saved local draft')]
+        lines(self.child_file,self.child_rows)
+        for p in paths[:5]:
+            p.write_bytes(b'leader edit')
+        review = self.review_doc()
+        eid = self.event['event_id']
+        keys = [self.child + ':call:' + k for k in ('produce','draft')]
+        for key in keys:
+            review['entries'][key].update(disposition='reported', events=[])
+        review['journal_disposition'][eid].update(disposition='accept_as_testimony',
+                reason='Build and local draft corroborated; no transmission observed.', entries=keys)
+        self.assertEqual(set(review['output_disposition']), {p.name for p in paths[:5]})
+        for row in review['output_disposition'].values():
+            row.update(disposition='superseded_by_leader',reason='Leader merged this output.')
+        write_json(self.review,review)
+        self.assertEqual(self.invoke('--review',str(self.review))['status'], 'cleanup_pending')
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'], 'closed')
+        receipt = read_private(self.receipt)
+        self.assertEqual(receipt['journal_disposition'][eid]['event_sha256'], digest(self.event))
+        self.assertEqual(receipt['journal_disposition'][eid]['entries'], keys)
+        self.assertEqual(receipt['retained'], {str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths})
+        for output in outputs[:5]:
+            self.assertEqual(receipt['output_disposition'][output['path']]['reported_sha256'], output['sha256'])
+        self.assertFalse(receipt['decisions'])
+
+    def test_unlinked_milestone_cannot_adjudicate_owner_or_authority(self):
+        for change in ({'actor':'owner'}, {'actor':'leader'}, {'kind':'owner_decision'},
+                       {'approval_excerpt':'Proceed'}, {'owner_workflow_id':uid()},
+                       {'authority':{'actor':'owner','operation_id':'original','interaction_id':'owner','receipt_id':'r'}},
+                       {'kind':'forwarded_proposal','proposals':[]}):
+            with self.subTest(change=change):
+                lines(self.d/'journal.jsonl',[{**self.event,'kind':'milestone','operation_id':'synthetic-label',**change}])
+                self.assertIn('do not infer authority', self.invoke()['next_action'])
+                self.assertFalse(self.receipt.exists())
+
     def test_testimony_cannot_replace_authority_or_prove_a_failed_action(self):
         self.event.update(operation_id='batch-label', approval_excerpt='Proceed')
         lines(self.d/'journal.jsonl', [self.event])
