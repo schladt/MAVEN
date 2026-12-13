@@ -756,6 +756,29 @@ class WorkerEvidenceTests(unittest.TestCase):
                 self.assertIn(hint, result['next_action'])
         self.assertFalse((self.directory / 'report.json').exists())
 
+    def test_direct_decision_report_requires_owner_interaction_and_exact_accepted_record(self):
+        self.start()
+        ident = uid()
+        owner = self.event(kind='owner_decision', actor='owner', operation_id='turn-owner')
+        self.assertEqual(self.cmd('journal', owner)['status'], 'journaled')
+        def submit(pin, interaction='turn-owner'):
+            decision = dict(decision_id=ident, entry_sha256=pin, interaction_id=interaction)
+            return self.cmd('report', self.report(actions=[owner['event_id']], decisions=[decision]))
+        self.assertEqual(submit('0' * 64)['status'], 'blocked')
+        with LocalApplication().local(self.root, project_id=self.m['project_id']) as store:
+            data = {'title': 'Use fixture', 'rationale': 'Owner chose fixture', 'state': 'proposed'}
+            token = local_write(store, store.orient()['token'], 'decision', data, 'Synthetic choice', record_id=ident)['token']
+            original = store.inventory(kind='decision')['items'][0]['digest']
+        self.assertEqual(submit(original)['status'], 'blocked')
+        with LocalApplication().local(self.root, project_id=self.m['project_id']) as store:
+            local_write(store, token, 'decision', data | {'state': 'accepted'}, 'Confirmed choice', record_id=ident)
+            accepted = store.inventory(kind='decision')['items'][0]['digest']
+        self.assertEqual(submit(original)['status'], 'blocked')
+        self.assertEqual(submit(accepted, 'call-review')['status'], 'blocked')
+        self.assertEqual(submit(accepted)['status'], 'reported')
+        self.assertEqual(self.cmd('checkin')['report']['decisions'],
+                         [{'decision_id': ident, 'entry_sha256': accepted, 'interaction_id': 'turn-owner'}])
+
     def test_owner_decision_and_forwarded_proposal_are_not_execution(self):
         self.start()
         proposal_id, record_id, workflow_id = uid(), uid(), uid()
@@ -853,6 +876,3 @@ class WorkerEvidenceTests(unittest.TestCase):
                     self.assertEqual(page['report_publication'].get('reason'), expected)
                     self.assertEqual(page['report_publication']['status'], 'unverified' if expected else 'published')
 
-    def test_worker_checkin_is_denied_before_case_io(self):
-        with patch.object(team_case, 'case_lock', side_effect=AssertionError('read another worker')):
-            self.assertEqual(self.cmd('checkin')['error'], 'worker_read_only')

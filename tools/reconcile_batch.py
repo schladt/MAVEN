@@ -11,7 +11,7 @@ from tools.memory.validation import request_limit
 from tools.reconcile import _by_id, _details, _resolve, _views, inspect_views
 from tools.reconcile_local import StaleView
 from tools.reconcile_records import MAX_BATCH, TaxonomyError, canonical, record_uuid
-from tools.team_policy import leader_only
+from tools.team_policy import require_reconcile_leader
 
 # Losing the MCP process invalidates receipts; never persist an authorization to apply.
 _REVIEW_KEY = token_bytes(32)
@@ -41,7 +41,7 @@ def _require_proof(value, project, lt, ct, boundary):
 
 def review_project(local, cloud, *, local_token=None, cloud_token=None, review_cursor=None, limit=100):
     """Read all underlying service inventory pages; bound *display* without silently clipping records."""
-    leader_only('reconcile')
+    require_reconcile_leader()
     after = None
     if review_cursor is not None:
         after, _, proof = review_cursor.partition('.')
@@ -206,7 +206,7 @@ def _digests(index):
 
 
 def apply_project(local, cloud, choices, local_token, cloud_token, review_receipt, *, groups=()):
-    leader_only('reconcile')
+    require_reconcile_leader()
     _require_proof(review_receipt, local.project_id, local_token, cloud_token, 'complete')
     lt, ct = local_token, cloud_token
     left, right = _views(local, cloud, lt, ct)

@@ -6,7 +6,6 @@ import subprocess
 import sys
 
 from .memory.boundary import BoundaryError
-from .team_policy import WorkerRestricted
 
 
 class Parser(argparse.ArgumentParser):
@@ -23,8 +22,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         result = args.run(args)
-    except WorkerRestricted as exc:
-        result = exc.response()
     except (OSError, KeyError, TypeError, UnicodeError, sqlite3.Error, subprocess.SubprocessError):
         result = {'status': 'blocked', 'error': 'assignment_unavailable',
                   'next_action': 'Inspect the original assignment, private paths and exact Herdr terminal. '

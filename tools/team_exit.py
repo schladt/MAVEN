@@ -9,7 +9,6 @@ from uuid import uuid4
 
 from . import team_case as case, team_launch as launch, team_revival as revival, team_work as work
 from .reconcile_records import record_uuid
-from .team_policy import leader_only
 
 SOURCES = ('nexus-mac-leader', 'mcode-mac-leader')
 _RECOVERY = ('Keep the worker and evidence. Inspect the exact core, terminal, foreground OMP session and holds. '
@@ -188,8 +187,6 @@ def _sequence(args, directory, m, call, revision, task_pin):
 
 def _run(args):
     ready = args.command == 'ready-to-exit'
-    if not ready:
-        leader_only('request, supervise or hold team exit')
     directory = Path(args.directory)
     try:
         require(directory == directory.resolve() and directory.is_absolute() and directory.parent.parent.name == 'team'

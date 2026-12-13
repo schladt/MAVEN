@@ -15,7 +15,6 @@ from .address_local import worker_number
 from .address_names import canonical_name, machine_id, machine_nickname
 from .address_registry import stored_slug
 from .reconcile_records import digest, record_uuid
-from .team_policy import leader_only
 from .turn_memory import LocalApplication
 
 
@@ -247,7 +246,6 @@ def save_case(directory, manifest):
 
 def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, core=None, occupied=None, asserted_slug=None):
     """Prepare exactly one fresh session per assignment; a retry recovers its UUID, not a second worker."""
-    leader_only('spawn a team worker')
     root = _canonical(cwd)
     assignment = record_uuid(assignment_id)
     base = root / '.maven' / 'team'

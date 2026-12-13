@@ -1,10 +1,10 @@
 """Exercise the actual MCP boundary without credentials or a cloud service."""
+from hashlib import sha256
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-
-from uuid import uuid4
 
 from tools.memory.boundary import save_private
 from tools.mcp.server import MavenApplication, create_server
@@ -14,6 +14,46 @@ from test_secrets_store import CatalogCloud, EPOCH, HOME_ID, INSTANCE_ID, Sessio
 class Cloud(CatalogCloud):
     def close(self):
         pass
+
+
+def serve_worker_fixture():
+    """Run the real MCP entry point with disposable AWS and memory transports."""
+    from tools.mcp.server import main
+    from tools.memory.adapter_contracts import CONSUME_ROUTE, POLICY_ROUTE, validate_adapter_request
+    from test_secret_adapters import definition, invocation, policy, ready
+
+    session = Session()
+    store_id = SecretStore(VALUES, session).store_id
+    digest = sha256(b'MCP-SYNTHETIC-PRIVATE-VALUE').hexdigest()
+    consumer = definition('import hashlib,json,sys; print(json.dumps({"ok": '
+                          f'hashlib.sha256(sys.stdin.buffer.read()).hexdigest() == "{digest}"}}))')
+
+    class GrantedCloud(Cloud):
+        def __init__(self):
+            super().__init__()
+            self.spent = set()
+
+        def invoke(self, route, body):
+            if route == POLICY_ROUTE:
+                return ready({**policy(consumer), 'home_id': HOME_ID})
+            if route != CONSUME_ROUTE:
+                return super().invoke(route, body)
+            validate_adapter_request(route, body)
+            attempt = body['invocation']['invocation_id']
+            record = self.records['owner.api']
+            allowed = invocation(home_id=HOME_ID, invocation_id=attempt, store_id=store_id, secret_name='owner.api',
+                                 secret_ref=record['data']['secret_ref'], catalog_record_id=record['record_id'],
+                                 catalog_revision=record['revision'])
+            if body['grant'] != 'secret-grant-fixture' or body['grant_revision'] != 1 or body['invocation'] != allowed:
+                return {'status': 'not_authorized'}
+            if attempt in self.spent:
+                return {'status': 'claim_conflict'}
+            self.spent.add(attempt)
+            return ready({'consumed': True, 'invocation_id': attempt, 'invocation_digest': body['invocation_digest']})
+
+    with patch('tools.memory.environment.configured_client', return_value=GrantedCloud()), \
+            patch('tools.aws.secret_store.selected_aws_session', return_value=session):
+        main()
 
 
 class SecretMCPTests(unittest.IsolatedAsyncioTestCase):
@@ -28,7 +68,7 @@ class SecretMCPTests(unittest.IsolatedAsyncioTestCase):
         self.project.mkdir()
         save_private(self.project, '.maven/project.json', {
             'schema': 2, 'root': str(self.project), 'project_id': HOME_ID,
-            'instance_id': INSTANCE_ID, 'recovery_epoch': str(uuid4())})
+            'instance_id': INSTANCE_ID, 'recovery_epoch': EPOCH})
         self.input = self.home / 'private-input'
         self.input.write_bytes(b'MCP-SYNTHETIC-PRIVATE-VALUE')
         self.input.chmod(0o600)
@@ -128,6 +168,50 @@ class SecretMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('next_action', result)
                 read_secret.assert_not_called()
                 run.assert_not_called()
+
+    async def test_worker_stdio_can_use_a_secret_only_under_its_normal_consumer_grant(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from tools.home import save_home
+        from tools.secret_setup import BINDING_RECEIPT, binding_marker
+        from tools.setup_common import atomic_private
+        from test_mcp import server_args
+
+        save_home(self.home, root=self.project, project_id=HOME_ID, instance_id=INSTANCE_ID,
+                  label='Fixture Home', consent=SOURCE)
+        atomic_private(self.home / '.env', ''.join(f'{key}={value}\n' for key, value in VALUES.items()))
+        receipt = self.home / BINDING_RECEIPT
+        receipt.parent.mkdir(mode=0o700, exist_ok=True)
+        atomic_private(receipt, sha256(binding_marker(VALUES)[1].encode()).hexdigest() + '\n')
+        args = server_args(self.home, entrypoint='from test_secret_mcp import serve_worker_fixture; serve_worker_fixture()')
+        params = StdioServerParameters(command=sys.executable, args=args, cwd=self.workspace,
+                                       env={'MAVEN_ROLE': 'worker', 'HOME': str(self.home.parent), 'MAVEN_HOME': str(self.home)})
+        async with stdio_client(params) as (rx, tx), ClientSession(rx, tx) as client:
+            await client.initialize()
+
+            async def call(tool, *, ok=True, **arguments):
+                response = await client.call_tool(tool, {'cwd': str(self.project), **arguments})
+                self.assertNotIn('MCP-SYNTHETIC-PRIVATE-VALUE', response.model_dump_json())
+                self.assertEqual(response.is_error, not ok, response.content)
+                return response.structured_content
+
+            self.assertEqual((await call('maven_context'))['team_role'], 'worker')
+            stored = await call('maven_secrets', action='store_and_catalog', name='owner.api',
+                                source_path=str(self.input), source=SOURCE)
+            self.assertEqual(stored['state'], 'completed')
+            lookup = await call('maven_secrets', action='lookup', name='owner.api')
+            self.assertEqual(lookup['record']['data']['secret_ref'], {'provider': 'ssm', 'name': '/synthetic/secrets/owner.api:1'})
+            prepared = await call('maven_secret_adapter', action='prepare', parameters={
+                'adapter': 'secret-adapter-fixture', 'secret_name': 'owner.api', 'parameters': {},
+                'purpose': 'offline regression', 'operation': 'check', 'destination': 'fixture.invalid'})
+            execution = {'invocation': prepared['invocation'], 'grant': 'secret-grant-fixture', 'grant_revision': 1}
+            denied = await call('maven_secret_adapter', action='execute', ok=False,
+                                parameters={**execution, 'grant_revision': 2})
+            self.assertEqual(denied['error'], 'adapter_not_authorized')
+            result = await call('maven_secret_adapter', action='execute', parameters=execution)
+            self.assertEqual(result, {'status': 'completed', 'results': {'ok': True}})
+            replay = await call('maven_secret_adapter', action='execute', parameters=execution, ok=False)
+            self.assertEqual(replay['error'], 'invocation_consumed')
 
     async def test_pending_catalog_is_not_reported_as_saved_and_can_retry(self):
         self.cloud.fail_before = 'temporarily_unavailable'

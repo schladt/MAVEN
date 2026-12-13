@@ -159,6 +159,7 @@ class LaunchTests(TestCase):
         second = case.load_case(Path(launch.spawn(self.args)['directory']))
         self.assertEqual(second['name'], 'prsft-mac-worker-2')
 
+    @patch.dict(os.environ, MAVEN_ROLE='worker')
     def test_lost_response_recovers_without_replaying_launch_or_guessing_a_name(self):
         first = launch.spawn(self.args)
         self.assertEqual((first['status'], first['state'], first['terminal']), ('hold', 'launching', None))

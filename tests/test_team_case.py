@@ -13,7 +13,6 @@ from tools import team_case as case
 from tools import team_launch as launch
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
-from tools.team_policy import WorkerRestricted
 from tools.turn_memory import LocalApplication
 
 
@@ -109,9 +108,8 @@ class TeamCaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no longer claims'):
             case.load_case(ready)
 
-    def test_worker_cannot_allocate_or_spawn_in_unverified_project(self):
-        with patch.dict(os.environ, MAVEN_ROLE='worker'), self.assertRaises(WorkerRestricted):
-            self.start()
+    @patch.dict(os.environ, MAVEN_ROLE='worker')
+    def test_worker_can_prepare_only_in_verified_project(self):
         with self.assertRaises(ValueError):
             self.start(project_id=uid())
         self.assertFalse((self.root/'.maven/team').exists())

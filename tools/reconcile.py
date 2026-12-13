@@ -14,6 +14,7 @@ from tools.reconcile_records import (
     validate_current_data, validate_project_envelope,
 )
 from tools.reconcile_local import StaleView
+from tools.team_policy import require_reconcile_leader
 
 
 def select_project(cwd: str | Path, home: Path, *, use_home=False) -> dict | None:
@@ -120,6 +121,7 @@ def local_write(store, expected_token, kind, data, reason, *, record_id=None, er
 
 
 def _views(local, cloud, local_token=None, cloud_token=None):
+    require_reconcile_leader()
     # The signed marker-only route remains available even when ordinary project
     # access is forbidden. Never read/disclose either live inventory or upload a
     # reviewed payload before durably accepting this delivery.

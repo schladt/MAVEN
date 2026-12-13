@@ -13,7 +13,6 @@ import sys
 from uuid import UUID
 from urllib.parse import urlsplit
 from tools.recovery import DEFAULT_NEXT_ACTION
-from tools.team_policy import guard_cli
 
 
 class ProjectError(ValueError):
@@ -410,8 +409,6 @@ def _run_cli(argv):
     show.add_argument('--root', type=Path, required=True)
     show.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
-    if args.command != 'show' and not guard_cli('project.' + args.command):
-        return 2
     if args.command in ('init', 'setup', 'git') and args.env is None:
         args.env = default_environment()
     from tools.setup_common import SetupPending

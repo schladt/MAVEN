@@ -7,7 +7,6 @@ import sys
 
 from tools.address_names import canonical_name, grant_matches, project_slug
 from tools.project import instance_home
-from tools.team_policy import guard_cli
 
 
 def main(argv=None):
@@ -46,8 +45,6 @@ def main(argv=None):
         if args.op == 'slug':
             persist = args.save or args.rename is not None
             if persist:
-                if not guard_cli('address.rename' if args.rename is not None else 'address.save'):
-                    return 2
                 from tools.address_registry import stored_slug
                 value = stored_slug(instance_home(), args.project, args.label, rename=args.rename)
             else:
@@ -59,22 +56,16 @@ def main(argv=None):
             if args.granted is not None:
                 result['canonical'] = grant_matches(expected, args.granted)
         elif args.op == 'enroll':
-            if not guard_cli('address.enroll'):
-                return 2
             from tools.address_registry import enroll_machine
             result = enroll_machine(instance_home(), args.machine, args.nickname)
         elif args.op == 'routes':
             from tools.address_local import read_routes, save_routes
             home = instance_home()
             if args.file is not None:
-                if not guard_cli('address.routes'):
-                    return 2
                 with args.file.open(encoding='utf-8') as f:
                     save_routes(home, args.observer, json.load(f))
             result = {'routes': read_routes(home, args.observer)}
         elif args.op in ('register-leader', 'handover'):
-            if not guard_cli('address.' + args.op):
-                return 2
             from tools.address_local import handover, register_leader
             from tools.reconcile import select_project
             home = instance_home()

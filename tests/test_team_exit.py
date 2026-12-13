@@ -97,7 +97,12 @@ class ExitTests(unittest.TestCase):
 
     def test_ready_is_worker_scoped_and_new_request_supersedes_it(self):
         self.publish()
-        req = self.request()
+        # Supervising another assignment needs no role switch; the target still cannot supervise itself.
+        self.assertEqual(self.invoke('exit', '--request')['status'], 'blocked')
+        with patch.dict(os.environ, HC_TERMINAL_ID='t5'):
+            staged = self.invoke('exit', '--request')
+        self.assertEqual(staged['status'], 'exit_requested')
+        req = staged['request_id']
         self.assertEqual(self.execute(req)['status'], 'blocked')
         self.assertEqual(self.leader('--status')['status'], 'incomplete')
         with patch.dict(os.environ, HC_TERMINAL_ID='t5'):

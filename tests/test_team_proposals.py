@@ -1,5 +1,5 @@
-"""Private proposals and conditional leader capture in disposable, offline fixtures."""
-from contextlib import redirect_stderr, redirect_stdout
+"""Private proposals and conditional local capture in disposable, offline fixtures."""
+from contextlib import redirect_stdout
 import hashlib
 import io
 import json
@@ -16,7 +16,6 @@ from tools.home import save_home
 from tools.memory.boundary import save_private
 from tools.reconcile_local import LocalStore
 from tools.reconcile_records import brief_id, canonical, digest, make_change, profile_id
-from tools.team_policy import WorkerRestricted
 from tools.turn_memory import LocalApplication, capture, consult
 
 
@@ -165,21 +164,6 @@ class PrivateDocumentTests(ProposalFixture):
             proposals.validate(doc['proposal_id'])
         self.assertEqual(outside.read_bytes(), b'do not touch')
 
-    def test_worker_refused_before_loading_file_or_initializing_any_project(self):
-        proposal_id = uid()
-        missing = str(self.root / 'not-a-project')
-        with patch.dict(os.environ, MAVEN_ROLE='worker'):
-            with self.assertRaises(WorkerRestricted):
-                proposals.settle(proposal_id, 'a'*64, missing)
-            for op in ('apply', 'status'):
-                err = io.StringIO()
-                with redirect_stderr(err):
-                    result = proposals.main([op, '--id', proposal_id, '--sha256', 'a'*64, '--cwd', missing])
-                self.assertNotEqual(result, 0)
-                self.assertEqual(json.loads(err.getvalue())['error'], 'worker_read_only')
-        self.assertFalse(self.install.exists())
-        self.assertFalse(Path(missing).exists())
-
 
 class LeaderApplyTests(ProposalFixture):
     def setUp(self):
@@ -210,6 +194,7 @@ class LeaderApplyTests(ProposalFixture):
         capture(self.app, self.project.root, project_id=self.project_id, use_home=False, expected_token=token,
                 record_id=doc['record_id'], kind='risk', data={'title': title, 'state': 'open'}, reason='Leader edit')
 
+    @patch.dict(os.environ, MAVEN_ROLE='worker')
     def test_exact_pin_local_readback_no_bodies_and_no_implicit_rebase(self):
         doc = self.bound_doc()
         pin = self.prepare(doc)['sha256']

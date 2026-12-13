@@ -17,7 +17,6 @@ import tty
 from tools.memory.client import MemoryClientError
 from tools.memory.environment import fresh_sign_in, load_environment, sign_in
 from tools.setup_common import SetupPending, expected_account, inspect_login_identity, private_directory
-from tools.team_policy import guard_cli
 
 
 # The entire terminal-to-MCP protocol: one bounded outcome, never AWS output.
@@ -215,8 +214,6 @@ def main(argv=None):
     parser.add_argument('--binding', help='Expected digest of the exact sign-in handoff')
     parser.add_argument('--notify', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if not guard_cli('login'):
-        return 2
     channel = None
     outcome = b'S'
     try:

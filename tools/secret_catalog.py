@@ -17,7 +17,6 @@ from tools.memory.environment import configured_client
 from tools.memory.validation import MemoryError as ValidationError, digest, source as validate_source, validate
 from tools.recovery import DEFAULT_NEXT_ACTION
 from tools.secret_setup import ensure_store
-from tools.team_policy import guard_cli
 
 _MANAGED_METADATA = {'store_id', 'provider', 'storage_operation', 'storage_name', 'version', 'domain', 'service'}
 
@@ -353,8 +352,6 @@ def main(argv=None):
     lookup = commands.add_parser('lookup')
     lookup.add_argument('name')
     args = parser.parse_args(argv)
-    if args.action != 'lookup' and not guard_cli('secret_catalog.' + args.action):
-        return 2
     try:
         with closing(SecretCatalog(args.home or instance_home())) as controller:
             if args.action == 'lookup':

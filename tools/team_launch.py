@@ -17,7 +17,6 @@ from . import team_placement
 from .address_names import occupied_workers
 from .project import instance_home
 from .team_case import TeamInputError, assignment_path, case_lock, init_case, load_case, private_bytes, private_read, save_case
-from .team_policy import leader_only
 
 REQUIRED_CLIS = ('hc', 'herdr-app', 'omp', 'maven-team')
 
@@ -182,7 +181,6 @@ def _remove_finished(call, m):
 
 
 def remove_terminal(manifest):
-    leader_only('remove a team terminal')
     with _core(manifest['machine']) as call:
         prior = _predecessor(manifest)
         if prior:
@@ -386,6 +384,9 @@ def _launch_intent(directory, m, selector):
               f'Then run maven-team hello --wait-ready --directory {shlex.quote(str(directory))}. '
               'Only when it returns ready, load normal context and immediately carry out your brief. '
               'No separate start message is needed. Otherwise follow next_action; do not start on a timeout. '
+              'Use normal MAVEN tools within your scope, including direct local memory capture. '
+              'Owner approvals, grants and evidence checks still apply. Leave all database reconcile operations, '
+              'including inspect and verify, to the leader. '
               f'Your staged brief is {directory / "brief.md"}. For journal/report use the team skill JSON examples: '
               'actor="worker", kind="action" for an executed action, verdict="complete" for completed work; '
               'list actual journal event IDs in report.actions. Do not use terminal input to rename yourself.')
@@ -399,8 +400,7 @@ def _launch_intent(directory, m, selector):
 
 def _run_worker(call, directory, m, path):
     env = {**m['omp_environment'], 'PATH': path, 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
-           'MAVEN_DELEGATED_INVOCATION': '', 'MAVEN_TEAM_DIRECTORY': str(directory),
-           'MAVEN_PROPOSAL_DIR': str(directory)}
+           'MAVEN_TEAM_DIRECTORY': str(directory), 'MAVEN_PROPOSAL_DIR': str(directory)}
     row = _match(call('terminal.run', argv=m['launch_argv'], name=m['name'], cwd=m['cwd'],
                       labels=_labels(m), env=env, outlive_parent=True, no_notify=True), m)
     m.update(terminal=row['address'], terminal_created_at=row['created_ms'], state='launched')
@@ -492,7 +492,6 @@ def _status(directory, m, call):
 
 
 def status(args):
-    leader_only('inspect team launch status')
     directory = Path(args.directory)
     with case_lock(directory):
         m = load_case(directory)
@@ -504,7 +503,6 @@ def status(args):
 
 
 def spawn(args):
-    leader_only('spawn a team worker')
     _profile(args.profile)
     with Path(args.brief_file).open('rb') as f:
         brief = f.read(65537).decode('utf-8')
@@ -525,7 +523,6 @@ def spawn(args):
 
 
 def resume(args):
-    leader_only('resume a team worker')
     from .team_close import verify_stopped_session
     from .team_work import pin_resume_boundary, read_evidence, verify_context
     directory = Path(args.directory)

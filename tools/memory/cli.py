@@ -172,13 +172,7 @@ def _skill_action(args):
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    read_only = (args.action == 'query'
-                 or args.action == 'lookup' and not args.approval
-                 or args.action == 'skill' and args.skill_action == 'list'
-                 or args.action == 'instruction' and (
-                     args.instruction_action in ('index', 'read', 'load')
-                     or args.instruction_action == 'draft' and args.validate))
-    if not read_only and not guard_cli('memory.' + args.action):
+    if not guard_cli('memory.' + args.action):
         return 2
     try:
         if args.action == 'build':

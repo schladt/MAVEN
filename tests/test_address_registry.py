@@ -79,17 +79,13 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(stored_slug(self.home, q, 'Anything'), colliding)
         self.assertEqual(self.left.lookup(other, self.left.inventory()['token'])['record']['data']['name'], 'Unrelated')
 
-    def test_cli_worker_cannot_enroll_and_leader_changes_require_the_exact_holder(self):
+    def test_cli_worker_can_enroll_but_handover_requires_the_exact_holder(self):
         def run(*args):
             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 code = address(args)
                 return code, json.loads(out.getvalue() or err.getvalue())
 
         with patch.dict(os.environ, MAVEN_HOME=str(self.home), MAVEN_ROLE='worker'):
-            code, error = run('enroll', '--machine', 'fixture', '--nickname', 'lab')
-            self.assertEqual((code, error['error']), (2, 'worker_read_only'))
-            self.assertFalse(self.left.inventory(entity_type=MACHINES)['items'])
-        with patch.dict(os.environ, MAVEN_HOME=str(self.home), MAVEN_ROLE='leader'):
             old, new = uid(), uid()
             seat = ('--machine', 'fixture', '--project', self.home_id, '--cwd', self.left.selection['root'])
             self.assertTrue(run('enroll', '--machine', 'fixture', '--nickname', 'lab')[1]['changed'])

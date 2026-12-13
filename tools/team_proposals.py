@@ -4,7 +4,7 @@ The leader provisions MAVEN_PROPOSAL_DIR=…/<assignment UUID>/<session UUID> (b
 0700, absolute real path outside shared/versioned storage). `prepare` reads one
 intentionally sanitized JSON document on stdin. A worker must omit credentials,
 private source material and transcripts; grammar/credential checks are not DLP.
-A leader reviews the private file itself, not a worker's assertion of approval.
+Review the private file itself; a proposal is neither approval nor proof of capture.
 """
 import argparse
 from contextlib import contextmanager
@@ -26,7 +26,6 @@ from tools.reconcile import ProposalCapture
 from tools.reconcile_local import StaleView
 from tools.reconcile_records import canonical, digest, record_uuid, validate_project_envelope
 from tools.setup_common import SetupPending
-from tools.team_policy import WorkerRestricted, leader_only
 from tools.turn_memory import LocalApplication, capture_destination
 
 MAX_BYTES = 64 * 1024
@@ -36,7 +35,7 @@ _SHA = re.compile('[0-9a-f]{64}')
 _LEGACY_RECOVERY = ('This v1 proposal has no target-version evidence and its original token is stale. '
                     'Keep the original file and report. For an explicitly reviewed create only, apply these same '
                     'bytes with --if-absent. For an edit, separately review the current target and use normal '
-                    'conditional leader capture outside the old report. Decline the old proposal if confirmed '
+                    'conditional local capture outside the old report. Decline the old proposal if confirmed '
                     'not applied; keep it held if uncertain.')
 
 
@@ -220,7 +219,6 @@ def validate(proposal_id):
 
 def settle(proposal_id, sha256, cwd, *, inspect_only=False, if_absent=False):
     """Apply one exact reviewed file, or inspect its receipt without replaying it."""
-    leader_only('maven-proposal ' + ('status' if inspect_only else 'apply'))
     record_uuid(proposal_id)
     if not isinstance(sha256, str) or not _SHA.fullmatch(sha256):
         raise InvalidProposal('Supply the lowercase SHA-256 digest of the reviewed file bytes.')
@@ -295,8 +293,8 @@ def main(argv=None):
                                            '(observed destination context token), reason, kind and data. Limit: 64 KiB.')
     prep.add_argument('--cwd', default=None, help='absolute workspace for the retained token (default: current directory)')
     for op, help_text in [('validate', 'validate a private document and return its pin; never returns a body'),
-                          ('apply', 'leader only: capture exactly the selected private document locally'),
-                          ('status', 'leader only: inspect the exact receipt and record without replay')]:
+                          ('apply', 'capture exactly the selected private document locally'),
+                          ('status', 'inspect the exact receipt and record without replay')]:
         command = commands.add_parser(op, help=help_text)
         command.add_argument('--id', required=True, help='exact proposal UUID, never a path')
         if op == 'apply':
@@ -314,9 +312,6 @@ def main(argv=None):
         else:
             result = settle(args.id, args.sha256, args.cwd, inspect_only=args.op == 'status',
                             if_absent=args.op == 'apply' and args.if_absent)
-    except WorkerRestricted as exc:
-        print(json.dumps(exc.response()), file=sys.stderr)
-        return 2
     except (ValueError, OSError, sqlite3.Error, BoundaryError, SetupPending) as exc:
         reason = str(exc) if isinstance(exc, InvalidProposal) else 'Private proposal or identifier unavailable or unsafe.'
         print(json.dumps({'status': 'blocked', 'reason': reason,

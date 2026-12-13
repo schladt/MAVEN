@@ -19,7 +19,6 @@ from tools.memory.boundary import BoundaryError
 from tools.reconcile import local_write
 from tools.reconcile_records import digest, record_uuid
 from tools.setup_common import SetupPending
-from tools.team_policy import leader_only
 from tools.turn_memory import LocalApplication
 from tools.uninstall.common import checked_path, file_digest, read_private, save_private
 
@@ -281,7 +280,6 @@ def _native(directory, m, *, pre_hello=False):
 
 def verify_stopped_session(directory, m):
     """Parent and case locks held; never acquire a lease, resume, remove or mutate anything."""
-    leader_only('verify a stopped team session')
     app = LocalApplication()
     try:
         require(directory == team_case.assignment_path(m['cwd'], m['assignment_id'], m['session_id'])
@@ -386,10 +384,9 @@ def _proposals(app, m, directory, refs):
 
 def _decision(app, m, ident):
     with app.local(m['cwd'], project_id=m['project_id']) as store:
-        entry = store.lookup(record_uuid(ident), store.context_view(active=False, nexus=False)['token'])
-        require(entry and entry['record'].get('kind') == 'decision' and entry['record']['data']['state'] == 'accepted',
-                'Record the material decision in the selected project and link its accepted record ID; do not execute its action again.')
-        return digest(entry)
+        pin = team_work.accepted_decision_pin(store, store.context_view(active=False, nexus=False)['token'], record_uuid(ident))
+        require(pin, 'Record the material decision in the selected project and link its accepted record ID; do not execute its action again.')
+        return pin
 
 
 def _followup(app, m, ident):
@@ -562,11 +559,17 @@ def _review(directory, m, app, review_path):
     by_entry = _testimony_links(testimony, unlinked, transcript)
     decision_events = {}
     for decision in report['decisions']:
-        require(refs[decision['proposal_id']]['record_id'] == decision['decision_id'], 'Inspect the proposed decision record ID.')
-        if doc['proposals'][decision['proposal_id']]['disposition'] == 'applied':
-            decision_events.setdefault(decision['interaction_id'], set()).add(decision['decision_id'])
-        # A declined/superseded proposal isn't the decision. Its owner_decision event must
-        # still link an accepted record; never force applying the rejected wording.
+        ident = decision['decision_id']
+        if 'proposal_id' in decision:
+            # The report validator already bound this proposal to the exact decision ID.
+            # A declined/superseded draft need not become the accepted decision.
+            if doc['proposals'][decision['proposal_id']]['disposition'] != 'applied':
+                continue
+        else:
+            decision_pins[ident] = _decision(app, m, ident)
+            require(decision_pins[ident] == decision['entry_sha256'],
+                    'The reported local decision changed; preserve the original report and inspect the record.')
+        decision_events.setdefault(decision['interaction_id'], set()).add(ident)
     material_ids = {event['operation_id'] for event in events.values()}
     for event in events.values():
         if 'authority' in event:
@@ -617,7 +620,8 @@ def _review(directory, m, app, review_path):
             if event.get('authority'):
                 used_receipts.add(event['authority']['receipt_id'])
             if event['kind'] == 'owner_decision':
-                require(row['decisions'], 'Link the accepted local decision for this owner interaction.')
+                require(item['role'] == 'user' and row['decisions'],
+                        'Link the accepted local decision to its genuine owner interaction.')
         require(decision_events.get(operation, set()) <= set(row['decisions']), 'Link the committed decision for this exact owner interaction.')
         for ident in row['decisions']:
             if ident not in decision_pins:
@@ -875,7 +879,6 @@ def _never_started(directory, app, name, receipt, attestation):
 
 
 def close(args):
-    leader_only('team close')
     never_started = getattr(args, 'never_started', False)
     attestation = getattr(args, 'attest_unaccepted', None)
     directory = Path(args.directory)

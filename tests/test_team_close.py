@@ -17,7 +17,6 @@ from tools.address_local import worker_number
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.reconcile_records import digest
-from tools.team_policy import WorkerRestricted
 from tools.turn_memory import LocalApplication, consult
 from tools.uninstall.common import read_private, save_private as write_json
 
@@ -340,6 +339,7 @@ class CloseCase(unittest.TestCase):
             self.removed.assert_not_called()
         self.assertEqual(self.invoke()['status'], 'cleanup_pending')
 
+    @patch.dict(os.environ, MAVEN_ROLE='worker')
     def test_resumable_holds_number_without_task_or_transcript_cleanup(self):
         answer = self.invoke('--resumable','--reason','Owner paused','--next-step','Collect remaining output')
         self.assertEqual(answer['status'],'resumable',answer)
@@ -744,11 +744,36 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(checked, completed)
         self.assertEqual(read_private(self.receipt)['proposals'][0]['disposition'], 'declined')
 
-    def test_worker_refused_before_inspection(self):
-        with patch.dict(os.environ,MAVEN_ROLE='worker'), self.assertRaises(WorkerRestricted):
-            self.invoke()
-        self.observed.assert_not_called()
-        self.leases.assert_not_called()
+    def test_direct_decision_must_match_owner_interaction_and_unmodified_record(self):
+        ident, event = uid(), uid()
+        data = {'title': 'Use local deliverable', 'state': 'accepted', 'rationale': 'Owner selected local'}
+        self.write_record('decision', ident, data)
+        with self.app.local(self.root, project_id=self.p) as store:
+            pin = store.inventory(kind='decision')['items'][0]['digest']
+        self.report.update(decisions=[dict(decision_id=ident, entry_sha256=pin, interaction_id='owner')],
+                           actions=[self.event['event_id'], event])
+        lines(self.d/'journal.jsonl', [self.event, {**self.event, 'event_id':event, 'operation_id':'owner',
+                          'operation':'Output selection', 'actor':'owner', 'kind':'owner_decision', 'outputs':[]}])
+        case.private_write(self.d, 'report.json', self.report)
+        review = self.review_doc()
+        owner = review['entries'][self.s+':message:owner']
+        owner.update(disposition='reported', events=[event])
+        write_json(self.review, review)
+        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'incomplete')
+        other = uid()
+        self.write_record('decision', other, data | {'title': 'Different choice'})
+        owner['decisions'] = [other]
+        write_json(self.review, review)
+        self.assertIn('exact owner interaction', self.invoke('--review', str(self.review))['next_action'])
+        owner['decisions'] = [ident]
+        write_json(self.review, review)
+        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
+        receipt = read_private(self.receipt)
+        self.assertEqual(receipt['decisions'], {ident: pin})
+        self.assertEqual(receipt['evidence_sha256'], review['evidence_sha256'])
+        self.write_record('decision', ident, data | {'rationale': 'Later correction'})
+        self.assertIn('changed decision', self.invoke()['next_action'])
+        self.removed.assert_not_called()
 
     def pre_hello(self):
         for name in ('hello.json', 'journal.jsonl', 'report.json'):

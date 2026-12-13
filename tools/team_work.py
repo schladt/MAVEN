@@ -1,6 +1,6 @@
 """Worker testimony, not execution authority. Check-ins read files; they never send messages."""
 from collections import deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -19,10 +19,10 @@ from tools.coordination import CoordinationBusy
 from tools.memory.validation import MemoryError as InvalidJSON, decode_json, reject_secrets
 from tools.project import instance_home
 from tools.reconcile import select_project
-from tools.reconcile_records import canonical, record_uuid
+from tools.reconcile_records import canonical, digest, record_uuid
 from tools.team_launch import CollectiveError, required_clis
-from tools.team_policy import WorkerRestricted, leader_only
 from tools.team_proposals import InvalidProposal, validate as validate_proposal
+from tools.turn_memory import LocalApplication
 
 DOC_LIMIT = 64 * 1024
 JOURNAL_LIMIT = 1024 * 1024
@@ -175,10 +175,23 @@ def _workflow(item):
 
 
 def _decision(item):
-    _fields(item, {'decision_id', 'proposal_id', 'interaction_id'})
-    for key in ('decision_id', 'proposal_id'):
-        _uuid(item[key], key)
+    _fields(item, {'decision_id', 'interaction_id'}, {'proposal_id', 'entry_sha256'})
+    _uuid(item['decision_id'], 'decision_id')
     _id(item['interaction_id'], 'interaction_id')
+    _require(('proposal_id' in item) != ('entry_sha256' in item),
+             'Link either the typed proposal_id or the accepted local decision’s inventory digest (entry_sha256).')
+    if 'proposal_id' in item:
+        _uuid(item['proposal_id'], 'proposal_id')
+    else:
+        _require(isinstance(item['entry_sha256'], str) and re.fullmatch('[0-9a-f]{64}', item['entry_sha256']),
+                 'entry_sha256 must be the exact lowercase inventory digest of the accepted local decision.')
+
+
+def accepted_decision_pin(store, token, ident):
+    entry = store.lookup(ident, token)
+    if entry and entry['record'].get('kind') == 'decision' and entry['record']['data']['state'] == 'accepted':
+        return digest(entry)
+    return None
 
 
 def _report(doc, m, events=None):
@@ -195,7 +208,8 @@ def _report(doc, m, events=None):
     _list(doc['owner_workflows'], _workflow, 'owner_workflows', key='workflow_id')
     proposals = {p['proposal_id']: p['record_id'] for p in doc['proposals']}
     for item in doc['decisions']:
-        _require(proposals.get(item['proposal_id']) == item['decision_id'], 'Decision lacks its exact proposed record.')
+        if 'proposal_id' in item:
+            _require(proposals.get(item['proposal_id']) == item['decision_id'], 'Decision lacks its exact proposed record.')
     if events is not None:
         by_id = {e['event_id']: e for e in events}
         _require(all(e in by_id for e in doc['actions']),
@@ -423,8 +437,7 @@ def _prefix(stream, start, size):
 
 
 def pin_resume_boundary(path):
-    """Pin a stopped, independently selected native session before the leader resumes it."""
-    leader_only('pin stopped worker evidence for resume')
+    """Pin a stopped, independently selected native session before resuming it."""
     with _session_stream(path) as (stream, info, start, _):
         sha = _prefix(stream, start, info.st_size)
         after = os.fstat(stream.fileno())
@@ -763,7 +776,7 @@ def _worker_command(action, directory, *, input_file=None, before=None):
             _report(doc, m, events)
             if doc['verdict'] == 'complete':
                 _complete_report(doc, events)
-        decisions = {d['proposal_id'] for d in doc.get('decisions', [])}
+        decisions = {d['proposal_id'] for d in doc.get('decisions', []) if 'proposal_id' in d}
         for index, p in enumerate(doc['proposals']):
             _require(os.environ.get('MAVEN_PROPOSAL_DIR') == str(directory),
                      'The worker proposal directory differs from this case. Use the original verified worker environment.')
@@ -798,6 +811,13 @@ def _worker_command(action, directory, *, input_file=None, before=None):
         if previous is None:
             _require(not os.path.lexists(directory / REPORT_RECEIPT),
                      'A publication receipt exists without its report. Preserve the case; do not recreate the report.')
+            direct = [d for d in doc['decisions'] if 'entry_sha256' in d]
+            if direct:
+                with closing(LocalApplication()) as app, app.local(m['cwd'], project_id=m['project_id']) as store:
+                    token = store.context_view(active=False, nexus=False)['token']
+                    for d in direct:
+                        _require(accepted_decision_pin(store, token, d['decision_id']) == d['entry_sha256'],
+                                 'Verify the accepted decision in this project and use its exact current inventory digest.')
             try:
                 # Create the receipt last. A crash between files leaves inspectable testimony, not proof.
                 case.private_create(directory, 'report.json', doc)
@@ -917,8 +937,6 @@ def _wait_for_leader(directory, hello, timeout=45):
 def _run(args):
     try:
         action = args.work_action
-        if action == 'checkin':
-            leader_only('maven-team checkin')
         directory = Path(args.directory)
         _require(directory.is_absolute() and str(directory) == str(args.directory) and '..' not in directory.parts,
                  'Select the exact absolute assignment/session directory.')
@@ -939,8 +957,6 @@ def _run(args):
         start = args.offset - 1
         return _page(m, ev['hello'], ev['journal'][start:start + args.limit], ev['report'], ev['report_publication'], args.offset,
                      len(ev['journal']) > start + args.limit, 'local_files', ev.get('revival'))
-    except WorkerRestricted as exc:
-        return exc.response()
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, UnicodeError, InvalidJSON, RecursionError, ValueError) as exc:
         # Schemas, remote diagnostics, transcript text, paths and input cannot escape on error.
         return {'status': 'blocked', 'error': 'worker_evidence_unavailable',
@@ -969,6 +985,8 @@ def register(subparsers):
                  'do not invent a label. The verified worker’s own callsign as actor is stored as worker.' if name == 'journal' else
                  'verdict (complete/incomplete/blocked), summary, sources, observations, inferences, open_questions '
                  '(arrays of single-line strings), actions (published event UUIDs), decisions, owner_workflows (arrays). '
+                 'Each decision links decision_id and the genuine owner interaction_id to either entry_sha256 '
+                 '(accepted local decision inventory digest) or proposal_id (typed proposal). '
                  'The verdict completed is stored as complete. An unchanged final report is idempotent; a different '
                  'report cannot replace it.'))
         if name == 'journal-ids':

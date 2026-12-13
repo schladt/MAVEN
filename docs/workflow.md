@@ -44,11 +44,13 @@ Acknowledging deletion skips only the missing directory. If the project is later
 
 `maven-address slug --project UUID --label 'Project label'` previews an abbreviation without writing anything. Add `--save` to allocate it in configured Home; `--rename SLUG` explicitly changes it. Future display-label changes do not change an allocated slug.
 
-`maven-address name --slug prsft --machine gen --worker 42` returns `prsft-gen-worker-42`. Omit `--worker` for a leader. Add `--granted NAME` to check the actual claim: `canonical:false` means **do not send to that name as the canonical address**. A name never grants the writer role. Worker numbers are reusable after confirmed close-out and release of the collective claim; identify historical work by assignment and session UUIDs.
+`maven-address name --slug prsft --machine gen --worker 42` returns `prsft-gen-worker-42`. Omit `--worker` for a leader. Add `--granted NAME` to check the actual claim: `canonical:false` means **do not send to that name as the canonical address**. A name is not authorization to act. Worker numbers are reusable after confirmed close-out and release of the collective claim; identify historical work by assignment and session UUIDs.
 
 `maven-address resolve --snapshot FILE` (or JSON on stdin) takes a single caller-supplied observation: `observer`, `target`, local `routes`, `collective` and `terminals` lists, and `now`/`ttl` in seconds. The target names the project UUID, session UUID, machine ID, profile and expected callsign. A verified endpoint needs a fresh hello bound to that endpoint. Check `status`, `transport`, `address`, `freshness` and `reason`; a null address is not a delivery. This command does not discover peers, enroll machines, launch terminals, rename sessions or send messages.
 
 ## Run a team assignment
+
+Workers save records directly with `maven_local_write` on their own machine. A typed proposal is optional when a reviewer should see a change before it is saved. Only the leader reconciles the databases, including inspect and verify, on the owner's explicit request. Workers may use the normal secret, administration and lifecycle workflows; team membership neither grants secret access nor replaces owner review, assignment checks or receipts.
 
 Run `maven-team spawn` on the worker host against an existing open or in-progress local task. Supply the exact project root and UUID, task UUID (`--assignment`), machine ID, nickname, omp profile and a sanitized brief file. Spawn derives the short name from the bound MAVEN project label and saves it in the configured Home address directory on first use: `pairsoft` becomes `prsft`. No manual abbreviation or confirmation. Later workers reuse the stored slug; a previously prepared worker keeps its original name. If Home is unavailable, restore its binding rather than choosing an arbitrary address.
 

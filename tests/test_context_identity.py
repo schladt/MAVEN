@@ -152,8 +152,7 @@ class ContextIdentityTests(unittest.IsolatedAsyncioTestCase):
         launch = _mcp_change(self.home, 'omp', self.base / 'mcp.json', None, {}).receipt['value']
 
         def args(directory, terminal):
-            values = {'MAVEN_ROLE': 'worker', 'MAVEN_TEAM_DIRECTORY': str(directory), 'HC_TERMINAL_ID': terminal,
-                      'MAVEN_DELEGATED_INVOCATION': ''}
+            values = {'MAVEN_ROLE': 'worker', 'MAVEN_TEAM_DIRECTORY': str(directory), 'HC_TERMINAL_ID': terminal}
             result = []
             for arg in launch['args'][:-1]:
                 for key, value in values.items():
@@ -190,16 +189,21 @@ class ContextIdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(current['expected_identity']['session_id'], second['session_id'])
                 self.assertEqual(await call(before), original)
 
-    def test_owned_role_only_launcher_upgrades_but_unowned_configuration_is_preserved(self):
+    def test_owned_launchers_drop_the_invocation_selector_but_unowned_configuration_is_preserved(self):
         config = self.base / 'mcp.json'
-        old = {'type': 'stdio', 'env': {'HOME': str(self.base), 'MAVEN_HOME': str(self.home)},
-               'command': '/usr/bin/env', 'args': ['MAVEN_ROLE=${MAVEN_ROLE:-leader}',
-               'MAVEN_DELEGATED_INVOCATION=${MAVEN_DELEGATED_INVOCATION:-}', str(self.home / 'venv/bin/maven-mcp')]}
-        config.write_text(json.dumps({'mcpServers': {'maven': old, 'other': {'command': 'elsewhere'}}}))
+        role = 'MAVEN_ROLE=${MAVEN_ROLE:-leader}'
+        pin = 'MAVEN_DELEGATED_INVOCATION=${MAVEN_DELEGATED_INVOCATION:-}'
+        selectors = ['MAVEN_MCP_TEAM_DIRECTORY=${MAVEN_TEAM_DIRECTORY:-}', 'MAVEN_MCP_TERMINAL_ID=${HC_TERMINAL_ID:-}']
+        entrypoint = str(self.home / 'venv/bin/maven-mcp')
         key = (str(config), 'json-entry', 'maven')
-        change = _mcp_change(self.home, 'omp', config, None, {key: {'value': old, 'owned': True}})
-        updated = json.loads(change.after)['mcpServers']
-        self.assertEqual(updated['other'], {'command': 'elsewhere'})
-        self.assertIn('MAVEN_MCP_TEAM_DIRECTORY=${MAVEN_TEAM_DIRECTORY:-}', updated['maven']['args'])
-        with self.assertRaises(ValueError):
-            _mcp_change(self.home, 'omp', config, None, {key: {'value': old, 'owned': False}})
+        for old_selectors in ([], selectors):
+            with self.subTest(selectors=old_selectors):
+                old = {'type': 'stdio', 'env': {'HOME': str(self.base), 'MAVEN_HOME': str(self.home)},
+                       'command': '/usr/bin/env', 'args': [role, pin, *old_selectors, entrypoint]}
+                config.write_text(json.dumps({'mcpServers': {'maven': old, 'other': {'command': 'elsewhere'}}}))
+                change = _mcp_change(self.home, 'omp', config, None, {key: {'value': old, 'owned': True}})
+                updated = json.loads(change.after)['mcpServers']
+                self.assertEqual(updated['other'], {'command': 'elsewhere'})
+                self.assertEqual(updated['maven']['args'], [role, *selectors, entrypoint])
+                with self.assertRaises(ValueError):
+                    _mcp_change(self.home, 'omp', config, None, {key: {'value': old, 'owned': False}})
