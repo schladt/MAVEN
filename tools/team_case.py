@@ -156,8 +156,8 @@ def _binding(cwd, project, task, *, starting, active=False, exiting=False):
                 raise TeamInputError('Select an open or in-progress assignment task in the project before launching.')
             if active and row['data'].get('state') != 'in_progress':
                 raise TeamInputError('The assignment task is not in progress; use file check-in, not terminal input.')
-            if exiting and (row['data'].get('state') not in ('in_progress', 'completed') or 'team_close' in row['data']):
-                raise TeamInputError('The assignment is paused, cancelled or already closed. Do not send exit input.')
+            if exiting and (row['data'].get('state') == 'cancelled' or 'team_close' in row['data']):
+                raise TeamInputError('The assignment is cancelled or already closed. Do not send exit input.')
             yield (str(app.home), {key: store.binding[key] for key in ('instance_id', 'recovery_epoch')},
                    row, store.selection['label'])
     finally:
@@ -232,7 +232,7 @@ def bound_case(directory, *, _recover_preparation=False, active=False):
 def exit_case(directory, *, observe=False):
     """Retain the task lock through keys; detect intervening task edits across the handshake."""
     with _bound_case(directory, exiting=not observe) as (m, task):
-        yield m, digest(task)
+        yield m, digest(task), task['data']['state']
 
 
 def load_case(directory, *, _recover_preparation=False):

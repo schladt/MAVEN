@@ -334,7 +334,8 @@ def _task(app, m, marker=None, *, readback=False, inspect_only=False, closing=Fa
                 and assignment.get('directory') == str(team_case.assignment_path(m['cwd'], m['assignment_id'], m['session_id'])),
                 'The task no longer identifies this exact worker assignment; inspect the original record.')
         unaccepted = marker and marker.get('disposition') == 'never_started'
-        if marker and data.get('team_close') == marker and (unaccepted or data['state'] == 'completed'):
+        preserve_state = unaccepted or marker and marker.get('verdict') in ('incomplete', 'blocked')
+        if marker and data.get('team_close') == marker and (preserve_state or data['state'] == 'completed'):
             return data['state']
         require(not readback, 'Inspect the closed task receipt; do not replay or overwrite a later task edit.')
         # A leader may already have recorded the work. Only a close, not a
@@ -343,10 +344,9 @@ def _task(app, m, marker=None, *, readback=False, inspect_only=False, closing=Fa
         require((unaccepted or eligible) and 'team_close' not in data,
                 'Inspect the task state and existing close marker. Do not reopen, resume or overwrite a different handback.')
         if marker and not inspect_only:
-            # Never replace independently recorded results. A never-started
-            # handback owns only the marker, even if a fallback is still working.
+            # A partial or never-started handback closes the worker, not the task.
             updated = {**data, 'team_close': marker}
-            if not unaccepted:
+            if not preserve_state:
                 updated['state'] = 'completed'
             result = local_write(store, token, 'task', updated, 'Verified local team close-out', record_id=m['assignment_id'])
             checked = store.lookup(m['assignment_id'], result['token'])
@@ -441,19 +441,13 @@ def _review(directory, m, app, review_path):
     transcript, native, ids = _native(directory, m)
     work = team_work.read_evidence(directory, m)
     report = work['report']
-    require(report and work['hello'] and report['verdict'] == 'complete'
-            and all(w['status'] != 'active' for w in report['owner_workflows']),
-            'Complete the hello, final report and owner handbacks; resolve open questions before cleanup.')
+    team_work.require_handback(work)
     require(m.get('observed_name') == m['name'] and work['hello']['session_file'] == m['session_file'],
             'Recover the observed worker name and exact verified hello.')
     team_work.verify_context(m, m['session_file'], work['hello']['context_call_id'])
     events = {e['event_id']: e for e in work['journal']}
-    require(set(events) == set(report['actions']), 'Compare every journal event with the final report; reconcile omitted actions.')
     outputs = {o['path']: o['sha256'] for o in report['outputs']}
     refs = {r['proposal_id']: r for r in report['proposals']}
-    for event in events.values():
-        require(all(outputs.get(o['path']) == o['sha256'] for o in event['outputs']) and
-                all(refs.get(r['proposal_id']) == r for r in event['proposals']), 'Reconcile journal and report output/proposal pins.')
     observed, exceptions = {}, {}
     for p, reported in outputs.items():
         path = _retained_path(directory, m, p)
@@ -642,6 +636,7 @@ def _review(directory, m, app, review_path):
     files['close-evidence.json'] = _pin(directory / 'close-evidence.json')
     return {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc),
             'report_publication': {**publication, 'disposition': 'published' if verified else doc['report_disposition']},
+            'verdict': report['verdict'], 'reason': report['summary'],
             'sessions': ids, 'native': native, 'transient': files, 'retained': retained,
             'output_disposition': {p: {**row, **exceptions[p]} for p, row in dispositions.items()},
             'receipt_links': {k: str(_retained_path(directory, m, r['path'])) for k,r in receipts.items()},
@@ -676,11 +671,16 @@ def _finish(directory, receipt, app, receipt_name):
     marker = {'session_id': m['session_id'], 'evidence_sha256': receipt['evidence_sha256'], 'review_sha256': receipt['review_sha256'],
               'terminal': m['terminal'], 'terminal_created_at': m['terminal_created_at'], 'observed_name': m['observed_name'],
               'receipt': str(directory.parent / receipt_name)}
+    # Pre-verdict receipts could only close complete work; keep their markers byte-compatible.
+    if 'verdict' in receipt:
+        marker['verdict'] = receipt['verdict']
+    closed = {'status': 'closed', 'assignment_id': m['assignment_id'], 'receipt': marker['receipt'],
+              'verdict': receipt.get('verdict', 'complete')}
     if receipt['phase'] == 'closed':
         require(not os.path.lexists(directory), 'An unexpected directory exists for this closed case; preserve and inspect it.')
         _task(app, m, marker, readback=True)
         _state(m, 'closed')  # Idempotent recovery if interrupted after the durable receipt.
-        return {'status': 'closed', 'receipt': str(directory.parent / receipt_name), 'assignment_id': m['assignment_id']}
+        return closed
     if receipt['phase'] == 'cleanup':
         # Check before telling the leader to delete native evidence, even on a retry.
         _task(app, m, closing=True)
@@ -763,7 +763,7 @@ def _finish(directory, receipt, app, receipt_name):
     receipt.pop('next_action', None)
     team_case.private_write(directory.parent, receipt_name, receipt)
     _state(m, 'closed')
-    return {'status': 'closed', 'assignment_id': m['assignment_id'], 'receipt': str(directory.parent / receipt_name)}
+    return closed
 
 
 def _command(directory):

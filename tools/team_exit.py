@@ -74,13 +74,14 @@ def _leader(call, directory, m):
         require(sender == m['revival_scope']['leader'], 'Use the original registered leader; never exit a worker from a partner terminal.')
 
 
-def _snapshot(directory, m, row, *, worker=False):
+def _snapshot(directory, m, row, task_state, *, worker=False):
     ev = work.read_evidence(directory, m)
     p = ev.get('report_publication', {})
     require(p.get('status') == 'published' and isinstance(p.get('sha256'), str) and re.fullmatch('[a-f0-9]{64}', p['sha256'])
             and ev['hello'] and ev['report'], 'Obtain a checked-in, command-published final report and current worker hello before exit.')
-    require(ev['report']['verdict'] == 'complete' and all(w['status'] != 'active' for w in ev['report']['owner_workflows']),
-            'The report does not establish completed work and owner handback. Keep the worker for protected review.')
+    work.require_handback(ev)
+    require(task_state in ('in_progress', 'completed') or ev['report']['verdict'] in ('incomplete', 'blocked'),
+            'A paused assignment needs a published incomplete or blocked handback. Do not send exit input.')
     pid = row.get('pid')
     if worker:
         work._worker_terminal(directory, m)
@@ -113,7 +114,7 @@ def _observe(directory, m, call):
             'The exact terminal is live, not finished. Inspect it without input; rerun exit --verify. Never repeat attempted keys.'}
 
 
-def _sequence(args, directory, m, call, revision, task_pin):
+def _sequence(args, directory, m, call, revision, task_pin, task_state):
     ready = args.command == 'ready-to-exit'
     request = m.get('exit_request')
     if not ready:
@@ -130,7 +131,7 @@ def _sequence(args, directory, m, call, revision, task_pin):
     row = launch._observed(call, m)
     require(row and row['state'] == 'live', 'Do not send input: inspect this terminal using exit --verify.')
     if not ready and args.request:
-        target = _snapshot(directory, m, row)
+        target = _snapshot(directory, m, row, task_state)
         request = {'id': str(uuid4()), 'target': target, 'task_sha256': task_pin, 'hold_revision': revision, 'phase': 'requested'}
         m['exit_request'] = request
         case.save_case(directory, m)
@@ -139,7 +140,7 @@ def _sequence(args, directory, m, call, revision, task_pin):
     require(request and (checking or args.request_id == request['id']) and request['hold_revision'] == revision,
             'A fresh leader request for this assignment is required. Never reuse pre-hold or superseded readiness.')
     require(request['task_sha256'] == task_pin, 'The assignment task changed. Review the current task and obtain a new request and worker confirmation.')
-    target = _snapshot(directory, m, row, worker=ready)
+    target = _snapshot(directory, m, row, task_state, worker=ready)
     require(request['target'] == target, 'The session, launch, role hello or published report changed. Reassess with a new request.')
     state, turn = _terminal_turn(row)
     if ready:
@@ -199,9 +200,9 @@ def _run(args):
             holds = _holds(directory)
             if holds['sources']:
                 return {'status': 'hold', 'holds': holds['sources'], 'next_action': 'Stop the entire sequence. Wait for explicit release by every listed issuer.'}
-            with case.case_lock(directory), case.exit_case(directory, observe=not ready and args.verify) as (m, task_pin):
+            with case.case_lock(directory), case.exit_case(directory, observe=not ready and args.verify) as (m, task_pin, task_state):
                 with launch._core(m['machine']) as call:
-                    return _sequence(args, directory, m, call, holds['revision'], task_pin)
+                    return _sequence(args, directory, m, call, holds['revision'], task_pin, task_state)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         return {'status': 'blocked', 'error': 'worker_exit_stopped',
                 'next_action': str(exc) if isinstance(exc, (case.TeamInputError, work.EvidenceError)) else _RECOVERY}

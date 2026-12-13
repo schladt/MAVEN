@@ -140,7 +140,8 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(response['status'],'incomplete',response)
         self.assertIn('evidence_file',response)
         review = read_private(Path(response['evidence_file']))['review_template']
-        review['report_disposition'] = 'accept_as_testimony'  # This fixture stages report bytes without publishing.
+        if 'report_disposition' in review:
+            review['report_disposition'] = 'accept_as_testimony'  # Most fixtures stage report bytes without publishing.
         for item in review['entries'].values():
             item['disposition'] = 'nonmaterial'
         review['entries'][self.child+':call:produce'].update(disposition='reported', events=[self.event['event_id']])
@@ -307,6 +308,47 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(data.pop('team_close')['session_id'], self.s)
         self.assertEqual(data, original)
         self.assertEqual(self.invoke()['status'], 'closed')
+
+    def partial_close(self, verdict, state):
+        original = {**self.task_data(), 'state': state, 'results': 'Prior work retained'}
+        self.write_record('task', self.a, original)
+        self.report.update(verdict=verdict, summary='Required access unavailable; live checks not run.',
+                           open_questions=['Who will verify the live configuration?'])
+        case.private_write(self.d, 'report.json', self.report)
+        self.assertIn('publication receipt', self.invoke()['next_action'])
+        self.assertFalse(self.receipt.exists())
+        sha = hashlib.sha256((self.d/'report.json').read_bytes()).hexdigest()
+        case.private_create(self.d, close.team_work.REPORT_RECEIPT, close.team_work._receipt(self.m, sha))
+        review = self.review_doc()
+        write_json(self.review, review)
+        self.assertIn('follow-up', self.invoke('--review', str(self.review))['next_action'])
+        self.assertFalse(self.receipt.exists())
+        self.assertTrue(self.session.exists())
+        follow = uid()
+        self.write_record('task', follow, {'title':'Verify configuration','state':'open','added_on':'2026-12-01'})
+        review['followups']['0'] = follow
+        write_json(self.review, review)
+        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
+        self.native_delete()
+        closed = self.invoke()
+        self.assertEqual((closed['status'], closed['verdict']), ('closed', verdict))
+        self.assertEqual(self.invoke(), closed)
+        receipt = read_private(self.receipt)
+        self.assertEqual((receipt['verdict'], receipt['reason']), (verdict, self.report['summary']))
+        self.assertEqual(receipt['followups'][0]['record_id'], follow)
+        data = self.task_data()
+        self.assertEqual(data.pop('team_close')['verdict'], verdict)
+        self.assertEqual(data, original)
+        self.assertFalse(self.d.exists())
+        self.removed.assert_called_once()
+        self.assertEqual(self.held(), 'closed')
+        self.assertEqual(worker_number(self.home,'machine',self.p,uid(),session=uid(),occupied=[]), self.role_number)
+
+    def test_blocked_publication_closes_worker_not_blocked_assignment(self):
+        self.partial_close('blocked', 'blocked')
+
+    def test_incomplete_publication_closes_worker_not_in_progress_assignment(self):
+        self.partial_close('incomplete', 'in_progress')
 
     def test_conflicting_marker_cancellation_and_replacement_never_authorize_cleanup(self):
         original = self.task_data()

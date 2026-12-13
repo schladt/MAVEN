@@ -682,6 +682,21 @@ def _complete_report(doc, events):
                  'Include the exact output and proposal pins from every journal event in the final report.')
 
 
+def require_handback(evidence):
+    """Stopping a worker requires a full accounting, not a successful work verdict."""
+    report = evidence['report']
+    _require(report and evidence['hello'], 'Recover the verified worker hello and final report before handback.')
+    if report['verdict'] != 'complete':
+        _require(evidence['report_publication']['status'] == 'published',
+                 'An incomplete or blocked handback needs its matching publication receipt; do not accept a staged report.')
+    workflows = report['owner_workflows']
+    _require(all(w['status'] != 'active' for w in workflows) and
+             {e['owner_workflow_id'] for e in evidence['journal'] if 'owner_workflow_id' in e}
+             <= {w['workflow_id'] for w in workflows},
+             'Hand back every owner workflow before exit or cleanup; do not infer authority from a missing workflow.')
+    _complete_report(report, evidence['journal'])
+
+
 def _worker_command(action, directory, *, input_file=None, before=None):
     with case.case_lock(directory):
         try:

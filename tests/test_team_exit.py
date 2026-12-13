@@ -95,6 +95,39 @@ class ExitTests(unittest.TestCase):
         self.assertEqual(self.attest('unrequested')['status'], 'blocked')
         self.assertFalse(self.core.keys)
 
+    def partial_exit(self, verdict, state):
+        m = self.w.m
+        with LocalApplication().local(m['cwd'], project_id=m['project_id']) as store:
+            token = store.orient()['token']
+            data = store.lookup(m['assignment_id'], token)['record']['data']
+            local_write(store, token, 'task', {**data, 'state':state}, 'Synthetic task state', record_id=m['assignment_id'])
+        self.assertEqual(self.w.cmd('report', self.w.report(verdict=verdict, summary='No access to verify.',
+                         open_questions=['Who will verify?']))['status'], 'reported')
+        req = self.request()
+        self.assertEqual(self.attest(req)['status'], 'ready_to_exit')
+        self.execute(req)
+        self.assertEqual(len(self.core.keys), 1)
+        self.core.row['state'] = 'finished'
+        self.assertEqual(self.leader('--verify')['status'], 'finished')
+
+    def test_exit_with_published_blocked_report_and_task(self):
+        self.partial_exit('blocked', 'blocked')
+
+    def test_exit_with_published_incomplete_report(self):
+        self.partial_exit('incomplete', 'in_progress')
+
+    def test_partial_report_with_active_owner_workflow_cannot_exit(self):
+        workflow = dict(workflow_id=evidence_tests.uid(), interaction_id='turn-owner', status='active', event_ids=[])
+        self.assertEqual(self.w.cmd('report', self.w.report(verdict='blocked', owner_workflows=[workflow]))['status'], 'reported')
+        self.assertIn('owner workflow', self.leader('--request')['next_action'])
+        self.assertFalse(self.core.keys)
+
+    def test_partial_report_omitting_journal_evidence_cannot_exit(self):
+        self.assertEqual(self.w.cmd('journal', self.w.event())['status'], 'journaled')
+        self.assertEqual(self.w.cmd('report', self.w.report(verdict='incomplete'))['status'], 'reported')
+        self.assertIn('every published event_id', self.leader('--request')['next_action'])
+        self.assertFalse(self.core.keys)
+
     def test_ready_is_worker_scoped_and_new_request_supersedes_it(self):
         self.publish()
         # Supervising another assignment needs no role switch; the target still cannot supervise itself.
