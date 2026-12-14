@@ -399,7 +399,7 @@ def _followup(app, m, ident):
 
 
 def _files(directory, m, proposals):
-    names = {'manifest.json', 'brief.md', 'hello.json', 'journal.jsonl', 'report.json', team_work.REPORT_RECEIPT, 'close-evidence.json',
+    names = {'manifest.json', 'brief.md', 'hello.json', 'journal.jsonl', 'report.json', team_work.REPORT_RECEIPT, team_work.OUTPUT_ADDENDUM, 'close-evidence.json',
              *(record_uuid(p['proposal_id']) + '.json' for p in proposals)}
     if 'revival_scope' in m:
         from .team_revival import FILE
@@ -440,8 +440,7 @@ def _review(directory, m, app, review_path):
     _lease(m, [m['session_id']])
     transcript, native, ids = _native(directory, m)
     work = team_work.read_evidence(directory, m)
-    report = work['report']
-    team_work.require_handback(work)
+    report = team_work.require_handback(work)
     require(m.get('observed_name') == m['name'] and work['hello']['session_file'] == m['session_file'],
             'Recover the observed worker name and exact verified hello.')
     team_work.verify_context(m, m['session_file'], work['hello']['context_call_id'])
@@ -637,6 +636,8 @@ def _review(directory, m, app, review_path):
     return {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc),
             'report_publication': {**publication, 'disposition': 'published' if verified else doc['report_disposition']},
             'verdict': report['verdict'], 'reason': report['summary'],
+            **({'output_addendum': work['output_addendum'], 'output_addendum_sha256': digest(work['output_addendum'])}
+               if 'output_addendum' in work else {}),
             'sessions': ids, 'native': native, 'transient': files, 'retained': retained,
             'output_disposition': {p: {**row, **exceptions[p]} for p, row in dispositions.items()},
             'receipt_links': {k: str(_retained_path(directory, m, r['path'])) for k,r in receipts.items()},

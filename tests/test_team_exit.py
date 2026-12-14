@@ -1,5 +1,6 @@
 """No external Herdr connection; one synthetic case and a strict in-process keys endpoint."""
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
@@ -122,11 +123,55 @@ class ExitTests(unittest.TestCase):
         self.assertIn('owner workflow', self.leader('--request')['next_action'])
         self.assertFalse(self.core.keys)
 
-    def test_partial_report_omitting_journal_evidence_cannot_exit(self):
-        self.assertEqual(self.w.cmd('journal', self.w.event())['status'], 'journaled')
-        self.assertEqual(self.w.cmd('report', self.w.report(verdict='incomplete'))['status'], 'reported')
-        self.assertIn('every published event_id', self.leader('--request')['next_action'])
+    def test_partial_publication_refuses_omissions_before_freezing_report(self):
+        pins = [dict(path='a', sha256='1'*64)]
+        event = self.w.event(outputs=pins)
+        self.assertEqual(self.w.cmd('journal', event)['status'], 'journaled')
+        for verdict in ('incomplete','blocked'):
+            for actions, error in (([], 'every published event_id'), ([event['event_id']], 'exact output')):
+                result = self.w.cmd('report', self.w.report(verdict=verdict, actions=actions))
+                self.assertEqual(result['status'], 'blocked')
+                self.assertIn(error, result['next_action'])
+                self.assertFalse((self.d/'report.json').exists())
+        self.assertEqual(self.w.cmd('report', self.w.report(verdict='incomplete', actions=[event['event_id']],
+                                                           outputs=pins))['status'], 'reported')
+
+    def test_review_addendum_preserves_legacy_publication_and_exit_handshake(self):
+        pins = []
+        for i in range(19):
+            path = self.w.root / f'file-{i}'
+            path.write_bytes(str(i).encode())
+            pins.append(dict(path=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+        events = [self.w.event(outputs=pins[i::12]) for i in range(12)]
+        for e in events:
+            self.assertEqual(self.w.cmd('journal', e)['status'], 'journaled')
+        report = self.w.report(verdict='incomplete', actions=[e['event_id'] for e in events], outputs=pins[:2])
+        work = team_exit.work
+        case.private_create(self.d,'report.json',report)
+        published = (self.d/'report.json').read_bytes()
+        self.assertEqual(self.leader('--review-output-pins')['status'], 'blocked')
+        case.private_create(self.d,work.REPORT_RECEIPT,work._receipt(self.w.m,hashlib.sha256(published).hexdigest()))
+        originals = {n:(self.d/n).read_bytes() for n in ('journal.jsonl','report.json',work.REPORT_RECEIPT)}
+        self.assertEqual(self.leader('--request')['status'], 'blocked')
+        preview = self.leader('--review-output-pins')
+        self.assertEqual(preview['status'], 'preview', preview)
+        self.assertCountEqual(preview['addendum']['outputs'], pins[2:])
+        self.assertFalse((self.d/work.OUTPUT_ADDENDUM).exists())
+        self.assertEqual(self.leader('--request','--accept-output-pins','0'*64)['status'], 'blocked')
+        (self.w.root/'file-18').write_bytes(b'changed')
+        self.assertEqual(self.leader('--request','--accept-output-pins',preview['review_sha256'])['status'], 'blocked')
+        self.assertFalse((self.d/work.OUTPUT_ADDENDUM).exists())
+        (self.w.root/'file-18').write_bytes(b'18')
+        request = self.leader('--request','--accept-output-pins',preview['review_sha256'])
+        self.assertEqual(request['status'], 'exit_requested', request)
         self.assertFalse(self.core.keys)
+        case.private_write(self.d,work.OUTPUT_ADDENDUM,{**preview['addendum'],'outputs':pins})
+        self.assertEqual(self.attest(request['request_id'])['status'], 'blocked')
+        case.private_write(self.d,work.OUTPUT_ADDENDUM,preview['addendum'])
+        self.assertEqual(self.attest(request['request_id'])['status'], 'ready_to_exit')
+        self.execute(request['request_id'])
+        self.assertEqual(len(self.core.keys),1)
+        self.assertEqual({n:(self.d/n).read_bytes() for n in originals}, originals)
 
     def test_ready_is_worker_scoped_and_new_request_supersedes_it(self):
         self.publish()

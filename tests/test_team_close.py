@@ -344,6 +344,27 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(self.held(), 'closed')
         self.assertEqual(worker_number(self.home,'machine',self.p,uid(),session=uid(),occupied=[]), self.role_number)
 
+    def test_legacy_addendum_retained_separately_through_checked_cleanup(self):
+        work = close.team_work
+        self.report.update(outputs=[],verdict='incomplete')
+        case.private_write(self.d,'report.json',self.report)
+        sha = hashlib.sha256((self.d/'report.json').read_bytes()).hexdigest()
+        case.private_create(self.d,work.REPORT_RECEIPT,work._receipt(self.m,sha))
+        add = work.read_evidence(self.d,self.m,preview_outputs=True)['output_addendum']
+        case.private_create(self.d,work.OUTPUT_ADDENDUM,add)
+        self.assertIn('leader acceptance', self.invoke()['next_action'])
+        self.m.update(reviewed_outputs_sha256=digest(add))
+        case.save_case(self.d,self.m)
+        self.prepare()
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'],'closed')
+        receipt = read_private(self.receipt)
+        self.assertEqual(receipt['report_publication']['sha256'],sha)
+        self.assertEqual(receipt['output_addendum'],add)
+        self.assertEqual(receipt['output_addendum_sha256'],digest(add))
+        self.assertEqual(receipt['retained'][str(self.output)],self.event['outputs'][0]['sha256'])
+        self.assertEqual(self.task_data()['state'],'in_progress')
+
     def test_blocked_publication_closes_worker_not_blocked_assignment(self):
         self.partial_close('blocked', 'blocked')
 

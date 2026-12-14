@@ -31,6 +31,7 @@ SESSION_LINE_LIMIT = 2 * 1024 * 1024
 SESSION_SCAN_LIMIT = 512 * 1024 * 1024
 IDS = ('project_id', 'assignment_id', 'session_id')
 REPORT_RECEIPT = 'report.receipt.json'
+OUTPUT_ADDENDUM = 'report.outputs.addendum.json'
 BASE = {'schema', *IDS}
 ACTORS = ('owner', 'worker', 'leader')
 CONTEXT_TOOLS = ('mcp__maven_context', 'mcp__maven_maven_context', 'maven_context')
@@ -345,7 +346,7 @@ def _local_publication(directory, raw, manifest):
     return _publication(raw, manifest, lambda: _optional(directory, REPORT_RECEIPT, DOC_LIMIT))
 
 
-def read_evidence(directory, manifest):
+def read_evidence(directory, manifest, *, preview_outputs=False):
     """Local, lock-held snapshot. A missing artifact is not a successful worker report."""
     _scope(directory, manifest)
     hello = _optional(directory, 'hello.json', DOC_LIMIT)
@@ -356,6 +357,16 @@ def read_evidence(directory, manifest):
     evidence = {'hello': _current_hello(_decode(hello) if hello is not None else None, manifest),
                 'journal': events, 'report': _report(_decode(report), manifest, events) if report is not None else None,
                 'report_publication': _local_publication(directory, report, manifest)}
+    stored = _optional(directory, OUTPUT_ADDENDUM, DOC_LIMIT)
+    accepted = manifest.get('reviewed_outputs_sha256')
+    if stored is not None or preview_outputs or accepted is not None:
+        candidate = _output_addendum(evidence, journal)
+        payload = case._json(candidate)
+        _require(len(payload) <= DOC_LIMIT, 'Output addendum exceeds the private evidence limit.')
+        _require(stored is None or stored == payload, 'The output addendum no longer matches the original report and journal. Preserve the case.')
+        _require((preview_outputs and accepted is None) or (stored is not None and accepted == digest(candidate)),
+                 'No matching leader acceptance for this output addendum. Review its pins from the original assignment.')
+        evidence['output_addendum'] = candidate
     if 'revival_scope' in manifest:
         from . import team_revival
         evidence['revival'] = team_revival.summary(case.private_read(directory, team_revival.FILE), manifest)
@@ -658,7 +669,7 @@ def _submission(action, directory, input_file):
         _require(raw and not raw.isspace(), f'No {action} JSON on stdin. Redirect one UTF-8 JSON object into maven-team {action}, '
                               'or use --input-file NAME for a private draft in this case.')
     else:
-        _require(input_file not in ('journal.jsonl', 'report.json', REPORT_RECEIPT),
+        _require(input_file not in ('journal.jsonl', 'report.json', REPORT_RECEIPT, OUTPUT_ADDENDUM),
                  'Select an unpublished draft, not the official journal, report or publication receipt.')
         try:
             raw = case.private_bytes(directory, input_file, DOC_LIMIT)
@@ -682,6 +693,18 @@ def _complete_report(doc, events):
                  'Include the exact output and proposal pins from every journal event in the final report.')
 
 
+def _output_addendum(evidence, journal):
+    report = evidence['report']
+    pub = evidence['report_publication']
+    _require(pub['status'] == 'published' and report['verdict'] in ('blocked', 'incomplete'),
+             'Output recovery is only for a command-published blocked or incomplete report.')
+    reported = {o['path'] for o in report['outputs']}
+    missing = {o['path']: o for event in evidence['journal'] for o in event['outputs'] if o['path'] not in reported}
+    _require(missing, 'No journal output paths are absent from this report.')
+    return {'schema': 1, **{k: report[k] for k in IDS}, 'report_sha256': pub['sha256'],
+            'journal_sha256': hashlib.sha256(journal).hexdigest(), 'outputs': list(missing.values())}
+
+
 def require_handback(evidence):
     """Stopping a worker requires a full accounting, not a successful work verdict."""
     report = evidence['report']
@@ -694,7 +717,10 @@ def require_handback(evidence):
              {e['owner_workflow_id'] for e in evidence['journal'] if 'owner_workflow_id' in e}
              <= {w['workflow_id'] for w in workflows},
              'Hand back every owner workflow before exit or cleanup; do not infer authority from a missing workflow.')
+    if 'output_addendum' in evidence:
+        report = {**report, 'outputs': report['outputs'] + evidence['output_addendum']['outputs']}
     _complete_report(report, evidence['journal'])
+    return report
 
 
 def _worker_command(action, directory, *, input_file=None, before=None):
@@ -789,8 +815,7 @@ def _worker_command(action, directory, *, input_file=None, before=None):
             _event(doc, m)
         else:
             _report(doc, m, events)
-            if doc['verdict'] == 'complete':
-                _complete_report(doc, events)
+            _complete_report(doc, events)
         decisions = {d['proposal_id'] for d in doc.get('decisions', []) if 'proposal_id' in d}
         for index, p in enumerate(doc['proposals']):
             _require(os.environ.get('MAVEN_PROPOSAL_DIR') == str(directory),

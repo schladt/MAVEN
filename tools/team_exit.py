@@ -8,7 +8,7 @@ import subprocess
 from uuid import uuid4
 
 from . import team_case as case, team_launch as launch, team_revival as revival, team_work as work
-from .reconcile_records import record_uuid
+from .reconcile_records import digest, record_uuid
 
 SOURCES = ('nexus-mac-leader', 'mcode-mac-leader')
 _RECOVERY = ('Keep the worker and evidence. Inspect the exact core, terminal, foreground OMP session and holds. '
@@ -74,12 +74,19 @@ def _leader(call, directory, m):
         require(sender == m['revival_scope']['leader'], 'Use the original registered leader; never exit a worker from a partner terminal.')
 
 
-def _snapshot(directory, m, row, task_state, *, worker=False):
-    ev = work.read_evidence(directory, m)
+def _snapshot(directory, m, row, task_state, *, worker=False, preview_outputs=False):
+    ev = work.read_evidence(directory, m, preview_outputs=preview_outputs)
     p = ev.get('report_publication', {})
     require(p.get('status') == 'published' and isinstance(p.get('sha256'), str) and re.fullmatch('[a-f0-9]{64}', p['sha256'])
             and ev['hello'] and ev['report'], 'Obtain a checked-in, command-published final report and current worker hello before exit.')
-    work.require_handback(ev)
+    report = work.require_handback(ev)
+    addendum = ev.get('output_addendum')
+    if preview_outputs:
+        # Only accept pins independently observed on disk. Ordinary close still
+        # reviews later changes; do not rehash large outputs on every status call.
+        from .team_close import _output_pin, _retained_path
+        require(all(_output_pin(_retained_path(directory, m, o['path'])) == o['sha256'] for o in report['outputs']),
+                'A reported or journal-pinned output is missing or changed. Do not accept the addendum.')
     require(task_state in ('in_progress', 'completed') or ev['report']['verdict'] in ('incomplete', 'blocked'),
             'A paused assignment needs a published incomplete or blocked handback. Do not send exit input.')
     pid = row.get('pid')
@@ -94,7 +101,8 @@ def _snapshot(directory, m, row, task_state, *, worker=False):
     require(start, 'The live worker process generation cannot be verified.')
     return {k: m[k] for k in (*work.IDS, 'machine', 'profile', 'terminal', 'terminal_created_at', 'session_file', 'name')} | {
         'launch_id': m.get('launch_id'), 'pid': pid, 'start': start, 'report_sha256': p['sha256'],
-        'context_call_id': ev['hello']['context_call_id']}
+        'context_call_id': ev['hello']['context_call_id'],
+        **({'output_addendum_sha256': digest(addendum)} if addendum else {})}, addendum
 
 
 def _terminal_turn(row):
@@ -130,8 +138,17 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
     require(not request or request['phase'] != 'attempted', 'One input attempt was already reserved. Never replay, even with a new request. Use exit --verify.')
     row = launch._observed(call, m)
     require(row and row['state'] == 'live', 'Do not send input: inspect this terminal using exit --verify.')
-    if not ready and args.request:
-        target = _snapshot(directory, m, row, task_state)
+    if not ready and (args.request or args.review_output_pins):
+        target, addendum = _snapshot(directory, m, row, task_state,
+                                    preview_outputs=args.review_output_pins or args.accept_output_pins is not None)
+        if args.review_output_pins:
+            return {'status': 'preview', 'addendum': addendum, 'review_sha256': target['output_addendum_sha256']}
+        if args.accept_output_pins is not None:
+            require(args.accept_output_pins == target['output_addendum_sha256'],
+                    'Output review digest changed. Inspect a fresh --review-output-pins preview.')
+            if not os.path.lexists(directory / work.OUTPUT_ADDENDUM):
+                case.private_create(directory, work.OUTPUT_ADDENDUM, addendum)
+            m['reviewed_outputs_sha256'] = target['output_addendum_sha256']
         request = {'id': str(uuid4()), 'target': target, 'task_sha256': task_pin, 'hold_revision': revision, 'phase': 'requested'}
         m['exit_request'] = request
         case.save_case(directory, m)
@@ -140,7 +157,7 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
     require(request and (checking or args.request_id == request['id']) and request['hold_revision'] == revision,
             'A fresh leader request for this assignment is required. Never reuse pre-hold or superseded readiness.')
     require(request['task_sha256'] == task_pin, 'The assignment task changed. Review the current task and obtain a new request and worker confirmation.')
-    target = _snapshot(directory, m, row, task_state, worker=ready)
+    target, _ = _snapshot(directory, m, row, task_state, worker=ready)
     require(request['target'] == target, 'The session, launch, role hello or published report changed. Reassess with a new request.')
     state, turn = _terminal_turn(row)
     if ready:
@@ -190,6 +207,8 @@ def _run(args):
     ready = args.command == 'ready-to-exit'
     directory = Path(args.directory)
     try:
+        if not ready:
+            require(args.accept_output_pins is None or args.request, 'Use --accept-output-pins only with --request.')
         require(directory == directory.resolve() and directory.is_absolute() and directory.parent.parent.name == 'team'
                 and directory.parent.parent.parent.name == '.maven', 'Select the exact absolute private assignment/session path.')
         record_uuid(directory.name)
@@ -217,6 +236,8 @@ def register(subparsers):
     mode.add_argument('--request', action='store_true', help='Stage a fresh file-only request; invalidates prior readiness.')
     mode.add_argument('--request-id', help='Supervise one confirmed request: replace editor text and type /exit once.')
     mode.add_argument('--status', action='store_true', help='Check current request, worker confirmation and settled state without typing.')
+    mode.add_argument('--review-output-pins', action='store_true', help='Preview the missing journal output pins for a published partial report; no exit or write.')
+    leader.add_argument('--accept-output-pins', metavar='REVIEW_SHA256', help='With --request, accept only the exact reviewed legacy output addendum.')
     mode.add_argument('--verify', action='store_true', help='Read-only: only finished permits normal close.')
     mode.add_argument('--hold', choices=SOURCES, help='Record a received stop from this source; do not infer release.')
     mode.add_argument('--release-hold', choices=SOURCES, help='Relay an explicit release from this exact issuer; requires fresh readiness.')
