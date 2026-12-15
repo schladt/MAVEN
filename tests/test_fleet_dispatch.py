@@ -83,6 +83,22 @@ class FleetDispatchTests(TestCase):
         team_case.private_write(directory.parent, m['session_id'] + '.close.json', receipt)
         address_local.worker_state(self.home, self.machine, self.project, m['assignment_id'], m['session_id'], 'closed')
 
+    def test_abandoned_job_releases_capacity_without_replaying_or_claiming_closure(self):
+        self.call('configure', '--limit', '1')
+        request = uid()
+        first = self.dispatch(request)
+        next_job = self.dispatch()
+        self.assertEqual(next_job['status'], 'queued')
+        directory = Path(first['directory'])
+        m = team_case.load_case(directory)
+        address_local.worker_state(self.home, self.machine, self.project, m['assignment_id'], m['session_id'], 'incomplete')
+        team_case.private_create(directory.parent, m['session_id']+'.close.json', dict(phase='abandoned', manifest=m))
+        address_local._abandon_worker(m)
+        self.call('recover')
+        self.assertEqual(self.dispatch(request)['status'], 'abandoned')
+        self.assertEqual(self.starts, [first['assignment_id'], next_job['assignment_id']])
+        self.assertEqual([item['assignment_id'] for item in self.call('queue')['items']], [next_job['assignment_id']])
+
     def test_owner_challenge_and_real_seat_required_before_any_admission(self):
         request = uid()
         with self.assertRaises(team_case.TeamInputError):

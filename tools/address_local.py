@@ -30,6 +30,10 @@ def read_routes(home, observer):
     return validate_routes(read_private(path), observer)
 
 
+_HELD_NUMBER = ("CREATE UNIQUE INDEX IF NOT EXISTS held_number ON workers(machine, project, number) "
+                "WHERE state NOT IN ('closed','abandoned')")
+
+
 @contextmanager
 def _transaction(home):
     home = Path(home)
@@ -43,7 +47,7 @@ def _transaction(home):
     with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, isolation_level=None)) as db:
         db.execute('BEGIN IMMEDIATE')
         db.execute('CREATE TABLE IF NOT EXISTS workers (machine TEXT, project TEXT, assignment TEXT, session TEXT NOT NULL, number INTEGER NOT NULL CHECK(number BETWEEN 1 AND 999), state TEXT NOT NULL, PRIMARY KEY(machine, project, assignment))')
-        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS held_number ON workers(machine, project, number) WHERE state != 'closed'")
+        db.execute(_HELD_NUMBER)
         db.execute('CREATE TABLE IF NOT EXISTS leaders (machine TEXT, project TEXT, session TEXT NOT NULL, PRIMARY KEY(machine, project))')
         yield db
         db.commit()
@@ -52,13 +56,13 @@ def _transaction(home):
 def _number(db, key, assignment, session, occupied):
     old = db.execute('SELECT number,session,state FROM workers WHERE machine=? AND project=? AND assignment=?', (*key, assignment)).fetchone()
     if old:
-        if old[2] == 'closed' or old[1] != session:
+        if old[2] in ('closed', 'abandoned') or old[1] != session:
             raise ValueError('assignment is closed or bound to another session; use its recorded IDs, not the worker number')
         return old[0]
     taken = set(occupied)
     if any(type(n) is not int or not 1 <= n <= 999 for n in taken):
         raise ValueError('occupied entries must be worker numbers 1–999')
-    taken.update(n for n, in db.execute("SELECT number FROM workers WHERE machine=? AND project=? AND state != 'closed'", key))
+    taken.update(n for n, in db.execute("SELECT number FROM workers WHERE machine=? AND project=? AND state NOT IN ('closed','abandoned')", key))
     for n in range(1, 1000):
         if n not in taken:
             db.execute("INSERT INTO workers VALUES (?,?,?,?,?, 'active')", (*key, assignment, session, n))
@@ -90,13 +94,27 @@ def worker_hold(home, machine, project, assignment, session, number):
         return row[0]
 
 
+def _abandon_worker(m):
+    """Release only a receipted incomplete hold, never a later user of its number."""
+    with _transaction(m['home']) as db:
+        # Migrate the legacy partial index once, in the same transaction as the first release.
+        sql, = db.execute("SELECT sql FROM sqlite_schema WHERE type='index' AND name='held_number'").fetchone()
+        if "'abandoned'" not in sql:
+            db.execute('DROP INDEX held_number')
+            db.execute(_HELD_NUMBER)
+        key = tuple(m[k] for k in ('machine', 'project_id', 'assignment_id', 'session_id', 'number'))
+        if db.execute("UPDATE workers SET state='abandoned' WHERE machine=? AND project=? AND assignment=? "
+                      "AND session=? AND number=? AND state='incomplete'", key).rowcount != 1:
+            raise ValueError('The original incomplete hold changed. Preserve the abandonment receipt.')
+
+
 def worker_state(home, machine, project, assignment, session, state):
-    """Only 'closed' releases the number. A delayed update cannot reopen an old assignment."""
+    """Administrative abandonment is separate. Never reopen a released assignment."""
     if state not in ('active', 'resumable', 'incomplete', 'closed'):
         raise ValueError('expected active, resumable, incomplete or closed')
     key = machine_id(machine), record_uuid(project), record_uuid(assignment), record_uuid(session)
     with _transaction(home) as db:
-        if db.execute("UPDATE workers SET state=? WHERE machine=? AND project=? AND assignment=? AND session=? AND (state != 'closed' OR state=?)",
+        if db.execute("UPDATE workers SET state=? WHERE machine=? AND project=? AND assignment=? AND session=? AND (state NOT IN ('closed','abandoned') OR state=?)",
                       (state, *key, state)).rowcount != 1:
             raise ValueError('assignment/session not found or already closed; verify the original IDs')
     return {'assignment_id': assignment, 'session_id': session, 'state': state}

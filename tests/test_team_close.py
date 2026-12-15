@@ -163,6 +163,117 @@ class CloseCase(unittest.TestCase):
         self.artifacts.rmdir()
         self.session.unlink()
 
+    def lost_history(self):
+        sha = hashlib.sha256((self.d / 'report.json').read_bytes()).hexdigest()
+        case.private_create(self.d, 'report.receipt.json', close.team_work._receipt(self.m, sha))
+        target = {k: self.m[k] for k in (*close.team_work.IDS, 'terminal', 'terminal_created_at', 'machine',
+                                         'profile', 'session_file', 'name')}
+        target.update(report_sha256=sha, context_call_id='context', launch_id=None)
+        self.m['exit_request'] = dict(phase='attempted', nothing_pending=True, target=target)
+        case.save_case(self.d, self.m)
+        self.review_doc()
+        self.native_delete()
+        self.publish_gate.unlink()
+        self.terminal = 'absent'
+        launcher = self.home/'venv/bin/maven-team'
+        launcher.parent.mkdir(parents=True)
+        launcher.touch()
+
+    def abandon(self, reason='Original session lost before cleanup'):
+        parser = argparse.ArgumentParser()
+        close.register(parser.add_subparsers())
+        ns = parser.parse_args(['abandon', '--directory', str(self.d), '--reason', reason])
+        return ns.run(ns)
+
+    def test_upgrade_preserves_lost_history_and_retirement_releases_only_the_number(self):
+        from tools.address_local import worker_state
+        from tools.fleet_cutover import legacy_case_review
+        self.lost_history()
+        before = self.task_data()
+        def pins():
+            return {p: p.read_bytes() for p in self.d.iterdir() if p.is_file()}
+        original = pins()
+        with legacy_case_review(self.home, [self.d]) as review:
+            self.assertIn(self.child, review[0])
+            self.assertIn('still incomplete', review[0])
+        self.assertEqual(self.held(), 'incomplete')
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(pins(), original)
+        # An existing installation has the original partial unique index.
+        with closing(sqlite3.connect(self.home/'runtime/addressing.sqlite3')) as db:
+            db.execute('DROP INDEX held_number')
+            db.execute("CREATE UNIQUE INDEX held_number ON workers(machine,project,number) WHERE state != 'closed'")
+        result = self.abandon()
+        self.assertEqual(set(self.leases.call_args.args[1]), {self.s, self.child})
+        self.assertEqual(self.held(), 'abandoned')
+        self.assertFalse(result['reconciled'])
+        self.assertEqual(read_private(self.receipt)['reason'], 'Original session lost before cleanup')
+        self.assertEqual(self.invoke()['status'], 'incomplete')
+        self.assertEqual(self.task_data(), before)
+        self.assertEqual(pins(), original)
+        self.removed.assert_not_called()
+        with legacy_case_review(self.home, []) as review:
+            self.assertEqual(review, [])
+        self.assertEqual(worker_number(self.home, 'machine', self.p, uid(), occupied=[1]), 2)
+        self.assertEqual(worker_number(self.home, 'machine', self.p, uid(), occupied=[]), 1)
+        self.assertEqual(self.abandon(), result)
+        self.assertEqual(worker_number(self.home, 'machine', self.p, uid(), occupied=[]), 3)
+        for state in ('active','closed'):
+            with self.assertRaises(ValueError):
+                worker_state(self.home, 'machine', self.p, self.a, self.s, state)
+
+    def test_stop_proof_refuses_live_unverified_or_partial_history(self):
+        from tools.fleet_cutover import legacy_case_review
+        self.lost_history()
+        def refused():
+            with self.assertRaisesRegex(ValueError, 'not verified'), legacy_case_review(self.home, [self.d]):
+                self.fail('unsafe upgrade')
+            with self.assertRaises(ValueError):
+                self.abandon()
+            self.assertEqual(self.held(), 'incomplete')
+            self.assertFalse(self.receipt.exists())
+        self.terminal = 'live'
+        refused()
+        self.terminal = 'finished'
+        self.leases.side_effect = close.Incomplete('child held')
+        refused()
+        self.leases.side_effect = None
+        self.artifacts.mkdir()
+        refused()
+        self.artifacts.rmdir()
+        with patch('tools.team_exit.active_holds', return_value=('nexus',)):
+            refused()
+        file = self.d / 'close-evidence.json'
+        snapshot = read_private(file)
+        old = snapshot['untrusted_evidence']['transcript']
+        snapshot['untrusted_evidence']['transcript'] = {k:v for k,v in old.items() if k.startswith(self.s)}
+        snapshot['review_template']['evidence_sha256'] = digest(snapshot['untrusted_evidence'])
+        write_json(file, snapshot)
+        refused()
+        snapshot['untrusted_evidence']['transcript'] = old
+        write_json(file, snapshot)
+        refused()
+        snapshot['review_template']['evidence_sha256'] = digest(snapshot['untrusted_evidence'])
+        write_json(file, snapshot)
+        (self.d/'journal.jsonl').write_bytes((self.d/'journal.jsonl').read_bytes() + b' ')
+        refused()
+
+    def test_abandon_recovers_receipt_before_release_without_cleanup_or_overwrite(self):
+        self.lost_history()
+        with patch('tools.address_local._abandon_worker', side_effect=sqlite3.OperationalError), self.assertRaises(sqlite3.OperationalError):
+            self.abandon()
+        receipt = self.receipt.read_bytes()
+        self.assertEqual(self.held(), 'incomplete')
+        with self.assertRaises(ValueError):
+            self.abandon('Replacement reason')
+        self.leases.side_effect = close.Incomplete('unverified')
+        with self.assertRaises(ValueError):
+            self.abandon()
+        self.assertEqual(self.held(), 'incomplete')
+        self.leases.side_effect = None
+        self.assertEqual(self.abandon()['status'], 'abandoned')
+        self.assertEqual(receipt, self.receipt.read_bytes())
+
     def held(self):
         with closing(sqlite3.connect(self.home/'runtime'/'addressing.sqlite3')) as db:
             return db.execute('select state from workers where session=?',(self.s,)).fetchone()[0]

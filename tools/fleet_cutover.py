@@ -22,7 +22,7 @@ def _managed_workers(home):
             # Interactive second sessions use the same UUID for both columns;
             # they were never launched against the managed worker command.
             rows = db.execute("SELECT machine, project, assignment, session, number, state FROM workers "
-                              "WHERE state IS NOT 'closed' AND assignment IS NOT session ORDER BY 1,2,3")
+                              "WHERE state IS NOT 'closed' AND state IS NOT 'abandoned' AND assignment IS NOT session ORDER BY 1,2,3")
             workers = []
             for machine, project, assignment, session, number, state in rows:
                 if state not in ('active', 'resumable', 'incomplete') or type(number) is not int or not 1 <= number <= 999:
@@ -52,10 +52,16 @@ def _stopped_case(home, worker, directory, locks):
         raise ValueError('Case does not match the original registration')
     # Reuse the exact native session tree and joint root/child lease check,
     # without opening mutable project stores, launching workers or closing cases.
+    if worker['state'] == 'incomplete' and not os.path.lexists(manifest['session_file']):
+        from tools.team_exit import active_holds
+        if active_holds(directory) or os.path.lexists(directory.parent / (directory.name + '.close.json')):
+            raise ValueError('Inspect the outstanding hold or interrupted handback.')
+        proof = team_close._stopped_incomplete(directory, manifest)
+        return proof['sessions'], proof['evidence_sha256']
     _, _, sessions = team_close._native(directory, manifest, pre_hello=True)
     if worker['session_id'] not in sessions:
         raise ValueError('Missing original session')
-    return sorted(sessions)
+    return sorted(sessions), None
 
 
 @contextmanager
@@ -87,11 +93,12 @@ def legacy_case_review(home, directories):
                 continue
             from tools import team_close
             try:
-                ids = _stopped_case(home, worker, directory, locks)
+                ids, retained = _stopped_case(home, worker, directory, locks)
             except team_close._FAILURES:
                 blocked.append(case + ': original case or stopped root/child leases not verified')
             else:
-                reviewed.append(f'{case}: {directory}; stopped sessions: {", ".join(ids)}')
+                note = f'; missing native history, retained evidence {retained}; still incomplete' if retained else ''
+                reviewed.append(f'{case}: {directory}; stopped sessions: {", ".join(ids)}{note}')
         if blocked:
             raise ValueError('Cannot replace maven-team while workers are active or unverified:\n' + '\n'.join(blocked)
                              + '\nUse the current installation to finish and close active workers or mark them resumable. '

@@ -232,9 +232,9 @@ class _Fleet:
             return None
         with self.write():
             held = {r[0] for r in self.db.execute("SELECT assignment FROM workers WHERE machine=? AND project=? "
-                                                 "AND state!='closed'", self.key)}
+                                                 "AND state NOT IN ('closed','abandoned')", self.key)}
             jobs = self.db.execute(f"SELECT id,assignment,scope,binding,state,leader,generation,profile,nickname FROM {_QUEUE} "
-                                   "WHERE machine=? AND project=? AND state!='closed' ORDER BY id", self.key).fetchall()
+                                   "WHERE machine=? AND project=? AND state NOT IN ('closed','abandoned') ORDER BY id", self.key).fetchall()
             scopes = set()
             for job in jobs:
                 if job['state'] not in ('admitted', 'queued', 'task_hold'):
@@ -298,12 +298,12 @@ class _Fleet:
                 self._record(job, 'unknown')
             return
         directory = self._directory(job, worker)
-        if worker['state'] == 'closed':
+        if worker['state'] in ('closed', 'abandoned'):
             receipt = json.loads(team_case.private_bytes(directory.parent, directory.name + '.close.json', 32 * 1024 * 1024))
             self._verify(job, worker, receipt['manifest'])
-            if receipt.get('phase') != 'closed':
+            if receipt.get('phase') != worker['state']:
                 raise TeamInputError('Inspect the original close receipt before releasing capacity.')
-            self._record(job, 'closed', receipt['manifest'])
+            self._record(job, worker['state'], receipt['manifest'])
             return
         if result is None and not self._ours(job):
             return  # A successor may observe closure, never release the original worker.
@@ -348,7 +348,7 @@ class _Fleet:
 
     def _recover(self):
         jobs = self.db.execute(f"SELECT {_COLUMNS} FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? "
-                               "AND state NOT IN ('admitted','queued','task_hold','closed') ORDER BY id",
+                               "AND state NOT IN ('admitted','queued','task_hold','closed','abandoned') ORDER BY id",
                                (*self.key, self.binding)).fetchall()
         for job in jobs:
             try:
@@ -358,7 +358,7 @@ class _Fleet:
                 # the core every second. A changed case permits another read.
                 worker = self._worker(job)
                 stamp = None
-                if worker and worker['state'] != 'closed':
+                if worker and worker['state'] not in ('closed', 'abandoned'):
                     try:
                         stamp = _stamp(self._directory(job, worker))
                     except (OSError, ValueError):
@@ -397,7 +397,7 @@ class _Fleet:
         if job['binding'] != self.binding:
             raise TeamInputError('Restore the original project binding, machine nickname and profile for this queue.')
         state = job['state']
-        if state != 'closed' and not self._ours(job):
+        if state not in ('closed', 'abandoned') and not self._ours(job):
             state = 'handover_hold'
         elif state == 'admitted':
             state = 'queued'
@@ -414,7 +414,7 @@ class _Fleet:
         return result
 
     def view(self, command, *, request=None, assignment=None):
-        pending = f"FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? AND state!='closed'"
+        pending = f"FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? AND state NOT IN ('closed','abandoned')"
         key = (*self.key, self.binding)
         if request is None and assignment is None:
             rows = self.db.execute(f'SELECT {_COLUMNS} {pending} ORDER BY id', key)

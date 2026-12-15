@@ -22,6 +22,8 @@ The agent loads local context once, reuses it, saves qualifying changes before r
 
 The optional Claude status line identifies the **local** selected project, not a live cloud connection. During a reviewed integration update, retire only exact, unmodified installer-owned legacy hooks and skills; preserve edited, shared or unowned files for owner review.
 
+For each stopped legacy worker the installer lists, supply `--legacy-case ABSOLUTE_CASE_DIRECTORY`. A resumable worker needs its native session tree. If an incomplete worker already lost that tree, the installer can instead check its saved close evidence, matching published handback, terminal and all recorded session leases. An upgrade never retires workers or releases numbers. Keep missing or conflicting evidence for investigation; never delete a session to make an upgrade pass.
+
 ### Installation and update boundaries
 
 The normal local installation includes the official Python MCP SDK on Python 3.11+. The installer tracks its MCP entries, guidance blocks and all five files in the `maven` skill bundle for safe removal. Stage/review conflicts

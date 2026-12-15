@@ -958,6 +958,91 @@ def _never_started(directory, app, name, receipt, attestation):
                 'task_state': state, 'task_state_changed': False}
 
 
+def _stopped_incomplete(directory, m):
+    """Prove inactivity, not the correctness or completeness of the work."""
+    require(m['state'] == 'incomplete' and m['assignment_id'] != m['session_id'],
+            'Only a managed, incomplete worker can be retired.')
+    work = team_work.read_evidence(directory, m)
+    team_work.require_handback(work)
+    exit_request = m.get('exit_request', {})
+    target = exit_request.get('target', {})
+    require(exit_request.get('phase') == 'attempted' and exit_request.get('nothing_pending') is True
+            and work['report_publication']['status'] == 'published'
+            and target.get('report_sha256') == work['report_publication']['sha256']
+            and target.get('context_call_id') == work['hello']['context_call_id']
+            and _worker_identity(m, work['hello']) and work['hello']['session_file'] == m['session_file']
+            and all(target.get(k) == m.get(k) for k in (*team_work.IDS, 'terminal', 'terminal_created_at',
+                                                       'name', 'machine', 'profile', 'launch_id', 'session_file')),
+            'Recover the matching worker exit handback and published report. Do not infer a stopped worker.')
+    require(team_launch.observe_terminal(m) in ('finished', 'absent'),
+            'The worker terminal is still live. Do not release the number.')
+    root = Path(m['session_file'])
+    sessions = team_case._private_dir(directory / 'sessions')
+    require(root.parent == sessions and str(sessions) == m['session_dir']
+            and root.name.endswith('_' + m['session_id'] + '.jsonl'), 'Inspect the original worker session path.')
+    if os.path.lexists(root):
+        _, pins, ids = _native(directory, m)
+        return {'sessions': sorted(ids), 'native_missing': False, 'evidence_sha256': digest(pins)}
+
+    # A prior close snapshot was built from the full native tree. Use it only when
+    # the tree is gone, never to ignore a partial tree, new sidecar or live lease.
+    require(not any(sessions.iterdir()), 'Inspect the partial native session tree; do not remove evidence.')
+    snapshot = json.loads(team_case.private_bytes(directory, 'close-evidence.json', 32 * 1024 * 1024),
+                          object_pairs_hook=_object)
+    evidence = snapshot['untrusted_evidence']
+    pin = digest(evidence)
+    files = _files(directory, m, evidence['proposals'])
+    require(pin == snapshot['review_template']['evidence_sha256']
+            and all(evidence[k] == m[k] for k in team_work.IDS)
+            and evidence['worker_testimony'] == work
+            and evidence['worker_files'] == {k: v for k, v in files.items() if k not in ('manifest.json', 'close-evidence.json')},
+            'Recover the original close snapshot and unchanged worker evidence.')
+    native = evidence['native_files']
+    ids = sorted({record_uuid(key.split(':', 1)[0]) for key in evidence['transcript']})
+    transcripts = [p for p in native if p.endswith('.jsonl') and Path(p).name != 'changes.jsonl']
+    require(m['session_id'] in ids and str(root.relative_to(directory)) in transcripts
+            and len(ids) == len(transcripts) and all(_sha(h) for h in native.values()),
+            'The original root and child session identities could not all be established.')
+    _lease(m, ids)
+    return {'sessions': ids, 'native_missing': True, 'evidence_sha256': pin}
+
+
+def _abandon(args):
+    from tools.address_local import _abandon_worker
+    from tools.team_exit import active_holds
+
+    directory = Path(args.directory)
+    reason = args.reason.strip()
+    require(reason and reason.isprintable() and len(reason) <= 512, 'Supply a short, sanitized reason for retirement.')
+    reject_secrets([reason])
+    name = record_uuid(directory.name) + '.close.json'
+    with team_case.case_lock(directory.parent), team_case.case_lock(directory):
+        require(not active_holds(directory), 'Resolve outstanding leader holds before retiring a worker.')
+        m = team_case.load_case(directory)
+        held = worker_hold(m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], m['number'])
+        receipt = team_case.private_read(directory.parent, name) if os.path.lexists(directory.parent / name) else None
+        require(held == 'incomplete' or held == 'abandoned' and receipt,
+                'Keep the original hold. Only an incomplete, stopped assignment qualifies.')
+        if receipt is not None:
+            require(receipt.get('phase') == 'abandoned' and receipt.get('manifest') == m and receipt.get('reason') == reason,
+                    'A different disposition already exists. Preserve the original receipt.')
+        if held == 'incomplete':
+            proof = _stopped_incomplete(directory, m)
+            candidate = dict(schema=1, phase='abandoned', manifest=m, reason=reason, reconciled=False, **proof)
+            # Persist first. An interruption holds the number; recovery rechecks
+            # identity and leases without changing the original task or evidence.
+            with team_case._bound_case(directory) as (current, task):
+                require(current == m and 'team_close' not in task['data'], 'Inspect the changed assignment or existing handback.')
+                if receipt is None:
+                    team_case.private_create(directory.parent, name, candidate)
+                else:
+                    require(receipt == candidate, 'Preserve the changed evidence and prior retirement receipt.')
+                _abandon_worker(m)
+        return {'status': 'abandoned', 'assignment_id': m['assignment_id'], 'session_id': m['session_id'],
+                'receipt': str(directory.parent / name), 'retained_directory': str(directory),
+                'reconciled': False, 'task_state_changed': False, 'number_released': True}
+
+
 def close(args):
     shadow = getattr(args, 'shadow', False)
     never_started = getattr(args, 'never_started', False)
@@ -986,6 +1071,8 @@ def close(args):
             if os.path.lexists(directory.parent / receipt_name):
                 receipt = json.loads(team_case.private_bytes(directory.parent, receipt_name, 32 * 1024 * 1024))
                 require(not args.resumable, 'Cleanup is already recorded; preserve the original reviewed evidence.')
+                require(receipt.get('phase') != 'abandoned',
+                        'This assignment was retired without reconciliation. Keep its evidence; do not run cleanup.')
                 if receipt.get('disposition') == 'never_started':
                     require(not args.review and not args.resumable, 'Retry the retained never-started handback without other close modes.')
                     return _never_started(directory, app, receipt_name, receipt, attestation)
@@ -1072,6 +1159,10 @@ def close(args):
 
 
 def register(subparsers):
+    parser = subparsers.add_parser('abandon', help='Retire one stopped incomplete worker without reconciling or deleting evidence.')
+    parser.add_argument('--directory', required=True)
+    parser.add_argument('--reason', required=True)
+    parser.set_defaults(run=_abandon)
     parser = subparsers.add_parser('close', help='Reconcile and close one local assignment, or retain it for resume.')
     parser.add_argument('--directory', required=True)
     parser.add_argument('--shadow', action='store_true', help='Preview recommendations and exceptions before or after exit; never advance close-out.')
