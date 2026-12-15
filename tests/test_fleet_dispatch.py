@@ -105,6 +105,24 @@ class FleetDispatchTests(TestCase):
         team_case.private_write(directory.parent, m['session_id'] + '.close.json', receipt)
         address_local.worker_state(self.home, self.machine, self.project, m['assignment_id'], m['session_id'], 'closed')
 
+    def test_deferred_request_can_pick_new_native_preset_once(self):
+        self.mode = 'manual'
+        request = uid()
+        with patch.object(fleet.fleet_catalog, 'choices', return_value=dict(
+                mode='manual', suggest=None, auto=None, options=[])):
+            empty = self.dispatch(request)
+        self.assertEqual(empty['state'], 'awaiting_selection')
+        self.route.update(harness='agy', provider='google', pool='ultra-gemini', model='neon',
+                          version='1.5.31', executable='/fixture/agy')
+        self.assertTrue(self.pick(empty)['stale'])
+        offer = self.call('queue', '--request', request)
+        self.assertEqual(offer['assignment_id'], empty['assignment_id'])
+        self.assertEqual(self.starts, [])
+        chosen = self.pick(offer)
+        self.assertEqual(chosen['harness'], 'agy')
+        self.assertEqual(self.pick(offer)['session_id'], chosen['session_id'])
+        self.assertEqual(self.starts, [empty['assignment_id']])
+
     def test_manual_defer_clarify_restart_and_immutable_selection(self):
         self.mode = 'manual'
         request, clarification = uid(), uid()

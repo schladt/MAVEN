@@ -242,6 +242,80 @@ esac
         with self.assertRaises(ValueError):
             self.enroll()
 
+    def test_native_trial_can_launch_manually_but_not_automatically(self):
+        self.agy()
+        lifecycle = self.receipt.pop('lifecycle')
+        self.receipt['status_model'] = 'Neon High'
+        self.preset['minimum'] = .1
+        self.refresh()
+        self.enrollment['auto'] = self.enroll()
+        self.enroll()
+        policy = catalog.auto_policy(self.home, self.seat)
+        self.assertFalse(policy['options'][0]['eligible'])
+        offer = self.choices(allow_auto=policy['pin'])
+        self.assertEqual((offer['mode'], offer['auto']), ('manual', None))
+        option = offer['options'][0]
+        self.assertTrue(option['eligible'])
+        route = option['route']
+        catalog.validate(self.home, self.seat, route)
+        worker = self.worker(route)
+        self.assertEqual(catalog.agy_status_model(self.home, worker), 'Neon High')
+        catalog.verify_agy_identity(self.home, worker, PIN, 'Ultra')
+        with self.assertRaises(ValueError):
+            catalog.verify_agy_identity(self.home, worker, '0' * 64, 'Ultra')
+        with self.assertRaises(ValueError):
+            catalog.validate(self.home, self.seat, dict(route, proof=catalog.digest(['auto', route['proof']])))
+        self.receipt['lifecycle'] = lifecycle
+        self.enrollment['auto'] = self.enroll()
+        self.enroll()
+        pin = catalog.auto_policy(self.home, self.seat)['pin']
+        self.assertEqual(self.choices(allow_auto=pin)['auto'], 'review')
+        # Promotion must not invalidate the running manual worker.
+        catalog.verify_agy_identity(self.home, worker, PIN, 'Ultra')
+
+    def test_native_trial_refuses_unverified_first_launch_before_replacing_policy(self):
+        self.agy()
+        del self.receipt['lifecycle']
+        with self.assertRaises(ValueError):
+            self.enroll()
+        self.refresh()
+        self.enroll()
+        original = self.receipt
+        for change in (dict(account_sha256=None), dict(account_sha256='0' * 64), dict(permission='unknown'),
+                       dict(billing='payg'), dict(useG1Credits=True), dict(metering=None),
+                       dict(metering={**original['metering'], 'exclusive': False}), dict(expires_at=NOW)):
+            with self.subTest(field=next(iter(change))):
+                self.receipt = {**original, **change}
+                with self.assertRaises(ValueError):
+                    self.enroll()
+                self.assertTrue(self.choices()['options'][0]['eligible'])
+        self.receipt = original
+        route = self.choices()['options'][0]['route']
+        self.clock.return_value = NOW + 301
+        with self.assertRaises(ValueError):
+            self.enroll()
+        with self.assertRaises(ValueError):
+            catalog.validate(self.home, self.seat, route)
+        self.capture.update(observed_at=NOW + 301, account_sha256='0' * 64)
+        self.refresh()
+        self.assertFalse(self.choices()['options'][0]['eligible'])
+        with self.assertRaises(ValueError):
+            self.enroll()
+
+    def test_native_bootstrap_needs_both_live_windows_even_without_a_floor(self):
+        self.agy()
+        del self.receipt['lifecycle']
+        windows = self.capture['usage']['command']['data']['groups'][0]['buckets']
+        for value in (0, None):
+            windows[0]['remaining_fraction'] = value
+            self.refresh()
+            with self.assertRaises(ValueError):
+                self.enroll()
+        windows.pop(0)
+        self.refresh()
+        with self.assertRaises(ValueError):
+            self.enroll()
+
     def test_native_refresh_never_inherits_api_environment(self):
         self.agy()
         root = self.home / 'personal'

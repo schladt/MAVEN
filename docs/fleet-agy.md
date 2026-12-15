@@ -9,6 +9,8 @@ Keep the registered leader in omp. A qualified `agy` route starts an interactive
 - Use standard mode with strict tool review, no allow rules, automatic spending, API key routing, custom models or provider overrides. The worker's shell must be able to prove its process ancestry and access the original Herdr core. Fleet carries `HC_SESSION` and `HC_SOCKET` if set. Sandboxed shells are not qualified. Do not weaken an existing sandbox policy. Defer the route instead. Ensure `hc`, `herdr-app`, `agy`, `maven-fleet` and the brief's required tools are on the worker PATH.
 - Complete the [route qualification](fleet-routes.md) for this profile. The observed `model.id` must match the qualified status model, which can differ from the CLI selector. Effort (or no effort on a fixed model), version, account digest and plan must also match. A friendly name, a model listing or a subscription label alone does not prove a quota pool. Do not substitute pilot credits for native Ultra or exchange the normal and partner pools. Expiring discovery data affects new dispatches, not proof of an already-running worker.
 
+A verified native billing trial is enough to offer a **manual** first launch. It does not establish worker readiness or enable Auto. Never copy an ordinary conversation into a Fleet case to qualify a worker.
+
 ## One-time shared bridge
 
 `agy --settings` is session-only and covers `settings.json` keys. The CLI does not advertise a per-launch MCP or hooks file flag. To **display** the required shared wiring, run:

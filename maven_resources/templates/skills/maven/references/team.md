@@ -23,6 +23,8 @@ Use `timing` on dispatch, recovery, launch, status and message commands to disti
 
 ### Pick the worker, not the leader’s model
 
+A first manual `agy` preset needs the controlled Ultra trial, its exact account digest and fresh matching discovery, not an earlier Fleet close. Omit `lifecycle` until a managed worker has actually been reviewed. Auto still requires that review. Reopen a deferred request with `/fleet pick REQUEST_UUID`; do not redispatch.
+
 Delegation and model selection are independent. `/fleet mode auto` decides **whether** to delegate. `/fleet auto` asks to enable automatic **preset selection** after delegation. Even Always can show a model picker.
 
 After intake, **Manual** is the default. Check the harness, provider, account alias, quota pool, model and effort as a unit. Open **More** to see other qualified combinations. **Last** highlights the previous manual choice; it does not select it. Suggestions show the task-fit reason and available quota. `/fleet suggest off` hides the recommendation; `/fleet suggest on` restores it. None of these actions approves a provider call.

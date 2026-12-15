@@ -242,9 +242,12 @@ def _enroll(data, seat, directory):
                          and _pin(evidence['review_sha256']) and _pin(q['account_sha256']),
                          'Use the verified private lifecycle readback for this scope.')
                 q['lifecycle_sha256'] = digest(evidence)
+            elif route['harness'] == 'agy':
+                # The trial identifies the account. Never adopt a different current login.
+                _require(_pin(q.get('account_sha256')), 'Supply the account digest observed during the native trial.')
+                q['lifecycle_sha256'] = None
             else:
-                # First manual omp worker: use the verified single-account subscription,
-                # not a claim that an end-to-end Fleet canary has already succeeded.
+                # A first manual omp subscription can bind its account from discovery.
                 _require(route['harness'] == 'omp' and receipt['billing'] == 'subscription-only'
                          and route['provider'] in _REQUIRED, 'This route requires independent lifecycle evidence.')
                 snapshot = read_private(directory / 'omp.json')
@@ -256,7 +259,18 @@ def _enroll(data, seat, directory):
                 q.update(account_sha256=accounts[0]['account_sha256'], lifecycle_sha256=None)
             presets.append({**{k: route[k] for k in _ROUTE}, 'qualification': q,
                             **{k: item[k] for k in ('keywords', 'windows', 'minimum') if k in item}})
-        return _policy({**data, 'presets': presets}, seat)
+        policy = _policy({**data, 'presets': presets}, seat)
+        discovery = None
+        for preset in presets:
+            if preset['harness'] != 'agy' or preset['qualification']['lifecycle_sha256'] is not None:
+                continue
+            if discovery is None:
+                path = directory / 'agy.json'
+                discovery = (read_private(path) if path.exists() else {}, _cli('agy'), time.time())
+            result = _assess(preset, seat, *discovery)
+            if isinstance(result, str):
+                raise TeamInputError(result)
+        return policy
     except (validation.MemoryError, TypeError, KeyError, AttributeError):
         raise TeamInputError('Check the private enrollment file and independent qualification receipts.') from None
 
@@ -286,7 +300,7 @@ def _policy(data, seat):
                                   'expires_at'}, {'metering', 'useG1Credits', 'status_model'})
             validation.fields(q['route'], _ROUTE | {'scope', 'cli'})
             validation.fields(q['route']['cli'], {'executable', 'build'})
-            _require((_pin(q['lifecycle_sha256']) or (p['harness'] == 'omp' and q['lifecycle_sha256'] is None))
+            _require((_pin(q['lifecycle_sha256']) or q['lifecycle_sha256'] is None)
                      and _pin(q['account_sha256']) and type(q['expires_at']) is int
                      and isinstance(q['plan_tier'], str) and q['plan_tier'].strip()
                      and q['plan_tier'].casefold() not in ('unknown', 'api', 'payg'),
@@ -322,8 +336,10 @@ def _controlled(q, pool):
         if run['exclusive'] is not True or q['useG1Credits'] is not False or run['api'] is not False:
             return False
         before, after = run['before'], run['after']
-        if not (0 < before['at'] < after['at'] <= time.time() and before['credits'] == after['credits']
-                and type(before['credits']) in (int, float) and before['credits'] >= 0):
+        if not (type(before['at']) is int and type(after['at']) is int
+                and 0 < before['at'] < after['at'] <= time.time() and before['credits'] == after['credits']
+                and type(before['credits']) in (int, float) and type(after['credits']) in (int, float)
+                and before['credits'] >= 0):
             return False
         for group in (*_AGY_GROUPS.values(), 'pilot'):
             for key in (('monthly',) if group == 'pilot' else ('5h', 'weekly')):
@@ -403,6 +419,8 @@ def _assess(p, seat, snapshot, cli, now):
     else:
         account = accounts[0]
     known, blocked, detail = _limits(p, account, now)
+    if agy and q['lifecycle_sha256'] is None and not known:
+        return 'Refresh native agy discovery: a first manual worker needs fresh target quota windows.'
     if blocked or (not known and p.get('minimum')):
         return 'Quota constraint not met: ' + detail
     route = {**identity, 'executable': cli['executable'], 'profile': seat['profile'], 'proof': digest(p)}
@@ -492,7 +510,8 @@ def _worker(home, m):
     q = p['qualification']
     cli = _cli(p['harness'])
     proof = digest(p)
-    _require(cli and route['proof'] in (proof, digest(['auto', proof]))
+    _require(cli and (route['proof'] == proof or
+                      (_pin(q['lifecycle_sha256']) and route['proof'] == digest(['auto', proof])))
              and q['route'] == {**{k: route[k] for k in _ROUTE}, 'scope': _scope(seat), 'cli': cli}
              and route['profile'] == seat['profile'] and route['executable'] == cli['executable'],
              'The worker profile, preset, installation or native CLI changed.')
@@ -535,7 +554,7 @@ def _command(args):
         for p in data['presets']:
             proof = pins[p['id']] = digest(p)
             save_private(directory / (proof + '.json'), p)
-            if data.get('auto', {}).get(p['id']) == proof:
+            if _pin(p['qualification']['lifecycle_sha256']) and data.get('auto', {}).get(p['id']) == proof:
                 save_private(directory / (digest(['auto', proof]) + '.json'), p)
         save_private(directory / 'policy.json', data)
         return {'status': 'imported', 'pins': pins}
