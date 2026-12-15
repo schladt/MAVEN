@@ -1,4 +1,5 @@
 """Leader close-out of one local Herdr/omp assignment. Never replay an operation."""
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -17,7 +18,7 @@ from tools.address_local import worker_hold, worker_state
 from tools.memory.validation import MemoryError as UnsafeData, reject_secrets
 from tools.memory.boundary import BoundaryError
 from tools.reconcile import local_write
-from tools.reconcile_records import digest, record_uuid
+from tools.reconcile_records import digest, record_uuid, validate_current_data
 from tools.setup_common import SetupPending
 from tools.team_policy import is_worker
 from tools.turn_memory import LocalApplication
@@ -28,6 +29,7 @@ _FAILURES = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeErro
              SetupPending, sqlite3.Error, subprocess.SubprocessError)
 _HAND_BACK = (' Keep this case and number held for protected leader review; reconcile effects separately '
               'and stage any remaining work on a distinct task. Do not remove evidence to qualify.')
+_CLOSE_REASON = 'Verified local team close-out'
 
 
 class Incomplete(ValueError):
@@ -341,7 +343,17 @@ def _output_pin(path):
     return file_digest(path)
 
 
-def _task(app, m, marker=None, *, readback=False, inspect_only=False, closing=False):
+def _before_marker(entry, marker):
+    # A lost final response can leave the marker committed. A settlement on
+    # this assignment was already completed: ONLY the marker may differ.
+    data = entry['record']['data']
+    prior = [h for h in entry['history'] if h['reason'] == _CLOSE_REASON and h['record']['kind'] == 'task'
+             and 'team_close' not in h['record']['data'] and {**h['record']['data'], 'team_close': marker} == data]
+    require(len(prior) == 1, 'Inspect the changed settlement task and its close marker before releasing this worker.')
+    return {'record': prior[0]['record'], 'history': [h for h in entry['history'] if h is not prior[0]]}
+
+
+def _task(app, m, marker=None, *, readback=False, inspect_only=False, closing=False, settlements=()):
     with app.local(m['cwd'], project_id=m['project_id']) as store:
         require(store.root == Path(m['cwd']) and all(store.binding.get(k) == m['binding'][k]
                 for k in ('instance_id', 'recovery_epoch')), 'The selected local project binding changed; inspect before continuing.')
@@ -353,6 +365,14 @@ def _task(app, m, marker=None, *, readback=False, inspect_only=False, closing=Fa
         require(all(assignment.get(k) == m[k] for k in ('assignment_id','session_id','project_id','machine','number','name','cwd','profile','nickname'))
                 and assignment.get('directory') == str(team_case.assignment_path(m['cwd'], m['assignment_id'], m['session_id'])),
                 'The task no longer identifies this exact worker assignment; inspect the original record.')
+        # Check the pins in the same snapshot used for the final marker CAS.
+        for link in settlements:
+            if link['record_id'] == m['assignment_id']:
+                proof = _before_marker(entry, marker) if marker and data.get('team_close') == marker else entry
+            else:
+                proof = store.lookup(link['record_id'], token)
+            require(proof and digest(proof) == link['entry_sha256'],
+                    'The reviewed settlement record changed. Inspect the original evidence before cleanup.')
         unaccepted = marker and marker.get('disposition') == 'never_started'
         preserve_state = unaccepted or marker and marker.get('verdict') in ('incomplete', 'blocked')
         if marker and data.get('team_close') == marker and (preserve_state or data['state'] == 'completed'):
@@ -368,7 +388,7 @@ def _task(app, m, marker=None, *, readback=False, inspect_only=False, closing=Fa
             updated = {**data, 'team_close': marker}
             if not preserve_state:
                 updated['state'] = 'completed'
-            result = local_write(store, token, 'task', updated, 'Verified local team close-out', record_id=m['assignment_id'])
+            result = local_write(store, token, 'task', updated, _CLOSE_REASON, record_id=m['assignment_id'])
             checked = store.lookup(m['assignment_id'], result['token'])
             require(checked and checked['record']['data'] == updated, 'Inspect the exact task readback without replaying the write.')
             return updated['state']
@@ -416,6 +436,47 @@ def _followup(app, m, ident):
         require(entry and entry['record'].get('kind') == 'task' and entry['record']['data']['state'] in ('open','in_progress','blocked'),
                 'Open questions need a live follow-up task in this project, not a new execution.')
         return digest(entry)
+
+
+def _publication_time(path):
+    # Publication creates the receipt last. Replacing even identical bytes
+    # must not let an old record pass by backdating a file's modification time.
+    info = path.lstat()
+    return max(info.st_ctime_ns, info.st_mtime_ns) if min(info.st_ctime_ns, info.st_mtime_ns) > 0 else None
+
+
+def _settled_followup(app, m, row, times):
+    require(times and all(times.values()), 'Settlement requires a verified report publication receipt and publication times, not staged testimony.')
+    require(row.keys() == {'disposition', 'reason', 'record_id', 'entry_sha256'}
+            and row['disposition'] == 'settled_by_leader' and _sha(row['entry_sha256']),
+            'For settled_by_leader supply exactly the reason, record_id and current inventory digest (entry_sha256).')
+    reason = row['reason']
+    require(isinstance(reason, str) and reason.strip() and reason.isprintable() and len(reason) <= 512,
+            'Explain briefly how the later record settles this question, without private content.')
+    reject_secrets(reason)
+    with app.local(m['cwd'], project_id=m['project_id']) as store:
+        entry = store.lookup(record_uuid(row['record_id']), store.context_view(active=False, nexus=False)['token'])
+    require(entry and digest(entry) == row['entry_sha256'] and not entry['record'].get('erased'),
+            'Inspect the current settlement record in this project and pin its exact inventory digest.')
+    record = entry['record']
+    seconds, nanos = divmod(max(times.values()), 1_000_000_000)
+    published = datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=nanos // 1000)
+    now = datetime.now(timezone.utc)
+    require(published < datetime.fromisoformat(record['written_at']) <= now,
+            'Use a settlement recorded after verified report publication, or hand back the question to a live follow-up task.')
+    kind, data = record['kind'], record['data']
+    validate_current_data(kind, data)
+    if kind == 'task':
+        results = data.get('results')
+        results = results if isinstance(results, list) else [results]
+        require(data['state'] == 'completed' and results and all(isinstance(r, str) and r.strip() for r in results),
+                'A settlement task must already be completed with actual results.')
+    elif kind == 'outcome':
+        require(published.astimezone().date().isoformat() <= data['occurred_on'] <= now.astimezone().date().isoformat(),
+                'Verify an outcome dated on or after the report, not a later write about an earlier event.')
+    else:
+        require(kind == 'decision' and data['state'] == 'accepted',
+                'Cite a later accepted decision, observed outcome or completed task with results; do not infer owner approval.')
 
 
 def _files(directory, m, proposals):
@@ -512,6 +573,10 @@ def _review(directory, m, app, review_path, *, shadow=False):
     evidence = {'assignment_id': m['assignment_id'], 'session_id': m['session_id'], 'project_id': m['project_id'],
                 'transcript': transcript, 'worker_testimony': work, 'native_files': native, 'worker_files': work_pins,
                 'proposals': proposals, 'outputs': observed}
+    publication_times = {}
+    if verified and report['open_questions']:
+        publication_times = {name: _publication_time(directory / name) for name in ('report.json', team_work.REPORT_RECEIPT)}
+        evidence['publication_times_ns'] = publication_times
     pin = digest(evidence)
     template = {'evidence_sha256': pin, 'entries': {k: {'disposition': '', 'events': [], 'decisions': []} for k in transcript},
                 'receipts': {}, 'followups': {str(i): '' for i in range(len(report['open_questions']))},
@@ -570,6 +635,9 @@ def _review(directory, m, app, review_path, *, shadow=False):
                   'Fill its review_template in an owner-private file outside the case; rerun close with --review FILE.')
         if not verified:
             action += ' This report has no publication receipt; use report_disposition=accept_as_testimony only if independently supported.'
+        if publication_times:
+            action += (' For each question, supply a live follow-up task ID or a settled_by_leader disposition '
+                       'with reason, record_id and entry_sha256 for the later verified resolution.')
         if unlinked:
             action += ' For each legacy unlinked event, review the exact calls and fill journal_disposition; do not edit the journal.'
         if exceptions:
@@ -597,8 +665,9 @@ def _review(directory, m, app, review_path, *, shadow=False):
                 'Give a short sanitized reason for each output disposition.')
         reject_secrets(reason)
     receipts = doc['receipts']
-    require(set(doc['proposals']) == set(refs) and set(doc['followups']) == set(template['followups']),
-            'Review every pinned proposal and link each outstanding question to its follow-up task.')
+    require(set(doc['proposals']) == set(refs) and isinstance(doc['followups'], dict)
+            and doc['followups'].keys() == template['followups'].keys(),
+            'Review every pinned proposal and give each question a follow-up task or verified settlement.')
     agent_inputs = {entry['operation_id'] for entry in transcript.values() if entry['role'] == 'agent'}
     require(not any(d['interaction_id'] in agent_inputs for d in report['decisions']) and
             not any(w['interaction_id'] in agent_inputs for w in report['owner_workflows']) and
@@ -606,8 +675,14 @@ def _review(directory, m, app, review_path, *, shadow=False):
             'An agent message is not owner authority. Refer to the genuine owner interaction or keep the action unresolved.')
     followups = []
     for i, question in enumerate(report['open_questions']):
-        ident = doc['followups'][str(i)]
-        followups.append({'question_sha256': digest(question), 'record_id': ident, 'entry_sha256': _followup(app, m, ident)})
+        row = doc['followups'][str(i)]
+        if isinstance(row, dict):
+            require(leader and review_path is not None, 'Only the independent leader can review a post-report settlement.')
+            _settled_followup(app, m, row, publication_times)
+            publication = {**publication, 'file_times_ns': publication_times}
+        else:
+            row = {'record_id': row, 'entry_sha256': _followup(app, m, row)}
+        followups.append({'question_sha256': digest(question), **row})
     for p in proposals:
         disposition = doc['proposals'][p['proposal_id']]
         expected = 'declined' if p['observed'] == 'unapplied' else p['observed']
@@ -759,10 +834,16 @@ def _finish(directory, receipt, app, receipt_name):
         _task(app, m, marker, readback=True)
         _state(m, 'closed')  # Idempotent recovery if interrupted after the durable receipt.
         return closed
+    settlements = [link for link in receipt['followups'] if link.get('disposition') == 'settled_by_leader']
+    if settlements:
+        publication = receipt['report_publication']
+        require(publication['status'] == 'published' and publication['file_times_ns'].keys() == {'report.json', team_work.REPORT_RECEIPT},
+                'Recover the verified publication evidence for this settlement.')
     if receipt['phase'] == 'cleanup':
         require(not receipt.get('review_pending'), 'A replacement review was not accepted. Keep all native evidence and complete --review before cleanup.')
+    if receipt['phase'] == 'cleanup' or settlements and os.path.lexists(directory):
         # Check before telling the leader to delete native evidence, even on a retry.
-        _task(app, m, closing=True)
+        _task(app, m, closing=True, settlements=settlements)
     for p, row in receipt.get('output_disposition', {}).items():
         if row['disposition'] == 'missing':
             require(_output_pin(_retained_path(directory, m, p)) is None,
@@ -772,7 +853,8 @@ def _finish(directory, receipt, app, receipt_name):
     for ident, expected in receipt['decisions'].items():
         require(_decision(app, m, ident) == expected, 'Inspect the changed decision; do not execute it again.')
     for link in receipt['followups']:
-        require(_followup(app, m, link['record_id']) == link['entry_sha256'], 'Inspect the changed follow-up task before completing the handback.')
+        if link.get('disposition') != 'settled_by_leader':
+            require(_followup(app, m, link['record_id']) == link['entry_sha256'], 'Inspect the changed follow-up task before completing the handback.')
     for ref in receipt['proposals']:
         with app.local(m['cwd'], project_id=ref['project_id'], use_home=ref['use_home']) as store:
             _, stamp, entry = store.receipt_view('worker-proposal:' + ref['proposal_id'], ref['record_id'])
@@ -793,6 +875,9 @@ def _finish(directory, receipt, app, receipt_name):
             expected = receipt['transient']
             require(all(expected.get(p) == h for p,h in files.items()) and (receipt['phase'] == 'purging' or files == expected),
                     'Case evidence changed since review. Recover the pinned files; do not purge unreviewed material.')
+            if settlements:
+                require(all(_publication_time(directory / p) == stamp for p, stamp in publication['file_times_ns'].items() if p in files),
+                        'Report publication times changed since settlement review. Preserve the evidence for inspection.')
             sessions = directory / 'sessions'
             if sessions.exists():
                 root = Path(m['session_file'])
@@ -838,7 +923,7 @@ def _finish(directory, receipt, app, receipt_name):
             directory.rmdir()
     require(receipt['phase'] == 'purging' and not os.path.lexists(directory) and team_launch.all_terminals_absent(m),
             'Resolve the interrupted cleanup; do not close a task with unverified removals.')
-    _task(app, m, marker, closing=True)
+    _task(app, m, marker, closing=True, settlements=settlements)
     receipt['phase'] = 'closed'
     receipt.pop('next_action', None)
     team_case.private_write(directory.parent, receipt_name, receipt)

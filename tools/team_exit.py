@@ -1,19 +1,21 @@
 """A supervised, one-terminal OMP handback. Named keys do not reserve the terminal."""
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import shlex
-import sqlite3
-import subprocess
+from types import SimpleNamespace
 from uuid import uuid4
 
+from . import address_local, fleet_presence, team_policy
 from . import team_case as case, team_launch as launch, team_revival as revival, team_work as work
 from .coordination import CoordinationBusy
 from .reconcile_records import digest, record_uuid
 
 SOURCES = ('nexus-mac-leader', 'mcode-mac-leader')
 _RESERVED = object()
+_FAILURES = (*fleet_presence.UNAVAILABLE, AttributeError, CoordinationBusy)
 _RECOVERY = ('Keep the worker and evidence. Inspect the exact core, terminal, foreground OMP session and holds. '
              'Do not send a prompt, interrupt, kill, or repeat keys. If input was attempted, use exit --verify only.')
 
@@ -70,11 +72,46 @@ def _set_hold(directory, source, release):
             'Reassess the exact case. For a live worker obtain a new exit request and readiness; never replay attempted input.'}
 
 
-def _leader(call, directory, m):
-    require(os.environ.get('HC_TERMINAL_ID') != m.get('terminal'), 'Do not issue leader exit commands from the target worker terminal.')
+def _leader(call, directory, m, automatic):
+    from .fleet_dispatch import assignment_leader
+    terminal = os.environ.get('HC_TERMINAL_ID')
+    require(terminal != m.get('terminal'), 'Do not issue leader exit commands from the target worker terminal.')
+    original = assignment_leader(m['machine'], m['project_id'], m['assignment_id']) if m.get('fleet_launch') else None
+    if original is not None:
+        # The dispatcher pins the seat across a restart, unlike a staged revival
+        # endpoint, which deliberately pins the process that prepared the brief.
+        require(not team_policy.is_worker() and not os.environ.get('MAVEN_TEAM_DIRECTORY')
+                and not os.environ.get('MAVEN_MCP_TEAM_DIRECTORY'), 'Supervise this dispatch from its original leader.')
+        seat = fleet_presence.endpoint(call, m['machine'], terminal, caller=True)
+        require(seat and (seat['session_id'], seat['generation']) == original
+                and seat['project_id'] == m['project_id'] and seat['cwd'] == m['cwd'] and seat['profile'] == m['profile']
+                and (not m.get('revival_scope') or m['revival_scope']['leader']['session_id'] == original[0]),
+                'Use the original registered Fleet leader and seat generation for this assignment.')
+        return original
+    require(not automatic, 'Only an original Fleet dispatch can start automatic exit supervision.')
     if m.get('revival_scope'):
         sender = revival._sender(call, directory, m)
         require(sender == m['revival_scope']['leader'], 'Use the original registered leader; never exit a worker from a partner terminal.')
+
+
+@contextmanager
+def _reservation(m, seat, automatic):
+    if seat is None:
+        yield
+        return
+    from .fleet_dispatch import _open
+    # Exclude handover, including handover away and back, through the local
+    # request/attempt fsync. Never hold the seat across a Herdr call.
+    with closing(_open(Path(m['home']))) as db:
+        db.execute('BEGIN IMMEDIATE')
+        require(address_local.seat_generation(db, m['machine'], m['project_id'], seat[0]) == seat[1],
+                'The Fleet leader seat changed. Preserve the worker and inspect the original assignment.')
+        if automatic:
+            require(db.execute("SELECT 1 FROM workers WHERE machine=? AND project=? AND assignment=? AND session=? "
+                               "AND number=? AND state='active'",
+                               (m['machine'], m['project_id'], m['assignment_id'], m['session_id'], m['number'])).fetchone(),
+                    'Preserve the retained worker. Its original active Fleet reservation is unavailable.')
+        yield
 
 
 def _review_outputs(directory, m):
@@ -89,13 +126,17 @@ def _review_outputs(directory, m):
     return digest(ev['output_addendum'])
 
 
-def _snapshot(directory, m, live, hello, task_state, *, preview_outputs):
+def _snapshot(directory, m, live, hello, task_state, *, preview_outputs, automatic):
     ev = work.read_evidence(directory, m, preview_outputs=preview_outputs)
     p = ev.get('report_publication', {})
     require(p.get('status') == 'published' and isinstance(p.get('sha256'), str) and re.fullmatch('[a-f0-9]{64}', p['sha256'])
             and ev['hello'] and ev['report'], 'Obtain a checked-in, command-published final report and current worker hello before exit.')
     require(ev['hello'] == hello, 'The verified worker hello changed. Reassess the original launch.')
-    work.require_handback(ev)
+    report = work.require_handback(ev)
+    if automatic:
+        require(report['verdict'] == 'complete', 'Keep this worker for review of its partial handback.')
+        require(all(event['status'] == 'confirmed' for event in ev['journal']),
+                'An action is not confirmed. Keep the worker and verify the evidence without repeating work.')
     addendum = ev.get('output_addendum')
     require(task_state in ('in_progress', 'completed') or ev['report']['verdict'] in ('incomplete', 'blocked'),
             'A paused assignment needs a published incomplete or blocked handback. Do not send exit input.')
@@ -113,13 +154,17 @@ def _terminal_turn(row):
     return state['state'], row['turn']
 
 
-def _observe(directory, m, call):
-    row = launch._observed(call, m)
+def _observation(directory, m, row):
     require(row is not None, 'The exact worker terminal is absent, not verified finished. Inspect without sending input.')
     if row['state'] == 'finished':
         return {'status': 'finished', 'terminal': m['terminal'], 'next_action': 'maven-fleet close --directory ' + shlex.quote(str(directory))}
     return {'status': 'incomplete', 'terminal': m['terminal'], 'next_action':
             'The exact terminal is live, not finished. Inspect it without input; rerun exit --verify. Never repeat attempted keys.'}
+
+
+def _requested(m, request):
+    return {'status': 'exit_requested', 'request_id': request['id'], 'terminal': m['terminal'],
+            'next_action': 'Ask this worker via the existing handback channel to confirm this request; wait for ready-to-exit. No prompt was sent.'}
 
 
 def _advance(args, directory, m, row, revision, task_pin, target, addendum):
@@ -139,8 +184,7 @@ def _advance(args, directory, m, row, revision, task_pin, target, addendum):
         request = {'id': str(uuid4()), 'target': target, 'task_sha256': task_pin, 'hold_revision': revision, 'phase': 'requested'}
         m['exit_request'] = request
         case.save_case(directory, m)
-        return {'status': 'exit_requested', 'request_id': request['id'], 'terminal': m['terminal'],
-                'next_action': 'Ask this worker via the existing handback channel to confirm this request; wait for ready-to-exit. No prompt was sent.'}
+        return _requested(m, request)
     require(request and (checking or args.request_id == request['id']) and request['hold_revision'] == revision,
             'A fresh leader request for this assignment is required. Never reuse pre-hold or superseded readiness.')
     require(request['task_sha256'] == task_pin, 'The assignment task changed. Review the current task and obtain a new request and worker confirmation.')
@@ -159,6 +203,8 @@ def _advance(args, directory, m, row, revision, task_pin, target, addendum):
         return {'status': 'ready_to_exit', 'request_id': request['id'], 'terminal': m['terminal'],
                 'report_sha256': target['report_sha256'], 'next_action': 'End this turn. Do not type or take new work; tell the leader immediately if anything changes.'}
     if checking and request['phase'] == 'requested':
+        if args.command == 'supervise':
+            return _requested(m, request)
         return {'status': 'incomplete', 'request_id': request['id'], 'next_action':
                 'The worker has not confirmed this request. Wait without typing. Recheck exit --status.'}
     require(request['phase'] == 'ready' and request['nothing_pending'] is True,
@@ -183,16 +229,14 @@ def _held(holds):
 
 def _sequence(args, directory, m, call, revision, task_pin, task_state):
     ready = args.command == 'ready-to-exit'
+    automatic = args.command == 'supervise'
     request = m.get('exit_request')
-    if not ready:
-        _leader(call, directory, m)
+    seat = None if ready else _leader(call, directory, m, automatic)
     observing = not ready and (args.verify or args.status and request and request['phase'] == 'attempted')
-    if observing:
-        if request:
-            require(all(request['target'][k] == m.get(k) for k in (*work.IDS, 'terminal', 'terminal_created_at', 'machine', 'launch_id')),
-                    'The requested launch generation changed. Reassess the original case; do not close a replacement.')
-        result = _observe(directory, m, call)
-    else:
+    if observing and request:
+        require(all(request['target'][k] == m.get(k) for k in (*work.IDS, 'terminal', 'terminal_created_at', 'machine', 'launch_id')),
+                'The requested launch generation changed. Reassess the original case; do not close a replacement.')
+    if not observing:
         require(m['state'] == 'ready' and (not m.get('fleet_launch') or m.get('start_acknowledged') is True),
                 'Use the original released worker after it acknowledges this launch.')
         require(not request or request['phase'] != 'attempted',
@@ -202,7 +246,14 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
         if not ready and args.request_id is not None:
             require('terminal.keys' in call.methods, 'This core did not advertise named keys. No input was attempted. '
                     'Use a supported Herdr core with the original worker, or supervise the exact idle OMP prompt in person after fresh readiness and no holds.')
-        row = launch._observed(call, m)
+    row = launch._observed(call, m)
+    if automatic and row and row['state'] == 'finished':
+        observing = True
+    if observing:
+        result = _observation(directory, m, row)
+        if automatic and result['status'] == 'incomplete':
+            result['status'] = 'verify_required'
+    else:
         require(row and row['state'] == 'live', 'Do not send input: inspect this terminal using exit --verify.')
         live = launch._live_identity(m, row, caller=ready)
         hello = work._current_hello(case.private_read(directory, 'hello.json'), m)
@@ -212,15 +263,22 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
         review = not ready and (args.review_output_pins or args.accept_output_pins is not None)
         if review:
             reviewed = _review_outputs(directory, m)
-        if not ready and (args.status or args.request_id is not None) and request and request['phase'] == 'ready':
+        if automatic or not ready and (args.status or args.request_id is not None) and request and request['phase'] == 'ready':
             # Use the same core connection. Herdr cannot reserve focus or
             # exclude external input between get and keys; the supervisor must.
-            _terminal_turn(row)
+            state, turn = _terminal_turn(row)
+            if automatic:
+                require(state in ('idle', 'done') and (row.get('foreground') or {}).get('pid') == live['pid'],
+                        'Wait for the original worker to finish its work in the foreground. Do not type.')
             row = launch._observed(call, m)
             require(row and row['state'] == 'live', 'The worker is no longer live. Use exit --verify.')
             latest = launch._live_identity(m, row)
             require(all(latest[k] == live[k] for k in ('pid', 'start', 'session_file')),
                     'The live worker generation changed. Do not send input.')
+            if automatic:
+                require(_terminal_turn(row) in (('idle', turn), ('done', turn))
+                        and (row.get('foreground') or {}).get('pid') == latest['pid'],
+                        'The worker changed turns or lost foreground. Recheck the handback without typing.')
 
     with case.case_lock(directory.parent):
         holds = _holds(directory)
@@ -228,20 +286,87 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
             return _held(holds)
         require(holds['revision'] == revision, 'A hold intervened. Obtain a fresh request and readiness.')
         with case.case_lock(directory):
-            if not observing:
-                require(not os.path.lexists(directory.parent / (directory.name + '.close.json')),
+            if not observing or automatic:
+                require(not os.path.lexists(directory.parent / (directory.name + '.close.json'))
+                        and not (automatic and os.path.lexists(directory / 'close-evidence.json')),
                         'Do not send input to a closing assignment.')
-                target, addendum = _snapshot(directory, m, live, hello, task_state, preview_outputs=review)
+                if observing:
+                    # A stopped session has no live endpoint. Corroborate the
+                    # published handback but never create or renew readiness.
+                    live, review = m['native_identity'], False
+                    hello = work._current_hello(case.private_read(directory, 'hello.json'), m)
+                target, addendum = _snapshot(directory, m, live, hello, task_state, preview_outputs=review, automatic=automatic)
                 if review:
                     require(reviewed == target['output_addendum_sha256'], 'The output review changed. Review the exact files again.')
-            with case.exit_case(directory, observe=not ready and args.verify) as (current, pin, _):
+                if automatic and observing and request:
+                    require(request['target'] == target, 'The original exit target changed. Inspect it without sending input.')
+            with case.exit_case(directory, observe=not ready and args.verify) as (current, pin, _), _reservation(m, seat, automatic):
                 require(current == m and pin == task_pin,
                         'The assignment, launch or request changed. Check exit --status; never replay attempted input.')
-                if not ready and m.get('revival_scope'):
+                if not ready and not seat and m.get('revival_scope'):
                     revival._leader(m, m['revival_scope']['leader'])
                 if observing:
                     return result
-                return _advance(args, directory, m, row, revision, task_pin, target, addendum)
+                result = _advance(args, directory, m, row, revision, task_pin, target, addendum)
+                if automatic and result['status'] == 'exit_requested':
+                    result['peer'] = latest.get('observed_name')
+                return result
+
+
+def _select(directory):
+    require(directory == directory.resolve() and directory.is_absolute() and directory.parent.parent.name == 'team'
+            and directory.parent.parent.parent.name == '.maven', 'Select the exact absolute private assignment/session path.')
+    record_uuid(directory.name)
+    record_uuid(directory.parent.name)
+
+
+def _blocked(exc):
+    if isinstance(exc, CoordinationBusy):
+        return {'status': 'blocked', 'error': 'worker_case_busy', 'next_action':
+                'Stop. The assignment lock was busy. Check holds and exit --status after contention clears; never replay attempted input.'}
+    return {'status': 'blocked', 'error': 'worker_exit_stopped',
+            'next_action': str(exc) if isinstance(exc, (case.TeamInputError, work.EvidenceError)) else _RECOVERY}
+
+
+def _matches(m, key, value):
+    if key == 'native_identity':
+        return value.items() <= m[key].items()
+    # Initial launches have no launch_id; the dispatcher retains a null pin.
+    actual = m.get(key) if key == 'launch_id' else m[key]
+    return type(actual) is type(value) and actual == value
+
+
+def supervise(directory, expected, task_pin):
+    """Recover or stage one file-only request. Only the manual CLI can reserve keys."""
+    request_id = None
+    try:
+        _select(directory)
+        with case.case_lock(directory.parent):
+            holds = _holds(directory)
+            with case.case_lock(directory), case.exit_case(directory) as (m, pin, state):
+                require(expected and all(_matches(m, key, value) for key, value in expected.items())
+                        and m['state'] == 'ready' and m.get('start_acknowledged') is True and m.get('native_identity', {}).get('instance'),
+                        'Keep the original acknowledged Fleet worker. Check the exact launch and native identity.')
+                if 'exit_request' in m:
+                    request = m['exit_request']
+                    request_id = record_uuid(request['id'])
+                if holds['sources']:
+                    return _held(holds) | ({'request_id': request_id} if request_id else {})
+                require(state == 'completed' and pin == task_pin,
+                        'Wait for the exact bound task to be completed and all pending work and approvals to settle.')
+                if request_id:
+                    require(request['phase'] in ('requested', 'ready', 'attempted') and request['task_sha256'] == pin
+                            and request['hold_revision'] == holds['revision'],
+                            'The retained request is stale. Inspect exit --status; never replay attempted input.')
+        args = SimpleNamespace(command='supervise', request=request_id is None, status=request_id is not None,
+                               request_id=None, verify=False, review_output_pins=False, accept_output_pins=None)
+        with launch._core(m['machine']) as call:
+            result = _sequence(args, directory, m, call, holds['revision'], pin, state)
+    except _FAILURES as exc:
+        result = _blocked(exc)
+    if request_id:
+        result['request_id'] = request_id
+    return result
 
 
 def _run(args):
@@ -251,10 +376,7 @@ def _run(args):
     try:
         if not ready:
             require(args.accept_output_pins is None or args.request, 'Use --accept-output-pins only with --request.')
-        require(directory == directory.resolve() and directory.is_absolute() and directory.parent.parent.name == 'team'
-                and directory.parent.parent.parent.name == '.maven', 'Select the exact absolute private assignment/session path.')
-        record_uuid(directory.name)
-        record_uuid(directory.parent.name)
+        _select(directory)
         with case.case_lock(directory.parent):
             if not ready and (args.hold or args.release_hold):
                 return _set_hold(directory, args.hold or args.release_hold, bool(args.release_hold))
@@ -271,7 +393,7 @@ def _run(args):
             receipt = call('terminal.keys', terminal=m['terminal'], keys=revival.editor_keys('/exit'))
             require(isinstance(receipt, dict) and type(receipt.get('turn')) is int and receipt['turn'] >= 0,
                     'No valid keys receipt.')
-            result = _observe(directory, m, call)
+            result = _observation(directory, m, launch._observed(call, m))
             # An issuer can stop close-out while the already reserved batch
             # is in flight. Never advise closing a replacement or held case.
             with case.case_lock(directory.parent):
@@ -282,16 +404,12 @@ def _run(args):
                     require(latest['revision'] == holds['revision'] and case.private_read(directory, 'manifest.json') == m,
                             'The launch or holds changed during exit. Use exit --verify.')
             return result
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, CoordinationBusy, subprocess.SubprocessError) as exc:
+    except _FAILURES as exc:
         if attempted:
             return {'status': 'unknown', 'terminal': m['terminal'], 'next_action':
                     'Exit input may already have arrived. Do not retry, even with a fresh request. Inspect without input: '
                     'maven-fleet exit --directory ' + shlex.quote(str(directory)) + ' --verify'}
-        if isinstance(exc, CoordinationBusy):
-            return {'status': 'blocked', 'error': 'worker_case_busy', 'next_action':
-                    'Stop. The assignment lock was busy. Check holds and exit --status after contention clears; never replay attempted input.'}
-        return {'status': 'blocked', 'error': 'worker_exit_stopped',
-                'next_action': str(exc) if isinstance(exc, (case.TeamInputError, work.EvidenceError)) else _RECOVERY}
+        return _blocked(exc)
 
 
 def register(subparsers):

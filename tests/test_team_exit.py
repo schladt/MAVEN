@@ -8,6 +8,7 @@ import os
 import unittest
 from unittest.mock import patch
 
+from tools import address_local, fleet_dispatch, fleet_presence
 from tools import team_case as case, team_exit, team_launch as launch, team_revival as revival
 from tools.coordination import CoordinationBusy, project_binding_lock
 from tools.reconcile import local_write
@@ -27,8 +28,11 @@ class Core:
         self.lose_reply = False
         self.receipt = {'turn': 7}
         self.on_call = None
+        self.leader = None
 
     def __call__(self, method, **params):
+        if self.leader and method == 'terminal.get' and params == {'terminal': self.leader['address']}:
+            return deepcopy(self.leader)
         if params['terminal'] != 't4':
             raise AssertionError('Never resolve or operate on a second address')
         if self.on_call:
@@ -77,7 +81,7 @@ class ExitTests(unittest.TestCase):
         return args.run(args)
 
     def leader(self, *flags):
-        with patch.dict(os.environ, MAVEN_ROLE='leader', HC_TERMINAL_ID='t1'):
+        with patch.dict(os.environ, MAVEN_ROLE='leader', HC_TERMINAL_ID='t1', MAVEN_TEAM_DIRECTORY='', MAVEN_MCP_TEAM_DIRECTORY=''):
             return self.invoke('exit', *flags)
 
     def request(self):
@@ -114,6 +118,159 @@ class ExitTests(unittest.TestCase):
             token = store.orient()['token']
             data = store.lookup(m['assignment_id'], token)['record']['data']
             local_write(store, token, 'task', {**data, **fields}, 'Synthetic task update', record_id=m['assignment_id'])
+
+    def dispatch(self):
+        m = self.w.m
+        self.sender = dict(session_id=evidence_tests.uid(), terminal='t1', cwd=m['cwd'], instance=evidence_tests.uid(),
+                           role='leader', pid=54321, profile=m['profile'], requests=[])
+        self.core.leader = dict(address='t1', created_ms=37, state='live', pid=54321, cwd=m['cwd'])
+        self.seat = (m['machine'], m['project_id'], self.sender['session_id'])
+        address_local.register_leader(self.w.home, *self.seat)
+        self.enterContext(patch.object(fleet_dispatch, 'assignment_leader', return_value=(self.seat[2], 0)))
+        self.enterContext(patch.object(fleet_presence, '_caller_pid', return_value=True))
+        self.enterContext(patch.dict(os.environ, OMP_PROFILE=m['profile'], MAVEN_FLEET_PID='54321',
+                                     MAVEN_FLEET_INSTANCE=self.sender['instance']))
+        self.enterContext(patch('tools.fleet_identity.observe', lambda pid, **kw: self.sender if pid == 54321 else self.identity))
+        self.expected = {k: m[k] for k in (*team_exit.work.IDS, 'terminal', 'terminal_created_at', 'machine')}
+        self.expected.update(launch_id=m.get('launch_id'), native_identity={'instance': self.identity['instance']})
+
+    def task_pin(self):
+        with case.exit_case(self.d) as (_, pin, _):
+            return pin
+
+    def supervise(self, pin, **changes):
+        with patch.dict(os.environ, MAVEN_ROLE='leader', HC_TERMINAL_ID='t1', MAVEN_TEAM_DIRECTORY='', MAVEN_MCP_TEAM_DIRECTORY=''):
+            return team_exit.supervise(self.d, self.expected | changes, pin)
+
+    def test_completed_dispatch_recovers_one_request_through_manual_exit_after_restart(self):
+        self.dispatch()
+        self.publish()
+        self.assertEqual(self.supervise(self.task_pin())['status'], 'blocked')
+        self.assertNotIn('exit_request', case.load_case(self.d))
+        # This staged sender predates a restart. The live caller must prove
+        # the same session and untransferred seat, not reuse that stale PID.
+        m = case.load_case(self.d)
+        m['revival_scope'] = dict(leader={**self.sender, 'pid': 111, 'terminal': 't8'}, partners=[], recurring=None, staged_at=1)
+        case.private_create(self.d, revival.FILE, revival.new_journal(m))
+        case.save_case(self.d, m)
+        self.edit_task(state='completed', team_assignment=case._task_identity(self.d, m))
+        pin = self.task_pin()
+        self.core.row['status']['state'] = 'done'
+        with patch.object(launch, '_worker_grant', return_value=m['name']):
+            first = self.supervise(pin)
+        self.assertEqual(first['status'], 'exit_requested', first)
+        self.assertEqual(first['peer'], m['name'])
+        req = first['request_id']
+        again = self.supervise(pin)
+        self.assertEqual((again['status'], again['request_id'], again['peer']), ('exit_requested', req, None))
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertEqual(self.attest(req)['status'], 'ready_to_exit')
+        ready = self.supervise(pin)
+        self.assertEqual((ready['status'], ready['request_id']), ('ready_to_exit', req))
+        self.assertNotIn('peer', ready)
+        self.assertFalse(self.core.keys)
+        self.assertEqual(self.execute(req)['status'], 'incomplete')
+        verify = self.supervise(pin)
+        self.assertEqual((verify['status'], verify['request_id']), ('verify_required', req))
+        self.core.row['state'] = 'finished'
+        stopped = self.supervise(pin)
+        self.assertEqual((stopped['status'], stopped['request_id']), ('finished', req))
+        self.assertEqual(len(self.core.keys), 1)
+
+    def test_automatic_request_requires_exact_pins_and_idle_foreground(self):
+        self.dispatch()
+        self.publish()
+        self.edit_task(state='completed')
+        pin = self.task_pin()
+        self.assertEqual(self.supervise('0'*64)['status'], 'blocked')
+        for changes in (dict(launch_id=evidence_tests.uid()), dict(native_identity={'instance': evidence_tests.uid()}),
+                        dict(terminal='t9'), dict(terminal_created_at=24), dict(machine='elsewhere')):
+            self.assertEqual(self.supervise(pin, **changes)['status'], 'blocked')
+        for edit in ({'status': {'state':'working'}}, {'status': {'state':'blocked','kind':'question'}},
+                     {'foreground': {'pid':555}}, {'address':'t8'}, {'created_ms':24}):
+            with self.subTest(edit=edit), patch.dict(self.core.row, edit):
+                self.assertEqual(self.supervise(pin)['status'], 'blocked')
+        with patch.dict(self.identity, instance=evidence_tests.uid()):
+            self.assertEqual(self.supervise(pin)['status'], 'blocked')
+        with patch.dict(self.sender, session_id=evidence_tests.uid()):
+            self.assertEqual(self.supervise(pin)['status'], 'blocked')
+        self.change_at_final_get(lambda: self.edit_task(title='Task changed during verification'))
+        self.assertEqual(self.supervise(pin)['status'], 'blocked')
+        self.assertNotIn('exit_request', case.load_case(self.d))
+        self.assertFalse(self.core.keys)
+
+    def test_automatic_request_never_supersedes_manual_or_pre_hold_confirmation(self):
+        self.dispatch()
+        self.publish()
+        self.edit_task(state='completed')
+        pin = self.task_pin()
+        req = self.request()
+        self.assertEqual(self.supervise(pin)['request_id'], req)
+        self.assertEqual(self.attest(req)['status'], 'ready_to_exit')
+        saved = case.load_case(self.d)['exit_request']
+        source = team_exit.SOURCES[0]
+        self.leader('--hold', source)
+        self.assertEqual(self.supervise(pin)['status'], 'hold')
+        self.leader('--release-hold', source)
+        stale = self.supervise(pin)
+        self.assertEqual((stale['status'], stale['request_id']), ('blocked', req))
+        self.assertEqual(case.load_case(self.d)['exit_request'], saved)
+        self.assertFalse(self.core.keys)
+
+    def test_returned_seat_cannot_reserve_request_after_handover(self):
+        self.dispatch()
+        self.publish()
+        self.edit_task(state='completed')
+        pin = self.task_pin()
+        def transfer():
+            successor = evidence_tests.uid()
+            address_local.handover(self.w.home, *self.seat, successor)
+            address_local.handover(self.w.home, *self.seat[:2], successor, self.seat[2])
+        self.change_at_final_get(transfer)
+        self.assertEqual(self.supervise(pin)['status'], 'blocked')
+        self.assertEqual(self.supervise(pin)['status'], 'blocked')
+        self.assertNotIn('exit_request', case.load_case(self.d))
+        self.assertFalse(self.core.keys)
+
+    def test_no_automatic_request_for_unconfirmed_action(self):
+        self.dispatch()
+        event = self.w.event(status='unknown')
+        self.assertEqual(self.w.cmd('journal', event)['status'], 'journaled')
+        self.assertEqual(self.w.cmd('report', self.w.report(actions=[event['event_id']]))['status'], 'reported')
+        self.edit_task(state='completed')
+        result = self.supervise(self.task_pin())
+        self.assertEqual(result['status'], 'blocked')
+        self.assertIn('not confirmed', result['next_action'])
+        self.assertNotIn('exit_request', case.load_case(self.d))
+
+    def test_no_automatic_request_for_incomplete_publication(self):
+        self.dispatch()
+        self.assertEqual(self.w.cmd('report', self.w.report(verdict='incomplete'))['status'], 'reported')
+        self.edit_task(state='completed')
+        self.assertEqual(self.supervise(self.task_pin())['status'], 'blocked')
+        self.assertNotIn('exit_request', case.load_case(self.d))
+
+    def test_automatic_request_respects_acknowledgement_resumption_and_close(self):
+        self.dispatch()
+        self.publish()
+        self.edit_task(state='completed')
+        pin = self.task_pin()
+        m = case.load_case(self.d)
+        for edit in (dict(start_acknowledged=False), dict(state='resumable'), dict(state='incomplete')):
+            case.save_case(self.d, m | edit)
+            self.assertEqual(self.supervise(pin)['status'], 'blocked')
+        case.save_case(self.d, m)
+        self.core.row['state'] = 'finished'
+        self.assertEqual(self.supervise(pin)['status'], 'finished')
+        self.core.row['state'] = 'live'
+        worker = self.w.home, m['machine'], m['project_id'], m['assignment_id'], m['session_id']
+        address_local.worker_state(*worker, 'resumable')
+        self.assertEqual(self.supervise(pin)['status'], 'blocked')
+        address_local.worker_state(*worker, 'active')
+        case.private_create(self.d.parent, self.d.name + '.close.json', {'phase': 'cleanup'})
+        self.assertEqual(self.supervise(pin)['status'], 'blocked')
+        self.assertNotIn('exit_request', case.load_case(self.d))
+        self.assertFalse(self.core.keys)
 
     def test_native_proof_without_presence_requires_ack_and_current_incarnation(self):
         self.publish()

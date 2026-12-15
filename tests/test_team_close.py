@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 from contextlib import closing
+from datetime import date, timedelta
 import sqlite3
 import tempfile
 import unittest
@@ -622,6 +623,145 @@ class CloseCase(unittest.TestCase):
         self.assertEqual(data.pop('team_close')['session_id'], self.s)
         self.assertEqual(data, original)
         self.assertEqual(self.invoke()['status'], 'closed')
+
+    def question_review(self, *questions, publish=True):
+        self.report['open_questions'] = list(questions)
+        case.private_write(self.d, 'report.json', self.report)
+        if publish:
+            sha = hashlib.sha256((self.d/'report.json').read_bytes()).hexdigest()
+            case.private_create(self.d, close.team_work.REPORT_RECEIPT, close.team_work._receipt(self.m, sha))
+        return self.review_doc()
+
+    def settlement(self, ident):
+        with self.app.local(self.root, project_id=self.p) as store:
+            pin = digest(store.lookup(ident, store.inventory()['token']))
+        return {'disposition':'settled_by_leader', 'reason':'The later local record resolves this question.',
+                'record_id':ident, 'entry_sha256':pin}
+
+    def test_settled_outcome_preserves_question_and_does_not_imply_authority(self):
+        review = self.question_review('Which handoffs were approved?', 'Who owns the remaining work?')
+        outcome, follow = uid(), uid()
+        self.write_record('outcome', outcome, {'title':'Handoffs reviewed', 'occurred_on':date.today().isoformat(),
+                                               'observed':'The approved handoffs were queued, not executed.'})
+        self.write_record('task', self.a, {**self.task_data(), 'state':'completed', 'results':[outcome]})
+        self.write_record('task', follow, {'state':'open', 'title':'Remaining work', 'added_on':'2026-12-01'})
+        review['followups'] = {'0':self.settlement(outcome), '1':follow}
+        shadow = self.invoke('--shadow')
+        self.assertIn('followup_required', shadow['exceptions'])
+        self.assertFalse(shadow['automatic_eligible'])
+        self.assertEqual(read_private(Path(shadow['evidence_file']))['recommended_review']['followups'], {'0':'', '1':''})
+        write_json(self.review, review)
+        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'], 'closed')
+        receipt = read_private(self.receipt)
+        self.assertEqual(receipt['followups'][0], {**review['followups']['0'], 'question_sha256':digest(self.report['open_questions'][0])})
+        self.assertEqual(receipt['followups'][1]['record_id'], follow)
+        self.assertEqual(receipt['decisions'], {})
+        self.assertEqual(self.task_data()['results'], [outcome])
+
+    def test_settlement_requires_published_report_and_later_substantive_evidence(self):
+        ident = uid()
+        decision = {'title':'Output reviewed', 'state':'accepted', 'rationale':'Keep the local copy.'}
+        self.write_record('decision', ident, decision)
+        review = self.question_review('Which copy?', publish=False)
+        review['followups']['0'] = self.settlement(ident)
+        write_json(self.review, review)
+        self.assertIn('publication receipt', self.invoke('--review', str(self.review))['next_action'])
+        review = self.question_review('Which copy?')
+        review['followups']['0'] = self.settlement(ident)
+        write_json(self.review, review)
+        self.assertIn('after verified report publication', self.invoke('--review', str(self.review))['next_action'])
+        task = {'title':'Review copy', 'added_on':'2026-12-01', 'state':'completed'}
+        for kind, data in [('decision', {**decision, 'state':'proposed'}),
+                           ('outcome', {'title':'Earlier choice', 'occurred_on':(date.today()-timedelta(days=1)).isoformat(),
+                                        'observed':'Kept an earlier copy.'}),
+                           ('task', {**task, 'state':'blocked', 'results':'Pending review'}),
+                           ('task', task), ('task', {**task, 'results':['   ']}), ('task', {**task, 'results':True})]:
+            with self.subTest(data=data):
+                ident = uid()
+                self.write_record(kind, ident, data)
+                review['followups']['0'] = self.settlement(ident)
+                write_json(self.review, review)
+                self.assertEqual(self.invoke('--review', str(self.review))['status'], 'incomplete')
+                self.assertFalse(self.receipt.exists())
+        self.removed.assert_not_called()
+
+    def test_settlement_requires_independent_review_and_rechecks_decision_before_cleanup(self):
+        review = self.question_review('Which copy?')
+        ident = uid()
+        data = {'title':'Output reviewed', 'state':'accepted', 'rationale':'Keep the local copy.'}
+        self.write_record('decision', ident, data)
+        row = self.settlement(ident)
+        for change in ({'disposition':'waived'}, {'reason':' '}, {'reason':'line\nbreak'}, {'entry_sha256':'0'*64},
+                       {'record_id':uid()}, {'approval':True}):
+            with self.subTest(change=change):
+                review['followups']['0'] = {**row, **change}
+                write_json(self.review, review)
+                self.assertEqual(self.invoke('--review', str(self.review))['status'], 'incomplete')
+                self.assertFalse(self.receipt.exists())
+        review['followups']['0'] = row
+        write_json(self.review, review)
+        for env in ({'MAVEN_ROLE':'worker'}, {'HC_TERMINAL_ID':self.m['terminal']}):
+            with patch.dict(os.environ, env):
+                self.assertIn('independent leader', self.invoke('--review', str(self.review))['next_action'])
+                self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
+        self.write_record('decision', ident, {**data, 'rationale':'Changed after review'})
+        self.assertIn('settlement record changed', self.invoke()['next_action'])
+        self.assertTrue(self.session.exists())
+        self.removed.assert_not_called()
+
+    def test_settlement_rechecks_publication_after_review(self):
+        review = self.question_review('Verified?')
+        ident = uid()
+        self.write_record('task', ident, {'title':'Verify work', 'added_on':'2026-12-01',
+                                          'state':'completed', 'results':'Verified the deliverable.'})
+        review['followups']['0'] = self.settlement(ident)
+        write_json(self.review, review)
+        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
+        self.native_delete()
+        path = self.d / close.team_work.REPORT_RECEIPT
+        stamp = path.stat().st_mtime_ns + 60_000_000_000
+        os.utime(path, ns=(stamp, stamp))
+        self.assertIn('publication times changed', self.invoke()['next_action'])
+        self.removed.assert_not_called()
+        self.assertNotIn('team_close', self.task_data())
+
+    def interrupted_settlement(self):
+        review = self.question_review('Verified?')
+        completed = {**self.task_data(), 'state':'completed', 'results':['Verified the deliverable.']}
+        self.write_record('task', self.a, completed)
+        review['followups']['0'] = self.settlement(self.a)
+        write_json(self.review, review)
+        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
+        self.native_delete()
+        original = close._task
+        def interrupt(app, m, marker=None, **kwargs):
+            state = original(app, m, marker, **kwargs)
+            if marker:
+                raise OSError('Lost final response')
+            return state
+        with patch.object(close, '_task', side_effect=interrupt):
+            self.assertEqual(self.invoke()['status'], 'incomplete')
+        self.assertFalse(self.d.exists())
+        self.assertEqual(self.task_data()['team_close']['session_id'], self.s)
+        self.assertNotEqual(self.held(), 'closed')
+        return completed
+
+    def test_bound_task_settlement_recovers_own_marker(self):
+        completed = self.interrupted_settlement()
+        self.assertEqual(self.invoke()['status'], 'closed')
+        checked = self.task_data()
+        checked.pop('team_close')
+        self.assertEqual(checked, completed)
+        self.removed.assert_called_once()
+
+    def test_bound_task_settlement_rejects_intervening_edit_retaining_marker(self):
+        self.interrupted_settlement()
+        self.write_record('task', self.a, {**self.task_data(), 'results':['Changed after close marker']})
+        self.assertIn('changed settlement task', self.invoke()['next_action'])
+        self.assertNotEqual(self.held(), 'closed')
 
     def partial_close(self, verdict, state):
         original = {**self.task_data(), 'state': state, 'results': 'Prior work retained'}

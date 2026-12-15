@@ -30,7 +30,7 @@ def main(argv=None):
     with fleet_timing() as timing:
         result = _run(args)
     # Do not change worker evidence or the schemas of private receipts.
-    if args.command in ('dispatch', 'recover', 'spawn', 'resume', 'status', 'list', 'find', 'send', 'followup'):
+    if args.command in ('dispatch', 'recover', 'supervise', 'spawn', 'resume', 'status', 'list', 'find', 'send', 'followup'):
         result = {**result, 'timing': timing}
     print(json.dumps(result, ensure_ascii=True))
     return 2 if result.get('status') in ('blocked', 'hold', 'unknown', 'incomplete', 'conflict', 'unavailable',

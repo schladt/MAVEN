@@ -1,5 +1,6 @@
 """Real local task/queue/allocator; synthetic live leader and launch boundary, no external sessions."""
 import argparse
+from contextlib import closing, redirect_stdout
 import io
 import json
 import os
@@ -11,7 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from team_home_fixture import configure_addresses
-from tools import address_local, fleet_dispatch as fleet, team_case, team_launch
+from tools import address_local, fleet_dispatch as fleet, team_case, team_cli, team_launch
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.reconcile_records import digest
@@ -255,3 +256,88 @@ class FleetDispatchTests(TestCase):
         items = self.call('recover')['items']
         self.assertEqual([item['status'] for item in items], ['unknown', 'ready'])
         self.assertEqual(self.starts, [items[1]['assignment_id']])
+
+
+class CompletedDispatchTests(TestCase):
+    """Exercise the CLI against an existing queue, real publication and a disposable worker."""
+
+    def setUp(self):
+        import test_team_exit
+        self.worker = test_team_exit.ExitTests()
+        self.addCleanup(self.worker.doCleanups)
+        self.worker.setUp()
+        w = self.worker.w
+        m = w.m
+        self.leader = uid()
+        self.seat = dict(role='leader', machine_id=m['machine'], project_id=m['project_id'], session_id=self.leader,
+                         instance=uid(), profile=m['profile'], nickname=m['nickname'], cwd=m['cwd'], generation=0,
+                         terminal='t1', requests=[], binding=digest([m['cwd'], m['binding']['instance_id'], m['binding']['recovery_epoch']]))
+        address_local.register_leader(w.home, m['machine'], m['project_id'], self.leader)
+        self.enterContext(patch.object(fleet.fleet_routes, 'current_leader', return_value=self.seat))
+        self.enterContext(patch('tools.fleet_presence.endpoint', return_value=self.seat))
+        # Recreate the pre-upgrade queue checkpoint without re-launching an
+        # already running fixture worker. No approval or new event touches it.
+        with closing(LocalApplication()) as app, closing(fleet._open(w.home)) as db:
+            q = fleet._Fleet(db, app, self.seat)
+            with patch.object(fleet, 'uuid5', return_value=m['assignment_id']):
+                q.submit(argparse.Namespace(request=uid(), origin='owner'),
+                         dict(title='Practice', brief=(w.directory / 'brief.md').read_text()))
+            q._record(db.execute('SELECT * FROM fleet_jobs').fetchone(), 'ready', m, fleet._stamp(w.directory))
+        self.worker.core.row['status']['state'] = 'done'
+        self.assertEqual(w.cmd('report', w.report(open_questions=['Which options should be retained?']))['status'], 'reported')
+
+    def run_cli(self, *words):
+        out = io.StringIO()
+        with patch.dict(os.environ, MAVEN_ROLE='leader', HC_TERMINAL_ID='t1'), redirect_stdout(out):
+            os.environ.pop('MAVEN_TEAM_DIRECTORY', None)
+            os.environ.pop('MAVEN_MCP_TEAM_DIRECTORY', None)
+            code = team_cli.main([*words, '--cwd', self.seat['cwd'], '--session', self.leader])
+        self.assertEqual(code, 0, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def test_completion_after_approvals_recovers_exact_request_through_review(self):
+        w = self.worker
+        for state in ('in_progress', 'blocked', 'in_progress'):
+            w.edit_task(state=state)
+            self.assertEqual(self.run_cli('recover')['closeouts'], [])
+            self.assertNotIn('exit_request', team_case.load_case(w.d))
+        w.edit_task(state='completed', results=['Approved selections recorded; no execution.'])
+        self.run_cli('recover', '--launch-only')
+        self.assertNotIn('exit_request', team_case.load_case(w.d))
+        notice, = self.run_cli('supervise')['closeouts']
+        self.assertEqual(notice['status'], 'exit_requested', notice)
+        self.assertEqual((notice['session_id'], notice['directory'], notice['terminal']),
+                         (w.d.name, str(w.d), 't4'))
+        request = notice['request_id']
+        self.seat['instance'] = uid()
+        self.assertEqual(self.run_cli('recover')['closeouts'][0]['request_id'], request)
+        self.assertEqual(self.run_cli('supervise')['closeouts'][0]['request_id'], request)
+        self.assertEqual(w.attest(request)['status'], 'ready_to_exit')
+        ready, = self.run_cli('recover')['closeouts']
+        self.assertEqual((ready['status'], ready['request_id']), ('ready_to_exit', request))
+        self.assertFalse(w.core.keys)
+        self.assertEqual(w.execute(request)['status'], 'incomplete')
+        self.assertEqual(self.run_cli('recover')['closeouts'][0]['status'], 'verify_required')
+        w.core.row['state'] = 'finished'
+        self.assertEqual(self.run_cli('supervise')['closeouts'][0]['status'], 'finished')
+        self.assertEqual(len(w.core.keys), 1)
+        self.assertTrue((w.d / 'report.json').is_file())
+        self.assertFalse((w.d.parent / (w.d.name + '.close.json')).exists())
+
+    def test_pending_work_retention_and_handover_do_not_initiate(self):
+        w = self.worker
+        for fields in (dict(pending_approvals=['review']), dict(pending_approvals=[], pending_work=True)):
+            w.edit_task(state='completed', **fields)
+            self.assertEqual(self.run_cli('supervise')['closeouts'][0]['status'], 'hold')
+        w.edit_task(pending_work=False)
+        m = w.w.m
+        address_local.worker_state(w.w.home, m['machine'], m['project_id'], m['assignment_id'], m['session_id'], 'resumable')
+        self.assertEqual(self.run_cli('supervise')['closeouts'], [])
+        address_local.worker_state(w.w.home, m['machine'], m['project_id'], m['assignment_id'], m['session_id'], 'active')
+        successor = uid()
+        address_local.handover(w.w.home, m['machine'], m['project_id'], self.leader, successor)
+        self.leader = successor
+        self.seat.update(session_id=successor, generation=1)
+        self.assertEqual(self.run_cli('recover')['closeouts'], [])
+        self.assertNotIn('exit_request', team_case.load_case(w.d))
+        self.assertFalse(w.core.keys)

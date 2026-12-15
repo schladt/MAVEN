@@ -70,6 +70,18 @@ function receipt(doc) {
   return {content:[{type:'text', text:JSON.stringify(doc)}], details:doc};
 }
 
+function handback(items) {
+  const lines = items.map(x => {
+    const target = `${x.assignment_id} session ${x.session_id} ${x.terminal} directory ${JSON.stringify(x.directory)}`;
+    const request = x.request_id ? ` request ${x.request_id}` : '';
+    const peer = x.status === 'exit_requested' && x.peer ? ` Verified peer: ${x.peer}.` : '';
+    return `${target}: ${x.status}${request}.${peer} ${x.next_action}`;
+  });
+  return `MAVEN Fleet: task completion is not worker closure. Handle these outstanding handbacks one at a time before declaring completion, or report the exact blocker:
+${lines.join('\n')}
+Only for exit_requested, check the original worker route and if not already relayed, give that worker the exact request ID via peer_send and ask it to confirm ready-to-exit --nothing-pending. Never repeat an uncertain send or replace a request. Wait for worker confirmation and check maven-fleet exit --status on that directory. Only after fresh readiness and checking holds, focus and dialogs, supervise the single typed /exit with the exit helper; verify finished, then independently review close. No automatic keys or deletion. Stop on pending work, holds or uncertainty.`;
+}
+
 export default function fleet(pi) {
   if (!/^t[0-9a-z]+$/.test(terminal || '')) return;
   let active, server, opening, revision = 0;
@@ -87,6 +99,21 @@ export default function fleet(pi) {
     if (active?.timer) active.ctx.clearTimer(active.timer);
     active = undefined;
   }
+  // A completed task is durable; neither a classified approval nor a tool's
+  // input proves it. Always have the CLI read back the current bound record.
+  function deferred(a) {
+    return a.requests.size || a.approvals.size || a.ctx.hasPendingMessages?.();
+  }
+  async function supervise(a) {
+    if (deferred(a)) return;
+    const result = await invoke(a.instance, ['supervise', ...a.args]);
+    if (active !== a || !current(a.ctx) || deferred(a)) return;
+    if (!Array.isArray(result.closeouts)) {
+      schedule(a, 15000);
+      return 'MAVEN Fleet: handback check unavailable. Inspect maven-fleet supervise from this leader before claiming worker closure. Do not replay an exit.';
+    }
+    return result.closeouts.length ? handback(result.closeouts) : undefined;
+  }
   function schedule(a, delay) {
     if (active !== a || a.role !== 'leader' || a.timer) return;
     a.timer = a.ctx.setTimeout(async () => {
@@ -94,12 +121,20 @@ export default function fleet(pi) {
       if (active !== a || !current(a.ctx)) return;
       if (a.recovering) return schedule(a, 1000);
       a.recovering = true;
-      const result = await invoke(a.instance, ['recover', ...a.args]);
+      const launchesOnly = deferred(a) || a.ctx.isIdle?.() === false;
+      const result = await invoke(a.instance, ['recover', ...a.args, ...(launchesOnly ? ['--launch-only'] : [])]);
       a.recovering = false;
-      if (active !== a) return;
+      if (active !== a || !current(a.ctx)) return;
       if (!Array.isArray(result.items)) {
-        a.ctx.ui.notify('MAVEN Fleet: recovery held. Inspect queue before dispatching again.', 'warning');
-        return;
+        if (!a.held) a.ctx.ui.notify('MAVEN Fleet: recovery held. Inspect queue before dispatching again.', 'warning');
+        a.held = true;
+        return schedule(a, 15000);
+      }
+      a.held = false;
+      if (Array.isArray(result.closeouts)) {
+        const notice = result.closeouts.length ? handback(result.closeouts) : undefined;
+        if (notice && notice !== a.notice) a.ctx.ui.notify(notice, 'warning');
+        a.notice = notice;
       }
       for (const item of result.items) {
         const state = item.state || item.status;
@@ -124,7 +159,7 @@ export default function fleet(pi) {
       return;
     }
     const a = {ctx, instance, session, role:identity.role, args:['--cwd',identity.root,'--session',session],
-      inputs:new Map(), requests:new Map(), states:new Map()};
+      inputs:new Map(), requests:new Map(), states:new Map(), approvals:new Set()};
     active = a;
     try {
       opening ??= listen(snapshot);
@@ -166,6 +201,7 @@ export default function fleet(pi) {
   });
   pi.on('before_agent_start', (event,ctx) => {
     if (!current(ctx) || active.role !== 'leader' || event.reason === 'revive') return;
+    active.reminded = undefined;
     const ids = [];
     for (const [,id] of event.prompt.matchAll(/^\[MAVEN Fleet request ([0-9a-f-]{36})\]$/gm)) {
       if (active.inputs.delete(id)) active.requests.set(id, 'pending');
@@ -226,6 +262,25 @@ export default function fleet(pi) {
     if (toolName === 'bash' && /^\s*maven_fleet_intake(?:\s|$)/.test(input.command)) return;
     return {block:true,reason:`First use ${intake} to classify the submitted owner request(s): ${[...active.requests.keys()].join(', ')}.`};
   });
+  pi.on('tool_approval_requested', (event,ctx) => {
+    if (current(ctx)) active.approvals.add(event.approvalId);
+  });
+  pi.on('tool_approval_resolved', (event,ctx) => {
+    if (current(ctx)) active.approvals.delete(event.approvalId);
+  });
+  pi.on('tool_result', async (event,ctx) => {
+    if (!current(ctx) || active.role !== 'leader') return;
+    // Both native MCP and omp's command bridge return through this hook.
+    const {toolName,input} = event;
+    if (![intake,'maven_local_write','mcp__maven_local_write'].includes(toolName) &&
+        !(toolName === 'bash' && /\b(?:maven_fleet_intake|(?:mcp__)?maven_local_write|maven-fleet\s+(?:exit|close|supervise))\b/.test(input?.command))) return;
+    const a = active;
+    const note = await supervise(a);
+    if (note && note !== a.reminded) {
+      a.reminded = note;
+      return {additionalContext:note};
+    }
+  });
   pi.on('agent_end', (event,ctx) => {
     if (!current(ctx) || !active.requests.size) return;
     const last = event.messages.findLast(m => m.role === 'assistant');
@@ -235,7 +290,16 @@ export default function fleet(pi) {
     for (const [id,state] of active.requests)
       if (state === 'pending') active.requests.delete(id);
   });
-  pi.on('session_stop', (_event,ctx) => {
-    if (current(ctx) && active.requests.size) return {decision:'block',reason:`Missing ${intake} decision for ${[...active.requests.keys()].join(', ')}.`};
+  pi.on('session_stop', async (_event,ctx) => {
+    if (!current(ctx) || active.role !== 'leader') return;
+    const a = active;
+    if (a.requests.size) return {decision:'block',reason:`Missing ${intake} decision for ${[...a.requests.keys()].join(', ')}.`};
+    // Catch writes outside tool_result and interrupted/restarted turns. Never
+    // trap a leader in a stop loop waiting for another person or a held worker.
+    const note = await supervise(a);
+    if (note && note !== a.reminded) {
+      a.reminded = note;
+      return {continue:true, additionalContext:note};
+    }
   });
 }

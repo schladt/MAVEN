@@ -1,4 +1,4 @@
-"""Leader-local FIFO admission, durable launch intent and observation-only recovery."""
+"""Leader-local FIFO admission, durable launch intent and supervised handback."""
 from contextlib import closing, contextmanager
 from datetime import date
 from hashlib import sha256
@@ -12,13 +12,13 @@ import time
 from types import SimpleNamespace
 from uuid import UUID, uuid5
 
-from . import address_local, fleet_routes, team_case, team_launch, team_policy
+from . import address_local, fleet_routes, team_case, team_exit, team_launch, team_policy
 from .fleet_presence import UNAVAILABLE
 from .memory import validation
 from .project import instance_home
 from .reconcile import local_write
 from .reconcile_local import _directory, _private_database, StaleView
-from .reconcile_records import digest, record_uuid
+from .reconcile_records import MAX_BATCH, digest, record_uuid
 from .team_case import TeamInputError
 from .turn_memory import LocalApplication
 
@@ -257,12 +257,14 @@ class _Fleet:
             raise TeamInputError('The worker session changed; inspect the original assignment.')
         return team_case.assignment_path(self.root, job['assignment'], worker['session'])
 
+    def _expected(self, job, worker):
+        return dict(machine=self.key[0], project_id=self.key[1], assignment_id=job['assignment'],
+                    session_id=worker['session'], number=worker['number'], binding=self.cohort,
+                    home=str(self.app.home), cwd=str(self.root), profile=job['profile'],
+                    nickname=job['nickname'], brief_sha256=job['brief_sha256'])
+
     def _verify(self, job, worker, manifest):
-        expected = dict(machine=self.key[0], project_id=self.key[1], assignment_id=job['assignment'],
-                        session_id=worker['session'], number=worker['number'], binding=self.cohort,
-                        home=str(self.app.home), cwd=str(self.root), profile=job['profile'],
-                        nickname=job['nickname'], brief_sha256=job['brief_sha256'])
-        if not expected.items() <= manifest.items():
+        if not self._expected(job, worker).items() <= manifest.items():
             raise TeamInputError('The assignment no longer matches the retained launch request.')
         if job['terminal']:
             identity = {'terminal': job['terminal'], 'terminal_created_at': job['created'], 'launch_id': job['launch']}
@@ -317,6 +319,12 @@ class _Fleet:
         from_spawn = result is not None
         m = team_case.load_case(directory)
         self._verify(job, worker, m)
+        if (job['state'] == 'ready' and m['state'] == 'ready' and m.get('exit_request')
+                and job['launch'] == m.get('launch_id')):
+            # Launch is settled. An exit transition changes the manifest too;
+            # re-running startup against a stopped worker would lose the handback.
+            self._record(job, 'ready', m, stamp)
+            return
         if result is None and m['state'] in ('launching', 'launched', 'ready'):
             result = team_launch.status(SimpleNamespace(directory=str(directory), wait_seconds=0))
             stamp = _stamp(directory)
@@ -365,6 +373,57 @@ class _Fleet:
                         pass
                 if job['state'] != 'unknown' or stamp != job['observed']:
                     self._record(job, 'unknown', observed=stamp)
+
+    def _closeout(self, job, task):
+        worker = self._worker(job)
+        if not worker or worker['state'] in ('resumable', 'closed', 'abandoned'):
+            return None
+        directory = self._directory(job, worker)
+        if os.path.lexists(directory.parent / (directory.name + '.close.json')):
+            return dict(status='review_pending', next_action='Inspect the retained close receipt. Resume the existing review or cleanup, never send keys.')
+        if worker['state'] == 'incomplete':
+            return dict(status='review_pending', next_action='Review the stopped worker and retained evidence; do not restart or delete it.')
+        if (worker['state'] != 'active' or job['state'] != 'ready' or not job['terminal'] or not job['instance']
+                or task['data'].get('pending_approvals') or task['data'].get('pending_work')):
+            return dict(status='hold', next_action='Resolve pending work, approvals or launch uncertainty before handback.')
+        expected = self._expected(job, worker)
+        expected.update(terminal=job['terminal'], terminal_created_at=job['created'], launch_id=job['launch'],
+                        native_identity={'instance': job['instance']})
+        return team_exit.supervise(directory, expected, digest(task))
+
+    def supervise(self):
+        # Task completion (often after several inline approvals) does not
+        # change the launch stamp. Read only this seat's outstanding claims.
+        jobs = self.db.execute(f"SELECT {_COLUMNS} FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? "
+                               "AND leader=? AND generation=? AND profile=? AND nickname=? AND session IS NOT NULL "
+                               "AND state NOT IN ('closed','abandoned') ORDER BY id", (*self.key, self.binding, *self.actor)).fetchall()
+        if not jobs:
+            return []
+        completed = []
+        with self.app.local(self.root, project_id=self.key[1]) as store:
+            if store.root != self.root or not self.cohort.items() <= store.binding.items():
+                raise TeamInputError('Restore the project binding that accepted this request.')
+            token = store.context_view(active=False, nexus=False)['token']
+            for offset in range(0, len(jobs), MAX_BATCH):
+                batch = jobs[offset:offset + MAX_BATCH]
+                # Unlike read(), this projection isolates a missing assignment
+                # instead of suppressing notices for every other worker.
+                rows, _ = store.read_for_write([job['assignment'] for job in batch], token)
+                for job, row in zip(batch, rows, strict=True):
+                    task = row.get('record', {})
+                    if task.get('kind') == 'task' and task['data']['state'] == 'completed' and 'team_close' not in task['data']:
+                        completed.append((job, task))
+        # Never hold a project or queue transaction during live verification.
+        notices = []
+        for job, task in completed:
+            try:
+                result = self._closeout(job, task)
+            except UNAVAILABLE:
+                result = dict(status='blocked', next_action='Inspect the exact assignment, holds and handback evidence. Do not send input.')
+            if result:
+                item = self._item(job)
+                notices.append({k: item[k] for k in ('assignment_id', 'session_id', 'terminal', 'directory')} | result)
+        return notices
 
     def _launch(self, job, wait_seconds):
         # The only side-effecting launch call, after the claim has committed.
@@ -464,10 +523,14 @@ def _run(args):
             if not repeated:
                 fleet.service(explicit_request=args.request if args.origin == 'explicit' else None)
             return fleet.view('dispatch', request=args.request) | {'duplicate_request': repeated}
+        if args.command == 'supervise':
+            return dict(status='supervised', closeouts=fleet.supervise())
         if args.command == 'configure':
             fleet.configure(args.limit)
         elif args.command == 'recover':
             fleet.service(recover=True)
+            if not args.launch_only:
+                return fleet.view('recover') | {'closeouts': fleet.supervise()}
         else:
             return fleet.view('queue', request=args.request, assignment=args.assignment)
         return fleet.view(args.command)
@@ -477,7 +540,8 @@ def register(commands):
     for name, description in (
         ('dispatch', 'dispatch sanitized JSON {title,brief,assignment?,scope?} from this live leader'),
         ('queue', 'list pending work or inspect an exact local request or assignment'),
-        ('recover', 'observe prior launches and drain eligible queued work, without replay'),
+        ('recover', 'recover launches, queued work and outstanding supervised handbacks, without replay'),
+        ('supervise', 'stage or inspect file-only exit requests for this leader’s completed assignments; no launch or keys'),
         ('configure', 'set the local project and machine worker limit (default 5)'),
     ):
         parser = commands.add_parser(name, help=description, description=description)
@@ -486,6 +550,8 @@ def register(commands):
         if name == 'dispatch':
             parser.add_argument('--request', required=True, help='stable UUID for this request')
             parser.add_argument('--origin', choices=('explicit', 'owner'), default='explicit')
+        elif name == 'recover':
+            parser.add_argument('--launch-only', action='store_true', help='Defer handback while an owner turn or approval is pending.')
         elif name == 'queue':
             selector = parser.add_mutually_exclusive_group()
             selector.add_argument('--request')
