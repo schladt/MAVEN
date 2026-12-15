@@ -112,7 +112,7 @@ class LocalStore:
         _directory(self.path.parent, private=True, create=not self._existing_only)
         _private_database(self.path, create=not self._existing_only)
         mode = "ro" if self._read_only else "rw"
-        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=" + mode, uri=True, isolation_level=None)
+        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=" + mode, uri=True, isolation_level=None, timeout=10.0)
         try:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA synchronous=FULL")

@@ -2,7 +2,7 @@
 from datetime import datetime
 from tools.reconcile_records import KINDS, MAX_BATCH, V2_KINDS, digest, record_uuid, redaction_target, validate_project_envelope
 from .client import MemoryClientError
-from .reconcile_transport import TAXONOMY_VERSION, TOKEN
+from .reconcile_transport import INVENTORY_LIMIT, TAXONOMY_VERSION, TOKEN
 from .validation import HANDOFF_READ_OPS, MemoryError, handoff_mutation, validate
 
 
@@ -182,19 +182,32 @@ class CloudStore:
             raise MemoryClientError('snapshot_incomplete')
         return set(retired)
 
-    def inventory(self):
-        return self.inventory_at(None)
+    def inventory(self, *, page_limit=INVENTORY_LIMIT):
+        return self.inventory_at(None, page_limit=page_limit)
 
-    def inventory_at(self, expected_token):
+    def inventory_at(self, expected_token, *, page_limit=INVENTORY_LIMIT):
         """Pin even the first transport page when the caller already has a reviewed token."""
+        if page_limit is not None and (type(page_limit) is not int or not 1 <= page_limit <= INVENTORY_LIMIT):
+            raise MemoryClientError('invalid_request')
         items = []
         cursor = total = None
         token = expected_token
+        use_limit = page_limit
         while True:
             request = {'expected_token': token} if token is not None else {}
             if cursor is not None:
                 request['after_id'] = cursor
-            response = self._call('inventory', **request)
+            if use_limit is not None:
+                request['limit'] = use_limit
+            try:
+                response = self._call('inventory', **request)
+            except MemoryClientError as exc:
+                if (use_limit is not None and exc.code == 'invalid_request'
+                        and isinstance(exc.detail, str) and 'does not accept limit' in exc.detail):
+                    # Safe read-only fallback for a pre-deploy Lambda that predates optional `limit`.
+                    use_limit = None
+                    continue
+                raise
             if not {'token', 'items', 'next_after_id', 'total'} <= response.keys():
                 raise MemoryClientError('snapshot_incomplete')
             if cursor is None:
@@ -202,9 +215,10 @@ class CloudStore:
                 if token is None:
                     token = response['token']
             page = response['items']
+            max_page = use_limit if use_limit is not None else 32
             if (not _token(token) or response['token'] != token or type(total) is not int or total < 0
                     or type(response['total']) is not int or response['total'] != total
-                    or not isinstance(page, list) or len(page) > 32 or not all(_item(entry) for entry in page)):
+                    or not isinstance(page, list) or len(page) > max_page or not all(_item(entry) for entry in page)):
                 raise MemoryClientError('snapshot_incomplete')
             for item in page:
                 if cursor is not None and item['id'] <= cursor:

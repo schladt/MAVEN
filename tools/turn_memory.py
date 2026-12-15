@@ -28,32 +28,133 @@ class LocalApplication:
             self._unbound_client.close()
             self._unbound_client = None
 
+    def _open_checked(self, cwd, root, selected, binding, replica, *, use_home=False, delivering=False):
+        ensure_available(self.home, root)
+        if selected != select_project(cwd, self.home, use_home=use_home) or load_project(root) != binding:
+            raise ProjectError('workspace selection changed')
+        if self.env.exists() or self.env.is_symlink():
+            from tools.memory.environment import load_environment
+            values = load_environment(self.env)
+            context = {k: values.get('MAVEN_MEMORY_' + k.upper()) for k in ('instance_id', 'recovery_epoch')}
+            if not delivering or context['instance_id'] != binding['instance_id']:
+                require_binding(binding, context)
+            elif context['recovery_epoch'] != binding['recovery_epoch']:
+                self.close()  # Never deliver markers using a cached client from an earlier epoch.
+        store = LocalStore(root, selected['project_id'])
+        store.selection = selected
+        store.binding = binding
+        store.replica = replica
+        return store
+
     @contextmanager
-    def local(self, cwd, *, project_id=None, use_home=False, delivering=False):
+    def local(self, cwd, *, project_id=None, use_home=False, delivering=False, exclusive=False):
         selected = select_project(cwd, self.home, use_home=use_home)
         if not selected or project_id is not None and project_id != selected['project_id']:
             raise ProjectError('workspace does not select the requested project')
         root = Path(selected['root'])
         binding = load_project(root)
         replica = Replica(self.home, binding['instance_id'])
-        with replica.locked(), project_binding_lock(self.home, root):
-            ensure_available(self.home, root)
-            if selected != select_project(cwd, self.home, use_home=use_home) or load_project(root) != binding:
-                raise ProjectError('workspace selection changed')
-            if self.env.exists() or self.env.is_symlink():
-                from tools.memory.environment import load_environment
-                values = load_environment(self.env)
-                context = {k: values.get('MAVEN_MEMORY_' + k.upper()) for k in ('instance_id', 'recovery_epoch')}
-                if not delivering or context['instance_id'] != binding['instance_id']:
-                    require_binding(binding, context)
-                elif context['recovery_epoch'] != binding['recovery_epoch']:
-                    self.close()  # Never deliver markers using a cached client from an earlier epoch.
-            store = LocalStore(root, selected['project_id'])
-            store.selection = selected
-            store.binding = binding
-            store.replica = replica
+        with replica.locked(shared=not exclusive), project_binding_lock(self.home, root):
+            store = self._open_checked(cwd, root, selected, binding, replica, use_home=use_home, delivering=delivering)
             replica.protect(store, delivering=delivering)
             yield store
+
+    @contextmanager
+    def reconcile_store(self, cwd, *, project_id=None, use_home=False):
+        """Acquire filesystem locks only for brief local steps, never across cloud HTTP calls."""
+        with self.local(cwd, project_id=project_id, use_home=use_home, delivering=True) as live:
+            root = live.root
+            binding = live.binding
+            selection = live.selection
+            replica = live.replica
+            brief_id = live.brief_id
+            path = live.path
+            pid = live.project_id
+        yield _ReconcileStore(self, cwd, pid, use_home, root, binding, selection, replica, brief_id, path), (root, binding)
+
+
+class _UnlockedReplica:
+    """Adapter that runs terminal marker delivery without holding locks over cloud HTTP."""
+    def __init__(self, replica, open_store, project_id):
+        self._replica = replica
+        self._open_store = open_store
+        self._project_id = project_id
+        self.home = replica.home
+        self.instance_id = replica.instance_id
+        self.path = replica.path
+
+    def receive(self, store, cloud):
+        self._replica.receive_unlocked(self._open_store, cloud, self._project_id)
+
+    def targets(self):
+        return self._replica.targets()
+
+
+class _ReconcileStore:
+    """Short-locked LocalStore facade so AWS reconcile calls never starve other local projects."""
+    def __init__(self, app, cwd, project_id, use_home, root, binding, selection, replica, brief_id, path):
+        self._app = app
+        self._cwd = cwd
+        self.project_id = project_id
+        self._use_home = use_home
+        self.root = root
+        self.binding = binding
+        self.selection = selection
+        self.brief_id = brief_id
+        self.path = path
+        self.replica = _UnlockedReplica(replica, self._open_for_receive, project_id)
+        self._replica = replica
+
+    @contextmanager
+    def _open_for_receive(self):
+        """Caller already holds replica.locked(shared=False); keep strict lock order."""
+        with project_binding_lock(self._app.home, self.root):
+            live = self._app._open_checked(self._cwd, self.root, self.selection, self.binding, self._replica,
+                                           use_home=self._use_home, delivering=True)
+            yield live
+
+    @contextmanager
+    def _short(self):
+        with self._app.local(self._cwd, project_id=self.project_id, use_home=self._use_home, delivering=True) as live:
+            if (live.root, live.binding, live.selection) != (self.root, self.binding, self.selection):
+                raise StaleView('project binding changed during reconcile')
+            yield live
+
+    def inventory(self, *args, **kwargs):
+        with self._short() as live:
+            return live.inventory(*args, **kwargs)
+
+    def read(self, *args, **kwargs):
+        with self._short() as live:
+            return live.read(*args, **kwargs)
+
+    def lookup(self, *args, **kwargs):
+        with self._short() as live:
+            return live.lookup(*args, **kwargs)
+
+    def apply(self, *args, **kwargs):
+        with self._short() as live:
+            return live.apply(*args, **kwargs)
+
+    def handoff_digest(self, *args, **kwargs):
+        with self._short() as live:
+            return live.handoff_digest(*args, **kwargs)
+
+    def receipt_view(self, *args, **kwargs):
+        with self._short() as live:
+            return live.receipt_view(*args, **kwargs)
+
+    def proposal_target(self, *args, **kwargs):
+        with self._short() as live:
+            return live.proposal_target(*args, **kwargs)
+
+    def routing_records(self, *args, **kwargs):
+        with self._short() as live:
+            return list(live.routing_records(*args, **kwargs))
+
+    def install_redactions(self, *args, **kwargs):
+        with self._short() as live:
+            return live.install_redactions(*args, **kwargs)
 
 
 def _cohort(binding):

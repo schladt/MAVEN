@@ -61,6 +61,9 @@ class ReconciliationBoundaryTests(unittest.TestCase):
         with patch.object(service, 'configuration', return_value=CONFIG), patch.object(service, 'make_store') as provider:
             for action, body in [('inventory', {**base, 'after_id': str(uuid4())}), ('inventory', TARGET),
                                  ('inventory', {**base, 'scope': 'all'}),
+                                 ('inventory', {**base, 'limit': 0}), ('inventory', {**base, 'limit': 1001}),
+                                 ('inventory', {**base, 'limit': True}), ('inventory', {**base, 'limit': '10'}),
+                                 ('inventory', {**base, 'limit': 10.0}),
                                  ('apply', {**versioned, 'expected_token': TOKEN, 'changes': [record, record]}),
                                  ('apply', {**versioned, 'expected_token': TOKEN, 'changes': [dict(record, record={
                                      **record['record'], 'data': {'password': 'prohibited'}})]}),
@@ -150,6 +153,68 @@ class ReconciliationBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(MemoryClientError, 'context_stale'):
             status(client)
         client.invoke.assert_called_once_with('/v1/reconcile/status', TARGET)
+
+    def test_inventory_falls_back_cleanly_on_predeploy_lambda_and_allows_large_response(self):
+        from tools.memory.client import MemoryClient
+        items = sorted((summarize(entity(f'item {i}')) for i in range(35)), key=lambda row: row['id'])
+        calls = []
+        def invoke(route, body):
+            self.assertEqual(route, '/v1/reconcile/inventory')
+            calls.append(dict(body))
+            if 'limit' in body:
+                raise MemoryClientError('invalid_request',
+                                        detail='request does not accept limit; allowed: after_id, expected_token, instance_id, project_id, recovery_epoch')
+            after = body.get('after_id')
+            remaining = [row for row in items if after is None or row['id'] > after]
+            page = remaining[:32]
+            return ready({'token': TOKEN, 'total': len(items), 'items': page,
+                          'next_after_id': page[-1]['id'] if len(remaining) > 32 else None})
+        client = Mock(config=CONFIG)
+        client.invoke.side_effect = invoke
+        cloud = CloudStore(client, PROJECT)
+        result = cloud.inventory()
+        self.assertEqual(result['items'], items)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0]['limit'], 1000)
+        self.assertNotIn('limit', calls[1])
+        self.assertNotIn('limit', calls[2])
+
+        # Verify MemoryClient._post allows >256 KiB up to 655360 B on /v1/reconcile/inventory.
+        class FakeResponse:
+            status_code = 200
+            def __init__(self, payload):
+                self._payload = payload
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def iter_content(self, size):
+                for i in range(0, len(self._payload), size):
+                    yield self._payload[i:i + size]
+
+        session = Mock()
+        session.get_credentials.return_value.get_frozen_credentials.return_value = Mock(
+            access_key='a', secret_key='b', token=None)
+        mc = MemoryClient({
+            'region': 'us-east-1', 'database': 'maven', 'schema_version': 2,
+            'instance_id': CONFIG['instance_id'], 'recovery_epoch': CONFIG['recovery_epoch'],
+            'endpoint': 'https://example123.execute-api.us-east-1.amazonaws.com',
+            'client_role_arn': 'arn:aws:iam::123456789012:role/memory-client',
+            'admin_role_arn': 'arn:aws:iam::123456789012:role/memory-admin',
+            'approval_role_arn': 'arn:aws:iam::123456789012:role/memory-approval',
+            'cluster_arn': 'arn:aws:rds:us-east-1:123456789012:cluster:memory',
+            'app_secret_arn': 'arn:aws:secretsmanager:us-east-1:123456789012:secret:memory-app-example',
+            'admin_secret_arn': 'arn:aws:secretsmanager:us-east-1:123456789012:secret:memory-admin-example',
+            'journal_bucket': 'synthetic-memory-recovery',
+            'skill_bucket': 'synthetic-memory-skills',
+        }, session)
+        self.addCleanup(mc.close)
+        ok_body = json.dumps({'status': 'ready', 'data': {'pad': 'x' * 400_000}}).encode()
+        too_big = json.dumps({'status': 'ready', 'data': {'pad': 'x' * 700_000}}).encode()
+        with patch.object(mc.http, 'post', return_value=FakeResponse(ok_body)):
+            code, parsed = mc._post('/v1/reconcile/inventory', {}, 10.0)
+            self.assertEqual((code, parsed['status']), (200, 'ready'))
+        with patch.object(mc.http, 'post', return_value=FakeResponse(too_big)):
+            with self.assertRaisesRegex(MemoryClientError, 'invalid_service_response'):
+                mc._post('/v1/reconcile/inventory', {}, 10.0)
 
 
 class TaxonomyTransactionTests(unittest.TestCase):
@@ -428,16 +493,48 @@ class PostgreSQLReconciliationTests(PostgreSQLReconciliationFixture):
     def test_paged_inventory_compact_and_read_complete_in_caller_order(self):
         batch = [entity(f'title {i}', body='never load full bodies for inventory' * 480) for i in range(39)]
         token = self.cloud.apply(batch, self.cloud.inventory()['token'])['token']
+        expected = sorted(map(summarize, batch), key=lambda x: x['id'])
+        # Updated client requests limit=1000 and retrieves all 39 items in one call.
         self.client.actions.clear()
         inventory = self.cloud.inventory()
-        self.assertEqual(self.client.actions, ['inventory', 'inventory'])
-        self.assertEqual(inventory['items'], sorted(map(summarize, batch), key=lambda x: x['id']))
+        self.assertEqual(self.client.actions, ['inventory'])
+        self.assertEqual(inventory['items'], expected)
         self.assertLess(len(canonical(inventory)), len(canonical(batch)) // 8)
+        # Un-updated client omitting `limit` keeps legacy <=32-item pages (2 calls for 39 items).
+        self.client.actions.clear()
+        legacy = self.cloud.inventory(page_limit=None)
+        self.assertEqual(self.client.actions, ['inventory', 'inventory'])
+        self.assertEqual(legacy['items'], expected)
+        # SQL rejects out-of-range or non-integer limits directly as well.
+        for bad in (0, 1001, '10', True, 1.5):
+            raw = self.conn.json(SQLTransport.expression('inventory', {**TARGET, 'project_id': self.project, 'limit': bad}))
+            self.assertEqual(raw['result']['status'], 'invalid_request')
         ids = [env['record']['id'] for env in reversed(batch)]
+        self.client.actions.clear()
         self.assertEqual(self.cloud.read(ids, token), list(reversed(batch)))
-        self.assertEqual(self.client.actions[2:], ['read', 'read'])
+        self.assertEqual(self.client.actions, ['read', 'read'])
         with self.assertRaisesRegex(MemoryClientError, 'record_unavailable'):
             self.cloud.read([ids[0], str(uuid4())], token)
+
+    def test_inventory_byte_bound_and_legacy_status_unchanged(self):
+        # Insert enough large skill summaries (>524288 B serialized) that limit=1000 splits by bytes.
+        skills = [make_change(None, 'skill', {'name': f'Skill {i:04d} ' + 'n' * 100,
+                              'when_to_use': 'w' * 390, 'steps': ['Run'], 'verification': 'Done'},
+                              'initial', record_id=str(uuid4())) for i in range(700)]
+        token = self.cloud.inventory()['token']
+        for start in range(0, len(skills), 50):
+            token = self.cloud.apply(skills[start:start + 50], token)['token']
+        self.client.actions.clear()
+        page1 = self.conn.json(SQLTransport.expression('inventory', {**TARGET, 'project_id': self.project, 'limit': 1000}))['result']
+        self.assertLess(len(page1['items']), 700)
+        self.assertGreater(len(page1['items']), 100)
+        self.assertIsNotNone(page1['next_after_id'])
+        self.assertLessEqual(len(canonical(page1).encode()), 540_000)
+        full = self.cloud.inventory()
+        self.assertEqual(len(full['items']), 700)
+        self.assertEqual(full['items'], sorted(map(summarize, skills), key=lambda x: x['id']))
+        self.assertGreaterEqual(len(self.client.actions), 2)
+        self.assertEqual(status(self.client), {**TARGET, 'capability': 'project_reconcile_v1'})
 
     def test_waiting_reader_and_second_writer_see_new_different_id(self):
         token = self.cloud.inventory()['token']

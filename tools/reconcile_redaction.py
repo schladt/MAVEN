@@ -76,7 +76,7 @@ class Replica:
         self.path = self.directory / (self.instance_id + '.sqlite3')
 
     @contextmanager
-    def locked(self):
+    def locked(self, *, shared=False):
         if self.home != self.home.resolve():
             _unsafe()
         _directory(self.home, private=False)
@@ -85,7 +85,7 @@ class Replica:
         lock = self.directory / (self.instance_id + '.lock')
         if _exists(lock):
             _file(lock)
-        with private_lock(self.directory, lock.name, timeout=LOCK_TIMEOUT):
+        with private_lock(self.directory, lock.name, shared=shared, timeout=LOCK_TIMEOUT):
             yield
 
     def _db(self):
@@ -148,18 +148,8 @@ class Replica:
         if retired and not delivering:
             raise SetupPending('Project identity is permanently retired. Unreviewed local work is not uploaded.')
 
-    def receive(self, store, cloud):
-        seen = set()
-
-        def receive_project(project):
-            if project not in seen:
-                for page in cloud.marker_pages(project):
-                    self.remember(page)
-                seen.add(project)
-            return self.targets()
-
-        targets = receive_project(store.project_id)
-        _sweep_preserved(self.home, self.instance_id, targets, cloud.retired_bundles, receive_project)
+    def _apply_received(self, store, targets, bundle_check, receive_project):
+        _sweep_preserved(self.home, self.instance_id, targets, bundle_check, receive_project)
         targets = self.targets()
         if not targets:
             return
@@ -171,10 +161,77 @@ class Replica:
             _owned_dir(admin_dir)
             with setup_lock(admin_dir):
                 _sweep_admin(self.home, self.instance_id, targets)
-        _sweep_root(store.root, store.project_id, targets, cloud.retired_bundles)
+        _sweep_root(store.root, store.project_id, targets, bundle_check)
         if {'kind': 'project', 'id': store.project_id} in targets:
             _sweep_home(self.home, self.instance_id, targets)
             raise SetupPending('Terminal markers applied. Project identity is permanently retired; offline copies remain unverified.')
+
+    def receive(self, store, cloud):
+        seen = set()
+
+        def receive_project(project):
+            if project not in seen:
+                for page in cloud.marker_pages(project):
+                    self.remember(page)
+                seen.add(project)
+            return self.targets()
+
+        targets = receive_project(store.project_id)
+        self._apply_received(store, targets, cloud.retired_bundles, receive_project)
+
+    def receive_unlocked(self, open_store, cloud, project_id):
+        """Deliver terminal markers without holding any filesystem lock across cloud HTTP calls."""
+        fetched_projects = {project_id: list(cloud.marker_pages(project_id))}
+        fetched_bundles = {}
+        incoming = [redaction_target(t) for page in fetched_projects[project_id] for t in page]
+        with self.locked(shared=True):
+            existing = self.targets()
+            existing_keys = {(t['kind'], t['id'], t.get('project_id', '')) for t in existing}
+            has_new = any((t['kind'], t['id'], t.get('project_id', '')) not in existing_keys for t in incoming)
+            switches_dir = self.home / 'runtime' / 'project-switches'
+            has_switches = _exists(switches_dir) and any(
+                re.fullmatch(_UUID + r'\.json', p.name) for p in switches_dir.iterdir()
+            ) if _exists(switches_dir) and switches_dir.is_dir() else _exists(switches_dir)
+            if not has_new and not existing and not has_switches:
+                return
+
+        class _NeedFetch(Exception):
+            pass
+
+        for _ in range(4):
+            need_projects = set()
+            need_bundles = set()
+            try:
+                with self.locked(shared=False), open_store() as store:
+                    for pages in fetched_projects.values():
+                        for page in pages:
+                            self.remember(page)
+
+                    def receive_project(project):
+                        if project not in fetched_projects:
+                            need_projects.add(project)
+                            raise _NeedFetch()
+                        return self.targets()
+
+                    def bundle_check(batch):
+                        missing = [h for h in batch if h not in fetched_bundles]
+                        if missing:
+                            need_bundles.update(missing)
+                            raise _NeedFetch()
+                        return {i for i, h in enumerate(batch) if fetched_bundles[h]}
+
+                    self._apply_received(store, self.targets(), bundle_check, receive_project)
+                    return
+            except _NeedFetch:
+                for project in sorted(need_projects):
+                    fetched_projects[project] = list(cloud.marker_pages(project))
+                pending = sorted(need_bundles - fetched_bundles.keys())
+                for start in range(0, len(pending), 50):
+                    batch = pending[start:start + 50]
+                    retired = cloud.retired_bundles(batch)
+                    for i, sha in enumerate(batch):
+                        fetched_bundles[sha] = i in retired
+        raise SetupPending('Local redaction evidence changed concurrently. Start a fresh reconcile inspection.')
 
 
 def _index(targets):
@@ -447,9 +504,12 @@ def _forget_project_name(private, project):
     path = private / 'project-name.json'
     if not _exists(path):
         return 0
-    if _json(path).get('project_id') != project:
-        _unsafe()
-    path.unlink()
+    try:
+        if _json(path).get('project_id') != project:
+            _unsafe()
+        path.unlink()
+    except FileNotFoundError:
+        return 0
     return 1
 
 

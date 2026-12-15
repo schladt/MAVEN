@@ -204,19 +204,19 @@ def create_server(application=None):
                         ids: list[str] | None = None, choices: list[Choice] | None = None,
                         after_id: str | None = None, limit: int = 100, use_home: bool = False,
                         review_cursor: str | None = None, review_receipt: str | None = None,
+                        apply_cursor: str | None = None,
                         groups: list[list[str]] | None = None,
                         interactive_login: bool = False, include_history: bool = False) -> dict[str, Any]:
-        """Leader only for every action. Start review without tokens or cursor; inspect is optional, not a prerequisite. Read every page; continue with its review_cursor and both original tokens. Apply requires those tokens, the final review_receipt and explicit reasoned choices; optional groups stay atomic. After reconnect or snapshot change, review afresh. Read and verify remain available independently."""
+        """Leader only for every action. Start review without tokens or cursor; inspect is optional, not a prerequisite. Read every page; continue with its review_cursor and both original tokens. Apply requires those tokens, the final review_receipt and explicit reasoned choices; optional groups stay atomic. If a large apply returns apply_in_progress with an apply_cursor, continue with action="apply", the returned local_token, cloud_token and apply_cursor only (no choices/receipt). After reconnect, error or snapshot change, review afresh. Read and verify remain available independently."""
         require_reconcile_leader()
         from tools.memory.reconcile_cloud import CloudStore
-        from tools.project import load_project, require_binding
+        from tools.project import require_binding
 
         original_binding = None
 
         def run(*, fresh=False):
             nonlocal original_binding
-            with app.local(cwd, project_id=project_id, use_home=use_home, delivering=True) as store:
-                binding = (store.root, load_project(store.root))
+            with app.reconcile_store(cwd, project_id=project_id, use_home=use_home) as (store, binding):
                 if fresh and binding != original_binding:
                     raise StaleView('project changed during sign-in')
                 original_binding = binding
@@ -243,7 +243,8 @@ def create_server(application=None):
                 if action == 'read':
                     return read_details(store, cloud, ids or [], local_token, cloud_token, include_history=include_history)
                 return apply_project(store, cloud, [c.model_dump(exclude_none=True) for c in choices or []],
-                                     local_token, cloud_token, review_receipt, groups=groups or ())
+                                     local_token, cloud_token, review_receipt, groups=groups or (),
+                                     apply_cursor=apply_cursor)
 
         interrupted = {}
         try:

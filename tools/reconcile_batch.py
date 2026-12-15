@@ -1,21 +1,28 @@
 """Whole-project review receipts and bounded transport of explicit decisions. No sync cursor on disk."""
+from collections import OrderedDict
 from dataclasses import dataclass
 import hmac
 import json
 from secrets import token_bytes
 import sqlite3
+import time
+from uuid import uuid4
 
 from tools.memory.client import MemoryClientError
 from tools.memory.reconcile_transport import TAXONOMY_VERSION
 from tools.memory.validation import request_limit
 from tools.reconcile import _by_id, _details, _resolve, _views, inspect_views
 from tools.reconcile_local import StaleView
-from tools.reconcile_records import MAX_BATCH, TaxonomyError, canonical, record_uuid
+from tools.reconcile_records import MAX_BATCH, TaxonomyError, canonical, digest, record_uuid, summarize
 from tools.team_policy import require_reconcile_leader
 
 # Losing the MCP process invalidates receipts; never persist an authorization to apply.
 _REVIEW_KEY = token_bytes(32)
-_DISPLAY_BYTES = 12 * 1024
+_DISPLAY_BYTES = 64 * 1024
+_ENVELOPE_CACHE_BYTES = 16 * 1024 * 1024
+_APPLY_BUDGET_SECONDS = 60.0
+_APPLY_STATES: OrderedDict = OrderedDict()
+_APPLY_STATES_MAX = 4
 _ROUTE = '/v1/reconcile/apply'
 # These validated wire fields have fixed widths in every service request.
 _HEADER_BYTES = len(canonical({'changes': [], 'project_id': '0'*36, 'instance_id': '0'*36,
@@ -50,13 +57,13 @@ def review_project(local, cloud, *, local_token=None, cloud_token=None, review_c
     elif local_token is not None or cloud_token is not None:
         raise ReviewRequired('Start whole-project review without tokens; continue with its cursor and both tokens')
     page = inspect_views(local, cloud, after_id=after, local_token=local_token, cloud_token=cloud_token,
-                         include_agreed=True, limit=limit)
+                         include_agreed=True, limit=limit, use_cache=review_cursor is not None)
     items = page.pop('items')
     more = page.pop('next_after_id') is not None
-    # Reserve space for the trailing proof. Count escaped, pretty-printed JSON conservatively.
-    size = len(json.dumps(page, ensure_ascii=True, indent=2)) + 320
+    # Reserve space for the trailing proof. Count compact escaped JSON conservatively.
+    size = len(json.dumps(page, ensure_ascii=True, separators=(',', ':'))) + 256
     for i, item in enumerate(items):
-        width = len(json.dumps(item, ensure_ascii=True, indent=2)) + 16
+        width = len(json.dumps(item, ensure_ascii=True, separators=(',', ':'))) + 2
         if not i and size + width > _DISPLAY_BYTES:
             # The full skill index adds discovery hints that duplicate its summary. Never clip
             # an ID, digest, summary or side, and never claim a record body was reviewed.
@@ -66,7 +73,7 @@ def review_project(local, cloud, *, local_token=None, cloud_token=None, review_c
                                    for side in sides}, 'omitted_skill_hints': sides,
                         'read_id_for_details': item.get('both', item)['id']}
                 items[i] = item
-                width = len(json.dumps(item, ensure_ascii=True, indent=2)) + 16
+                width = len(json.dumps(item, ensure_ascii=True, separators=(',', ':'))) + 2
         if size + width > _DISPLAY_BYTES:
             if not i:
                 raise TaxonomyError('Inventory row exceeds the bounded review display; no review receipt issued')
@@ -170,9 +177,11 @@ def _schedule(local, cloud, choices, bundles, a, b, lt, ct):
             raise TaxonomyError('Each dependency group must contain only explicitly chosen IDs')
         for key in bundle[1:]:
             groups.join(bundle[0], key)
-    # Keep only lightweight metadata across the whole project. Envelopes (up to 512 KiB each)
-    # are read/merged again in bounded batches after ALL choices and constraints pass.
+    # Cache resolved envelopes within a bounded memory budget so normal applies do not
+    # re-download every envelope from the cloud twice; oversized sets re-read per batch.
     facts = {}
+    resolved_cache = {}
+    cached_bytes = 0
     for chunk in _chunks(choices):
         for key, entry, hashed in _resolve(local, cloud, chunk, a, b, lt, ct):
             record = entry['record']
@@ -180,9 +189,13 @@ def _schedule(local, cloud, choices, bundles, a, b, lt, ct):
             if kind == 'erased' and selected[key]['take'] != 'erasure':
                 raise TaxonomyError('Use an explicit erasure choice to propagate an existing marker')
             upload = b.get(key, {}).get('digest') != hashed
+            wire_size = len(canonical(entry).encode())
             facts[key] = _Fact(kind, _plan_task(record),
                                a.get(key, {}).get('digest') != hashed, upload,
-                               len(canonical(entry).encode()) if upload else 0)
+                               wire_size if upload else 0)
+            if cached_bytes + wire_size <= _ENVELOPE_CACHE_BYTES:
+                resolved_cache[key] = (entry, hashed)
+                cached_bytes += wire_size
     _dependencies(local, cloud, a, b, lt, ct, facts, groups)
     batches, current, size, uploads = [], [], _HEADER_BYTES, 0
     maximum = request_limit(_ROUTE)
@@ -198,38 +211,78 @@ def _schedule(local, cloud, choices, bundles, a, b, lt, ct):
         size += weight + bool(uploads and count)
         uploads += count
     batches.append(current)
-    return batches
+    return batches, resolved_cache
 
 
 def _digests(index):
     return {key: item['digest'] for key, item in index.items()}
 
 
-def apply_project(local, cloud, choices, local_token, cloud_token, review_receipt, *, groups=()):
+def apply_project(local, cloud, choices, local_token, cloud_token, review_receipt=None, *, groups=(),
+                  apply_cursor=None, budget=None):
     require_reconcile_leader()
-    _require_proof(review_receipt, local.project_id, local_token, cloud_token, 'complete')
     lt, ct = local_token, cloud_token
-    left, right = _views(local, cloud, lt, ct)
-    a, b = _by_id(left), _by_id(right)
-    batches = _schedule(local, cloud, choices, groups, a, b, lt, ct)
-    expected_a, expected_b = _digests(a), _digests(b)
-    completed = []
+    if apply_cursor is not None:
+        if review_receipt is not None or choices or groups:
+            raise ReviewRequired('Continue stepped apply with apply_cursor and its returned tokens only; '
+                                 'do not resend review_receipt, choices or groups')
+        try:
+            state_id, sep, proof = apply_cursor.partition('.')
+            if sep != '.':
+                raise ValueError('malformed cursor')
+            record_uuid(state_id)
+        except (AttributeError, ValueError):
+            raise ReviewRequired('Invalid or expired apply_cursor. Start a fresh whole-project review.') from None
+        # Consume state immediately so an old or interrupted cursor can never be replayed.
+        state = _APPLY_STATES.pop(state_id, None)
+        if (state is None or state['project_id'] != local.project_id
+                or state['local_path'] != str(local.path)):
+            raise ReviewRequired('Invalid or expired apply_cursor. Start a fresh whole-project review.')
+        _require_proof(proof, local.project_id, lt, ct, ['apply', state_id, state['next_idx'], state['plan_digest']])
+        a, b = state['a'], state['b']
+        expected_a, expected_b = state['expected_a'], state['expected_b']
+        batches, next_idx = state['batches'], state['next_idx']
+        completed, resolved_cache, plan_digest = state['completed'], state['resolved_cache'], state['plan_digest']
+    else:
+        _require_proof(review_receipt, local.project_id, lt, ct, 'complete')
+        left, right = _views(local, cloud, lt, ct, use_cache=True)
+        a, b = _by_id(left), _by_id(right)
+        batches, resolved_cache = _schedule(local, cloud, choices, groups, a, b, lt, ct)
+        plan_digest = digest([choices, [list(g) for g in groups]])
+        expected_a, expected_b = _digests(a), _digests(b)
+        next_idx = 0
+        completed = []
     phase = 'refresh'
     uploading, downloaded = [], []
+    deadline = time.monotonic() + (_APPLY_BUDGET_SECONDS if budget is None else budget)
+    step_batches = 0
     try:
-        for batch in batches:
-            left, right = _views(local, cloud, lt, ct)
-            a, b = _by_id(left), _by_id(right)
-            if _digests(a) != expected_a or _digests(b) != expected_b:
-                raise StaleView('Unexpected project changes')
+        while next_idx < len(batches):
+            batch = batches[next_idx]
+            phase = 'refresh'
+            # Check markers and both pinned tokens before every batch (or stepped continuation)
+            # instead of re-downloading the whole cloud inventory on each iteration.
+            if step_batches > 0 or apply_cursor is not None:
+                if local.replica is not None:
+                    local.replica.receive(local, cloud)
+                local.read([], lt)
+                cloud.read([], ct)
+            uncached = [c for c in batch if c['id'] not in resolved_cache]
+            fetched = {}
+            if uncached:
+                for key, entry, hashed in _resolve(local, cloud, uncached, a, b, lt, ct):
+                    fetched[key] = (entry, hashed)
             upload, download = [], []
-            for key, entry, hashed in _resolve(local, cloud, batch, a, b, lt, ct):
+            next_a, next_b = {}, {}
+            for choice in batch:
+                key = choice['id']
+                entry, hashed = resolved_cache.pop(key) if key in resolved_cache else fetched[key]
                 if expected_b.get(key) != hashed:
                     upload.append(entry)
-                    expected_b[key] = hashed
+                    next_b[key] = (hashed, summarize(entry))
                 if expected_a.get(key) != hashed:
                     download.append(entry)
-                    expected_a[key] = hashed
+                    next_a[key] = (hashed, summarize(entry))
             uploading = [e['record']['id'] for e in upload]
             downloaded = [e['record']['id'] for e in download]
             local.read([], lt)
@@ -243,16 +296,38 @@ def apply_project(local, cloud, choices, local_token, cloud_token, review_receip
             if result['changed'] != downloaded:
                 raise MemoryClientError('outcome_unknown')
             lt = result['token']
+            for key, (hashed, item) in next_b.items():
+                expected_b[key] = hashed
+                b[key] = item
+            for key, (hashed, item) in next_a.items():
+                expected_a[key] = hashed
+                a[key] = item
             completed.extend(c['id'] for c in batch)
+            next_idx += 1
+            step_batches += 1
+            uploading, downloaded = [], []
             phase = 'refresh'
+            if next_idx < len(batches) and time.monotonic() >= deadline:
+                state_id = str(uuid4())
+                _APPLY_STATES[state_id] = {
+                    'project_id': local.project_id, 'local_path': str(local.path),
+                    'a': a, 'b': b, 'expected_a': expected_a, 'expected_b': expected_b,
+                    'batches': batches, 'next_idx': next_idx, 'completed': completed,
+                    'resolved_cache': resolved_cache, 'plan_digest': plan_digest,
+                }
+                while len(_APPLY_STATES) > _APPLY_STATES_MAX:
+                    _APPLY_STATES.popitem(last=False)
+                cursor = state_id + '.' + _proof(local.project_id, lt, ct, ['apply', state_id, next_idx, plan_digest])
+                return {'status': 'apply_in_progress', 'project_id': local.project_id,
+                        'local_token': lt, 'cloud_token': ct, 'apply_cursor': cursor,
+                        'applied_ids': list(completed), 'batches': step_batches,
+                        'completed_batches': next_idx, 'total_batches': len(batches),
+                        'remaining_batches': len(batches) - next_idx, 'verified': False,
+                        'next_action': 'Continue applying remaining batches with action="apply", the returned local_token, cloud_token, and apply_cursor. Do not resend choices or edit records.'}
         phase = 'verify'
-        verified = inspect_views(local, cloud, verify=True, local_token=lt, cloud_token=ct)
-        if (verified['local_token'], verified['cloud_token']) != (lt, ct):
-            raise StaleView('Project changed during verification')
-        # Check actual final post-images, not just the number of remaining differences.
-        left, right = _views(local, cloud, lt, ct)
-        if _digests(_by_id(left)) != expected_a or _digests(_by_id(right)) != expected_b:
-            raise StaleView('Unexpected project changes')
+        # One fresh post-apply read of both stores checks tokens, handoffs, routing, and final digests.
+        verified = inspect_views(local, cloud, verify=True, local_token=lt, cloud_token=ct,
+                                 _expected_digests=(expected_a, expected_b))
         return {**verified, 'applied_ids': completed, 'batches': len(batches), 'verified': True}
     except (MemoryClientError, StaleView, ValueError, OSError, sqlite3.Error) as error:
         code = (error.code if isinstance(error, MemoryClientError) else 'view_conflict' if isinstance(error, StaleView)

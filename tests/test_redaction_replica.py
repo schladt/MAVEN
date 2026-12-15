@@ -290,6 +290,69 @@ class ReplicaTests(unittest.TestCase):
         with self.assertRaisesRegex(MemoryClientError, 'snapshot_incomplete'):
             cloud.retired_bundles(['0'*64])
 
+    def test_reconcile_http_does_not_block_other_projects_or_sweeps_and_observes_markers(self):
+        import threading
+        from tools.mcp.server import MavenApplication
+        from tools.reconcile import local_write
+        from tools.reconcile_batch import review_project
+
+        home = self.base / 'shared-home'
+        root_a, root_b = self.base / 'proj-a', self.base / 'proj-b'
+        for d in (home, root_a, root_b):
+            d.mkdir(mode=0o700)
+        proj_a, proj_b = uid(), uid()
+        save_private(root_a, '.maven/project.json', {**self.identity, 'schema': 2, 'root': str(root_a), 'project_id': proj_a})
+        save_private(root_b, '.maven/project.json', {**self.identity, 'schema': 2, 'root': str(root_b), 'project_id': proj_b})
+        LocalStore(root_a, proj_a).apply([self.edit], LocalStore(root_a, proj_a).inventory()['token'])
+
+        entered_http = threading.Event()
+        release_http = threading.Event()
+        marker_targets = []
+
+        client = Mock(config=self.identity)
+        def invoke(route, request):
+            validate(route, request)
+            if route == '/v1/reconcile/markers':
+                return {'status': 'ready', 'data': {'total': len(marker_targets), 'targets': list(marker_targets), 'more': False, 'token': 'a'*64}}
+            if route == '/v1/reconcile/inventory':
+                entered_http.set()
+                self.assertTrue(release_http.wait(timeout=5.0))
+                return {'status': 'ready', 'data': {'token': 'b'*64, 'items': [], 'next_after_id': None, 'total': 0}}
+            if route == '/v1/reconcile/read':
+                return {'status': 'ready', 'data': {'token': 'b'*64, 'records': [], 'remaining': 0}}
+            raise MemoryClientError('unsupported_operation')
+        client.invoke.side_effect = invoke
+
+        app = MavenApplication(home=home)
+        outcome = {}
+        def run_reconcile():
+            try:
+                with app.reconcile_store(root_a, project_id=proj_a) as (store, _):
+                    outcome['result'] = review_project(store, CloudStore(client, proj_a))
+            except Exception as exc:
+                outcome['error'] = exc
+
+        worker = threading.Thread(target=run_reconcile)
+        worker.start()
+        self.assertTrue(entered_http.wait(timeout=5.0))
+
+        # While Project A is paused on AWS HTTP, Project B reads/writes locally without waiting.
+        app_b = MavenApplication(home=home)
+        with app_b.local(root_b, project_id=proj_b) as store_b:
+            tok = store_b.inventory()['token']
+            written = local_write(store_b, tok, 'entity', {'type': 'fixture', 'name': 'Unblocked write'}, 'concurrent', record_id=uid())
+            self.assertEqual(written['status'], 'local')
+
+        # Even an exclusive redaction sweep runs while Project A is waiting on HTTP.
+        sweep_reviewed(home, self.identity['instance_id'], [{'kind': 'project_record', 'project_id': proj_a, 'id': self.rid}],
+                       current_operation=uid())
+        release_http.set()
+        worker.join(timeout=5.0)
+        self.assertFalse(worker.is_alive())
+        # Project A's local token rotated when the sweep installed the erasure marker, so coexistence check fails closed.
+        self.assertIsInstance(outcome.get('error'), Exception)
+        self.assertNotIn(SENSITIVE.encode(), LocalStore(root_a, proj_a).path.read_bytes())
+
 
 @unittest.skipUnless(shutil.which('psql') and os.getenv('MAVEN_MEMORY_TEST_DSN')
                      and os.getenv('MAVEN_MEMORY_TEST_ALLOW_CREATE_DATABASE') == '1',

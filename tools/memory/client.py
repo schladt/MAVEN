@@ -268,7 +268,7 @@ class MemoryClient:
                 content = bytearray()
                 for chunk in response.iter_content(8192):
                     content.extend(chunk)
-                    if len(content) > (655360 if route == '/v1/reconcile/read' else MAX_RESPONSE):
+                    if len(content) > (655360 if route in ('/v1/reconcile/read', '/v1/reconcile/inventory') else MAX_RESPONSE):
                         raise MemoryClientError('invalid_service_response')
                 try:
                     result = json.loads(content)

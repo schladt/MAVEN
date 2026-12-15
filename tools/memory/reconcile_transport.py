@@ -8,6 +8,7 @@ from .validation import MemoryError, canonical, fields, invalid, string_list, uu
 
 TOKEN = re.compile(r'[0-9a-f]{64}\Z')
 TAXONOMY_VERSION = 2
+INVENTORY_LIMIT = 1000
 
 
 def validate_request(route, request):
@@ -20,7 +21,7 @@ def validate_request(route, request):
     if action != 'status':
         required.add('project_id')
     if action == 'inventory':
-        optional.update(('after_id', 'expected_token'))
+        optional.update(('after_id', 'expected_token', 'limit'))
     elif action == 'markers':
         optional.update(('after_id', 'after_kind', 'expected_token', 'bundle_hashes'))
     elif action in ('read', 'apply'):
@@ -40,6 +41,10 @@ def validate_request(route, request):
     if 'expected_token' in request and (not isinstance(request['expected_token'], str)
                                         or not TOKEN.fullmatch(request['expected_token'])):
         invalid('invalid cloud view token')
+    if 'limit' in request:
+        limit = request['limit']
+        if type(limit) is not int or not 1 <= limit <= INVENTORY_LIMIT:
+            invalid(f'limit must be an integer from 1 to {INVENTORY_LIMIT}')
     if action == 'markers':
         paging = {'after_id', 'after_kind', 'expected_token'} & request.keys()
         if paging and (len(paging) != 3 or 'bundle_hashes' in request

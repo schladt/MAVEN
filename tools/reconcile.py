@@ -1,6 +1,7 @@
 """Project-scoped helpers for the reconcile skill. No session, background loop or sync cursor."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 import stat
@@ -120,13 +121,36 @@ def local_write(store, expected_token, kind, data, reason, *, record_id=None, er
     return {'status': 'local', 'id': record_id, **result, 'cloud_checked': False}
 
 
-def _views(local, cloud, local_token=None, cloud_token=None):
+# Ephemeral in-process pinned snapshot cache (never persisted). Every cache hit still
+# enforces marker-first delivery and verifies both live tokens before reusing entries.
+_SNAPSHOT_CACHE: OrderedDict = OrderedDict()
+_SNAPSHOT_CACHE_MAX = 4
+_SNAPSHOT_ITEM_LIMIT = 50_000
+
+
+def _snapshot_key(local, cloud, local_token, cloud_token):
+    cfg = getattr(getattr(cloud, 'client', None), 'config', None) or {}
+    cloud_scope = ((cfg.get('instance_id'), cfg.get('recovery_epoch')) if cfg
+                   else (str(getattr(cloud, 'path', id(cloud))),))
+    return (str(local.path), local.project_id, cloud_scope, local_token, cloud_token)
+
+
+def _views(local, cloud, local_token=None, cloud_token=None, *, use_cache=False):
     require_reconcile_leader()
     # The signed marker-only route remains available even when ordinary project
     # access is forbidden. Never read/disclose either live inventory or upload a
     # reviewed payload before durably accepting this delivery.
     if local.replica is not None:
         local.replica.receive(local, cloud)
+    if use_cache and local_token is not None and cloud_token is not None:
+        key = _snapshot_key(local, cloud, local_token, cloud_token)
+        cached = _SNAPSHOT_CACHE.get(key)
+        if cached is not None:
+            local.read([], local_token)
+            cloud.read([], cloud_token)
+            local.read([], local_token)
+            _SNAPSHOT_CACHE.move_to_end(key)
+            return {'token': local_token, 'items': list(cached[0])}, {'token': cloud_token, 'items': list(cached[1])}
     left = local.inventory()
     if local_token is not None and left['token'] != local_token:
         raise StaleView('local project changed; inspect again')
@@ -136,14 +160,21 @@ def _views(local, cloud, local_token=None, cloud_token=None):
         raise StaleView('cloud project changed; inspect again')
     # A matching local token on both sides of the cloud read proves that the snapshots coexisted.
     local.read([], left['token'])
+    if len(left['items']) + len(right['items']) <= _SNAPSHOT_ITEM_LIMIT:
+        key = _snapshot_key(local, cloud, left['token'], right['token'])
+        _SNAPSHOT_CACHE[key] = (tuple(left['items']), tuple(right['items']))
+        _SNAPSHOT_CACHE.move_to_end(key)
+        while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX:
+            _SNAPSHOT_CACHE.popitem(last=False)
     return left, right
 
 
 def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local_token=None, cloud_token=None,
-                  include_agreed=False):
+                  include_agreed=False, use_cache=False, _expected_digests=None):
     if not 1 <= limit <= 200 or bool(local_token) != bool(cloud_token) or (after_id and not local_token):
         raise ValueError('invalid page or missing pinned view')
-    left, right = _views(local, cloud, local_token, cloud_token)
+    left, right = _views(local, cloud, local_token, cloud_token,
+                         use_cache=use_cache and not verify and local_token is not None and cloud_token is not None)
     a, b = _by_id(left), _by_id(right)
     inbox = None
     if after_id is None and hasattr(cloud, 'handoff') and (verify or not local_token and not cloud_token):
@@ -166,6 +197,13 @@ def inspect_views(local, cloud, *, verify=False, after_id=None, limit=100, local
             result['routing'] = {'status': 'not_supported'}
         else:
             result['routing'] = publish(local, cloud, left['token'], right['token'], a, b)
+    if _expected_digests is not None:
+        if (left['token'], right['token']) != (local_token, cloud_token):
+            raise StaleView('Project changed during verification')
+        expected_a, expected_b = _expected_digests
+        if ({k: v['digest'] for k, v in a.items()} != expected_a
+                or {k: v['digest'] for k, v in b.items()} != expected_b):
+            raise StaleView('Unexpected project changes')
     if verify or not different and not include_agreed:
         return result
     if after_id is not None and after_id not in a and after_id not in b:
@@ -199,7 +237,7 @@ def _details(local, cloud, ids, a, b, local_token, cloud_token):
 
 
 def read_details(local, cloud, ids, local_token, cloud_token, *, include_history=False):
-    left, right = _views(local, cloud, local_token, cloud_token)
+    left, right = _views(local, cloud, local_token, cloud_token, use_cache=True)
     a, b = _details(local, cloud, ids, _by_id(left), _by_id(right), local_token, cloud_token)
     # Validate complete envelopes against the reviewed digests before projecting what the caller asked for.
     def visible(entry):

@@ -115,6 +115,54 @@ class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(step, error['next_action'])
             self.assertEqual((local.inventory(), cloud.inventory()), before)
 
+    async def test_mcp_reconcile_stepped_apply_cursor_completes_and_verifies(self):
+        from unittest.mock import Mock
+        from tools.mcp.server import MavenApplication, create_server
+        from tools.reconcile_local import LocalStore
+        from tools.reconcile_records import make_change
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home, root, remote = base / 'installation', base / 'local', base / 'cloud'
+            for folder in (home, root, remote):
+                folder.mkdir(mode=0o700)
+            identity = {'instance_id': str(uuid4()), 'recovery_epoch': str(uuid4())}
+            project = str(uuid4())
+            save_private(root, '.maven/project.json', {**identity, 'schema': 2, 'root': str(root), 'project_id': project})
+            local, cloud = LocalStore(root, project), LocalStore(remote, project)
+            records = [make_change(None, 'entity', {'type': 'fixture', 'name': f'Item {i}'}, 'Fixture', record_id=str(uuid4()))
+                       for i in range(60)]
+            for start in range(0, len(records), 50):
+                local.apply(records[start:start + 50], local.inventory()['token'])
+            cloud.marker_pages = lambda _p=None: iter([[]])
+            app = MavenApplication(home=home)
+            app._unbound_client = Mock(config=identity)
+            server = create_server(app)
+            with patch('tools.memory.reconcile_cloud.CloudStore', return_value=cloud), \
+                    patch('tools.reconcile_batch._APPLY_BUDGET_SECONDS', 0.0):
+                rev = await server.call_tool('maven_reconcile', {
+                    'cwd': str(root), 'project_id': project, 'action': 'review', 'limit': 200})
+                self.assertFalse(rev.is_error)
+                r = rev.structured_content
+                self.assertIn('review_receipt', r)
+                choices = [{'id': e['record']['id'], 'take': 'local', 'reason': 'Reviewed'} for e in records]
+                step1 = await server.call_tool('maven_reconcile', {
+                    'cwd': str(root), 'project_id': project, 'action': 'apply',
+                    'local_token': r['local_token'], 'cloud_token': r['cloud_token'],
+                    'review_receipt': r['review_receipt'], 'choices': choices})
+                self.assertFalse(step1.is_error)
+                s1 = step1.structured_content
+                self.assertEqual((s1['status'], s1['completed_batches'], s1['remaining_batches']),
+                                 ('apply_in_progress', 1, 1))
+                step2 = await server.call_tool('maven_reconcile', {
+                    'cwd': str(root), 'project_id': project, 'action': 'apply',
+                    'local_token': s1['local_token'], 'cloud_token': s1['cloud_token'],
+                    'apply_cursor': s1['apply_cursor']})
+                self.assertFalse(step2.is_error)
+                s2 = step2.structured_content
+                self.assertEqual((s2['status'], s2['verified'], s2['batches']), ('synced', True, 2))
+                self.assertEqual(len(cloud.inventory()['items']), 60)
+
     async def test_omp_worker_can_capture_but_only_a_leader_can_reconcile(self):
         from tools.harness import _mcp_change
         with tempfile.TemporaryDirectory() as directory:
