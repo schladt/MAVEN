@@ -35,7 +35,10 @@ class LiveSmoke(unittest.TestCase):
     def test_publication_without_collective(self):
         self._lifecycle(collective=False)
 
-    def _lifecycle(self, *, collective):
+    def test_native_fleet_dialog_defers_without_a_worker(self):
+        self._lifecycle(collective=False, dialog=True)
+
+    def _lifecycle(self, *, collective, dialog=False):
         hc, app, omp, sandbox = (shutil.which(x) for x in ('hc','herdr-app','omp','sandbox-exec'))
         if sys.platform != 'darwin' or not all((hc, app, omp, sandbox)):
             self.skipTest('isolated lifecycle smoke requires macOS with sandbox-exec, hc, herdr-app and omp on PATH')
@@ -62,8 +65,8 @@ class LiveSmoke(unittest.TestCase):
         provider = base/'fixture.js'
         shutil.copyfile(source/'tests/team_smoke_provider.js',provider)
         fleet = base/'maven-fleet.js'
-        template = (source/'maven_resources/templates/harness/maven-fleet.js').read_text()
-        fleet.write_text(template.replace('__MAVEN_FLEET_BIN__', json.dumps(str(bindir/'maven-fleet'))))
+        from tools.harness import _fleet_source
+        fleet.write_text(_fleet_source(source/'maven_resources/templates/harness/maven-fleet.js', bindir/'maven-fleet'))
         core_client = base/'client'/'hc'
         core_client.parent.mkdir()
         shutil.copy2(hc,core_client)
@@ -216,6 +219,79 @@ class LiveSmoke(unittest.TestCase):
         save_private(project,'.maven/project.json',dict(schema=2,root=str(project),project_id=project_id,
                      instance_id=str(uuid4()),recovery_epoch=str(uuid4())))
         configure_addresses(install, project, 'demo')
+        if dialog:
+            from contextlib import closing
+            from tools import address_local, address_registry, fleet_dispatch
+            from tools.project import load_project
+            from tools.reconcile_records import digest
+            leader, request = str(uuid4()), str(uuid4())
+            address_registry.enroll_machine(install, machine, 'box')
+            address_registry.stored_slug(install, project_id, 'demo')
+            address_local.register_leader(install, machine, project_id, leader)
+            binding = load_project(project)
+            seat = dict(machine_id=machine, project_id=project_id, profile='default', cwd=str(project),
+                        generation=0, session_id=leader, nickname='box', binding=digest([
+                            str(project), binding['instance_id'], binding['recovery_epoch']]))
+            with closing(LocalApplication()) as app, closing(fleet_dispatch._open(install)) as db:
+                queue = fleet_dispatch._Fleet(db, app, seat)
+                queue.submit(SimpleNamespace(request=request, origin='owner'),
+                             dict(title='Synthetic review', brief='Inspect only the disposable fixture.'))
+                labels = {'fixture':leader}
+                with launch._core(machine) as rpc:
+                    row = rpc('terminal.run', argv=[str(bindir/'omp'), '--trusted-extension', str(fleet),
+                              '--session-dir',str(base/'leader-sessions'), '--session-id',leader],
+                              cwd=str(project), name='fixture-leader', labels=labels, no_notify=True)
+                address = row['address']
+                self.addCleanup(end_owned, address, labels)
+                hc_run('wait',address,'--output','awaiting_selection','--timeout','5',check=False)
+                prime_editor(leader, address)
+                from tools.team_revival import editor_keys
+                with launch._core(machine) as rpc:
+                    rpc('terminal.keys', terminal=address, keys=editor_keys('/fleet pick'))
+                # A native modal emits blocked before its first screen paint.
+                # Wait for the rendered choices, not just the status sequence.
+                import time
+                deadline = time.monotonic() + 6
+                screen = read_screen(address)
+                while 'Decide later' not in screen and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    screen = read_screen(address)
+                self.assertIn('Synthetic review', screen, screen)
+                self.assertIn('Decide later', screen, screen)
+                self.assertIn('Cancel assignment', screen, screen)
+                with launch._core(machine) as rpc:
+                    rpc('terminal.keys', terminal=address, keys=['escape'])
+                hc_run('wait',address,'--output','awaiting_selection','--timeout','4',check=False)
+                pending = queue.view('queue', request=request)
+                self.assertEqual(pending['status'], 'awaiting_selection')
+                self.assertIsNone(pending['session_id'])
+                self.assertEqual(len(json.loads(hc_run('ls','--all').stdout)['terminals']), 1)
+                print('Native picker: Synthetic review / Decide later / Cancel assignment; Esc retained one deferred request.')
+                def keys(*sequence):
+                    with launch._core(machine) as rpc:
+                        rpc('terminal.keys', terminal=address, keys=list(sequence))
+                def rendered(text):
+                    hc_run('wait',address,'--output',text,'--timeout','6',check=False)
+                    screen = read_screen(address)
+                    self.assertIn(text, screen, screen)
+                    return screen
+                keys(*editor_keys('/fleet mode'))
+                menu = rendered('Choose leader or worker')
+                for label in ('Off ·', 'Auto ·', 'Ask ·', 'Always ·'):
+                    self.assertIn(label, menu)
+                keys('down','down','enter')
+                rendered('Saved for this project')
+                self.assertEqual(fleet_dispatch.delegation(install, machine, project_id)['mode'], 'ask')
+                keys(*editor_keys('synthetic routing question'))
+                dialog_screen = rendered('Delegate · worker')
+                self.assertIn('Handle here · leader', dialog_screen)
+                keys('enter')
+                rendered(f'Offline fixture turn finished {address}.')
+                self.assertEqual([i['request_id'] for i in queue.view('queue')['items']], [request])
+                print('Native mode picker: Off / Auto / Ask / Always. Ask → leader answered with no new assignment.')
+                print('Isolated native conditional deletion API (not invoked):',
+                      (home/f'conditional-sdk-{leader}-{address}').read_text())
+            return
         with LocalApplication().local(project,project_id=project_id) as store:
             local_write(store,store.orient()['token'],'task',dict(title='Synthetic launch',state='open',added_on='2026-12-11'),
                         'Synthetic smoke only',record_id=assignment)
@@ -262,6 +338,7 @@ class LiveSmoke(unittest.TestCase):
             # Check a real fresh challenge, not just the Collective grant or a transcript left on disk.
             proof = fleet_identity.observe(row['pid'], home=home)
             self.assertIsNotNone(proof)
+            self.assertEqual((proof['model']['provider'], proof['model']['id']), ('maven-fixture', 'worker'))
             for key in ('session_id','terminal','profile','role'):
                 self.assertEqual(proof[key],state[key])
             self.assertEqual(Path(proof['session_file']).resolve(strict=True),Path(state['session_file']))

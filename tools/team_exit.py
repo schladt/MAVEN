@@ -142,8 +142,26 @@ def _snapshot(directory, m, live, hello, task_state, *, preview_outputs, automat
             'A paused assignment needs a published incomplete or blocked handback. Do not send exit input.')
     return {k: m[k] for k in (*work.IDS, 'machine', 'profile', 'terminal', 'terminal_created_at', 'session_file', 'name')} | {
         'launch_id': m.get('launch_id'), 'pid': live['pid'], 'start': live['start'], 'report_sha256': p['sha256'],
+        **({'conversation_id': m['conversation_id']} if launch.is_agy(m) else {}),
         'context_call_id': ev['hello']['context_call_id'],
         **({'output_addendum_sha256': digest(addendum)} if addendum else {})}, addendum
+
+
+def _turn_observation(m, row, live):
+    if not launch.is_agy(m):
+        return row
+    # Herdr's editor state describes omp, not interactive Antigravity.
+    # The supervisor binds the child, process group, turn and native status.
+    foreground = live['foreground_pid']
+    require(type(foreground) is int and foreground > 0 and row.get('pid') == live['pid']
+            and (row.get('foreground') or {}).get('pid') == foreground,
+            'Antigravity no longer owns this foreground. Verify the supervisor and original child without typing.')
+    return {**row, 'turn': live['turn'], 'status': {'state': live['status']}, 'verified_foreground': foreground}
+
+
+def _in_foreground(m, row, identity):
+    expected = row['verified_foreground'] if launch.is_agy(m) else identity['pid']
+    return (row.get('foreground') or {}).get('pid') == expected
 
 
 def _terminal_turn(row):
@@ -213,8 +231,13 @@ def _advance(args, directory, m, row, revision, task_pin, target, addendum):
         require(args.confirm_no_dialog and args.confirm_no_hold,
                 'Check both hold sources and confirm the regular OMP editor has focus with no dialog. Prompt text is not owner input.')
     require(state in ('idle', 'done') and turn == request['settled_turn']
-            and (row.get('foreground') or {}).get('pid') == target['pid'],
+            and _in_foreground(m, row, target),
             'The worker changed turns, is busy, or lost foreground. Do not type. Reassess and obtain fresh worker readiness.')
+    if launch.is_agy(m):
+        require(checking, 'Antigravity requires supervised native exit. Never use omp keys.')
+        return {'status': 'ready_to_exit', 'request_id': request['id'], 'terminal': m['terminal'],
+                'report_sha256': target['report_sha256'], 'next_action':
+                'Verify no holds or dialogs. Supervise the exact native Antigravity exit in person, then use exit --verify. No keys sent.'}
     if checking:
         return {'status': 'ready_to_exit', 'request_id': request['id'], 'terminal': m['terminal'],
                 'report_sha256': target['report_sha256'], 'next_action': 'Check for both named holds and a dialog before issuing exit. No input was sent.'}
@@ -244,6 +267,7 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
         if ready:
             work._worker_terminal(directory, m)
         if not ready and args.request_id is not None:
+            require(not launch.is_agy(m), 'Never use omp editor keys for Antigravity. Check exit --status and supervise native exit in person.')
             require('terminal.keys' in call.methods, 'This core did not advertise named keys. No input was attempted. '
                     'Use a supported Herdr core with the original worker, or supervise the exact idle OMP prompt in person after fresh readiness and no holds.')
     row = launch._observed(call, m)
@@ -256,6 +280,7 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
     else:
         require(row and row['state'] == 'live', 'Do not send input: inspect this terminal using exit --verify.')
         live = launch._live_identity(m, row, caller=ready)
+        row = _turn_observation(m, row, live)
         hello = work._current_hello(case.private_read(directory, 'hello.json'), m)
         require(hello and live['session_file'] == m.get('session_file') == hello['session_file'],
                 'The live native session differs from the verified worker hello.')
@@ -268,16 +293,17 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
             # exclude external input between get and keys; the supervisor must.
             state, turn = _terminal_turn(row)
             if automatic:
-                require(state in ('idle', 'done') and (row.get('foreground') or {}).get('pid') == live['pid'],
+                require(state in ('idle', 'done') and _in_foreground(m, row, live),
                         'Wait for the original worker to finish its work in the foreground. Do not type.')
             row = launch._observed(call, m)
             require(row and row['state'] == 'live', 'The worker is no longer live. Use exit --verify.')
             latest = launch._live_identity(m, row)
+            row = _turn_observation(m, row, latest)
             require(all(latest[k] == live[k] for k in ('pid', 'start', 'session_file')),
                     'The live worker generation changed. Do not send input.')
             if automatic:
                 require(_terminal_turn(row) in (('idle', turn), ('done', turn))
-                        and (row.get('foreground') or {}).get('pid') == latest['pid'],
+                        and _in_foreground(m, row, latest),
                         'The worker changed turns or lost foreground. Recheck the handback without typing.')
 
     with case.case_lock(directory.parent):

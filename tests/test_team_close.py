@@ -848,6 +848,132 @@ class CloseCase(unittest.TestCase):
         self.assertFalse(self.receipt.exists())
         self.assertTrue(self.session.exists())
 
+    def test_unrecognized_artifact_extension_cannot_hide_a_child_lease(self):
+        alias = self.artifacts / 'renamed.log'
+        lines(alias, self.child_rows)
+        result = self.invoke()
+        self.assertEqual(result['status'], 'incomplete')
+        self.assertIn('child transcript', result['next_action'])
+        self.assertFalse(self.receipt.exists())
+        self.assertTrue(alias.is_file())
+
+    def test_unreviewed_directories_private_links_and_altered_receipts_are_preserved(self):
+        self.prepare()
+        extra = self.artifacts / 'unknown'
+        extra.mkdir(mode=0o700)
+        self.assertEqual(self.invoke()['status'], 'incomplete')
+        extra.rmdir()
+        alias = self.scratch / 'also-private'
+        os.link(self.child_file, alias)
+        self.assertEqual(self.invoke()['status'], 'incomplete')
+        alias.unlink()
+        self.assertEqual(self.invoke()['status'], 'cleanup_pending')
+        receipt = read_private(self.receipt)
+        receipt['sessions'].pop(self.child)
+        write_json(self.receipt, receipt)
+        self.native_delete()
+        self.assertEqual(self.invoke()['status'], 'incomplete')
+        self.assertTrue(self.d.exists())
+        self.assertNotIn('team_close', self.task_data())
+        self.removed.assert_not_called()
+
+    def agy_ready_then_stopped(self):
+        from tools import fleet_agy, fleet_agy_history as history
+        self.native_delete()
+        self.publish_gate.unlink()
+        self.session.parent.rmdir()
+        native = uid()
+        self.enterContext(patch.dict(os.environ, HOME=str(self.scratch)))
+        brain = self.scratch / '.gemini/antigravity-cli/brain'
+        path = brain / native / '.system_generated/logs/transcript.jsonl'
+        path.parent.mkdir(mode=0o700, parents=True)
+        lines(path, [{'opaque': 'retained'}])
+        route = dict(harness='agy', profile='default', id='private', model='local', effort=None, version='1.5.22',
+                     executable='/fixture/bin/agy', provider='fixture', account='a', pool='p', proof='b' * 64)
+        self.m.update(route=route, fleet_launch=True, launch_id=uid(), start_acknowledged=True,
+                      required_clis=close.team_launch.staged_clis([], agy=True), observed_name=None,
+                      native_identity={'pid': 45, 'start': 'private', 'instance': uid()}, conversation_id=native,
+                      session_dir=str(brain), session_file=str(path), agy_token='synthetic',
+                      agy_environment={'HOME':str(self.scratch)})
+        case.save_case(self.d, self.m)
+        self.write_record('task', self.a, {**self.task_data(), 'team_assignment': case._task_identity(self.d, self.m)})
+        hello = case.private_read(self.d, 'hello.json')
+        hello.update(conversation_id=native, session_file=str(path), observed_name=None,
+                     resolved_clis={k:'/fixture/bin/' + k for k in self.m['required_clis']})
+        case.private_write(self.d, 'hello.json', hello)
+        def emit(kind, **fields):
+            history.record(self.d, self.m, dict(cwd=str(self.root), conversationId=native, rootConversationId=native,
+                           transcriptPath=str(path), hookEventName=kind, **fields))
+        emit('SessionStart')
+        for i, (ident, name, args, reply) in enumerate([
+                ('context', 'mcp_maven_maven_context', {'cwd': str(self.root)},
+                 json.dumps({'status': 'consulted', 'team_role': 'worker', 'active': {'project_id': self.p, 'root': str(self.root)}})),
+                ('produce', 'write_file', {'path': 'deliverable'}, 'Written')]):
+            tool = dict(id=ident, name=name, args=args)
+            emit('PreToolUse', toolCall=tool, stepIdx=i)
+            emit('PostToolUse', toolCall=tool, stepIdx=i, result=reply)
+        emit('Stop', fullyIdle=True)
+        case.private_create(self.d, fleet_agy._record_name(self.m),
+                            dict(launch_id=self.m['launch_id'], session_id=self.s, terminal=self.m['terminal'],
+                                 token_sha256=hashlib.sha256(b'synthetic').hexdigest(), closed=True,
+                                 identity=self.m['native_identity'], native={}, conversation_id=native,
+                                 history_sha256=hashlib.sha256((self.d/history.CHECKPOINT).read_bytes()).hexdigest()))
+        work = close.team_work
+        sha = hashlib.sha256((self.d / 'report.json').read_bytes()).hexdigest()
+        case.private_create(self.d, work.REPORT_RECEIPT, work._receipt(self.m, sha))
+        target = {key: self.m[key] for key in (*work.IDS, 'terminal', 'terminal_created_at', 'name', 'machine',
+                                               'profile', 'session_file', 'launch_id', 'conversation_id')}
+        target.update(report_sha256=sha, context_call_id='context', pid=45, start='private')
+        self.m['exit_request'] = dict(id=uid(), phase='ready', settled_turn=1, nothing_pending=True, target=target)
+        case.save_case(self.d, self.m)
+        return native, path
+
+    def test_agy_manual_ready_retirement_never_requires_or_creates_omp_key_attempt(self):
+        from tools import fleet_agy_history as history
+        native, path = self.agy_ready_then_stopped()
+        with patch.object(history, '_inventory', return_value={native:'idle'}), patch.object(history, '_tree'):
+            self.assertIn('evidence_file', self.invoke())
+            stopped = case.load_case(self.d)
+            case.save_case(self.d, {**stopped, 'exit_request': {**stopped['exit_request'], 'phase':'requested'}})
+            with self.assertRaises(ValueError):
+                self.abandon()
+            case.save_case(self.d, stopped)
+            self.assertEqual(self.abandon()['status'], 'abandoned')
+        self.assertEqual(case.load_case(self.d)['exit_request']['phase'], 'ready')
+        self.assertTrue(path.is_file())
+        self.assertNotIn('team_close', self.task_data())
+        self.removed.assert_not_called()
+
+    def test_agy_requires_independent_review_and_retains_external_native_transcripts(self):
+        from tools import fleet_agy_history as history
+        native, path = self.agy_ready_then_stopped()
+        with (patch.object(history, '_inventory', return_value={native:'idle'}) as inventory,
+              patch.object(history, '_tree'), patch.object(close.team_close_shadow, 'parity', return_value=('matched', 10)),
+              patch.object(close.fleet_cleanup, 'remove', side_effect=AssertionError('OMP cleanup is inapplicable'))):
+            shadow = self.invoke('--shadow')
+            self.assertEqual(shadow['status'], 'shadow', shadow)
+            self.assertFalse(shadow['automatic_eligible'])
+            evidence = self.invoke()
+            self.assertEqual(evidence['status'], 'incomplete')
+            review = read_private(Path(evidence['evidence_file']))['review_template']
+            review['entries'][native + ':call:context']['disposition'] = 'nonmaterial'
+            review['entries'][native + ':call:produce'].update(disposition='reported', events=[self.event['event_id']])
+            write_json(self.review, review)
+            result = self.invoke('--review', str(self.review))
+            self.assertEqual(result['status'], 'cleanup_pending', result)
+            self.assertIn('--dry-run ' + native, result['next_action'])
+            personal = uid()
+            inventory.return_value = {native:'active', personal:'idle'}
+            self.assertEqual(self.invoke()['status'], 'incomplete')
+            inventory.return_value = {personal:'idle'}
+            with patch.dict(os.environ, HOME=str(self.home)):
+                self.assertEqual(self.invoke()['status'], 'incomplete')
+            self.assertEqual(self.invoke()['status'], 'closed')
+        self.assertTrue(path.is_file())
+        self.assertEqual(read_private(self.receipt)['sessions'], {native:str(path)})
+        self.assertFalse(self.d.exists())
+        self.assertEqual(self.output.read_bytes(), b'delivered')
+
     def test_hold_after_review_stops_cleanup(self):
         self.prepare()
         with patch('tools.team_exit.active_holds', return_value=('nexus-mac-leader',)):
@@ -1305,6 +1431,58 @@ class CloseCase(unittest.TestCase):
         case.save_case(self.d, self.m)
         # Bootstrap shell probe interrupted before publishing a result: never claim zero shell calls.
         lines(self.session, [*self.rows[:2], call('probe','bash',command='command -v hc')])
+
+    def test_uninvoked_agy_pre_mcp_failure_needs_independent_empty_inventory_and_attestation(self):
+        from types import SimpleNamespace
+        from tools import fleet_agy as agy, fleet_agy_history as history
+        from tools.fleet_agy_runtime_worker import Worker
+
+        self.pre_hello()
+        self.session.unlink()
+        self.publish_gate.unlink()
+        self.session.parent.rmdir()
+        profile = self.scratch
+        self.enterContext(patch.dict(os.environ, HOME=str(profile)))
+        (profile / '.gemini/antigravity-cli').mkdir(mode=0o700, parents=True)
+        binary = self.scratch / 'agy'
+        binary.write_bytes(b'disposable, never executed')
+        binary.chmod(0o700)
+        route = dict(harness='agy', provider='synthetic', account='fake', executable=str(binary), profile='default',
+                     pool='test', id='route', version='1.5.22', model='example', effort=None, proof='1'*64)
+        m = self.m
+        m.update(launch_id=uid(), start_acknowledged=False, fleet_launch=True, agy_token='1'*64,
+                 route=route, session_dir=str(profile / '.gemini/antigravity-cli/brain'),
+                 agy_environment=dict(HOME=str(profile), PATH=str(binary.parent)))
+        m['worker_agy'], m['agy_binary'] = agy._binary(m)
+        m['launch_argv'] = agy._argv(m)
+        case.save_case(self.d, m)
+        self.write_record('task', self.a, {**self.task_data(), 'team_assignment':case._task_identity(self.d, m)})
+        proof = {k:m[k] for k in ('session_id', 'launch_id', 'terminal', 'terminal_created_at')}
+        proof.update(identity=dict(pid=46, start='synthetic', instance=uid()), native=dict(pid=47, start='native'),
+                     token_sha256=hashlib.sha256(m['agy_token'].encode()).hexdigest(), binary_sha256=agy._digest(binary))
+        worker = Worker(self.d, m, SimpleNamespace(returncode=0), proof)
+        worker._status(dict(product='antigravity', version=route['version'], cwd=m['cwd'],
+                            workspace=dict(project_dir=m['cwd'], current_dir=m['cwd']),
+                            agent_state='idle', session_id='', conversation_id='', transcript_path='', sandbox={'enabled':False}))
+        worker.finish()
+        proof_name = agy._record_name(m)
+        with patch.object(history, '_inventory', return_value={uid():'idle'}) as inventory:
+            self.assertEqual(self.invoke('--never-started')['status'], 'incomplete')
+            self.assertFalse(self.receipt.exists())
+            inventory.return_value = {}
+            review = self.invoke('--never-started')
+            self.assertEqual(review['status'], 'review_required', review)
+            args = ('--never-started', '--attest-unaccepted', review['evidence_sha256'])
+            case.private_write(self.d, proof_name, {**proof, 'uninvoked':{**proof['uninvoked'], 'mcp': True}})
+            self.assertEqual(self.invoke(*args)['status'], 'incomplete')
+            self.assertEqual(self.held(), 'active')
+            case.private_write(self.d, proof_name, proof)
+            closed = self.invoke(*args)
+            self.assertEqual(closed['status'], 'closed', closed)
+            self.assertEqual(closed['disposition'], 'never_started')
+        self.assertTrue((self.d / proof_name).exists())
+        self.assertEqual(self.task_data()['state'], 'in_progress')
+        self.removed.assert_not_called()
 
     def test_never_started_absent_retains_diagnostics_task_state_and_collective_reservation(self):
         self.pre_hello()

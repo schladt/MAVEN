@@ -228,12 +228,15 @@ class RouteTests(TestCase):
         result = self.cli('send', '--project', uid(2), '--request', uid(72))
         self.assertEqual((result['status'], result['transport']), ('sent', 'herdr'))
 
-    def worker(self):
+    def worker(self, *, agy=False):
         root = self.base / 'Source'
         with LocalApplication().local(root) as store:
             local_write(store, store.orient()['token'], 'task', dict(title='Review', state='open', added_on='2026-12-11'),
                         'Fixture scope', record_id=uid(80))
-        directory, m = team_case.init_case(root, uid(1), uid(80), 'local', 'src', 'default', brief='Review.', occupied=[])
+        directory, m = team_case.init_case(root, uid(1), uid(80), 'local', 'src', 'default', brief='Review.', occupied=[],
+                                           route={'harness': 'agy'} if agy else None)
+        if agy:
+            m['conversation_id'] = uid(222)
         self.terminal(5, root, m['session_id'], 'worker')
         sessions = directory / 'sessions'
         sessions.mkdir(mode=0o700)
@@ -247,9 +250,30 @@ class RouteTests(TestCase):
         team_case.save_case(directory, m)
         hello = {k: m[k] for k in ('schema', 'project_id', 'assignment_id', 'session_id', 'machine', 'profile', 'cwd',
                                       'terminal', 'observed_name', 'session_file', 'brief_sha256')}
+        if agy:
+            hello['conversation_id'] = m['conversation_id']
         team_case.private_create(directory, 'hello.json', {**hello, 'role': 'worker', 'context_call_id': 'ctx',
                                  'resolved_clis': {name: '/fixture/' + name for name in team_launch.required_clis(m)}})
         return directory, m
+
+    def test_agy_followup_is_private_pull_only_and_pinned_to_incarnation(self):
+        directory, m = self.worker(agy=True)
+        request = uid(81)
+        delivery = dict(directory=directory, machine='local', session_id=m['session_id'], request_id=request,
+                        message='Inspect synthetic totals.')
+        with patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)), \
+                patch.object(team_launch, '_live_identity', return_value={**m['native_identity'], 'session_file': m['session_file']}):
+            first = fleet_routes.send_followup(**delivery)
+            self.assertEqual(first['status'], 'file_only', first)
+            self.assertTrue(fleet_routes.send_followup(**delivery)['duplicate_request'])
+            self.assertNotIn(delivery['message'], str(first))
+            with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(directory)):
+                notice = self.cli('read-followup', '--request', request)
+                self.assertEqual(notice['message'], delivery['message'])
+                self.assertEqual(notice['authority'], 'agent_only')
+                team_case.save_case(directory, {**m, 'conversation_id': uid(223)})
+                self.assertEqual(self.cli('read-followup', '--request', request)['status'], 'blocked')
+            self.assertFalse(self.sent)
 
     def test_followup_only_to_acknowledged_original_worker_and_not_after_report(self):
         directory, m = self.worker()

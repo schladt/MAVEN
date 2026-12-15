@@ -1,0 +1,40 @@
+# Antigravity CLI workers in Fleet
+
+Keep the registered leader in omp. A qualified `agy` route starts an interactive local TUI in its own Herdr terminal. It is not ACP, a print job or an omp provider. A route selection is not permission to sign in, spend overage credits, approve a tool or change the project.
+
+## Before selecting the route
+
+- Use a supported macOS or Linux host, an installed MAVEN environment with MCP support and the native `agy` executable on the worker PATH. Fleet requires CLI 1.5.22 or later, the exact qualified build, and the identity, history and tool-result fields below. An installer shim, daemon or wrapper that replaces the foreground process is not a supported worker.
+- Use the **existing signed-in personal agy HOME** on the worker machine. Fleet uses it for discovery, launch, `hc connect`, resume and history checks. The enrolled seat profile scopes the route, not a separate login or directory. Do not copy credentials or a `.gemini` tree. HOME, `~/.gemini` and `~/.gemini/antigravity-cli` must be owner-controlled, without symlinks or group/other write access.
+- Use standard mode with strict tool review, no allow rules, automatic spending, API key routing, custom models or provider overrides. The worker's shell must be able to prove its process ancestry and access the original Herdr core. Fleet carries `HC_SESSION` and `HC_SOCKET` if set. Sandboxed shells are not qualified. Do not weaken an existing sandbox policy. Defer the route instead. Ensure `hc`, `herdr-app`, `agy`, `maven-fleet` and the brief's required tools are on the worker PATH.
+- Complete the [route qualification](fleet-routes.md) for this profile. The observed `model.id` must match the qualified status model, which can differ from the CLI selector. Effort (or no effort on a fixed model), version, account digest and plan must also match. A friendly name, a model listing or a subscription label alone does not prove a quota pool. Do not substitute pilot credits for native Ultra or exchange the normal and partner pools. Expiring discovery data affects new dispatches, not proof of an already-running worker.
+
+## One-time shared bridge
+
+`agy --settings` is session-only and covers `settings.json` keys. The CLI does not advertise a per-launch MCP or hooks file flag. To **display** the required shared wiring, run:
+
+```sh
+"$MAVEN_HOME/venv/bin/python" -I -m tools.fleet_agy config
+```
+
+Fleet never installs or edits these files. For first use, with agy stopped:
+
+1. Inspect `~/.gemini/config/` as the owner. An owner-controlled `0755` directory is fine; leave it as is. No symlinks, shared hard links or directories writable by other users. A zero-byte `mcp_config.json` (`0644`) is an empty placeholder, **not** an installed bridge. An absent `hooks.json` is normal.
+2. Only for absent or empty files, create them privately or set the empty file to `0600`, then save the displayed `mcp_config.json` value in `~/.gemini/config/mcp_config.json` and the `hooks.json` value in `~/.gemini/config/hooks.json`. Save each value as JSON, not the outer object. Existing exact, private matches need no edits. Leave `~/.gemini/antigravity-cli/settings.json` untouched; if present it must be owner-only (`0600`).
+3. If anything conflicts, **preserve it and defer**. Extra servers, hooks, nonempty plugin directories, workspace `.agents/mcp_config.json` or `.agents/hooks.json` prevent launch. Never replace an existing personal MCP server or remove hooks to make a route eligible.
+
+In an ordinary agy session the hooks return no decision and the Fleet MCP advertises no tools. No role or launch secret is stored in shared configuration. Only the launched worker gets worker-role tools after proving its native process and supervisor connection. Incomplete launch evidence does not grant access. Do not use a personal session to continue a Fleet conversation.
+
+## What to expect
+
+Fleet uses the [interactive startup flags](https://antigravity.google/docs/cli/reference), including `--prompt-interactive` for the worker handshake and a session-only `--settings` override. Keep the brief in the case, not on the command line. The private MCP connection is a worker, not a borrowed leader server. In this terminal the worker first calls `mcp_maven_maven_context` with the exact project `cwd` and `view: "receipt"`, then runs `maven-fleet hello --wait-ready --directory "$MAVEN_TEAM_DIRECTORY"`. Only a verified release and acknowledgement permit starting the brief. Normal native approval prompts still require human decisions. If the wait expires, check the original launch; never repeat the work or dispatch a replacement.
+
+Run Fleet tools **one at a time** under strict review. Wait for each approval and its result before the next operation, including receipt, hello, journal, report and readiness. Do not parallelize publication with other calls or use a background shell. A transient approval dialog or a status older than 60 seconds denies a new tool call; it does not extend trust or retire the worker. Wait for fresh native status and inspect the actual result before retrying anything. Never replay an uncertain action.
+
+The [status line](https://antigravity.google/docs/cli/statusline) reports state changes, not heartbeats. A pending confirmation or review is blocked; idle requires a fully idle [Stop hook](https://antigravity.google/docs/hooks) and no pending work. Fleet verifies the supervisor and its native child on the same foreground terminal. Status must come directly from that TUI. Hooks and MCP may also pass through one pinned child running the exact same native executable. A different language-server binary or unknown process chain is unsupported. Native user hooks can fail open on execution errors; they are evidence sources, not a substitute for permission review or OS isolation.
+
+A fork, a switched conversation, conflicting settings or a replacement process causes a hold. Preserve the original case and use file check-in; do not type omp commands into agy. For a clean stop before the worker MCP or any invocation, `close --never-started` requires independent native checks and a separate leader attestation. An empty status, missing files or a missing worker hello alone cannot establish this. It is never a successful work review.
+
+Journal and publish the report before handback. Completion is not an exit. Wait for the leader's exact exit request, worker readiness, no holds or dialogs and a fresh idle check. Supervise native `/exit` **in person** in that exact terminal, then verify that the original terminal finished. Fleet sends no omp editor keys. Close review and any authorized native cleanup remain separate; never remove profile files, transcripts or a conversation database by hand. An explicitly resumable assignment uses the original full [conversation ID](https://antigravity.google/docs/cli/conversations), never a prefix or `--continue`, and requires a fresh launch proof, receipt and hello before work resumes.
+
+Personal and worker conversations share native history. Review only the verified worker's full ID and its exact tree. Never clean unrelated conversations. If a launch stopped without even a conversation ID, a nonempty inventory cannot prove a clean pre-invocation stop. Retain the case; do not clear history to force close-out.

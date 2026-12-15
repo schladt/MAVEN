@@ -66,9 +66,18 @@ def observe(pid, *, home=None):
                 or any(not isinstance(s, str) or str(UUID(s)) != s
                        for s in (doc['session_id'], doc['instance'], *doc['requests']))):
             raise ValueError('Invalid Fleet response')
+        choices = doc.get('choices', [])
+        if not isinstance(choices, list) or len(choices) > 1:
+            raise ValueError('Invalid Fleet selection proof')
+        for pick in choices:
+            if (not isinstance(pick, dict) or pick.keys() != {'request', 'revision', 'preset'}
+                    or not isinstance(pick['request'], str) or str(UUID(pick['request'])) != pick['request']
+                    or type(pick['revision']) is not int or not 1 <= pick['revision'] <= 2**52
+                    or pick['preset'] is not None and not isinstance(pick['preset'], str)):
+                raise ValueError('Invalid Fleet selection proof')
+        return doc
     except (OSError, KeyError, ValueError, TypeError) as exc:
         raise ValueError('Could not verify live omp session; inspect the original terminal') from exc
-    return doc
 
 
 def _identify(args):
@@ -83,6 +92,9 @@ def _identify(args):
     if bound and role in ('worker', 'leader') and (home / 'runtime/addressing.sqlite3').is_file():
         identity = _enrollment(home, bound['project_id'], record_uuid(args.session), role, timeout=1)
         if identity:
+            if role == 'leader':
+                from .fleet_dispatch import delegation
+                identity['delegation'] = delegation(home, identity['machine_id'], bound['project_id'])
             return {'status': 'enrolled', 'root': bound['root'], **identity}
     return {'status': 'unmanaged'}
 

@@ -23,14 +23,15 @@ def main(argv=None):
     # Worker bootstrap must not depend on loading the leader's discovery or queue stack.
     words = sys.argv[1:] if argv is None else argv
     if not words or words[0] not in commands.choices:
-        from . import fleet_dispatch, fleet_routes
+        from . import fleet_catalog, fleet_dispatch, fleet_routes
         fleet_dispatch.register(commands)
         fleet_routes.register(commands)
+        fleet_catalog.register(commands)
     args = parser.parse_args(argv)
     with fleet_timing() as timing:
         result = _run(args)
     # Do not change worker evidence or the schemas of private receipts.
-    if args.command in ('dispatch', 'recover', 'supervise', 'spawn', 'resume', 'status', 'list', 'find', 'send', 'followup'):
+    if args.command in ('dispatch', 'select', 'cancel', 'revise', 'recover', 'supervise', 'spawn', 'resume', 'status', 'list', 'find', 'send', 'followup'):
         result = {**result, 'timing': timing}
     print(json.dumps(result, ensure_ascii=True))
     return 2 if result.get('status') in ('blocked', 'hold', 'unknown', 'incomplete', 'conflict', 'unavailable',

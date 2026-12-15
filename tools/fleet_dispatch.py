@@ -12,7 +12,7 @@ import time
 from types import SimpleNamespace
 from uuid import UUID, uuid5
 
-from . import address_local, fleet_routes, team_case, team_exit, team_launch, team_policy
+from . import address_local, fleet_catalog, fleet_routes, team_case, team_close, team_exit, team_launch, team_policy
 from .fleet_presence import UNAVAILABLE
 from .memory import validation
 from .project import instance_home
@@ -23,10 +23,13 @@ from .team_case import TeamInputError
 from .turn_memory import LocalApplication
 
 DEFAULT_LIMIT = 5
+_AUTO_REQUEST = str(UUID(int=0))
+_MODE_REQUEST = str(UUID(int=1))
+_MODES = ('off', 'auto', 'ask', 'always')
 _START_WINDOW = 90
 _QUEUE = 'fleet_jobs JOIN fleet_requests USING(machine,project,assignment,request)'
 _COLUMNS = ('id,assignment,request,binding,profile,nickname,brief_sha256,state,started,session,terminal,created,launch,'
-            'instance,observed,revision,leader,generation,origin')
+            'instance,observed,revision,leader,generation,origin,route,choice,admission')
 _HOLDS = {
     'launch_failed': 'Preparation failed. Inspect the original assignment before requesting a launch.',
     'unknown': 'Inspect the original case and use status on its exact directory. Do not repeat the launch.',
@@ -38,16 +41,19 @@ _HOLDS = {
 }
 
 
-def _input():
+def _input(*, revise=False):
     raw = sys.stdin.buffer.read(512 * 1024 + 1)
     try:
         if len(raw) > 512 * 1024:
             raise ValueError
         data = validation.decode_json(raw.decode('utf-8'))
-        validation.fields(data, {'title', 'brief'}, {'assignment', 'scope'})
-        validation.text(data['title'], 240)
+        if revise:
+            validation.fields(data, {'brief'}, set())
+        else:
+            validation.fields(data, {'title', 'brief'}, {'assignment', 'scope'})
+            validation.text(data['title'], 240)
         validation.text(data['brief'], 65536)
-        if len(data['brief'].encode()) > 65536 or not data['title'].isprintable():
+        if len(data['brief'].encode()) > 65536 or not data.get('title', ' ').isprintable():
             raise ValueError
         if 'assignment' in data:
             record_uuid(data['assignment'])
@@ -70,8 +76,16 @@ def _leader(args):
             or str(team_case._canonical(args.cwd)) != seat['cwd']
             or not seat['instance']):
         raise TeamInputError('Use the current live leader session and its exact bound project root.')
-    if args.command == 'dispatch' and args.origin == 'owner' and args.request not in seat['requests']:
+    if (args.command == 'revise' or args.command == 'dispatch' and args.origin == 'owner') and args.request not in seat['requests']:
         raise TeamInputError('Use the request ID of the current owner input in this leader.')
+    if args.command in ('select', 'cancel', 'mode') or args.command == 'auto' and args.set:
+        if args.command in ('mode', 'auto'):
+            request = _MODE_REQUEST if args.command == 'mode' else _AUTO_REQUEST
+            choice = dict(request=request, revision=args.revision, preset=args.set)
+        else:
+            choice = dict(request=args.request, revision=args.revision, preset=getattr(args, 'preset', None))
+        if seat.get('choices') != [choice]:
+            raise TeamInputError('Use the original leader’s native /fleet controls. A command alone is not an owner selection.')
     return seat
 
 
@@ -93,6 +107,20 @@ def _open(home, *, read_only=False):
     return db
 
 
+def _delegation(db, key):
+    # Older installs have no mode table. Enrollment is strictly read-only.
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_modes'").fetchone():
+        row = db.execute('SELECT mode,revision FROM fleet_modes WHERE machine=? AND project=?', key).fetchone()
+        if row:
+            return dict(row)
+    return dict(mode='auto', revision=1)
+
+
+def delegation(home, machine, project):
+    with closing(_open(home, read_only=True)) as db:
+        return _delegation(db, (machine, project))
+
+
 def assignment_leader(machine, project, assignment):
     """Return the original seat, never the sender of a later follow-up or the current seat."""
     with closing(_open(instance_home(), read_only=True)) as db:
@@ -106,6 +134,13 @@ def assignment_leader(machine, project, assignment):
 # One assignment owns one FIFO position. Multiple request IDs can point to
 # that position, never submit another brief into an already running worker.
 _SCHEMA = (
+    '''CREATE TABLE IF NOT EXISTS fleet_cancellations (
+        machine TEXT, project TEXT, request TEXT, original TEXT, binding TEXT, choice TEXT,
+        PRIMARY KEY(machine, project, request))''',
+    '''CREATE TABLE IF NOT EXISTS fleet_last (
+        seat TEXT PRIMARY KEY, preset TEXT NOT NULL, proof TEXT NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS fleet_auto (
+        seat TEXT PRIMARY KEY, policy TEXT, revision INTEGER NOT NULL)''',
     '''CREATE TABLE IF NOT EXISTS fleet_limits (
         machine TEXT, project TEXT, capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 999),
         PRIMARY KEY(machine, project))''',
@@ -132,10 +167,19 @@ class _Fleet:
                 raise TeamInputError('Select the exact project root and binding of the live leader.')
         self.binding = digest([str(app.home), seat['binding']])
         self.actor = seat['session_id'], seat['generation'], seat['profile'], seat['nickname']
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_jobs'").fetchone():
+        self.seat_pin = digest([self.key, self.actor, self.binding])
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_cancellations'").fetchone():
             with self.write():
                 for statement in _SCHEMA:
                     db.execute(statement)
+                # Pre-selection jobs already have an admitted place and their
+                # original omp launch semantics. Never reinterpret a saved job.
+                if not db.execute("SELECT 1 FROM pragma_table_info('fleet_jobs') WHERE name='admission'").fetchone():
+                    db.execute('ALTER TABLE fleet_jobs ADD COLUMN route TEXT')
+                    db.execute('ALTER TABLE fleet_jobs ADD COLUMN choice TEXT')
+                    db.execute('ALTER TABLE fleet_jobs ADD COLUMN admission INTEGER')
+                    db.execute('UPDATE fleet_jobs SET admission=id')
+                    db.execute('CREATE UNIQUE INDEX fleet_order ON fleet_jobs(admission)')
 
     @contextmanager
     def write(self):
@@ -156,6 +200,35 @@ class _Fleet:
             self.db.execute('INSERT INTO fleet_limits VALUES (?,?,?) ON CONFLICT(machine,project) '
                             'DO UPDATE SET capacity=excluded.capacity', (*self.key, limit))
 
+    def set_mode(self, mode, revision):
+        with self.write():
+            self.db.execute('''CREATE TABLE IF NOT EXISTS fleet_modes (
+                machine TEXT, project TEXT, mode TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(machine, project))''')
+            if _delegation(self.db, self.key)['revision'] != revision:
+                raise TeamInputError('Fleet mode changed. Refresh with /fleet before choosing again.')
+            self.db.execute('INSERT OR REPLACE INTO fleet_modes VALUES (?,?,?,?)', (*self.key, mode, revision + 1))
+        return dict(status='delegation', mode=mode, revision=revision + 1)
+
+    def _retired(self, request):
+        return self.db.execute('SELECT original,binding,choice FROM fleet_cancellations '
+                               'WHERE machine=? AND project=? AND request=?', (*self.key, request)).fetchone()
+
+    def _release_cancelled(self, assignment):
+        previous = self.db.execute("SELECT request,binding,choice FROM fleet_jobs WHERE machine=? AND project=? "
+                                   "AND assignment=? AND state='cancelled'", (*self.key, assignment)).fetchone()
+        if not previous:
+            return
+        if previous['binding'] != self.binding:
+            raise TeamInputError('Restore the original project binding before reassigning this task.')
+        # Archive the cancellation for every original request, including
+        # aliases and clarifications. Never redirect an old UUID to new work.
+        self.db.execute('''INSERT OR IGNORE INTO fleet_cancellations
+                           SELECT machine,project,request,?,?,? FROM fleet_requests
+                           WHERE machine=? AND project=? AND assignment=?''', (*previous, *self.key, assignment))
+        self.db.execute("DELETE FROM fleet_jobs WHERE machine=? AND project=? AND assignment=? AND state='cancelled'",
+                        (*self.key, assignment))
+
     def submit(self, args, data):
         request = record_uuid(args.request)
         assignment = data.get('assignment') or str(uuid5(UUID(self.key[1]), f'fleet:{self.key[0]}:{request}'))
@@ -164,7 +237,9 @@ class _Fleet:
         pin = sha256(data['brief'].encode()).hexdigest()
         scope = digest(data['scope'].strip().casefold()) if 'scope' in data else None
         if 'assignment' in data and not self.db.execute(
-            'SELECT 1 FROM fleet_jobs WHERE machine=? AND project=? AND assignment=?', (*self.key, assignment)
+            "SELECT 1 FROM fleet_jobs WHERE machine=? AND project=? AND assignment=? AND state!='cancelled' "
+            "UNION ALL SELECT 1 FROM fleet_requests WHERE machine=? AND project=? AND request=?",
+            (*self.key, assignment, *self.key, request)
         ).fetchone():
             with team_case._binding(self.root, self.key[1], assignment, starting=True) as (_, cohort, task, _):
                 if cohort != self.cohort or 'team_assignment' in task['data'] or 'team_close' in task['data']:
@@ -176,15 +251,133 @@ class _Fleet:
                 if prior[0] != fingerprint:
                     raise TeamInputError('This request already has different inputs. Inspect its original queue entry.')
                 return True
+            self._release_cancelled(assignment)
             self.db.execute('INSERT INTO fleet_requests VALUES (?,?,?,?,?,?,?,?)',
                             (*self.key, request, assignment, fingerprint, args.origin, self.seat['session_id'],
                              self.seat['generation']))
             self.db.execute('''INSERT INTO fleet_jobs (machine,project,assignment,request,binding,profile,nickname,
-                             scope,payload,brief_sha256,state) VALUES (?,?,?,?,?,?,?,?,?,?,'admitted')
+                             scope,payload,brief_sha256,state) VALUES (?,?,?,?,?,?,?,?,?,?,'awaiting_selection')
                              ON CONFLICT(machine,project,assignment) DO NOTHING''',
                             (*self.key, assignment, request, self.binding, self.seat['profile'], self.seat['nickname'],
                              scope, payload, pin))
         return False
+
+    def _auto_state(self):
+        row = self.db.execute('SELECT policy,revision FROM fleet_auto WHERE seat=?', (self.seat_pin,)).fetchone()
+        return tuple(row) if row else (None, 0)
+
+    def auto(self, args):
+        policy = fleet_catalog.auto_policy(self.app.home, self.seat)
+        pin, sequence = self._auto_state()
+        revision = int(digest([self.seat_pin, sequence, policy])[:13], 16) + 1
+        if args.set:
+            if revision != args.revision:
+                raise TeamInputError('Worker policy changed. Reopen /fleet auto.')
+            pin = policy['pin'] if args.set == 'enable' else None
+            if pin and not policy['options']:
+                raise TeamInputError('Import an approved Auto list before enabling it.')
+            with self.write():
+                if self._auto_state()[1] != sequence:
+                    raise TeamInputError('Another Auto decision intervened. Inspect /fleet auto.')
+                self.db.execute('INSERT OR REPLACE INTO fleet_auto VALUES (?,?,?)', (self.seat_pin, pin, sequence + 1))
+        return dict(status='auto_policy', enabled=pin is not None and pin == policy['pin'], revision=revision,
+                    options=_display(policy))
+
+    def _offer(self, job):
+        data = json.loads(job['payload'])
+        policy, sequence = self._auto_state()
+        offer = fleet_catalog.choices(self.app.home, self.seat, data['title'], data['brief'], allow_auto=policy)
+        # Bind the displayed options, including account/pool and capability
+        # pins. Keep the revision exactly representable by the JS dialog.
+        revision = int(digest([job['request'], job['assignment'], self.binding, self.actor,
+                               job['revision'], sequence, data, offer])[:13], 16) + 1
+        last = self.db.execute('SELECT preset,proof FROM fleet_last WHERE seat=?', (self.seat_pin,)).fetchone()
+        highlight = next((x['id'] for x in offer['options'] if last and x['eligible'] and x['id'] == last['preset']
+                          and x['route']['proof'] == last['proof']), None)
+        return offer | dict(revision=revision, title=data['title'], sequence=sequence, last=highlight)
+
+    def _pending(self, request):
+        job = self.db.execute(f'SELECT {_COLUMNS},payload FROM {_QUEUE} WHERE machine=? AND project=? AND request=?',
+                              (*self.key, record_uuid(request))).fetchone()
+        if not job or job['binding'] != self.binding or not self._ours(job):
+            raise TeamInputError('Inspect the original selection from the leader that received it.')
+        return job
+
+    def choose(self, request, *, revision=None, preset=None, automatic=False):
+        if retired := self._retired(request):
+            if preset is None and request == retired['original'] and json.loads(retired['choice']) == [revision, None]:
+                return False
+            raise TeamInputError('This request was cancelled. Inspect its retained disposition.')
+        job = self._pending(request)
+        if job['state'] not in ('awaiting_selection', 'route_hold'):
+            if automatic or job['choice'] and json.loads(job['choice']) == [revision, preset]:
+                return False
+            raise TeamInputError('A different choice already settled this request. Inspect its original queue entry.')
+        offer = self._offer(job)
+        if automatic:
+            if revision != offer['revision'] or job['revision'] or offer['mode'] != 'auto' or not offer['auto']:
+                return False
+            revision, preset = offer['revision'], offer['auto']
+        if revision != offer['revision']:
+            return None  # A fresh choice is required; never resubmit the old gesture.
+        selected = None
+        if preset is not None:
+            matches = [item for item in offer['options'] if item['id'] == preset and item['eligible']]
+            if len(matches) != 1:
+                raise TeamInputError('Choose one currently eligible preset. Never switch providers implicitly.')
+            route = matches[0]['route']
+            try:
+                fleet_catalog.validate(self.app.home, self.seat, route)
+            except (OSError, ValueError):
+                return None
+            selected = json.dumps(route)
+        with self.write():
+            # The claimant sees a route only after the native decision commits.
+            # Deferred tickets occupy no slot or place in the scope FIFO.
+            if self._auto_state()[1] != offer['sequence']:
+                raise TeamInputError('Auto selection policy changed; reopen the picker.')
+            state = 'admitted' if selected else 'cancelled'
+            changed = self.db.execute('''UPDATE fleet_jobs SET state=?,choice=?,route=?,revision=revision+1,
+                payload=CASE WHEN ? THEN payload END,
+                admission=CASE WHEN ? THEN coalesce(admission,(SELECT coalesce(max(admission),0)+1 FROM fleet_jobs)) END
+                WHERE id=? AND revision=? AND request=? AND state IN ('awaiting_selection','route_hold')''',
+                (state, json.dumps([revision, preset]), selected, bool(selected), bool(selected), job['id'], job['revision'], request))
+            if not changed.rowcount:
+                current = self._pending(request)
+                if current['choice'] and json.loads(current['choice']) == [revision, preset]:
+                    return False
+                raise TeamInputError('Selection changed while the picker was open. Inspect the same request.')
+            if selected and not automatic:
+                self.db.execute('INSERT OR REPLACE INTO fleet_last VALUES (?,?,?)', (self.seat_pin, preset, route['proof']))
+        return True
+
+    def revise(self, args, clarification):
+        request, assignment = record_uuid(args.request), record_uuid(args.assignment)
+        fingerprint = digest(['clarification', assignment, clarification])
+        with self.write():
+            row = self.db.execute(f'SELECT {_COLUMNS},payload FROM {_QUEUE} WHERE machine=? AND project=? AND assignment=?',
+                                  (*self.key, assignment)).fetchone()
+            if not row or row['binding'] != self.binding or not self._ours(row):
+                raise TeamInputError('Return to the original leader and pending assignment.')
+            prior = self.db.execute('SELECT fingerprint FROM fleet_requests WHERE machine=? AND project=? AND request=?',
+                                    (*self.key, request)).fetchone()
+            if prior:
+                if prior[0] != fingerprint:
+                    raise TeamInputError('That clarification already has different inputs.')
+                retired = self._retired(request)
+                return retired['original'] if retired else row['request']
+            if row['state'] != 'awaiting_selection':
+                raise TeamInputError('The assignment is no longer awaiting selection. Check the original worker.')
+            data = json.loads(row['payload'])
+            data['brief'] += '\n\nClarification: ' + clarification
+            raw = data['brief'].encode()
+            if len(raw) > 65536:
+                raise TeamInputError('Keep the combined brief within 65536 bytes.')
+            self.db.execute('INSERT INTO fleet_requests VALUES (?,?,?,?,?,?,?,?)',
+                            (*self.key, request, assignment, fingerprint, 'owner', *self.actor[:2]))
+            self.db.execute('UPDATE fleet_jobs SET payload=?,brief_sha256=?,revision=revision+1 WHERE id=?',
+                            (json.dumps(data), sha256(raw).hexdigest(), row['id']))
+            return row['request']
 
     def _stage_task(self, job):
         # An interrupted admission can be recovered by inspecting the exact
@@ -234,17 +427,23 @@ class _Fleet:
             held = {r[0] for r in self.db.execute("SELECT assignment FROM workers WHERE machine=? AND project=? "
                                                  "AND state NOT IN ('closed','abandoned')", self.key)}
             jobs = self.db.execute(f"SELECT id,assignment,scope,binding,state,leader,generation,profile,nickname FROM {_QUEUE} "
-                                   "WHERE machine=? AND project=? AND state NOT IN ('closed','abandoned') ORDER BY id", self.key).fetchall()
+                                   "WHERE machine=? AND project=? AND admission IS NOT NULL AND state NOT IN ('closed','abandoned') "
+                                   "ORDER BY admission", self.key).fetchall()
             scopes = set()
             for job in jobs:
-                if job['state'] not in ('admitted', 'queued', 'task_hold'):
+                if job['state'] not in ('admitted', 'queued', 'task_hold', 'route_hold'):
                     held.add(job['assignment'])
                     if job['scope']:
                         scopes.add(job['scope'])
             if len(held) >= self.limit():
                 return None
             for job in jobs:
-                if job['binding'] != self.binding or not self._ours(job) or job['scope'] in scopes:
+                if job['scope'] in scopes:
+                    continue
+                if job['scope']:
+                    # An earlier held admission reserves its scope, not capacity.
+                    scopes.add(job['scope'])
+                if job['binding'] != self.binding or not self._ours(job):
                     continue
                 if job['state'] == 'admitted':
                     break  # An earlier admission has not finished creating its task yet.
@@ -261,7 +460,8 @@ class _Fleet:
         return dict(machine=self.key[0], project_id=self.key[1], assignment_id=job['assignment'],
                     session_id=worker['session'], number=worker['number'], binding=self.cohort,
                     home=str(self.app.home), cwd=str(self.root), profile=job['profile'],
-                    nickname=job['nickname'], brief_sha256=job['brief_sha256'])
+                    nickname=job['nickname'], brief_sha256=job['brief_sha256'],
+                    **({'route': json.loads(job['route'])} if job['route'] else {}))
 
     def _verify(self, job, worker, manifest):
         if not self._expected(job, worker).items() <= manifest.items():
@@ -356,9 +556,17 @@ class _Fleet:
 
     def _recover(self):
         jobs = self.db.execute(f"SELECT {_COLUMNS} FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? "
-                               "AND state NOT IN ('admitted','queued','task_hold','closed','abandoned') ORDER BY id",
+                               "AND state NOT IN ('awaiting_selection','cancelled','admitted','queued','task_hold','closed','abandoned') ORDER BY id",
                                (*self.key, self.binding)).fetchall()
         for job in jobs:
+            if job['state'] == 'route_hold':
+                if self._ours(job):
+                    try:
+                        fleet_catalog.validate(self.app.home, self.seat, json.loads(job['route']))
+                    except UNAVAILABLE:
+                        continue
+                    self._record(job, 'queued')
+                continue
             try:
                 self._observe(job)
             except UNAVAILABLE:
@@ -379,16 +587,22 @@ class _Fleet:
         if not worker or worker['state'] in ('resumable', 'closed', 'abandoned'):
             return None
         directory = self._directory(job, worker)
+        expected = self._expected(job, worker)
+        expected.update(terminal=job['terminal'], terminal_created_at=job['created'], launch_id=job['launch'],
+                        native_identity={'instance': job['instance']})
         if os.path.lexists(directory.parent / (directory.name + '.close.json')):
-            return dict(status='review_pending', next_action='Inspect the retained close receipt. Resume the existing review or cleanup, never send keys.')
+            outcome = team_close.cleanup_reviewed(directory, expected)
+            if outcome['status'] == 'closed':
+                self._observe(job)
+                return None
+            return outcome
+        if not task or task['data']['state'] != 'completed' or 'team_close' in task['data']:
+            return None
         if worker['state'] == 'incomplete':
             return dict(status='review_pending', next_action='Review the stopped worker and retained evidence; do not restart or delete it.')
         if (worker['state'] != 'active' or job['state'] != 'ready' or not job['terminal'] or not job['instance']
                 or task['data'].get('pending_approvals') or task['data'].get('pending_work')):
             return dict(status='hold', next_action='Resolve pending work, approvals or launch uncertainty before handback.')
-        expected = self._expected(job, worker)
-        expected.update(terminal=job['terminal'], terminal_created_at=job['created'], launch_id=job['launch'],
-                        native_identity={'instance': job['instance']})
         return team_exit.supervise(directory, expected, digest(task))
 
     def supervise(self):
@@ -399,7 +613,7 @@ class _Fleet:
                                "AND state NOT IN ('closed','abandoned') ORDER BY id", (*self.key, self.binding, *self.actor)).fetchall()
         if not jobs:
             return []
-        completed = []
+        candidates = []
         with self.app.local(self.root, project_id=self.key[1]) as store:
             if store.root != self.root or not self.cohort.items() <= store.binding.items():
                 raise TeamInputError('Restore the project binding that accepted this request.')
@@ -411,24 +625,32 @@ class _Fleet:
                 rows, _ = store.read_for_write([job['assignment'] for job in batch], token)
                 for job, row in zip(batch, rows, strict=True):
                     task = row.get('record', {})
-                    if task.get('kind') == 'task' and task['data']['state'] == 'completed' and 'team_close' not in task['data']:
-                        completed.append((job, task))
+                    if task.get('kind') == 'task':
+                        candidates.append((job, task))
         # Never hold a project or queue transaction during live verification.
         notices = []
-        for job, task in completed:
+        for job, task in candidates:
             try:
                 result = self._closeout(job, task)
             except UNAVAILABLE:
                 result = dict(status='blocked', next_action='Inspect the exact assignment, holds and handback evidence. Do not send input.')
             if result:
                 item = self._item(job)
-                notices.append({k: item[k] for k in ('assignment_id', 'session_id', 'terminal', 'directory')} | result)
+                notices.append({k: item[k] for k in ('assignment_id', 'session_id', 'terminal', 'directory', 'harness')} | result)
         return notices
 
     def _launch(self, job, wait_seconds):
         # The only side-effecting launch call, after the claim has committed.
         # No queue, allocator or project lock spans staging, Herdr or worker startup.
         data = json.loads(job['payload'])
+        route = json.loads(job['route']) if job['route'] else None
+        if route:
+            try:
+                fleet_catalog.validate(self.app.home, self.seat, route)
+            except (OSError, ValueError):
+                # No external effect occurred, unlike an ambiguous terminal.run.
+                self._record(job, 'route_hold')
+                return None
         content = data['brief'].encode()
         if sha256(content).hexdigest() != job['brief_sha256']:
             raise TeamInputError('The queued brief changed. Inspect this request before proceeding.')
@@ -438,7 +660,7 @@ class _Fleet:
             return team_launch.spawn(SimpleNamespace(cwd=str(self.root), project=self.key[1],
                                      assignment=job['assignment'], machine=self.key[0], nickname=self.seat['nickname'],
                                      profile=self.seat['profile'], slug=None, brief_file=brief.name,
-                                     placement='tab', wait_seconds=wait_seconds))
+                                     placement='tab', wait_seconds=wait_seconds, route=route, managed=True))
 
     def service(self, *, recover=False, explicit_request=None):
         if recover:
@@ -448,7 +670,8 @@ class _Fleet:
         while job := self._claim():
             try:
                 result = self._launch(job, _START_WINDOW if job['request'] == explicit_request else 0)
-                self._observe(job, result)
+                if result is not None:
+                    self._observe(job, result)
             except UNAVAILABLE:
                 self._record(job, 'unknown')
 
@@ -456,7 +679,7 @@ class _Fleet:
         if job['binding'] != self.binding:
             raise TeamInputError('Restore the original project binding, machine nickname and profile for this queue.')
         state = job['state']
-        if state not in ('closed', 'abandoned') and not self._ours(job):
+        if state not in ('closed', 'abandoned', 'cancelled') and not self._ours(job):
             state = 'handover_hold'
         elif state == 'admitted':
             state = 'queued'
@@ -467,13 +690,32 @@ class _Fleet:
                       session_id=job['session'], terminal=job['terminal'],
                       terminal_created_at=job['created'], launch_id=job['launch'], instance=job['instance'],
                       directory=str(directory) if directory else None,
+                      harness='omp',
                       start_acknowledged=state == 'ready')
+        if state in ('awaiting_selection', 'route_hold'):
+            current = self._pending(job['request'])
+            if current['state'] != state:
+                return self._item(current)
+            offer = self._offer(current)
+            result['harness'] = None
+            result.update({k: offer[k] for k in ('mode', 'suggest', 'revision', 'title', 'last')})
+            result['options'] = _display(offer)
+            result['next_action'] = ('Choose a worker with /fleet pick ' + job['request']
+                                     if any(item['eligible'] for item in result['options']) else
+                                     'No qualified worker preset. Check catalog show and refresh local route evidence.')
+            if state == 'route_hold':
+                result.update(status='awaiting_selection', state='awaiting_selection', stale=True,
+                              next_action=f'Route no longer qualified. Use /fleet pick {job["request"]} or restore the exact original proof.')
+        elif job['route']:
+            route = json.loads(job['route'])
+            result['harness'] = route['harness']
+            result['route'] = {k: route[k] for k in ('id', 'harness', 'provider', 'account', 'pool', 'model', 'effort')}
         if state in _HOLDS:
             result['next_action'] = _HOLDS[state]
         return result
 
     def view(self, command, *, request=None, assignment=None):
-        pending = f"FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? AND state NOT IN ('closed','abandoned')"
+        pending = f"FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? AND state NOT IN ('closed','abandoned','cancelled')"
         key = (*self.key, self.binding)
         if request is None and assignment is None:
             rows = self.db.execute(f'SELECT {_COLUMNS} {pending} ORDER BY id', key)
@@ -488,16 +730,31 @@ class _Fleet:
             assignment = link['assignment']
         row = self.db.execute(f'SELECT {_COLUMNS} FROM {_QUEUE} WHERE machine=? AND project=? AND assignment=?',
                               (*self.key, record_uuid(assignment))).fetchone()
-        if not row:
-            raise TeamInputError('No such assignment in the selected project and machine queue.')
-        result = self._item(row) | dict(limit=self.limit(), pending=bool(
-            self.db.execute(f'SELECT 1 {pending} LIMIT 1', key).fetchone()))
+        retired = self._retired(request) if request is not None else None
+        if retired:
+            if retired['binding'] != self.binding:
+                raise TeamInputError('Restore the original project binding to inspect this cancellation.')
+            original = retired['original']
+            result = dict(status='cancelled', state='cancelled', assignment_id=assignment, project_id=self.key[1],
+                          machine=self.key[0], start_acknowledged=False, session_id=None, directory=None, terminal=None)
+        else:
+            if not row:
+                raise TeamInputError('No such assignment in the selected project and machine queue.')
+            original = row['request']
+            result = self._item(row)
+        result.update(limit=self.limit(), pending=bool(self.db.execute(f'SELECT 1 {pending} LIMIT 1', key).fetchone()))
         if request is not None:
             result.update(request_id=request, origin=link['origin'])
-            if request != row['request']:
-                result.update(original_request_id=row['request'], followup=True)
-                result.setdefault('next_action', 'Use the original assignment. No additional brief or message was sent.')
+            if request != original:
+                result.update(original_request_id=original, followup=True,
+                              next_action=f'No additional brief or message was sent. Inspect the original request {original}.')
         return result
+
+
+def _display(offer):
+    return [{k: item[k] for k in ('id', 'label', 'eligible', 'reason')} |
+            {k: item['route'][k] for k in ('harness', 'provider', 'model', 'effort') if k in item.get('route', {})}
+            for item in offer['options']]
 
 
 def _stamp(directory):
@@ -514,15 +771,33 @@ def _stamp(directory):
 
 
 def _run(args):
-    data = _input() if args.command == 'dispatch' else None
+    data = _input(revise=args.command == 'revise') if args.command in ('dispatch', 'revise') else None
     seat = _leader(args)
     with closing(LocalApplication()) as app, closing(_open(app.home)) as db:
         fleet = _Fleet(db, app, seat)
         if args.command == 'dispatch':
             repeated = fleet.submit(args, data)
-            if not repeated:
-                fleet.service(explicit_request=args.request if args.origin == 'explicit' else None)
-            return fleet.view('dispatch', request=args.request) | {'duplicate_request': repeated}
+            item = fleet.view('dispatch', request=args.request)
+            if not repeated and item['state'] == 'awaiting_selection' and not item.get('followup') and item['mode'] == 'auto':
+                if fleet.choose(args.request, revision=item['revision'], automatic=True):
+                    fleet.service(explicit_request=args.request if args.origin == 'explicit' else None)
+                    item = fleet.view('dispatch', request=args.request)
+            return item | {'duplicate_request': repeated}
+        if args.command == 'revise':
+            original = fleet.revise(args, data['brief'])
+            return fleet.view('queue', request=original)
+        if args.command in ('select', 'cancel'):
+            changed = fleet.choose(args.request, revision=args.revision, preset=getattr(args, 'preset', None))
+            if changed and args.command == 'select':
+                fleet.service()
+            result = fleet.view('queue', request=args.request)
+            if changed is None:
+                result.update(stale=True, next_action=f'The brief or available routes changed. Reopen /fleet pick {args.request}.')
+            return result | {'duplicate_request': changed is False}
+        if args.command == 'auto':
+            return fleet.auto(args)
+        if args.command == 'mode':
+            return fleet.set_mode(args.set, args.revision)
         if args.command == 'supervise':
             return dict(status='supervised', closeouts=fleet.supervise())
         if args.command == 'configure':
@@ -530,7 +805,8 @@ def _run(args):
         elif args.command == 'recover':
             fleet.service(recover=True)
             if not args.launch_only:
-                return fleet.view('recover') | {'closeouts': fleet.supervise()}
+                notices = fleet.supervise()
+                return fleet.view('recover') | {'closeouts': notices}
         else:
             return fleet.view('queue', request=args.request, assignment=args.assignment)
         return fleet.view(args.command)
@@ -539,6 +815,11 @@ def _run(args):
 def register(commands):
     for name, description in (
         ('dispatch', 'dispatch sanitized JSON {title,brief,assignment?,scope?} from this live leader'),
+        ('auto', 'inspect approved presets; only the original leader’s native /fleet auto can opt in'),
+        ('mode', 'save the native leader’s /fleet mode decision for this project and machine'),
+        ('select', 'commit one choice from the active native Fleet picker'),
+        ('cancel', 'cancel an unadmitted request in the active native Fleet picker'),
+        ('revise', 'append one fresh owner clarification to a pending brief'),
         ('queue', 'list pending work or inspect an exact local request or assignment'),
         ('recover', 'recover launches, queued work and outstanding supervised handbacks, without replay'),
         ('supervise', 'stage or inspect file-only exit requests for this leader’s completed assignments; no launch or keys'),
@@ -550,6 +831,20 @@ def register(commands):
         if name == 'dispatch':
             parser.add_argument('--request', required=True, help='stable UUID for this request')
             parser.add_argument('--origin', choices=('explicit', 'owner'), default='explicit')
+        elif name == 'mode':
+            parser.add_argument('--revision', type=int, required=True)
+            parser.add_argument('--set', choices=_MODES, required=True)
+        elif name == 'auto':
+            parser.add_argument('--revision', type=int)
+            parser.add_argument('--set', choices=('enable', 'disable'))
+        elif name in ('select', 'cancel', 'revise'):
+            parser.add_argument('--request', required=True)
+            if name == 'revise':
+                parser.add_argument('--assignment', required=True)
+            else:
+                parser.add_argument('--revision', type=int, required=True)
+                if name == 'select':
+                    parser.add_argument('--preset', required=True)
         elif name == 'recover':
             parser.add_argument('--launch-only', action='store_true', help='Defer handback while an owner turn or approval is pending.')
         elif name == 'queue':

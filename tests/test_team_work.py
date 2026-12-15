@@ -31,7 +31,9 @@ def payload(doc):
     return (json.dumps(doc) + '\n').encode()
 
 
-class WorkerEvidenceTests(unittest.TestCase):
+class _WorkerCase(unittest.TestCase):
+    route = None
+
     def setUp(self):
         base = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.root = base / 'synthetic project'
@@ -49,7 +51,8 @@ class WorkerEvidenceTests(unittest.TestCase):
         from team_home_fixture import configure_addresses
         configure_addresses(self.home, self.root, 'demo')
         self.directory, self.m = team_case.init_case(self.root, project, task, 'work-node', 'wrk', 'fixture', occupied=[],
-                                                     brief='MAVEN-Team: {"required_clis":["fixture-review"]}\nOnly synthetic test files.')
+                                                     brief='MAVEN-Team: {"required_clis":["fixture-review"]}\nOnly synthetic test files.',
+                                                     route=self.route)
         self.session_file = base / ('2026-12-11_' + self.m['session_id'] + '.jsonl')
         self.m.update(state='launched', terminal='t4', terminal_created_at=23, fleet_launch=True)
         team_case.save_case(self.directory, self.m)
@@ -59,7 +62,7 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.observe = self.enterContext(patch('tools.team_launch.worker_observation', return_value=self.obs))
         self.bin = base / 'worker bins'
         self.bin.mkdir()
-        self.commands = ('hc', 'herdr-app', 'omp', 'maven-fleet', 'fixture-review')
+        self.commands = ('hc', 'herdr-app', 'agy' if self.route else 'omp', 'maven-fleet', 'fixture-review')
         for name in self.commands:
             (self.bin / name).touch(mode=0o700)
         self.enterContext(patch.dict(os.environ, MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(self.directory),
@@ -123,6 +126,70 @@ class WorkerEvidenceTests(unittest.TestCase):
                 'observations': ['Receipt was present.'], 'inferences': [], 'open_questions': [], 'actions': [],
                 'decisions': [], 'owner_workflows': [], 'proposals': [], 'outputs': [], **kw}
 
+
+class AntigravityEvidenceTests(_WorkerCase):
+    route = {'id': 'synthetic', 'harness': 'agy', 'provider': 'google', 'account': 'fixture', 'pool': 'synthetic',
+             'model': 'fixture', 'effort': None, 'version': '1.5.22', 'profile': 'fixture',
+             'executable': '/synthetic/agy', 'proof': 'c' * 64}
+
+    def setUp(self):
+        super().setUp()
+        from tools.fleet_agy_history import record
+        conversation = uid()
+        brain = self.home / 'brain'
+        self.session_file = brain / conversation / '.system_generated/logs/transcript.jsonl'
+        self.session_file.parent.mkdir(parents=True)
+        self.transcript([{'native': 'synthetic'}])
+        self.obs.update(conversation_id=conversation, session_file=str(self.session_file), observed_name=None)
+        self.m.update(session_dir=str(brain), launch_id=uid())
+        team_case.save_case(self.directory, self.m)
+        common = {'conversationId': conversation, 'rootConversationId': conversation, 'cwd': str(self.root),
+                  'transcriptPath': str(self.session_file), 'lastUserInput': 'private prompt'}
+        record(self.directory, self.m, common | {'hookEventName': 'SessionStart'})
+        result = {'status': 'consulted', 'team_role': 'worker', 'project_id': self.m['project_id'],
+                  'root_sha256': hashlib.sha256(str(self.root).encode()).hexdigest()}
+        for step, call, output in [(1, {'id': 'context', 'name': 'mcp_maven_maven_context',
+                                        'args': {'cwd': str(self.root), 'view': 'receipt'}}, json.dumps(result)),
+                                   (2, {'id': 'call-review', 'name': 'read_file', 'args': {'Path': 'fixture'}}, 'sensitive result')]:
+            event = common | {'toolCall': call, 'stepIdx': step}
+            record(self.directory, self.m, event | {'hookEventName': 'PreToolUse'})
+            record(self.directory, self.m, event | {'hookEventName': 'PostToolUse', 'result': output})
+
+    def test_native_receipt_acknowledgement_and_handback(self):
+        with patch.object(work, '_session_stream', side_effect=AssertionError('not OMP')):
+            self.assertEqual(self.cmd('hello')['status'], 'hello')
+            self.release()
+            self.assertEqual(self.m['conversation_id'], self.obs['conversation_id'])
+            self.assertNotEqual(self.m['session_id'], self.m['conversation_id'])
+            self.assertEqual(self.cmd('journal-ids')['status'], 'blocked')
+            self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'ready')
+            listing = self.cmd('journal-ids')
+            self.assertEqual(listing['operations'], [
+                {'operation_id': 'context', 'role': 'tool', 'tool_name': 'mcp_maven_maven_context'},
+                {'operation_id': 'call-review', 'role': 'tool', 'tool_name': 'read_file'}])
+            for extra in ({'actor': 'owner'}, {'kind': 'owner_decision'}, {'approval_excerpt': 'yes'},
+                          {'operation_id': 'invented'}, {'owner_workflow_id': uid()}):
+                self.assertEqual(self.cmd('journal', self.event(**extra))['status'], 'blocked')
+            event = self.event()
+            self.assertEqual(self.cmd('journal', event)['status'], 'journaled')
+            report = self.report(actions=[event['event_id']])
+            with patch.dict(self.obs, conversation_id=uid()):
+                self.assertEqual(self.cmd('report', report)['status'], 'blocked')
+            self.assertEqual(self.cmd('report', report)['status'], 'reported')
+            page = self.cmd('checkin')
+            self.assertEqual(page['hello']['conversation_id'], self.obs['conversation_id'])
+            self.assertEqual(page['report_publication']['status'], 'published')
+            self.assertNotIn('sensitive result', json.dumps(page))
+
+    def test_live_observation_must_match_hook_root_and_transcript(self):
+        for change in ({'conversation_id': uid()}, {'session_file': str(self.root / 'other.jsonl')}):
+            with patch.dict(self.obs, change):
+                self.assertEqual(self.cmd('hello')['status'], 'blocked')
+        self.assertNotIn('conversation_id', team_case.load_case(self.directory))
+        self.assertFalse((self.directory / 'hello.json').exists())
+
+
+class WorkerEvidenceTests(_WorkerCase):
     def test_start_wait_preserves_hello_on_timeout_and_observes_only_own_release(self):
         self.transcript(self.entries(receipt=True))
         with patch.object(work, 'time') as clock:

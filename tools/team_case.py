@@ -175,6 +175,8 @@ def _task_identity(directory, m):
         identity['revival_scope_sha256'] = hashlib.sha256(_json([m['brief_sha256'], m['revival_scope']])).hexdigest()
     if 'required_clis' in m:
         identity['required_clis_sha256'] = hashlib.sha256(_json([m['brief_sha256'], m['required_clis']])).hexdigest()
+    if 'route' in m:
+        identity['route_sha256'] = digest(m['route'])
     return identity
 
 
@@ -248,7 +250,7 @@ def save_case(directory, manifest):
     private_write(directory, 'manifest.json', manifest)
 
 
-def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, core=None, occupied=None, asserted_slug=None):
+def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, core=None, occupied=None, asserted_slug=None, route=None):
     """Prepare exactly one fresh session per assignment; a retry recovers its UUID, not a second worker."""
     root = _canonical(cwd)
     assignment = record_uuid(assignment_id)
@@ -259,6 +261,8 @@ def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, 
     scope = dict(cwd=str(root), project_id=record_uuid(project_id), assignment_id=assignment,
                  machine=machine_id(machine), nickname=machine_nickname(nick),
                  profile=machine_id(profile), brief_sha256=hashlib.sha256(brief.encode()).hexdigest())
+    if route is not None:
+        scope['route'] = route
     with _binding(root, project_id, assignment, starting=True) as snapshot:
         home, binding, row, label = snapshot
         claim = row['data'].get('team_assignment')
@@ -279,7 +283,7 @@ def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, 
 
     def recover():
         previous = load_case(directory, _recover_preparation=True)
-        if any(previous.get(k) != v for k,v in scope.items()) or previous['binding'] != binding:
+        if previous.get('route') != route or any(previous.get(k) != v for k,v in scope.items()) or previous['binding'] != binding:
             raise TeamInputError('Assignment was already prepared with different inputs; inspect its original session.')
         if hashlib.sha256(private_bytes(directory, 'brief.md', 65536)).hexdigest() != scope['brief_sha256']:
             raise TeamInputError('Prepared brief changed; inspect the assignment before launching.')

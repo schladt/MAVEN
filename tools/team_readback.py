@@ -70,9 +70,12 @@ _TOOK = re.compile(r'\[took [0-9]+(?:\.[0-9]+)?s\]')
 _EXIT_TWO = ('[exit code 2]', 'Command exited with code 2')
 
 
-def _routine_hello(text, args, directory, saved_hello):
-    # Keep the strict JSON decoder. Outside the object accept only the shell's
-    # exit-2 line and, optionally, its elapsed-time line in either position.
+def _routine_hello(text, args, directory, saved_hello, *, agy):
+    if agy:
+        if (args.keys() - {'CommandLine', 'WaitMsBeforeAsync', 'IsDaemon', 'BypassSandbox',
+                            'NotificationTimeoutSeconds', 'toolSummary'} or args.get('IsDaemon') or args.get('BypassSandbox')):
+            return False
+        args = {'command': args.get('CommandLine')}
     command = args.get('command')
     if len(text) > 8192 or not isinstance(command, str):
         return False
@@ -80,19 +83,27 @@ def _routine_hello(text, args, directory, saved_hello):
     if program not in ('maven-fleet', 'maven-team'):
         return False
     legacy = program == 'maven-team'
-    end = text.rfind('}') + 1
-    suffix = text[end:]
-    if not suffix.startswith(('\n', '\r\n')):
-        return False
-    footer = [line for line in suffix.splitlines() if line]
-    if len(footer) == 2 and _TOOK.fullmatch(footer[0]):
-        footer.pop(0)
-    elif len(footer) == 2 and _TOOK.fullmatch(footer[1]):
-        footer.pop()
-    if len(footer) != 1 or footer[0] not in _EXIT_TWO:
-        return False
+    if agy:
+        prefix = 'Command exited with code 2.\n\nCommand output:\n'
+        if legacy or not text.startswith(prefix):
+            return False
+        text = text[len(prefix):]
+    else:
+        # Outside the object accept only the shell's exit-2 line and optional elapsed time.
+        end = text.rfind('}') + 1
+        suffix = text[end:]
+        if not suffix.startswith(('\n', '\r\n')):
+            return False
+        footer = [line for line in suffix.splitlines() if line]
+        if len(footer) == 2 and _TOOK.fullmatch(footer[0]):
+            footer.pop(0)
+        elif len(footer) == 2 and _TOOK.fullmatch(footer[1]):
+            footer.pop()
+        if len(footer) != 1 or footer[0] not in _EXIT_TWO:
+            return False
+        text = text[:end]
     try:
-        error = decode_json(text[:end])
+        error = decode_json(text)
     except InvalidJSON:
         return False
     if not isinstance(error, dict):
@@ -143,9 +154,9 @@ def routine_nonmaterial(item, row, directory, *, saved_hello=None):
                 isinstance(path, str) and path.isprintable() and not path.startswith('//') and
                 not any(c in path for c in (':', '?', '#')) and
                 PurePosixPath(path).suffix.lower() in ('.png', '.jpg', '.jpeg', '.gif', '.webp'))
-    if (item.get('name') != 'bash' or result.get('is_error') is not True or result.get('readback_shape') != 'text'
+    if (item.get('name') not in ('bash', 'run_command') or result.get('is_error') is not True or result.get('readback_shape') != 'text'
             or item.get('attachment')):
         return False
     texts = result.get('text')
     return (isinstance(texts, list) and len(texts) == 1 and isinstance(texts[0], str) and
-            _routine_hello(texts[0], args, directory, saved_hello))
+            _routine_hello(texts[0], args, directory, saved_hello, agy=item['name'] == 'run_command'))

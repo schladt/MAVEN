@@ -102,6 +102,25 @@ class ExitTests(unittest.TestCase):
         self.assertEqual(result['status'], 'ready_to_exit', result)
         return request
 
+    def test_native_foreground_must_be_attested_child_of_the_exact_supervisor(self):
+        agy = {'route': {'harness': 'agy'}}
+        row = dict(self.core.row, foreground={'pid': 18264})
+        live = dict(pid=row['pid'], foreground_pid=18264, turn=12, status='idle')
+        current = team_exit._turn_observation(agy, row, live)
+        self.assertEqual(team_exit._terminal_turn(current), ('idle', 12))
+        self.assertTrue(team_exit._in_foreground(agy, current, live))
+        self.assertFalse(team_exit._in_foreground({}, current, live))
+        for invalid in (dict(row, pid=99), dict(row, foreground={'pid': 12345}), dict(row, foreground=None)):
+            with self.assertRaises(ValueError):
+                team_exit._turn_observation(agy, invalid, live)
+
+    def test_native_agy_exit_key_sequence_refused_even_after_supervised_confirmation(self):
+        request = self.ready()
+        with patch.object(launch, 'is_agy', return_value=True):
+            self.assertEqual(self.execute(request)['status'], 'blocked')
+        self.assertFalse(self.core.keys)
+        self.assertEqual(case.load_case(self.d)['exit_request']['phase'], 'ready')
+
     def change_at_final_get(self, change):
         gets = 0
         def observe(method):

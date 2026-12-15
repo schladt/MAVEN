@@ -468,16 +468,23 @@ def _fleet_path(config, context):
     return None
 
 
+def _fleet_source(template, launcher):
+    source = template.read_text(encoding='utf-8')
+    marker = '/*__MAVEN_FLEET_CLEANUP__*/'
+    if marker in source:
+        source = source.replace(marker, template.with_name('fleet-cleanup.js').read_text(encoding='utf-8'))
+    if source.count('__MAVEN_FLEET_BIN__') != 1:
+        raise ValueError('Review the packaged fleet extension: expected exactly one launcher placeholder.')
+    return source.replace('__MAVEN_FLEET_BIN__', json.dumps(str(launcher)))
+
+
 def _fleet_change(home, path, pair, receipts, template):
     before = _read(path)
     prior = receipts.get((str(path), 'file', 'maven-fleet'))
     if prior and before is not None and before != prior['value'].encode():
         raise ValueError(f'Modified MAVEN fleet extension preserved: {path}')
     template = template or resource_path('templates/harness/maven-fleet.js')
-    source = template.read_text(encoding='utf-8')
-    if source.count('__MAVEN_FLEET_BIN__') != 1:
-        raise ValueError('Review the packaged fleet extension: expected exactly one launcher placeholder.')
-    body = source.replace('__MAVEN_FLEET_BIN__', json.dumps(str(home / FLEET_BIN)))
+    body = _fleet_source(template, home / FLEET_BIN)
     after = body.encode()
     if before != after:
         if before is not None and not prior:

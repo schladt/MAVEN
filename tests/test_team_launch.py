@@ -116,6 +116,95 @@ class LaunchTests(TestCase):
                                      '--session-dir', str(directory / 'sessions'), selector, target, '--no-title'])
         return entries
 
+    def test_selected_omp_pins_model_effort_and_refuses_changed_live_identity(self):
+        self.args.route = dict(id='fixture', harness='omp', provider='example', model='example/alpha',
+                               effort='high', profile='sample', executable=str(self.maven_bin/'omp'))
+        directory = Path(launch.spawn(self.args)['directory'])
+        m = case.load_case(directory)
+        argv = self.row['argv']
+        self.assertEqual(argv[10:15], ['--model', 'example/alpha', '--thinking', 'high', '--'])
+        path = self.native_session(m)
+        proof = self.proof(m, path)
+        proof['model'] = dict(provider='example', id='alpha', effort='high')
+        with patch('tools.fleet_catalog.verify_omp_identity'), patch.object(launch, '_process_start', return_value='now'), \
+                patch.object(fleet_identity, 'observe', return_value=proof), patch.object(launch, '_peer', return_value=m['name']):
+            self.assertEqual(launch._live_identity(m, self.row)['session_file'], str(path))
+            for key in ('provider', 'id', 'effort'):
+                with patch.dict(proof['model'], {key: 'other'}), self.assertRaises(case.TeamInputError):
+                    launch._live_identity(m, self.row)
+            fixed = dict(m, route=dict(m['route'], effort=None))
+            with self.assertRaises(case.TeamInputError):
+                launch._live_identity(fixed, self.row)
+            del proof['model']['effort']
+            with self.assertRaises(case.TeamInputError):
+                launch._live_identity(fixed, self.row)
+            proof['model']['effort'] = None
+            self.assertEqual(launch._live_identity(fixed, self.row)['session_file'], str(path))
+        with self.assertRaisesRegex(ValueError, 'different inputs'):
+            launch.spawn(SimpleNamespace(**vars(self.args) | {'route': dict(self.args.route, effort='low')}))
+        self.assertEqual(self.launched, 1)
+
+    def test_native_agy_defaults_and_original_conversation_required(self):
+        from tools import fleet_agy
+        _, m = case.init_case(self.cwd, self.project, self.task, 'fake-core', 'mac', 'sample',
+                              brief='MAVEN-Team: {"required_clis":["jq"]}', occupied=(), route={'harness':'agy'})
+        self.assertEqual(launch.required_clis(m), ['hc', 'herdr-app', 'agy', 'maven-fleet', 'jq'])
+        m.update(conversation_id=str(uuid4()), session_file='/fixture/history')
+        live = dict(pid=12, instance=str(uuid4()), start='now', conversation_id=m['conversation_id'],
+                    session_file=m['session_file'], observed_name=None)
+        with patch.object(fleet_agy, 'live', return_value=live):
+            self.assertEqual(launch._live_identity(m, {'state':'live'}), live)
+            live['conversation_id'] = str(uuid4())
+            with self.assertRaises(case.TeamInputError):
+                launch._live_identity(m, {'state':'live'})
+
+    def test_interactive_agy_lost_launch_reply_pinned_hello_permission_hold_and_ack(self):
+        from tools import fleet_agy, fleet_agy_history
+        home = self.maven_bin.parent.parent
+        for path in (self.maven_bin/'python', self.owner_bin/'agy'):
+            path.write_text('#!/bin/sh\nexit 1\n')
+            path.chmod(0o700)
+        profile = self.base
+        config = profile/'.gemini/config'
+        config.mkdir(mode=0o700, parents=True)
+        (profile/'.gemini/antigravity-cli').mkdir(mode=0o700)
+        for filename, value in fleet_agy.configuration(home).items():
+            case.private_create(config, filename, value)
+        self.args.route = dict(id='native', harness='agy', profile='sample', version='1.5.22', model='neon',
+                               effort='high', executable=str(self.owner_bin/'agy'))
+        item = launch.spawn(self.args)
+        self.assertEqual(item.get('waiting_for'), 'hello', item)
+        directory = Path(item['directory'])
+        m = case.load_case(directory)
+        self.assertEqual(m['launch_id'], self.row['labels']['maven_launch'])
+        self.assertIn('--prompt-interactive', self.row['argv'])
+        conversation = str(uuid4())
+        path = fleet_agy._transcript(m, conversation)
+        path.parent.mkdir(parents=True)
+        path.write_text('{"opaque":"synthetic native data"}\n')
+        path.chmod(0o600)
+        hook = dict(cwd=m['cwd'], rootConversationId=conversation, conversationId=conversation, transcriptPath=str(path))
+        fleet_agy_history.record(directory, m, {**hook, 'hookEventName':'SessionStart'})
+        hook.update(stepIdx=1, toolCall=dict(id='context', name='mcp_maven_maven_context', args=dict(cwd=m['cwd'])))
+        fleet_agy_history.record(directory, m, {**hook, 'hookEventName':'PreToolUse'})
+        context = dict(status='consulted', team_role='worker', active=dict(root=m['cwd'], project_id=m['project_id']))
+        fleet_agy_history.record(directory, m, {**hook, 'hookEventName':'PostToolUse', 'result': json.dumps(context)})
+        evidence = dict(pid=101, start='now', instance=str(uuid4()), conversation_id=conversation, session_file=str(path),
+                        observed_name=None, terminal=m['terminal'], status='working', turn=0)
+        leader = dict(cwd=m['cwd'], project_id=m['project_id'], session_id=str(uuid4()), profile='sample', generation=1)
+        with patch.object(fleet_agy, 'live', return_value=evidence), patch('tools.fleet_presence.endpoint', return_value=leader), \
+                patch('tools.fleet_dispatch.assignment_leader', return_value=(leader['session_id'], 1)):
+            self.assertEqual(self.worker_hello(directory)['status'], 'hello')
+            self.assertEqual(case.private_read(directory, 'hello.json')['conversation_id'], conversation)
+            with patch.dict(evidence, status='blocked'):
+                self.assertEqual(launch.status(SimpleNamespace(directory=directory))['status'], 'hold')
+                self.assertEqual(case.load_case(directory)['state'], 'launched')
+            released = launch.status(SimpleNamespace(directory=directory))
+            self.assertEqual(released.get('waiting_for'), 'start_acknowledgement', released)
+            self.assertEqual(self.worker_hello(directory, wait=True)['status'], 'ready')
+            self.assertEqual(launch.status(SimpleNamespace(directory=directory))['status'], 'ready')
+            self.assertEqual(self.launched, 1)
+
     def test_minimal_path_reaches_owner_hc_without_opening_any_terminal(self):
         with patch.object(launch.subprocess, 'Popen', side_effect=OSError('fixture boundary')) as popen:
             with self.assertRaisesRegex(OSError, 'fixture boundary'), self.connect('fake-core'):

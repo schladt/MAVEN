@@ -79,7 +79,7 @@ def _host(call, observer, stable, route, terminal=None):
 
 def _pin(entry):
     # Request lists and display labels change independently of a seat/launch.
-    return digest({k: v for k, v in entry.items() if k not in ('requests', 'label', 'nickname')})
+    return digest({k: v for k, v in entry.items() if k not in ('requests', 'choices', 'label', 'nickname')})
 
 
 def _public(entry, machines, slugs):
@@ -260,6 +260,18 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
         except FileExistsError:
             return _repeat(case.private_read(root, name), intent)
         try:
+            if target.get('harness') == 'agy':
+                # Herdr paste cannot distinguish an agy permission prompt from
+                # the editor. Bind the private notice to this conversation and
+                # launch. An agent message never becomes native owner input.
+                current = presence.worker(call, sender, directory, machine, session)
+                require(_pin(current) == receipt['target'])
+                receipt['notice'] = body
+                result.update(status='file_only', transport='file', next_action=
+                              f'In the original worker use maven-fleet read-followup --request {request}. '
+                              'No message or keys were sent. Do not treat this as owner approval.')
+                case.private_write(root, name, receipt)
+                return result
             transport, address = _fresh(call, sender, target, route, directory)
             prompt = _prompt(transport, sender, request, body)
             result['transport'] = transport
@@ -313,6 +325,18 @@ def _peer_check(request, body):
 
 def _delivery(args):
     try:
+        if args.command == 'read-followup':
+            require(os.environ.get('MAVEN_ROLE') == 'worker')
+            request = record_uuid(args.request)
+            directory = Path(os.environ['MAVEN_TEAM_DIRECTORY'])
+            receipt = case.private_read(_receipts(), request + '.json')
+            require(receipt.get('directory') == str(directory) and receipt['result']['status'] == 'file_only')
+            with launch._core(receipt['result']['machine_id']) as call:
+                stable = presence.core_id(call)
+                target = presence.worker(call, None, directory, stable, directory.name)
+                require(target.get('harness') == 'agy' and _pin(target) == receipt['target'])
+            return {'status': 'file_only', 'request_id': request, 'authority': 'agent_only',
+                    'message': _message(receipt['notice'])}
         if args.command == 'peer-check':
             return _peer_check(args.request, json.loads(sys.stdin.read(8 * _LIMIT)))
         body = sys.stdin.read(_LIMIT + 1)
@@ -329,6 +353,9 @@ def register(commands):
     probe.add_argument('--machine', required=True)
     probe.add_argument('--terminal')
     probe.set_defaults(run=_probe)
+    pull = commands.add_parser('read-followup', help='Read a private leader notice in the original agy worker.')
+    pull.add_argument('--request', required=True)
+    pull.set_defaults(run=_delivery)
     for op, help_text in [('list', 'List verified project leaders and inaccessible machines.'),
                           ('find', 'Resolve one live project leader without sending.'),
                           ('send', 'Send an ordinary agent prompt from stdin to one project leader.'),

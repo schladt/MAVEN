@@ -14,6 +14,14 @@ export default function fixture(pi) {
   });
   pi.on('session_start', (_ev, ctx) => {
     const marker = name => path.join(process.env.HOME, `${name}-${ctx.sessionManager.getSessionId()}-${t}`);
+    if (!process.env.MAVEN_TEAM_DIRECTORY) {
+      // Capability observation only. Never acquire a lease or delete a session.
+      import('@oh-my-pi/pi-coding-agent').then(sdk => {
+        const ready = typeof sdk.FileSessionStorage?.prototype.deleteSessionWithArtifactsIf === 'function' &&
+          typeof sdk.tryAcquireSessionLease === 'function' && typeof sdk.probeSessionLeases === 'function';
+        fs.writeFileSync(marker('conditional-sdk'), ready ? 'available' : 'unsupported');
+      }, () => fs.writeFileSync(marker('conditional-sdk'), 'unavailable'));
+    }
     ctx.setInterval(() => {
       if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
       if (fs.existsSync(marker('open-modal'))) {
@@ -56,6 +64,9 @@ export default function fixture(pi) {
       let command;
       let id = `startup-${t}-${results.length}`;
       if (!dir) {
+        const owner = /\[MAVEN Fleet request ([0-9a-f-]{36})\]/.exec(prompt);
+        if (owner && prompt.includes('synthetic routing question') && !results.length)
+          command = `maven_fleet_intake ${owner[1]} question --title 'Synthetic question' --brief 'Answer the isolated routing question.'`;
         // This marker is NOT a name receipt: the test checks the actual claim too.
         const prompts = context.messages.filter(m => m.role === 'user');
         if (JSON.stringify(prompts).includes('/callsign positional-fixture'))

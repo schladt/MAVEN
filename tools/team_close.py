@@ -1,4 +1,4 @@
-"""Leader close-out of one local Herdr/omp assignment. Never replay an operation."""
+"""Leader close-out of one local Fleet assignment. Never replay an operation."""
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 
-from tools import team_case, team_close_shadow, team_launch, team_proposals, team_readback, team_work
+from tools import fleet_cleanup, team_case, team_close_shadow, team_launch, team_proposals, team_readback, team_work
 from tools.address_local import worker_hold, worker_state
 from tools.memory.validation import MemoryError as UnsafeData, reject_secrets
 from tools.memory.boundary import BoundaryError
@@ -58,14 +58,32 @@ def _pin(path):
     return file_digest(path)
 
 
+def _private_pin(path):
+    team_case._regular(path.lstat())
+    return _pin(path)
+
+
+def _agy(m):
+    if 'route' not in m:
+        return False
+    require(m['route']['harness'] in ('agy', 'omp'), 'Inspect the original native worker route before close-out.')
+    return team_launch.is_agy(m)
+
+
 def _object(pairs):
     value = dict(pairs)
     require(len(value) == len(pairs), 'Recover the original evidence; duplicate JSON keys are ambiguous.')
     return value
 
 
-def _lease(m, ids):
+def _lease(m, ids, *, reserved=False):
+    if _agy(m):
+        from . import fleet_agy_history
+        return fleet_agy_history.lease(m, ids)
     # A transcript/manifest is not authority to execute a binary or inject a loader environment.
+    if 'route' in m:
+        from .fleet_catalog import verify_worker
+        verify_worker(Path(m['home']), m)
     executable = shutil.which('omp', path=team_launch.worker_path())
     require(executable and Path(executable).is_absolute() and executable == m.get('worker_omp'),
             'Restore the verified omp executable on the leader PATH before inspecting leases.')
@@ -75,8 +93,14 @@ def _lease(m, ids):
     proc = subprocess.run([executable, 'session', 'lease', '--json', '--', *ids], env=team_launch.lease_environment(m),
                           cwd=m['cwd'], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False)
     require(proc.returncode == 0, 'Inspect the native lease probe on the worker machine; do not kill or resume to test it.')
-    require(json.loads(proc.stdout) == {'held': [], 'unknown': []},
-            'Have every owner workflow handed back and the root and child sessions exit; resolve unknown leases first.')
+    report = json.loads(proc.stdout, object_pairs_hook=_object)
+    if reserved:
+        require(report.keys() == {'held', 'unknown'} and report['unknown'] == [] and isinstance(report['held'], list)
+                and sorted(report['held']) == sorted(ids),
+                'Verify the OMP daemon and that the leader and worker share the exact lease namespace before cleanup.')
+    else:
+        require(report == {'held': [], 'unknown': []},
+                'Have every owner workflow handed back and the root and child sessions exit; resolve unknown leases first.')
 
 
 def _identifier(value):
@@ -247,8 +271,35 @@ def _gate_pin(path, *, remove_pin=None):
         os.close(fd)
 
 
+def _artifact_pin(path):
+    """OMP can recognize child journals by header even with a non-jsonl suffix."""
+    checked_path(path)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        team_case._regular(info)
+        prefix = stream.read(1024 * 1024)  # The native session header reader's bound.
+        if prefix.lstrip().startswith(b'{'):
+            try:
+                first, _ = json.JSONDecoder(object_pairs_hook=_object).raw_decode(prefix.decode('utf-8', 'replace').lstrip())
+            except json.JSONDecodeError:
+                pass  # Ordinary text and binary artifacts need not be JSON.
+            else:
+                require(first.get('type') not in ('session', 'title'),
+                        'Inspect the nonstandard child transcript and its lease. Preserve the whole native tree.')
+        hashed = hashlib.sha256(prefix)
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            hashed.update(chunk)
+        after = path.lstat()
+        require(os.path.samestat(info, after) and info.st_ctime_ns == after.st_ctime_ns,
+                'An artifact changed during inspection. Preserve the whole native tree.')
+        return hashed.hexdigest()
+
+
 def _native(directory, m, *, pre_hello=False, live_preview=False, gaps=None):
-    sessions = directory / 'sessions'
+    if _agy(m):
+        from . import fleet_agy_history
+        return fleet_agy_history.native(directory, m, pre_hello=pre_hello, live_preview=live_preview, gaps=gaps)
+    sessions = team_case._private_dir(directory / 'sessions')
     root = Path(m.get('session_file') or '')
     require(m.get('session_dir') == str(sessions) and root.parent == sessions and root.name.endswith('_' + m['session_id'] + '.jsonl'),
             'Recover the exact session path from the verified launch and hello.')
@@ -264,14 +315,19 @@ def _native(directory, m, *, pre_hello=False, live_preview=False, gaps=None):
     if artifacts.exists() or artifacts.is_symlink():
         require(not artifacts.is_symlink() and artifacts.is_dir(), 'Inspect the exact omp artifacts directory.')
         for parent, dirs, names in os.walk(artifacts, onerror=_raise):
+            folder = team_case._private_dir(Path(parent))
+            info = folder.lstat()
+            # Empty directories are part of the SDK's recursive deletion too.
+            pins[str(folder.relative_to(directory)) + '/'] = digest(['omp-artifacts-v1', str(info.st_dev), str(info.st_ino)])
             for name in dirs:
-                require(not (Path(parent) / name).is_symlink(), 'Preserve linked artifacts; inspect them before cleanup.')
+                require(not (folder / name).is_symlink(), 'Preserve linked artifacts; inspect them before cleanup.')
             for name in sorted(names):
-                path = Path(parent) / name
+                path = folder / name
                 if path.suffix == '.jsonl':
                     files.append(path)
                 else:
-                    pins[str(path.relative_to(directory))] = _pin(path)
+                    require(not name.endswith('.jsonl.gz'), 'Preserve compressed native history until all child leases can be verified.')
+                    pins[str(path.relative_to(directory))] = _artifact_pin(path)
     ids, parents, named, requested, evidence = {}, {}, set(), set(), {}
     for path in sorted(files, key=lambda p: (p != root, p)):
         header, entries, children, pin = _transcript(path, m, path == root, gaps=gaps)
@@ -362,9 +418,12 @@ def _task(app, m, marker=None, *, readback=False, inspect_only=False, closing=Fa
         require(entry and entry['record'].get('kind') == 'task', 'Recover the original live assignment task in the selected project.')
         data = entry['record']['data']
         assignment = data.get('team_assignment', {})
-        require(all(assignment.get(k) == m[k] for k in ('assignment_id','session_id','project_id','machine','number','name','cwd','profile','nickname'))
-                and assignment.get('directory') == str(team_case.assignment_path(m['cwd'], m['assignment_id'], m['session_id'])),
+        directory = team_case.assignment_path(m['cwd'], m['assignment_id'], m['session_id'])
+        require(assignment == team_case._task_identity(directory, m),
                 'The task no longer identifies this exact worker assignment; inspect the original record.')
+        if closing:
+            require(not data.get('pending_work') and not data.get('pending_approvals'),
+                    'Resolve all pending work and approvals before reviewing or cleaning up this worker.')
         # Check the pins in the same snapshot used for the final marker CAS.
         for link in settlements:
             if link['record_id'] == m['assignment_id']:
@@ -479,18 +538,30 @@ def _settled_followup(app, m, row, times):
                 'Cite a later accepted decision, observed outcome or completed task with results; do not infer owner approval.')
 
 
+def _agy_files(m):
+    from . import fleet_agy, fleet_agy_history
+    launches = [m, *m.get('launch_history', ())]
+    if m.get('prior_launch'):
+        launches.append(m['prior_launch'])
+    return {fleet_agy_history.HISTORY, fleet_agy_history.CHECKPOINT, *(fleet_agy._record_name(item) for item in launches)}
+
+
 def _files(directory, m, proposals):
     names = {'manifest.json', 'brief.md', 'hello.json', 'journal.jsonl', 'report.json', team_work.REPORT_RECEIPT, team_work.OUTPUT_ADDENDUM, 'close-evidence.json',
              *(record_uuid(p['proposal_id']) + '.json' for p in proposals)}
     if 'revival_scope' in m:
         from .team_revival import FILE
         names.add(FILE)
+    agy = _agy(m)
+    if agy:
+        names.update(_agy_files(m))
     pins = {}
     for path in directory.iterdir():
-        if path.name == 'sessions' and path.is_dir() and not path.is_symlink():
+        if not agy and path.name == 'sessions':
+            team_case._private_dir(path)
             continue
         require(path.name in names, 'Preserve unclassified files outside the transient directory; update and review the report before cleanup.')
-        pins[path.name] = _pin(path)
+        pins[path.name] = _private_pin(path)
     return pins
 
 
@@ -603,8 +674,13 @@ def _review(directory, m, app, review_path, *, shadow=False):
         except Incomplete:
             return None
 
-    recommended, issues, signature = team_close_shadow.recommend(
-        directory, m, evidence, template, live=live, gaps=gaps, decision_pin=observed_decision)
+    if _agy(m):
+        # OMP's routine tool patterns, launch messages and comparison history
+        # never classify a different harness or confer approval on its work.
+        recommended, issues, signature = template, {gap: [] for gap in gaps | {'independent_agy_review'}}, None
+    else:
+        recommended, issues, signature = team_close_shadow.recommend(
+            directory, m, evidence, template, live=live, gaps=gaps, decision_pin=observed_decision)
     parity, matches = 'not_eligible', 0
     if signature:
         try:
@@ -643,6 +719,8 @@ def _review(directory, m, app, review_path, *, shadow=False):
         if exceptions:
             action += ' Review each changed or missing deliverable in output_disposition. Do not claim the original bytes were verified.'
         raise ReviewNeeded(pin, action, assessment)
+    require(not m.get('fleet_launch') or m.get('start_acknowledged') is True,
+            'Recover the exact acknowledged worker launch; a report cannot replace its start acknowledgement.')
     doc = recommended if automatic else read_private(_retained_path(directory, m, review_path))
     if not (doc.get('evidence_sha256') == pin and set(doc) == set(template) and set(doc['entries']) == set(transcript)):
         raise ReviewNeeded(pin, 'Review the current evidence digest and every public interaction; the supplied review is stale or incomplete.', assessment)
@@ -783,7 +861,7 @@ def _review(directory, m, app, review_path, *, shadow=False):
     if signature and leader:
         comparison['shadow'] = {'policy': team_close_shadow.POLICY, 'class_sha256': signature,
                                 'reviewer': 'automatic' if automatic else 'leader', 'recommended_sha256': digest(recommended)}
-    return {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc), **comparison,
+    receipt = {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc), **comparison,
             'report_publication': {**publication, 'disposition': 'published' if verified else doc['report_disposition']},
             'verdict': report['verdict'], 'reason': report['summary'],
             **({'output_addendum': work['output_addendum'], 'output_addendum_sha256': digest(work['output_addendum'])}
@@ -798,15 +876,35 @@ def _review(directory, m, app, review_path, *, shadow=False):
                                     for eid, v in testimony.items()},
             'resolutions': {k: row for k, row in doc['entries'].items() if row['events'] or row['decisions'] or row.get('receipt_id')},
             'decisions': decision_pins, 'proposals': proposals, 'followups': followups}
+    receipt['approval_sha256'] = _approval_pin(receipt)
+    return receipt
+
+
+def _approval_pin(receipt):
+    # Bind every immutable choice and the exact approved inventory, not the
+    # mutable cleanup phase, a re-review barrier or a diagnostic.
+    return digest({k: v for k, v in receipt.items() if k not in ('approval_sha256', 'phase', 'review_pending', 'next_action')})
 
 
 def _binding(directory, app, receipt):
     m = receipt['manifest']
     require(directory.name == record_uuid(m['session_id']) and directory.parent.name == record_uuid(m['assignment_id'])
             and Path(m['cwd']) / '.maven' / 'team' == directory.parents[1] and app.home == Path(m['home'])
-            and m['session_dir'] == str(directory / 'sessions') and receipt['schema'] == 1,
+            and receipt['schema'] == 1 and _sha(receipt['review_sha256']) and _sha(receipt['evidence_sha256'])
+            and ('approval_sha256' not in receipt or receipt['approval_sha256'] == _approval_pin(receipt)),
             'Inspect the durable receipt and original project/installation binding; do not act on an unrelated path.')
     require(receipt['phase'] in ('cleanup','purging','closed'), 'Inspect the incomplete durable close receipt.')
+    if _agy(m):
+        from . import fleet_agy
+        fleet_agy._check_history_root(m)
+        require(m['session_file'] == str(fleet_agy._transcript(m, m['conversation_id']))
+                and receipt['sessions'][record_uuid(m['conversation_id'])] == m['session_file'],
+                'Verify the original native agy HOME and conversation checkpoint.')
+    else:
+        root = Path(m['session_file'])
+        require(m['session_dir'] == str(directory / 'sessions') and root.parent == directory / 'sessions'
+                and root.name.endswith('_' + m['session_id'] + '.jsonl') and receipt['sessions'][m['session_id']] == str(root),
+                'Inspect the original exact OMP session path before close-out.')
     with app.local(m['cwd'], project_id=m['project_id']) as store:
         require(store.root == Path(m['cwd']) and all(store.binding.get(k) == m['binding'][k] for k in ('instance_id', 'recovery_epoch')),
                 'Inspect the changed installation or project binding; retain the original receipt.')
@@ -817,8 +915,65 @@ def _state(m, state):
     worker_state(m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], state)
 
 
+def _native_cleanup(directory, receipt, terminal):
+    """Under parent and case locks; only the host SDK may remove an OMP tree."""
+    m = receipt['manifest']
+    ids = receipt['sessions']
+    if _agy(m):
+        if receipt['phase'] == 'purging':
+            return None  # Native readback preceded the durable transition; proof files may now be gone.
+        from . import fleet_agy_history
+        _, pins, current = _native(directory, m, live_preview=True)
+        require(pins == receipt['native'] and current == ids, 'AGY native history changed since review. Preserve the original evidence.')
+        if fleet_agy_history.deleted(m, list(ids)):
+            return None
+        require(terminal == 'finished', 'Keep the original finished AGY terminal for native cleanup.')
+        sid = record_uuid(m['conversation_id'])
+        return (f'In the verified worker HOME {shlex.quote(m["agy_environment"]["HOME"])} review '
+                f'agy conversations clean --dry-run {sid}. Only with separate '
+                f'owner approval for exactly the reviewed IDs use agy conversations clean {sid}. '
+                'This removes database entries only. Retain native artifacts and transcripts. Then rerun: ' + _command(directory))
+
+    sessions = directory / 'sessions'
+    root = Path(m['session_file'])
+    artifacts, gate = root.with_suffix(''), _gate_path(root)
+    remaining = os.path.lexists(root) or os.path.lexists(artifacts)
+    if remaining:
+        require(receipt['phase'] == 'cleanup' and terminal == 'finished',
+                'Keep the exact finished terminal and inspect the native cleanup state. Do not resume this worker.')
+        require(os.path.lexists(root), 'Native removal is partial. Preserve the remaining artifacts; do not delete them by hand.')
+        _, pins, current = _native(directory, m, live_preview=True)
+        require(pins == receipt['native'] and current == ids,
+                'Native evidence changed since review. Preserve the exact pinned files and every child session.')
+        action = fleet_cleanup.remove(directory, receipt, _lease)
+        # The SDK may have removed everything before the pipe or process failed.
+        if os.path.lexists(root):
+            return action
+        _lease(m, list(ids))
+    if os.path.lexists(sessions):
+        team_case._private_dir(sessions)
+        require(all(p == gate for p in sessions.iterdir()),
+                'Native removal is partial. Preserve the remaining sessions or artifacts for protected inspection.')
+        if os.path.lexists(gate):
+            require(receipt['native'].get(str(gate.relative_to(directory))) == _gate_pin(gate),
+                    'Preserve the unreviewed native session publish gate.')
+    require(all(not os.path.lexists(p) and not os.path.lexists(Path(p).with_suffix('')) for p in ids.values()),
+            'Verify every exact root and child transcript and artifact directory has been removed natively.')
+    return None
+
+
 def _finish(directory, receipt, app, receipt_name):
+    require(read_private(directory.parent / receipt_name) == receipt,
+            'Inspect the durable receipt readback. Do not remove anything on an uncertain approval.')
     m = _binding(directory, app, receipt)
+    require(not is_worker() and os.environ.get('HC_TERMINAL_ID') != m['terminal'],
+            'Use an independent leader to finish the reviewed assignment.')
+    require(not receipt.get('disposition') and not receipt.get('review_pending'),
+            'A replacement review was not accepted. Keep all native evidence and complete --review before cleanup.')
+    held = worker_hold(m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], m['number'])
+    require(m['state'] in ('ready', 'incomplete')
+            and (held in ('active', 'incomplete') or held == 'closed' and receipt['phase'] == 'closed'),
+            'Keep resumable or retired workers and their evidence. Inspect the exact worker number hold.')
     marker = {'session_id': m['session_id'], 'evidence_sha256': receipt['evidence_sha256'], 'review_sha256': receipt['review_sha256'],
               'terminal': m['terminal'], 'terminal_created_at': m['terminal_created_at'], 'observed_name': m['observed_name'],
               'receipt': str(directory.parent / receipt_name)}
@@ -839,10 +994,8 @@ def _finish(directory, receipt, app, receipt_name):
         publication = receipt['report_publication']
         require(publication['status'] == 'published' and publication['file_times_ns'].keys() == {'report.json', team_work.REPORT_RECEIPT},
                 'Recover the verified publication evidence for this settlement.')
-    if receipt['phase'] == 'cleanup':
-        require(not receipt.get('review_pending'), 'A replacement review was not accepted. Keep all native evidence and complete --review before cleanup.')
-    if receipt['phase'] == 'cleanup' or settlements and os.path.lexists(directory):
-        # Check before telling the leader to delete native evidence, even on a retry.
+    if receipt['phase'] == 'cleanup' or os.path.lexists(directory):
+        # Recheck the task and pending work even on a retry.
         _task(app, m, closing=True, settlements=settlements)
     for p, row in receipt.get('output_disposition', {}).items():
         if row['disposition'] == 'missing':
@@ -867,8 +1020,12 @@ def _finish(directory, receipt, app, receipt_name):
                           and entry and entry['record'].get('data', {}).get('team_close') == marker)
             require((same_entry or own_marker) and stamp == ref['receipt'],
                     'Proposal disposition or readback changed since review. Reassess its receipt; do not replay the write.')
-    _lease(m, list(receipt['sessions']))
-    require(team_launch.observe_terminal(m) in ('finished', 'absent'), 'The exact terminal is not finished; do not stop it.')
+    if not _agy(m):
+        _lease(m, list(receipt['sessions']))
+    terminal = team_launch.observe_terminal(m)
+    prior = team_launch._predecessor(m)
+    require(terminal in ('finished', 'absent') and (not prior or team_launch.observe_terminal(prior) in ('finished', 'absent')),
+            'The exact terminal is not finished; do not stop it.')
     if os.path.lexists(directory):
         with team_case.case_lock(directory):
             files = _files(directory, m, receipt['proposals'])
@@ -878,48 +1035,38 @@ def _finish(directory, receipt, app, receipt_name):
             if settlements:
                 require(all(_publication_time(directory / p) == stamp for p, stamp in publication['file_times_ns'].items() if p in files),
                         'Report publication times changed since settlement review. Preserve the evidence for inspection.')
-            sessions = directory / 'sessions'
-            if sessions.exists():
-                root = Path(m['session_file'])
-                gate = _gate_path(root)
-                require(root.parent == sessions and all(p in (root, root.with_suffix(''), gate) for p in sessions.iterdir()),
-                        'Preserve unexpected sessions or artifacts for inspection.')
-                remaining = False
-                for parent, dirs, names in os.walk(sessions, onerror=_raise):
-                    require(all(not (Path(parent)/n).is_symlink() for n in dirs), 'Inspect linked native artifact directories.')
-                    for name in names:
-                        p = Path(parent) / name
-                        relative = str(p.relative_to(directory))
-                        if p == gate:
-                            require(receipt['native'].get(relative) == _gate_pin(p), 'Preserve the unreviewed native session publish gate.')
-                            continue  # Removed under lock after the transcript, artifacts and terminal are gone.
-                        require(receipt['native'].get(relative) == _pin(p), 'Native evidence changed since review. Do not remove this session; inspect and recover the pinned evidence.')
-                        remaining = True
-                if remaining or root.with_suffix('').exists():
-                    return {'status': 'cleanup_pending', 'receipt': str(directory.parent / receipt_name),
-                            'reviewer': receipt.get('shadow', {}).get('reviewer', 'leader'),
-                            'session_id': m['session_id'], 'session_file': str(root),
-                            'review_sha256': receipt['review_sha256'], 'evidence_sha256': receipt['evidence_sha256'],
-                            'next_action': ('Keep deliverables and protected material outside omp artifacts. In the native omp /resume picker using this session directory, delete only the reviewed exact UUID/path and its artifacts after checking the lease. Never use /delete or remove shared indexes. Then rerun: ' + _command(directory))}
-            require(all(not os.path.lexists(p) and not os.path.lexists(Path(p).with_suffix('')) for p in receipt['sessions'].values()),
-                    'Verify every exact root and child transcript and artifact directory has been removed natively.')
+            if receipt['phase'] == 'cleanup':
+                require(team_case.load_case(directory) == m, 'The worker manifest no longer matches this approval. Inspect it.')
+            action = _native_cleanup(directory, receipt, terminal)
+            if action:
+                return {'status': 'cleanup_pending', 'receipt': marker['receipt'],
+                        'reviewer': receipt.get('shadow', {}).get('reviewer', 'leader'),
+                        'session_id': m['session_id'], 'session_file': m['session_file'],
+                        'review_sha256': receipt['review_sha256'], 'evidence_sha256': receipt['evidence_sha256'],
+                        'next_action': action}
             if receipt['phase'] == 'cleanup':
                 receipt['phase'] = 'purging'
                 team_case.private_write(directory.parent, receipt_name, receipt)
             if not team_launch.all_terminals_absent(m):
-                team_launch.remove_terminal(m)
+                try:
+                    team_launch.remove_terminal(m)
+                except _FAILURES:
+                    if not team_launch.all_terminals_absent(m):
+                        raise
             require(team_launch.all_terminals_absent(m), 'Inspect terminal removal by exact immutable identity; never kill or remove a replacement.')
-            gate = _gate_path(Path(m['session_file']))
-            if os.path.lexists(gate):
-                pin = receipt['native'].get(str(gate.relative_to(directory)))
-                require(_sha(pin), 'Preserve the unreviewed native session publish gate.')
-                _gate_pin(gate, remove_pin=pin)
+            if not _agy(m):
+                gate = _gate_path(Path(m['session_file']))
+                if os.path.lexists(gate):
+                    pin = receipt['native'].get(str(gate.relative_to(directory)))
+                    require(_sha(pin), 'Preserve the unreviewed native session publish gate.')
+                    _gate_pin(gate, remove_pin=pin)
+                sessions = directory / 'sessions'
+                if os.path.lexists(sessions):
+                    team_case._private_dir(sessions).rmdir()  # Empty staging directory only.
             for name, pin in files.items():
                 p = directory / name
-                require(_pin(p) == pin, 'A transient file changed during cleanup. Preserve it and inspect.')
+                require(_private_pin(p) == pin, 'A transient file changed during cleanup. Preserve it and inspect.')
                 p.unlink()
-            if sessions.exists():
-                sessions.rmdir()  # No recursive deletion, even for unexpected empty child directories.
             directory.rmdir()
     require(receipt['phase'] == 'purging' and not os.path.lexists(directory) and team_launch.all_terminals_absent(m),
             'Resolve the interrupted cleanup; do not close a task with unverified removals.')
@@ -927,6 +1074,7 @@ def _finish(directory, receipt, app, receipt_name):
     receipt['phase'] = 'closed'
     receipt.pop('next_action', None)
     team_case.private_write(directory.parent, receipt_name, receipt)
+    require(read_private(directory.parent / receipt_name) == receipt, 'Inspect the closed receipt before releasing the worker number.')
     _state(m, 'closed')
     return closed
 
@@ -973,19 +1121,31 @@ def _never_started(directory, app, name, receipt, attestation):
         held = worker_hold(*args)
         require(held in ('active', 'incomplete') or receipt and receipt['phase'] == 'closed' and held == 'closed',
                 'Inspect the exact allocator hold before disposition.' + fallback)
-        require(m['state'] in ('launched', 'incomplete') and not m.get('ever_ready')
-                and not any(k in m for k in ('prior_launch', 'resume_boundary', 'launch_history', 'launch_id')),
+        agy = _agy(m)
+        require(not is_worker() and os.environ.get('HC_TERMINAL_ID') != m['terminal'],
+                'Use an independent leader to review the stopped launch.' + fallback)
+        require(m['state'] in ('launched', 'incomplete') and not m.get('ever_ready') and not m.get('start_acknowledged')
+                and not any(k in m for k in ('prior_launch', 'resume_boundary', 'launch_history', 'exit_request'))
+                and (agy or 'launch_id' not in m),
                 'A never-ready handback requires the original pre-hello launch, not a ready or resumed case.' + fallback)
         argv = m['launch_argv']
-        require(isinstance(argv, list) and '--' in argv
-                and argv[:argv.index('--')][-5:] == ['--session-dir', m['session_dir'], '--session-id', m['session_id'], '--no-title']
-                and '--resume' not in argv[:argv.index('--')], 'Inspect the original fresh launch selector.' + fallback)
+        if agy:
+            from . import fleet_agy
+            require(argv == fleet_agy._argv(m), 'Inspect the original AGY launch selector.' + fallback)
+        else:
+            selector = ['--session-dir', m['session_dir'], '--session-id', m['session_id'], '--no-title']
+            if 'route' in m:
+                selector.extend(['--model', m['route']['model']])
+                if m['route']['effort'] is not None:
+                    selector.extend(['--thinking', m['route']['effort']])
+            require(isinstance(argv, list) and '--' in argv and argv[:argv.index('--')][-len(selector):] == selector
+                    and '--resume' not in argv[:argv.index('--')], 'Inspect the original fresh launch selector.' + fallback)
         require(isinstance(m['terminal'], str) and re.fullmatch(r't[0-9a-z]+', m['terminal'])
-                and type(m['terminal_created_at']) is int and m['session_dir'] == str(directory / 'sessions'),
+                and type(m['terminal_created_at']) is int and (agy or m['session_dir'] == str(directory / 'sessions')),
                 'Recover the exact launch terminal receipt and private session directory.' + fallback)
         require(team_launch.observe_terminal(m) in ('finished', 'absent'),
                 'Wait for the exact terminal to stop; never kill a replacement.' + fallback)
-        allowed = {'manifest.json', 'brief.md', 'sessions', 'journal.jsonl'}
+        allowed = {'manifest.json', 'brief.md', 'journal.jsonl'} | (_agy_files(m) if agy else {'sessions'})
         if 'revival_scope' in m:
             allowed.add(team_revival.FILE)
             require(team_case.private_read(directory, team_revival.FILE) == team_revival.new_journal(m),
@@ -995,14 +1155,17 @@ def _never_started(directory, app, name, receipt, attestation):
         if os.path.lexists(directory / 'journal.jsonl'):
             require(not team_case.private_bytes(directory, 'journal.jsonl', team_work.JOURNAL_LIMIT),
                     'The assignment journal records work.' + fallback)
-        pins = {p.name: _pin(p) for p in directory.iterdir() if p.name not in ('sessions', 'manifest.json')}
+        pins = {p.name: _private_pin(p) for p in directory.iterdir() if p.name not in ('sessions', 'manifest.json')}
         require(pins['brief.md'] == m['brief_sha256'], 'Inspect the changed assignment brief.' + fallback)
-        sessions = team_launch._safe_dir(directory / 'sessions')
-        require(not sessions.stat().st_mode & 0o077, 'Inspect the private session directory.' + fallback)
-        if any(sessions.iterdir()):
-            path = team_launch._session_file(m)
-            require(m.get('session_file') in (None, path), 'Inspect the changed session path.' + fallback)
-            entries, native, ids = _native(directory, {**m, 'session_file': path}, pre_hello=True)
+        if agy or any(team_case._private_dir(directory / 'sessions').iterdir()):
+            # AGY can stop cleanly before MCP invocation or conversation creation.
+            # Only its launch-bound adapter can prove that state and the idle inventory.
+            launch = m
+            if not agy:
+                path = team_launch._session_file(m)
+                require(m.get('session_file') in (None, path), 'Inspect the changed session path.' + fallback)
+                launch = {**m, 'session_file': path}
+            entries, native, ids = _native(directory, launch, pre_hello=True)
             require(_pre_hello_history(entries, m), 'Native history contains work or a positive worker receipt.' + fallback)
             pins.update(native)
         else:
@@ -1051,16 +1214,27 @@ def _stopped_incomplete(directory, m):
     team_work.require_handback(work)
     exit_request = m.get('exit_request', {})
     target = exit_request.get('target', {})
-    require(exit_request.get('phase') == 'attempted' and exit_request.get('nothing_pending') is True
+    agy = _agy(m)
+    # AGY exits in person, never through an OMP input-attempt reservation.
+    if agy:
+        require(m.get('start_acknowledged') is True and type(exit_request.get('settled_turn')) is int
+                and exit_request['settled_turn'] >= 0 and record_uuid(exit_request['id'])
+                and all(target.get(k) == m['native_identity'][k] for k in ('pid', 'start')),
+                'Verify the acknowledged AGY launch and manual readiness for this exact native worker.')
+    require(exit_request.get('phase') == ('ready' if agy else 'attempted') and exit_request.get('nothing_pending') is True
             and work['report_publication']['status'] == 'published'
             and target.get('report_sha256') == work['report_publication']['sha256']
             and target.get('context_call_id') == work['hello']['context_call_id']
             and _worker_identity(m, work['hello']) and work['hello']['session_file'] == m['session_file']
+            and (not agy or target.get('conversation_id') == m['conversation_id'])
             and all(target.get(k) == m.get(k) for k in (*team_work.IDS, 'terminal', 'terminal_created_at',
                                                        'name', 'machine', 'profile', 'launch_id', 'session_file')),
             'Recover the matching worker exit handback and published report. Do not infer a stopped worker.')
     require(team_launch.observe_terminal(m) in ('finished', 'absent'),
             'The worker terminal is still live. Do not release the number.')
+    if agy:
+        _, pins, ids = _native(directory, m)
+        return {'sessions': sorted(ids), 'native_missing': False, 'evidence_sha256': digest(pins)}
     root = Path(m['session_file'])
     sessions = team_case._private_dir(directory / 'sessions')
     require(root.parent == sessions and str(sessions) == m['session_dir']
@@ -1128,6 +1302,33 @@ def _abandon(args):
                 'reconciled': False, 'task_state_changed': False, 'number_released': True}
 
 
+def cleanup_reviewed(directory, expected):
+    """Recover an already approved exact dispatch. Never create or revise a review."""
+    from . import team_exit
+    app = LocalApplication()
+    try:
+        directory = Path(directory)
+        team_exit._select(directory)
+        name = directory.name + '.close.json'
+        with team_case.case_lock(directory.parent):
+            require(not team_exit.active_holds(directory), 'Exit/close is on hold. Wait for every issuing leader to release it.')
+            require(os.path.lexists(directory.parent / name),
+                    'No durable review exists. Review the exact stopped worker independently with maven-fleet close.')
+            receipt = read_private(directory.parent / name)
+            m = receipt['manifest']
+            require(expected and all(team_exit._matches(m, key, value) for key, value in expected.items())
+                    and m.get('fleet_launch') is True and m.get('start_acknowledged') is True
+                    and m.get('native_identity', {}).get('instance') and receipt.get('approval_sha256')
+                    and receipt.get('phase') in ('cleanup', 'purging', 'closed') and not receipt.get('disposition'),
+                    'Preserve the evidence. Inspect the original dispatch, acknowledged launch and approved close receipt.')
+            return _finish(directory, receipt, app, name)
+    except _FAILURES as exc:
+        return {'status': 'incomplete', 'next_action': str(exc) if isinstance(exc, (Incomplete, team_case.TeamInputError, team_work.EvidenceError))
+                else 'Inspect the exact approved worker, holds, terminal, native sessions and private receipt. Retry close after recovery.'}
+    finally:
+        app.close()
+
+
 def close(args):
     shadow = getattr(args, 'shadow', False)
     never_started = getattr(args, 'never_started', False)
@@ -1154,7 +1355,9 @@ def close(args):
                     _task(app, m, closing=True)
                     return _review(directory, m, app, None, shadow=True)
             if os.path.lexists(directory.parent / receipt_name):
-                receipt = json.loads(team_case.private_bytes(directory.parent, receipt_name, 32 * 1024 * 1024))
+                receipt = read_private(directory.parent / receipt_name)
+                require(not is_worker() and os.environ.get('HC_TERMINAL_ID') != receipt['manifest'].get('terminal'),
+                        'Use an independent leader to recover the existing close disposition.')
                 require(not args.resumable, 'Cleanup is already recorded; preserve the original reviewed evidence.')
                 require(receipt.get('phase') != 'abandoned',
                         'This assignment was retired without reconciliation. Keep its evidence; do not run cleanup.')
@@ -1167,7 +1370,8 @@ def close(args):
                     _binding(directory, app, receipt)
                     require(receipt['phase'] == 'cleanup', 'Partial purge cannot be re-reviewed; recover from the durable receipt.')
                     with team_case.case_lock(directory):
-                        require(all((directory / name).is_file() for name in receipt['native'])
+                        require(all((directory / name).is_dir() if name.endswith('/') else (directory / name).is_file()
+                                    for name in receipt['native'])
                                 and all((directory / name).is_file() for name in receipt['transient']),
                                 'Part of the original evidence has been removed. Do not rebaseline a partial case.')
                         current = team_case.load_case(directory)
@@ -1202,6 +1406,9 @@ def close(args):
                                         'maven-fleet resume --directory ' + shlex.quote(str(directory)))
                         return {'status': 'resumable', 'reason': args.reason, 'next_step': args.next_step, 'next_action': next_command,
                                 'worker_resume_target': m['session_file'], 'worker_profile': m['profile']}
+                    require(not is_worker() and os.environ.get('HC_TERMINAL_ID') != m.get('terminal'),
+                            'Use an independent leader to review this worker.')
+                    require(m['state'] in ('ready', 'incomplete'), 'Preserve a held or resumable worker; do not review it for cleanup.')
                     _task(app, m, closing=True)
                     try:
                         # A premature close must not change the live worker's publishing state.
@@ -1233,7 +1440,7 @@ def close(args):
     except _FAILURES as exc:
         if isinstance(exc, ReviewNeeded):
             return {'status': 'incomplete', **exc.assessment, 'next_action': str(exc), 'evidence_sha256': exc.pin, 'evidence_file': str(directory / 'close-evidence.json')}
-        action = str(exc) if isinstance(exc, (Incomplete, team_work.EvidenceError)) else 'Inspect the original binding, held worker number, private case and durable receipt; fix the unavailable evidence and retry the same close command.'
+        action = str(exc) if isinstance(exc, (Incomplete, team_work.EvidenceError, team_case.TeamInputError)) else 'Inspect the original binding, held worker number, private case and durable receipt; fix the unavailable evidence and retry the same close command.'
         if shadow:
             return {'status': 'incomplete', 'exceptions': ['evidence_unavailable'], 'next_action': action}
         if (never_started or isinstance(receipt, dict) and receipt.get('disposition') == 'never_started') and _HAND_BACK not in action:

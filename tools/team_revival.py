@@ -87,6 +87,8 @@ def brief_metadata(brief):
 def stage(call, m, brief):
     """Called once while preparing the case, BEFORE the task claim. No name search."""
     meta, m['required_clis'], selected = brief_metadata(brief)
+    if launch.is_agy(m):
+        m['required_clis'] = launch.staged_clis(meta.get('required_clis', []), agy=True)
     if call is None:
         require(not selected, 'Stage revival scope from the verified registered leader terminal on this core.')
         return None
@@ -108,6 +110,8 @@ def stage(call, m, brief):
         # Ordinary file-based assignments need not have a Herdr-hosted leader.
         require(not selected, 'Stage MAVEN-Team metadata from the verified registered leader terminal on this core.')
         return None
+    if launch.is_agy(m):
+        m['leader_home'] = home
     endpoints = [leader]
     for item in partners:
         require(isinstance(item, dict) and item.keys() == {'session_id', 'terminal'},
@@ -176,7 +180,8 @@ def _observed(call, directory, m, session, *, caller=False):
                 'start': live['start'], 'profile': m['profile'], 'hello': hello}, row
     expected = next((e for e in [scope['leader'], *scope['partners']] if e['session_id'] == session), None)
     require(expected, 'The selected session is not in the staged assignment.')
-    actual, row = _endpoint(call, expected['terminal'], m['omp_environment']['HOME'], expected['profile'], caller=caller,
+    home = m['leader_home'] if launch.is_agy(m) else m['omp_environment']['HOME']
+    actual, row = _endpoint(call, expected['terminal'], home, expected['profile'], caller=caller,
                             cwd=expected['cwd'], session=session)
     require(actual == expected, 'Endpoint generation or session changed. Use files, not terminal input.')
     return actual, row
@@ -210,7 +215,7 @@ def _preflight(call, m, target, row, *, no_dialog, expires):
     # keys does not inspect the editor or wait on its contents. It does wait
     # for keyboard quiet, cannot atomically exclude a modal, and has no
     # delivery deadline. Never queue it on behalf of an expiring timer.
-    if not no_dialog or expires is not None or 'terminal.keys' not in call.methods:
+    if launch.is_agy(m) or not no_dialog or expires is not None or 'terminal.keys' not in call.methods:
         return 'file_only'
     if type(row.get('turn')) is not int or row['turn'] < 0:
         return 'input_unknown'

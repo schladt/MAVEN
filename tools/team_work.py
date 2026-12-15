@@ -19,7 +19,7 @@ from tools.memory.validation import MemoryError as InvalidJSON, decode_json, rej
 from tools.project import instance_home
 from tools.reconcile import select_project
 from tools.reconcile_records import canonical, digest, record_uuid
-from tools.team_launch import CollectiveError, required_clis
+from tools.team_launch import CollectiveError, is_agy, required_clis
 from tools.team_proposals import InvalidProposal, validate as validate_proposal
 from tools.turn_memory import LocalApplication
 
@@ -147,6 +147,10 @@ def _event(doc, m):
              'may be submitted in place of worker.')
     _require(doc['kind'] in ('action', 'forwarded_proposal', 'owner_decision', 'milestone'),
              'kind must be action, forwarded_proposal, owner_decision or milestone.')
+    if is_agy(m):
+        _require(doc['actor'] == 'worker' and doc['kind'] != 'owner_decision' and not
+                 doc.keys() & {'approval_excerpt', 'authority', 'owner_workflow_id'},
+                 'Antigravity tool hooks cannot establish human authority. Have the leader review the original interaction.')
     _require(doc['status'] in ('attempted', 'confirmed', 'unknown'), 'status must be attempted, confirmed or unknown.')
     _short(doc['operation'], field='operation')
     _id(doc['operation_id'], 'operation_id')
@@ -206,6 +210,8 @@ def _report(doc, m, events=None):
     _list(doc['actions'], _uuid, 'actions', limit=MAX_EVENTS)
     _list(doc['decisions'], _decision, 'decisions', key='decision_id')
     _list(doc['owner_workflows'], _workflow, 'owner_workflows', key='workflow_id')
+    _require(not is_agy(m) or not (doc['owner_workflows'] or doc['decisions']),
+             'Antigravity tool evidence cannot attest owner decisions or workflows. Refer these to the leader.')
     proposals = {p['proposal_id']: p['record_id'] for p in doc['proposals']}
     for item in doc['decisions']:
         if 'proposal_id' in item:
@@ -264,6 +270,9 @@ def _worker_paths(manifest):
 
 def validate_hello(doc, m):
     keys = ('machine', 'profile', 'cwd', 'terminal')
+    if is_agy(m):
+        keys += ('conversation_id',)
+        _uuid(m.get('conversation_id'), 'conversation_id')
     _fields(doc, BASE | {*keys, 'observed_name', 'session_file', 'role', 'context_call_id', 'brief_sha256'}, {'resolved_clis'})
     _require(isinstance(doc['brief_sha256'], str) and re.fullmatch('[0-9a-f]{64}', doc['brief_sha256'])
              and doc['brief_sha256'] == m['brief_sha256'], 'Worker hello does not bind the recorded assignment brief.')
@@ -458,8 +467,11 @@ def _prefix(stream, start, size):
     return hashed.hexdigest()
 
 
-def pin_resume_boundary(path):
+def pin_resume_boundary(path, m=None):
     """Pin a stopped, independently selected native session before resuming it."""
+    if m is not None and is_agy(m):
+        from . import fleet_agy_history
+        return fleet_agy_history.pin_resume_boundary(path, m)
     with _session_stream(path) as (stream, info, start, _):
         sha = _prefix(stream, start, info.st_size)
         after = os.fstat(stream.fileno())
@@ -497,6 +509,10 @@ def agent_notice(texts):
 
 def _journal_operations(path, m):
     """Project only identifiers from the independently observed root, never arguments, prose or result rows."""
+    if is_agy(m):
+        from . import fleet_agy_history
+        yield from fleet_agy_history.journal_operations(path, m)
+        return
     from tools.team_launch import same_cwd
     with _session_stream(path) as (stream, info, _, header):
         _require(header.get('version') == 3 and header.get('id') == m['session_id'] and
@@ -556,6 +572,10 @@ def _journal_ids(path, m, before):
 
 
 def _verify_journal_operation(path, m, doc):
+    if is_agy(m):
+        from . import fleet_agy_history
+        fleet_agy_history.verify_operation(path, m, doc)
+        return
     authority = doc.get('authority', {})
     ident, source = doc['operation_id'], authority.get('interaction_id')
     roles = {}
@@ -601,6 +621,9 @@ _RECEIPT_RECOVERY = ('In the assigned worker connection call maven_context with 
 
 def _worker_context(path, m, required_id=None):
     """Project only the correlated public tool result; never retain text or thinking blocks."""
+    if is_agy(m):
+        from . import fleet_agy_history
+        return fleet_agy_history.worker_context(path, m, required_id)
     from tools.team_launch import same_cwd
     with _session_stream(path) as (stream, info, start, header):
         _require(header.get('id') == m['session_id'] and same_cwd(header.get('cwd'), m['cwd']),
@@ -752,11 +775,11 @@ _ALREADY_STARTED = ('This launch already acknowledged release. Check maven-fleet
 
 def _same_launch(launch, current):
     fields = (*IDS, 'machine', 'profile', 'cwd', 'name', 'brief_sha256', 'required_clis', 'fleet_launch',
-              'launch_id', 'launch_argv', 'resume_boundary')
+              'launch_id', 'launch_argv', 'resume_boundary', 'route', 'session_dir', 'worker_agy')
     if launch['state'] != 'launching' or launch.get('terminal') is not None:
         fields += ('terminal', 'terminal_created_at')
     _require(all(current.get(k) == launch.get(k) for k in fields) and
-             all(not launch.get(k) or current.get(k) == launch[k] for k in ('native_identity', 'session_file')),
+             all(not launch.get(k) or current.get(k) == launch[k] for k in ('native_identity', 'session_file', 'conversation_id')),
              'Worker launch changed during verification. Do not start work or publish from this terminal.')
 
 
@@ -788,6 +811,10 @@ def _worker_case(action, directory, launch=None, *, startup_deadline=None):
 
 
 def _observed_identity(m, obs):
+    if is_agy(m):
+        _require(m.get('fleet_launch') and (not m.get('conversation_id') or m['conversation_id'] == obs['conversation_id']),
+                 _LIVE_RECOVERY)
+        _uuid(obs['conversation_id'], 'conversation_id')
     _require(obs['terminal'] == m['terminal'] and (not m.get('session_file') or obs['session_file'] == m['session_file'])
              and (obs['observed_name'] == m['name'] or obs['observed_name'] is None and m.get('fleet_launch')),
              _LIVE_RECOVERY)
@@ -806,6 +833,8 @@ def _save_hello(directory, m, obs, context_call_id, resolved):
     doc = {**{k: m[k] for k in (*IDS, 'machine', 'profile', 'cwd', 'brief_sha256')}, 'schema': 1, 'role': 'worker',
            **{k: obs[k] for k in ('observed_name', 'terminal', 'session_file')},
            'context_call_id': context_call_id, 'resolved_clis': resolved}
+    if is_agy(m):
+        doc['conversation_id'] = obs['conversation_id']
     if raw is None:
         _require(prior is None, 'The pinned prior hello is missing. Preserve the case for recovery.')
     elif prior is not None and previous == prior:
@@ -824,6 +853,9 @@ def _save_hello(directory, m, obs, context_call_id, resolved):
     pin = identity is not None and not m.get('native_identity')
     if pin:
         m['native_identity'] = identity
+    if is_agy(m) and (not m.get('conversation_id') or not m.get('session_file')):
+        m.update(conversation_id=doc['conversation_id'], session_file=doc['session_file'])
+        pin = True
     validate_hello(doc, m)
     _require(len(canonical(doc).encode()) + 1 <= DOC_LIMIT, 'Worker hello exceeds the evidence size limit.')
     if pin:
@@ -873,7 +905,11 @@ def _worker_command(action, directory, *, input_file=None, before=None, wait_rea
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         raise EvidenceError(_LIVE_RECOVERY) from None
     if action == 'hello':
-        context_call_id = _worker_context(obs['session_file'], launch)
+        scope = launch
+        if is_agy(launch):
+            _observed_identity(launch, obs)
+            scope = {**launch, 'conversation_id': obs['conversation_id']}
+        context_call_id = _worker_context(obs['session_file'], scope)
         with case.case_lock(directory):
             m = _worker_case(action, directory, launch)
             _require(not wait_ready or m.get('start_acknowledged') is not True, _ALREADY_STARTED)
@@ -891,6 +927,8 @@ def _worker_command(action, directory, *, input_file=None, before=None, wait_rea
                  'The live native session differs from the verified worker hello. Preserve this case; do not publish.')
         if action == 'journal-ids':
             return _journal_ids(obs['session_file'], m, before)
+        if is_agy(m) and action == 'report':
+            verify_context(m, obs['session_file'], hello['context_call_id'])
         if input_file is not None:
             doc = _submission(action, directory, input_file)
         # Accept explicit worker-authored spellings only here, after the live observation.

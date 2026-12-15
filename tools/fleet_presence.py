@@ -80,6 +80,7 @@ def endpoint(call, stable, terminal, *, caller=False):
     result['generation'] = address_local.leader_generation(instance_home(), stable, project, session)
     if caller:
         result['requests'] = native['requests']
+        result['choices'] = native.get('choices', [])
     return result
 
 
@@ -140,11 +141,14 @@ def worker(call, leader, directory, machine, session):
             and seat['worker_number'] == m['number'] and address_local.worker_hold(
                 m['home'], machine, m['project_id'], m['assignment_id'], session, m['number']) == 'active')
     return {**seat, 'profile': m['profile'], 'cwd': m['cwd'], 'terminal': m['terminal'],
+            **({'harness': 'agy', 'conversation_id': m['conversation_id']} if launch.is_agy(m) else {}),
             'created_ms': row['created_ms'], 'binding': digest(m['binding']), **m['native_identity']}
 
 
 def peer(entry):
     """Collective is a delivery option only, never the source of the session proof."""
+    if entry.get('harness') == 'agy':
+        return None
     try:
         name = launch._peer({**entry, 'omp_environment': {'HOME': str(Path.home().resolve())}}, entry['pid'])
         return validate_callsign(name) if len(name) <= 24 else None

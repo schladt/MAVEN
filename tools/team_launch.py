@@ -26,15 +26,20 @@ REQUIRED_CLIS = ('hc', 'herdr-app', 'omp', 'maven-fleet')
 _LEGACY_CLIS = ('hc', 'herdr-app', 'omp', 'maven-team')
 
 
-def staged_clis(names):
+def staged_clis(names, *, agy=False):
     if (not isinstance(names, list) or len(names) > 64
             or not all(isinstance(n, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,254}', n) for n in names)
             or len(set(names)) != len(names)):
         raise TeamInputError('required_clis must list unique literal executable basenames, not paths or commands.')
-    commands = [*REQUIRED_CLIS, *(n for n in names if n not in REQUIRED_CLIS)]
+    defaults = ('hc', 'herdr-app', 'agy', 'maven-fleet') if agy else REQUIRED_CLIS
+    commands = [*defaults, *(n for n in names if n not in defaults)]
     if len(commands) > 64:
         raise TeamInputError('List at most 64 required CLIs including the defaults.')
     return commands
+
+
+def is_agy(m):
+    return m.get('route', {}).get('harness') == 'agy'
 
 
 def required_clis(m, *, fleet=False):
@@ -42,6 +47,10 @@ def required_clis(m, *, fleet=False):
     if 'required_clis' not in m:
         return list(REQUIRED_CLIS if fleet or m.get('fleet_launch') else _LEGACY_CLIS)
     commands = m['required_clis']
+    if is_agy(m):
+        if staged_clis(commands, agy=True) != commands:
+            raise TeamInputError('Restore the required native Antigravity worker executables.')
+        return commands
     if isinstance(commands, list) and commands[:len(_LEGACY_CLIS)] == list(_LEGACY_CLIS):
         extra = commands[len(_LEGACY_CLIS):]
         if len(commands) > 64 or any(c in _LEGACY_CLIS for c in extra):
@@ -89,8 +98,9 @@ def _core(expected=None):
     """One protocol connection. A terminal address is never reused *on that core*;
     do not reconnect between the identity check and terminal.rm.
     """
+    env = {**os.environ, 'PATH': worker_path()}
     p = subprocess.Popen(['hc', 'connect'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, env={**os.environ, 'PATH': worker_path()})
+                         stderr=subprocess.DEVNULL, env=env)
     serial = 0
     def call(method, **params):
         nonlocal serial
@@ -355,6 +365,17 @@ def _live_identity(m, row, *, caller=False):
 
     if not row or row['state'] != 'live':
         raise ValueError('No verified live worker terminal')
+    route = m.get('route')
+    if route:
+        from . import fleet_catalog
+        if is_agy(m):
+            from . import fleet_agy
+            live = fleet_agy.live(m, row, caller=caller)
+            if (m.get('native_identity') and m['native_identity'] != {k:live[k] for k in ('pid', 'start', 'instance')}
+                    or m.get('conversation_id', live['conversation_id']) != live['conversation_id']
+                    or m.get('session_file', live['session_file']) != live['session_file']):
+                raise TeamInputError('Native Antigravity worker changed. Preserve this launch for inspection.')
+            return live
     pid = row.get('pid')
     start = _process_start(pid)
     if not start or caller and not _caller_pid(pid):
@@ -369,7 +390,14 @@ def _live_identity(m, row, *, caller=False):
                 or not same_cwd(proof.get('session_file'), path)):
             raise ValueError('Live OMP session does not match the assigned worker. Keep the original evidence.')
         identity['instance'] = record_uuid(proof.get('instance'))
-    elif m.get('fleet_launch') or m.get('native_identity'):
+        if route:
+            fleet_catalog.verify_omp_identity(Path(m['home']), m, proof.get('account_sha256'))
+            model = proof.get('model')
+            if (not isinstance(model, dict) or model.get('provider') != route['provider']
+                    or f"{model.get('provider')}/{model.get('id')}" != route['model']
+                    or 'effort' not in model or model['effort'] != route['effort']):
+                raise TeamInputError('The running omp model or effort differs from the selected worker route. Hold this launch.')
+    elif route or m.get('fleet_launch') or m.get('native_identity'):
         raise ValueError('Live OMP session proof unavailable. Check the fleet extension in the original worker.')
     if m.get('native_identity', identity) != identity:
         raise ValueError('Worker process or OMP incarnation changed. Do not adopt the replacement.')
@@ -406,7 +434,15 @@ def _environment(m):
 
 
 def _prepare(directory, m, path):
+    if is_agy(m):
+        from . import fleet_agy
+        m['launch_id'] = str(uuid4())
+        return fleet_agy.prepare(directory, m, path)
     omp = shutil.which('omp', path=path)
+    if m.get('route'):
+        omp = m['route']['executable']
+        if not os.access(omp, os.X_OK):
+            raise TeamInputError('Restore the exact qualified omp executable before launching.')
     if not omp or not Path(omp).is_absolute():
         raise ValueError('No absolute OMP executable on PATH')
     sessions = directory / 'sessions'
@@ -420,6 +456,11 @@ def _prepare(directory, m, path):
 def _launch_intent(directory, m, selector):
     argv = ['/bin/sh', '-c', 'umask 077; exec "$@"', 'maven-worker', m['worker_omp'],
             '--session-dir', m['session_dir'], *selector, '--no-title']
+    if 'route' in m:
+        route = m['route']
+        argv.extend(['--model', route['model']])
+        if route['effort'] is not None:
+            argv.extend(['--thinking', route['effort']])
     prompt = ('Use this omp worker terminal’s bash tool for maven-fleet, not an eval kernel or another shell. '
               f'In this worker connection call maven_context with exact cwd {m["cwd"]} and view="receipt" '
               f'(through bash, run exactly: mcp__maven_context {shlex.quote(m["cwd"])} --view receipt). '
@@ -456,8 +497,12 @@ def _record_terminal(directory, m, row):
 
 
 def _run_worker(call, directory, m, path):
-    env = {**m['omp_environment'], 'PATH': path, 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
-           'MAVEN_TEAM_DIRECTORY': str(directory), 'MAVEN_PROPOSAL_DIR': str(directory)}
+    if is_agy(m):
+        from . import fleet_agy
+        env = fleet_agy.environment(directory, m, path)
+    else:
+        env = {**m['omp_environment'], 'PATH': path, 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
+               'MAVEN_TEAM_DIRECTORY': str(directory), 'MAVEN_PROPOSAL_DIR': str(directory)}
     row = call('terminal.run', argv=m['launch_argv'], name=m['name'], cwd=m['cwd'],
                labels=_labels(m), env=env, outlive_parent=True, no_notify=True)
     return _record_terminal(directory, m, row)
@@ -468,6 +513,7 @@ def _result(directory, m):
                                   'name', 'state', 'terminal', 'terminal_created_at', 'session_file',
                                   'observed_name', 'launch_id')} | {
         'directory': str(directory), 'placement': m.get('placement_receipt'),
+        'harness': m.get('route', {}).get('harness', 'omp'),
         'start_acknowledged': m.get('start_acknowledged') is True}
 
 
@@ -540,6 +586,12 @@ def _status(directory, m, call):
     try:
         observation = _live_identity(m, row)
         session = observation['session_file']
+        if is_agy(m):
+            terminal_status = observation['status']
+            if terminal_status not in ('working', 'idle'):
+                raise TeamInputError('Native Antigravity approval, error or unknown status. Inspect the original worker before release.')
+            if observation['conversation_id'] != m.get('conversation_id'):
+                raise TeamInputError('The native Antigravity conversation changed. Preserve the existing worker.')
         validate_hello(hello, m)
         if (hello['session_file'] != session or m.get('fleet_launch') and
                 m.get('native_identity') != {k: observation[k] for k in ('pid', 'start', 'instance')}):
@@ -550,10 +602,16 @@ def _status(directory, m, call):
         if m['state'] == 'launched':
             if is_worker() or os.environ.get('HC_TERMINAL_ID') == m['terminal']:
                 raise TeamInputError('Only the leader can release this worker.')
-            if m.get('revival_scope') or 'MAVEN_FLEET_INSTANCE' in os.environ:
+            if 'route' in m or m.get('revival_scope') or 'MAVEN_FLEET_INSTANCE' in os.environ:
                 from .fleet_presence import endpoint
                 leader = endpoint(call, m['machine'], os.environ.get('HC_TERMINAL_ID'), caller=True)
                 expected = m.get('revival_scope', {}).get('leader')
+                if 'route' in m:
+                    from .fleet_dispatch import assignment_leader
+                    if (not leader or leader['profile'] != m['profile'] or
+                            assignment_leader(m['machine'], m['project_id'], m['assignment_id']) !=
+                            (leader['session_id'], leader['generation'])):
+                        raise TeamInputError('Only the original dispatch seat can release this selected worker.')
                 if (not leader or leader['project_id'] != m['project_id'] or leader['cwd'] != m['cwd']
                         or expected and expected['session_id'] != leader['session_id']):
                     raise TeamInputError('Have the registered leader recover the exact assignment; do not relaunch.')
@@ -630,11 +688,16 @@ def status(args):
 def spawn(args):
     deadline = _deadline(args, 90)
     _profile(args.profile)
+    if not getattr(args, 'managed', False) and (instance_home()/'runtime/addressing.sqlite3').is_file():
+        from .fleet_dispatch import assignment_leader
+        if assignment_leader(args.machine, args.project, args.assignment) is not None:
+            raise TeamInputError('This task belongs to the Fleet queue. Use the original picker or recover, not spawn.')
     with Path(args.brief_file).open('rb') as f:
         brief = f.read(65537).decode('utf-8')
     with _core(args.machine) as call:
         directory, m = init_case(Path(args.cwd), args.project, args.assignment, args.machine, args.nickname,
-                                 args.profile, brief=brief, core=call, asserted_slug=getattr(args, 'slug', None))
+                                 args.profile, brief=brief, core=call, asserted_slug=getattr(args, 'slug', None),
+                                 route=getattr(args, 'route', None))
         if m['state'] == 'prepared':
             try:
                 target = team_placement.plan(call, m, getattr(args, 'placement', 'tab'))
@@ -676,14 +739,24 @@ def resume(args):
             old = _observed(call, m)
             if not old or old['state'] != 'finished':
                 raise ValueError('Resume requires the exact previous finished Herdr terminal.')
-            if m['omp_environment'] != _environment(m):
+            if 'route' in m:
+                from . import fleet_catalog, fleet_dispatch, fleet_presence
+                leader = fleet_presence.endpoint(call, m['machine'], os.environ.get('HC_TERMINAL_ID'), caller=True)
+                if (not leader or is_worker() or leader['project_id'] != m['project_id'] or leader['cwd'] != m['cwd']
+                        or leader['profile'] != m['profile']
+                        or fleet_dispatch.assignment_leader(m['machine'], m['project_id'], m['assignment_id']) !=
+                        (leader['session_id'], leader['generation'])):
+                    raise TeamInputError('Resume from the original registered leader and approved profile.')
+                fleet_catalog.validate(Path(m['home']), leader, m['route'])
+                fleet_catalog.verify_worker(Path(m['home']), m)
+            if not is_agy(m) and m['omp_environment'] != _environment(m):
                 raise ValueError('Restore the original OMP profile and storage environment before resuming.')
             target = team_placement.plan(call, m, m.get('placement', {}).get('mode', 'workers'))
             path = worker_path()
             # Read-only native probes can wait on omp. Keep the retained assignment
             # intact; reserve only after rechecking every launch input under lock.
             verify_stopped_session(directory, m)
-            session = _session_file(m)
+            session = m['session_file'] if is_agy(m) else _session_file(m)
             if session != m.get('session_file'):
                 raise ValueError('The native resume path no longer matches the prior launch.')
             with case_lock(directory):
@@ -692,13 +765,19 @@ def resume(args):
             if evidence['report'] or not hello or hello['observed_name'] != m.get('observed_name'):
                 raise ValueError('No verified hello for the previous launch; retain the session for close-out.')
             verify_context(m, session, hello['context_call_id'])
-            boundary = pin_resume_boundary(session)
-            stamp = Path(session).lstat()
+            if is_agy(m):
+                from . import fleet_agy, fleet_agy_history
+                evidence_path = fleet_agy_history.history_path(m)
+                boundary = pin_resume_boundary(session, m)
+            else:
+                evidence_path = Path(session)
+                boundary = pin_resume_boundary(session)
+            stamp = evidence_path.lstat()
             old = _observed(call, m)
             if not old or old['state'] != 'finished':
                 raise ValueError('The retained terminal changed during verification; do not resume.')
             with case_lock(directory.parent), case_lock(directory), bound_case(directory, active=True) as current:
-                live = Path(session).lstat()
+                live = evidence_path.lstat()
                 if (current != m or os.path.lexists(directory/'close-evidence.json')
                         or os.path.lexists(directory.parent / (m['session_id'] + '.close.json'))
                         or read_evidence(directory, current) != evidence
@@ -716,7 +795,10 @@ def resume(args):
                 m.pop('worker_path_blocked', None)
                 m.update(launch_id=str(uuid4()), resume_boundary=boundary, terminal=None, terminal_created_at=None,
                          observed_name=None)
-                _launch_intent(directory, m, ['--resume', session])
+                if is_agy(m):
+                    fleet_agy.prepare(directory, m, path, resume=True)
+                else:
+                    _launch_intent(directory, m, ['--resume', session])
             m = _run_worker(call, directory, m, path)
     except (ValueError, OSError, CoordinationBusy, subprocess.SubprocessError) as exc:
         if m['state'] != 'launching':
