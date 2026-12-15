@@ -22,7 +22,7 @@ from uuid import UUID, uuid4
 from tools.recovery import DEFAULT_NEXT_ACTION
 from tools.interaction import Field, OperationPaused, checkpoint, current, message, require, stage
 from tools.harness import (
-    HARNESS_PATHS as INTEGRATIONS, SKILL_FILES, apply_reviewed_integration, integration_plan,
+    FLEET_BIN, HARNESS_PATHS as INTEGRATIONS, SKILL_FILES, apply_reviewed_integration, integration_plan,
     installed_targets, recorded_integration_plan, skill_cutover_plan, retire_skills, validate_default_profiles,
     launcher_permission_plan, repair_launcher_permissions,
 )
@@ -226,7 +226,9 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', type=Path, help='Private instance home (default MAVEN_HOME or ~/.maven)')
     parser.add_argument('--harness', choices=tuple(HARNESS_PATHS), action='append', default=[],
-                        help='Review stdio MCP, workspace guidance and skills; repeatable')
+                        help='Review stdio MCP, workspace guidance, skills and the OMP fleet extension; repeatable')
+    parser.add_argument('--legacy-case', type=Path, action='append', default=[], metavar='DIRECTORY',
+                        help='Verify stopped sessions of a retained maven-team case before upgrade; repeat for each case')
     parser.add_argument('--skill-dir', type=Path, action='append', default=[],
                         help='Explicit alternate skill root for a custom profile or inactive staging directory')
     parser.add_argument('--stage-harnesses', type=Path,
@@ -726,6 +728,12 @@ def _install(args, handoff=None):
         home = args.home or Path(os.environ.get('MAVEN_HOME', '~/.maven')).expanduser()
         home = home.expanduser().absolute()
         _no_symlink_parents(home)
+        from tools.fleet_cutover import legacy_case_review
+        from tools.update import verify_fleet_launcher
+        cases = getattr(args, 'legacy_case', [])
+        with legacy_case_review(home, cases) as stopped_cases:
+            if os.path.lexists(home / FLEET_BIN):
+                verify_fleet_launcher(home)
         ca_bundle = _configure_ca(args.ca_bundle)
         source = Path(__file__).resolve().parent
         refresh = (getattr(args, 'refresh_integrations', False) and not
@@ -812,7 +820,7 @@ def _install(args, handoff=None):
                                    for root in requested_roots if root not in ready_roots)
         pending_targets = [home / 'activate', *(root / name for root in ready_roots for name in SKILL_FILES)]
         pending_skills = pending_owned_skills(home, pending_targets)
-        review_files = bool(roots or integrations or refresh)
+        review_files = bool(roots or integrations or refresh or stopped_cases)
         if current() is not None or review_files:
             if current() is not None:
                 stage('Review installation')
@@ -834,7 +842,9 @@ def _install(args, handoff=None):
                 'Exact owned legacy skills to retire:\n' + ('\n'.join(
                     str(path) for path, _ in retired_skills) or '(none)'),
                 f'Integration mode: {"inactive staging" if staging else "live"}',
-                'MCP, workspace guidance and skills only. No turn or lifecycle hooks will be installed.',
+                'Retained legacy worker cases (no evidence changed):\n' + ('\n'.join(stopped_cases) or '(none)'),
+                'MCP, workspace guidance, skills and the standard OMP fleet extension for bound projects. '
+                'No legacy turn or lifecycle hooks will be installed.',
                 'Exact MAVEN integration content (unrelated configuration preserved):\n' + ('\n'.join(
                     (f'Conflict, not changed: {change.receipt["conflict"]}' if change.receipt.get('conflict')
                      else change.retirement_review() if change.receipt.get('retired')
@@ -862,6 +872,10 @@ def _install(args, handoff=None):
                        'Existing private connection settings and unrelated harness configuration are preserved.\n'
                        'Quit after installation does not uninstall the software; rerun to continue setup.')
             summary += '\n' + team_notice
+            if stopped_cases:
+                summary += '\nKeep stopped legacy worker cases:\n' + '\n'.join(stopped_cases)
+            if any(c.receipt.get('target') == 'extension' and not c.receipt.get('conflict') for c in integrations):
+                summary += '\nInstall or refresh the MAVEN fleet extension for bound OMP projects (see exact local changes).'
             if deferred:
                 summary += '\nHarness integration has a local conflict and will be skipped; its existing files are preserved.'
             if skipped_notice:
@@ -880,6 +894,10 @@ def _install(args, handoff=None):
         _private_directory(home)
         from tools.uninstall.local import _lock, reinstall_marker, finish_reinstallation
         installation_locks.enter_context(_lock(home / 'runtime/registry.lock'))
+        if installation_locks.enter_context(legacy_case_review(home, cases)) != stopped_cases:
+            raise ValueError('Legacy worker registrations changed after review; review again before updating.')
+        if os.path.lexists(home / FLEET_BIN):
+            verify_fleet_launcher(home)
         if not deferred and (selected_harnesses or refresh) and plan_integrations() != integrations:
             raise ValueError('Harness configuration or ownership changed after review; re-plan before writing.')
         if pending_owned_skills(home, pending_targets) != pending_skills:

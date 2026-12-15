@@ -17,7 +17,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from tools import team_case, team_cli, team_proposals, team_work as work
-from tools.address_local import save_routes
 from tools.coordination import project_binding_lock
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
@@ -52,14 +51,15 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.directory, self.m = team_case.init_case(self.root, project, task, 'work-node', 'wrk', 'fixture', occupied=[],
                                                      brief='MAVEN-Team: {"required_clis":["fixture-review"]}\nOnly synthetic test files.')
         self.session_file = base / ('2026-12-11_' + self.m['session_id'] + '.jsonl')
-        self.m.update(state='launched', terminal='t4')
+        self.m.update(state='launched', terminal='t4', terminal_created_at=23, fleet_launch=True)
         team_case.save_case(self.directory, self.m)
         self.base = {'schema': 1, **{key: self.m[key] for key in work.IDS}}
-        self.obs = {'terminal': 't4', 'session_file': str(self.session_file), 'observed_name': self.m['name']}
+        self.obs = {'terminal': 't4', 'session_file': str(self.session_file), 'observed_name': self.m['name'],
+                    'pid': 12345, 'start': 'worker process start', 'instance': uid()}
         self.observe = self.enterContext(patch('tools.team_launch.worker_observation', return_value=self.obs))
         self.bin = base / 'worker bins'
         self.bin.mkdir()
-        self.commands = ('hc', 'herdr-app', 'omp', 'maven-team', 'fixture-review')
+        self.commands = ('hc', 'herdr-app', 'omp', 'maven-fleet', 'fixture-review')
         for name in self.commands:
             (self.bin / name).touch(mode=0o700)
         self.enterContext(patch.dict(os.environ, MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(self.directory),
@@ -104,7 +104,13 @@ class WorkerEvidenceTests(unittest.TestCase):
             {'type': 'message', 'id': 'result-review', 'message': {'role': 'toolResult', 'toolName': 'read',
              'toolCallId': 'call-review', 'isError': False, 'content': [{'type': 'text', 'text': 'some-result-text'}]}}])
         self.assertEqual(self.cmd('hello')['status'], 'hello')
-        self.m.update(state='ready', session_file=str(self.session_file), observed_name=self.m['name'])
+        self.release()
+        self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'ready')
+        self.m = team_case.load_case(self.directory)
+
+    def release(self):
+        self.m = team_case.load_case(self.directory)
+        self.m.update(state='ready', session_file=str(self.session_file), observed_name=self.obs['observed_name'])
         team_case.save_case(self.directory, self.m)
 
     def event(self, **kw):
@@ -120,21 +126,190 @@ class WorkerEvidenceTests(unittest.TestCase):
     def test_start_wait_preserves_hello_on_timeout_and_observes_only_own_release(self):
         self.transcript(self.entries(receipt=True))
         with patch.object(work, 'time') as clock:
-            clock.monotonic.side_effect = [0, 46]
+            clock.monotonic.side_effect = [0, 91]
             timed = self.cmd('hello', None, '--wait-ready')
         self.assertEqual(timed['status'], 'awaiting_leader')
-        self.assertEqual(team_case.load_case(self.directory)['state'], 'launched')
-        self.assertTrue((self.directory / 'hello.json').is_file())
-        self.start()
+        self.assertEqual(set(timed), {*work.IDS, 'status', 'resolved_clis', 'next_action'})
+        saved = team_case.load_case(self.directory)
+        self.assertEqual(saved['state'], 'launched')
+        self.assertFalse(saved.get('start_acknowledged'))
+        self.assertEqual(saved['native_identity'], {k: self.obs[k] for k in ('pid', 'start', 'instance')})
+        self.assertEqual(team_case.private_read(self.directory, 'hello.json')['context_call_id'], 'call-1')
+        self.release()
         with patch.dict(os.environ, HC_TERMINAL_ID='t9'):
             self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'blocked')
+        for verb, doc in (('journal-ids', None), ('journal', self.event(operation_id='call-1')), ('report', self.report())):
+            self.assertIn('--wait-ready', self.cmd(verb, doc)['next_action'])
+        self.assertFalse(team_case.load_case(self.directory).get('start_acknowledged'))
         self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'ready')
+        self.assertIs(team_case.load_case(self.directory)['start_acknowledged'], True)
+        repeat = self.cmd('hello', None, '--wait-ready')
+        self.assertEqual(repeat['status'], 'blocked')
+        self.assertIn('already acknowledged', repeat['next_action'])
+        self.assertEqual(self.cmd('report', self.report())['status'], 'reported')
+
+    def test_worker_waits_for_leader_to_recover_lost_terminal_receipt(self):
+        self.transcript(self.entries(receipt=True))
+        intent = self.m | {'state': 'launching', 'terminal': None, 'terminal_created_at': None}
+        team_case.save_case(self.directory, intent)
+        with patch.object(work, 'time') as clock:
+            clock.monotonic.side_effect = [0, 91]
+            timeout = self.cmd('hello', None, '--wait-ready')
+        self.assertEqual(timeout['status'], 'blocked')
+        self.assertIn('terminal receipt', timeout['next_action'])
+        self.observe.assert_not_called()
+        self.assertEqual(team_case.load_case(self.directory), intent)
+        self.assertFalse((self.directory / 'hello.json').exists())
+
+        def recover(_):
+            with team_case.case_lock(self.directory):
+                if team_case.load_case(self.directory)['state'] == 'launching':
+                    team_case.save_case(self.directory, self.m)
+                else:
+                    self.release()
+        with patch.object(work, 'time') as clock:
+            clock.monotonic.side_effect = [0, 1, 2, 3, 4]
+            clock.sleep.side_effect = recover
+            answer = self.cmd('hello', None, '--wait-ready')
+        self.assertEqual(answer['status'], 'ready')
+        self.assertIs(team_case.load_case(self.directory)['start_acknowledged'], True)
+
+    def test_lost_receipt_wait_never_adopts_a_different_generation_or_terminal(self):
+        self.transcript(self.entries(receipt=True))
+        intent = self.m | {'state': 'launching', 'terminal': None, 'terminal_created_at': None}
+        for change in ({'terminal': 't9'}, {'launch_id': uid()}):
+            with self.subTest(change=change), patch.object(work, 'time') as clock:
+                team_case.save_case(self.directory, intent)
+                clock.monotonic.side_effect = [0, 1]
+                clock.sleep.side_effect = lambda _: team_case.save_case(self.directory, self.m | change)
+                self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'blocked')
+                self.observe.assert_not_called()
+                self.assertFalse((self.directory / 'hello.json').exists())
+
+    def test_delayed_release_observed_without_holding_case_during_core_wait(self):
+        self.transcript(self.entries(receipt=True))
+        def observe(m):
+            # The leader must be able to take this lock while the core is responding.
+            with team_case.case_lock(self.directory):
+                self.assertFalse(team_case.load_case(self.directory).get('start_acknowledged'))
+            return self.obs
+        self.observe.side_effect = observe
+        with patch.object(work, 'time') as clock:
+            clock.monotonic.side_effect = [0, 61, 62, 63]
+            clock.sleep.side_effect = lambda _: self.release()
+            answer = self.cmd('hello', None, '--wait-ready')
+        self.assertEqual(answer['status'], 'ready')
+        self.assertIs(team_case.load_case(self.directory)['start_acknowledged'], True)
+
+    def test_deadline_during_release_verification_does_not_commit_start(self):
+        self.transcript(self.entries(receipt=True))
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.release()
+        with patch.object(work, 'time') as clock:
+            clock.monotonic.side_effect = [0, 89, 91]
+            result = self.cmd('hello', None, '--wait-ready')
+        self.assertEqual(result['status'], 'awaiting_leader')
+        self.assertFalse(team_case.load_case(self.directory).get('start_acknowledged'))
+        self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'ready')
+
+    def test_changed_generation_cannot_publish_hello_or_acknowledge_successor(self):
+        self.transcript(self.entries(receipt=True))
+        def replace(m):
+            team_case.save_case(self.directory, m | {'launch_id': uid()})
+            return self.obs
+        self.observe.side_effect = replace
+        self.assertEqual(self.cmd('hello')['status'], 'blocked')
+        self.assertFalse((self.directory / 'hello.json').exists())
+        self.assertNotIn('native_identity', team_case.load_case(self.directory))
+        self.observe.side_effect = None
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.release()
+        def swap_at_release(m):
+            self.observe.side_effect = replace
+            return self.obs
+        self.observe.side_effect = swap_at_release
+        self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'blocked')
+        self.assertFalse(team_case.load_case(self.directory).get('start_acknowledged'))
+
+    def test_release_revalidates_worker_receipt_identity_and_active_task(self):
+        self.transcript(self.entries(receipt=True))
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.release()
+        for change in ({'pid': 12346}, {'start': 'later'}, {'instance': uid()}, {'terminal': 't9'},
+                       {'session_file': str(self.home / 'other')}, {'observed_name': 'other-worker'}):
+            with self.subTest(change=change):
+                self.observe.side_effect = [self.obs, self.obs | change]
+                self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'blocked')
+                self.assertFalse(team_case.load_case(self.directory).get('start_acknowledged'))
+        def changed_context(m):
+            self.transcript(self.entries(receipt=True, call_id='replacement'))
+            return self.obs
+        def replace_at_release(m):
+            self.observe.side_effect = changed_context
+            return self.obs
+        self.observe.side_effect = replace_at_release
+        self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'blocked')
+        self.assertFalse(team_case.load_case(self.directory).get('start_acknowledged'))
+        self.observe.side_effect = None
+        with LocalApplication().local(self.root, project_id=self.m['project_id']) as store:
+            token = store.orient()['token']
+            ident = self.m['assignment_id']
+            data = store.lookup(ident, token)['record']['data']
+            local_write(store, token, 'task', data | {'state': 'blocked'}, 'Paused synthetic assignment', record_id=ident)
+        self.assertIn('not in progress', self.cmd('hello', None, '--wait-ready')['next_action'])
+        self.assertFalse(team_case.load_case(self.directory).get('start_acknowledged'))
+
+    def test_lost_acknowledgement_result_does_not_authorize_a_second_start(self):
+        self.transcript(self.entries(receipt=True))
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.release()
+        save = team_case.save_case
+        def interrupted(directory, m):
+            save(directory, m)
+            raise OSError
+        with patch.object(team_case, 'save_case', side_effect=interrupted):
+            uncertain = self.cmd('hello', None, '--wait-ready')
+        self.assertIn('unconfirmed', uncertain['next_action'])
+        self.assertIs(team_case.load_case(self.directory)['start_acknowledged'], True)
+        self.assertIn('already acknowledged', self.cmd('hello', None, '--wait-ready')['next_action'])
+
+    def test_native_only_hello_survives_grant_appearance_and_requires_its_pin(self):
+        with patch.dict(self.obs, observed_name=None):
+            self.start()
+        saved = team_case.private_read(self.directory, 'hello.json')
+        self.assertIsNone(saved['observed_name'])
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.assertEqual(self.cmd('checkin')['hello'], saved)
+        team_case.save_case(self.directory, self.m | {'native_identity': None})
+        self.assertEqual(self.cmd('checkin')['status'], 'blocked')
+        self.assertEqual(self.cmd('report', self.report())['status'], 'blocked')
+        team_case.save_case(self.directory, self.m)
+        with patch.dict(self.obs, observed_name=None):
+            self.assertEqual(self.cmd('report', self.report())['status'], 'reported')
+        self.assertEqual(self.cmd('checkin')['report_publication']['status'], 'published')
+
+    def test_grant_loss_preserves_hello_and_publication_without_accepting_null_actor_or_replacement(self):
+        self.start()
+        saved = team_case.private_read(self.directory, 'hello.json')
+        event = self.event()
+        with patch.dict(self.obs, observed_name=None):
+            self.assertEqual(self.cmd('hello')['status'], 'hello')
+            for malformed in (event | {'actor': None}, {k: v for k, v in event.items() if k != 'actor'}):
+                self.assertEqual(self.cmd('journal', malformed)['status'], 'blocked')
+            self.assertEqual(self.cmd('journal', event | {'actor': self.m['name']})['status'], 'journaled')
+            report = self.report(actions=[event['event_id']])
+            with patch.dict(self.obs, instance=uid()):
+                self.assertEqual(self.cmd('report', report)['status'], 'blocked')
+                self.assertFalse((self.directory / work.REPORT_RECEIPT).exists())
+            self.assertEqual(self.cmd('report', report)['status'], 'reported')
+        checked = self.cmd('checkin')
+        self.assertEqual((checked['hello'], checked['journal'], checked['report']), (saved, [event], report))
 
     def test_hello_reports_every_missing_executable_before_using_hc_and_recovers(self):
         self.transcript(self.entries())
         (self.bin / 'hc').unlink()
         (self.bin / 'fixture-review').chmod(0o600)
-        resolved = {name: str(self.bin / name) for name in ('herdr-app', 'omp', 'maven-team')}
+        resolved = {name: str(self.bin / name) for name in ('herdr-app', 'omp', 'maven-fleet')}
         self.m['omp_environment'] = {'PATH': '/not-the-worker-shell'}
         team_case.save_case(self.directory, self.m)
         blocked = self.cmd('hello')
@@ -155,8 +330,22 @@ class WorkerEvidenceTests(unittest.TestCase):
         with patch.dict(os.environ, MAVEN_ROLE='leader', PATH=''):
             self.assertEqual(self.cmd('checkin')['hello']['resolved_clis'], paths)
 
-    def test_failed_retest_blocks_stale_success_until_corrected_on_worker_path(self):
+    def test_path_loss_cannot_reopen_an_acknowledged_launch(self):
         self.start()
+        with patch.dict(os.environ, PATH=''):
+            for options in (('--wait-ready',), ()):
+                refused = self.cmd('hello', None, *options)
+                self.assertEqual(refused['status'], 'blocked')
+                self.assertIn('already acknowledged', refused['next_action'])
+        self.assertEqual(team_case.load_case(self.directory), self.m)
+        self.assertIn('already acknowledged', self.cmd('hello', None, '--wait-ready')['next_action'])
+        self.assertEqual(self.cmd('report', self.report())['status'], 'reported')
+
+    def test_legacy_failed_retest_blocks_stale_success_until_corrected_on_worker_path(self):
+        self.start()
+        for key in ('fleet_launch', 'native_identity', 'start_acknowledged'):
+            self.m.pop(key)
+        team_case.save_case(self.directory, self.m)
         original = (self.directory / 'hello.json').read_bytes()
         event = self.event()
         self.assertEqual(self.cmd('journal', event)['status'], 'journaled')
@@ -168,6 +357,7 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.assertEqual(team_case.load_case(self.directory)['state'], 'launched')
         self.assertEqual((self.directory / 'hello.json').read_bytes(), original)
         self.assertIs(team_case.load_case(self.directory)['ever_ready'], True)
+        self.assertFalse(team_case.load_case(self.directory).get('start_acknowledged'))
         self.assertEqual(self.cmd('report', self.report())['status'], 'blocked')
         with patch.dict(os.environ, MAVEN_ROLE='leader'):
             self.assertEqual(self.cmd('checkin'), blocked)
@@ -186,7 +376,8 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.start()
         # Reconstitute a pre-PATH assignment and its original testimony.
         brief = b'Historical synthetic work.'
-        self.m.pop('required_clis')
+        for key in ('required_clis', 'fleet_launch', 'native_identity', 'start_acknowledged'):
+            self.m.pop(key)
         self.m['brief_sha256'] = hashlib.sha256(brief).hexdigest()
         team_case.private_write_bytes(self.directory, 'brief.md', brief)
         team_case.save_case(self.directory, self.m)
@@ -206,12 +397,48 @@ class WorkerEvidenceTests(unittest.TestCase):
             self.assertEqual(self.cmd('checkin')['hello'], historical)
         with patch.dict(os.environ, PATH=''):
             blocked = self.cmd('hello')
-        self.assertEqual(blocked['missing_clis'], ['hc', 'herdr-app', 'omp', 'maven-team'])
+        self.assertEqual(blocked['missing_clis'], ['hc', 'herdr-app', 'omp', 'maven-fleet'])
         self.assertEqual(blocked['resolved_clis'], {})
         self.assertEqual(team_case.private_read(self.directory, 'hello.json'), historical)
         recovered = self.cmd('hello')
         self.assertEqual(recovered['status'], 'hello')
-        self.assertEqual(set(recovered['resolved_clis']), {'hc', 'herdr-app', 'omp', 'maven-team'})
+        self.assertEqual(set(recovered['resolved_clis']), {'hc', 'herdr-app', 'omp', 'maven-fleet'})
+        archived = historical | {'resolved_clis': {k: '/bin/' + k for k in ('hc', 'herdr-app', 'omp', 'maven-team')}}
+        team_case.private_write(self.directory, 'hello.json', archived)
+        self.assertEqual(self.cmd('checkin')['hello'], archived)
+        with patch.dict(self.obs, observed_name=None):
+            self.assertEqual(self.cmd('hello')['status'], 'blocked')
+
+    def test_resume_preserves_legacy_pins_but_checks_current_executable(self):
+        self.start()
+        for key in ('fleet_launch', 'native_identity', 'start_acknowledged'):
+            self.m.pop(key)
+        self.m['required_clis'] = ['hc', 'herdr-app', 'omp', 'maven-team', 'fixture-review']
+        with patch.dict(os.environ, MAVEN_ROLE='leader'), LocalApplication().local(
+                self.root, project_id=self.m['project_id']) as store:
+            ident = self.m['assignment_id']
+            token = store.orient()['token']
+            data = store.lookup(ident, token)['record']['data']
+            data['team_assignment'] = team_case._task_identity(self.directory, self.m)
+            local_write(store, token, 'task', data, 'Historical CLI pin', record_id=ident)
+        old = team_case.private_read(self.directory, 'hello.json')
+        old['resolved_clis'] = {name: '/legacy/' + name for name in self.m['required_clis']}
+        team_case.private_write(self.directory, 'hello.json', old)
+        team_case.save_case(self.directory, self.m)
+        self.assertEqual(self.cmd('checkin')['hello'], old)
+        self.m.update(prior_launch={'hello': old, 'terminal': 't4'}, resume_boundary=work.pin_resume_boundary(self.session_file),
+                      terminal='t5', launch_id=uid(), fleet_launch=True, state='launched')
+        team_case.save_case(self.directory, self.m)
+        self.assertIsNone(self.cmd('checkin')['hello'])
+        with self.session_file.open('ab') as stream:
+            stream.writelines(map(payload, self.entries(receipt=True, call_id='resumed')[1:]))
+        with patch.dict(os.environ, HC_TERMINAL_ID='t5'), patch.dict(self.obs, terminal='t5', instance=uid(), observed_name=None):
+            result = self.cmd('hello')
+        self.assertEqual(set(result['resolved_clis']), set(self.commands))
+        current = team_case.load_case(self.directory)
+        self.assertEqual(current['prior_launch']['hello'], old)
+        self.assertEqual(current['required_clis'], self.m['required_clis'])
+        self.assertEqual(self.cmd('checkin')['hello']['context_call_id'], 'resumed')
 
     def test_checkin_rejects_incomplete_or_relative_resolution_for_new_assignment(self):
         self.start()
@@ -355,9 +582,11 @@ class WorkerEvidenceTests(unittest.TestCase):
         with patch.dict(os.environ, MAVEN_ROLE='leader'):
             boundary = work.pin_resume_boundary(self.session_file)
         prefix = self.session_file.read_bytes()
-        self.m.update(prior_launch={'hello': old_hello}, resume_boundary=boundary, terminal='t5', state='launched')
+        prior = {'hello': old_hello, 'terminal': 't4', 'fleet_launch': True, 'native_identity': self.m.pop('native_identity')}
+        self.m.pop('start_acknowledged')
+        self.m.update(prior_launch=prior, resume_boundary=boundary, terminal='t5', launch_id=uid(), state='launched')
         team_case.save_case(self.directory, self.m)
-        with patch.dict(os.environ, HC_TERMINAL_ID='t5'), patch.dict(self.obs, terminal='t5'):
+        with patch.dict(os.environ, HC_TERMINAL_ID='t5'), patch.dict(self.obs, terminal='t5', instance=uid()):
             self.assertEqual(self.cmd('hello')['status'], 'blocked')  # Old successful call is insufficient.
             with self.session_file.open('ab') as f:
                 f.write(result)
@@ -847,11 +1076,13 @@ class WorkerEvidenceTests(unittest.TestCase):
             return CompletedProcess(argv, 3 if lines is None else 0, raw, b'')
 
         self.run_hc.side_effect = hc
+        route = self.enterContext(patch('tools.fleet_routes.verified_route', return_value='routed-host'))
         with patch.dict(os.environ, MAVEN_ROLE='leader'):
-            save_routes(self.home, 'leader-node', {'leader-node': 'self'})
+            route.side_effect = ValueError
             self.assertEqual(self.cmd('checkin', None, *opts, directory=remote)['status'], 'blocked')
             self.assertFalse(calls)
-            save_routes(self.home, 'leader-node', {'leader-node': 'self', 'work-node': 'routed-host'})
+            route.assert_called_once_with('leader-node', 'work-node')
+            route.side_effect = None
             files['manifest.json'] = [payload(manifest | {'session_id': uid()})]
             self.assertEqual(self.cmd('checkin', None, *opts, directory=remote)['status'], 'blocked')
             self.assertEqual([c[0] for c in calls], ['manifest.json'])

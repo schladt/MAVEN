@@ -12,13 +12,14 @@ import stat
 import subprocess
 import sys
 
-from tools import team_case, team_launch, team_proposals, team_readback, team_work
+from tools import team_case, team_close_shadow, team_launch, team_proposals, team_readback, team_work
 from tools.address_local import worker_hold, worker_state
 from tools.memory.validation import MemoryError as UnsafeData, reject_secrets
 from tools.memory.boundary import BoundaryError
 from tools.reconcile import local_write
 from tools.reconcile_records import digest, record_uuid
 from tools.setup_common import SetupPending
+from tools.team_policy import is_worker
 from tools.turn_memory import LocalApplication
 from tools.uninstall.common import checked_path, file_digest, read_private, save_private
 
@@ -34,9 +35,10 @@ class Incomplete(ValueError):
 
 
 class ReviewNeeded(Incomplete):
-    def __init__(self, pin, action):
+    def __init__(self, pin, action, assessment):
         super().__init__(action)
         self.pin = pin
+        self.assessment = assessment
 
 
 def require(condition, recovery):
@@ -95,7 +97,7 @@ def _visible(block):
             and block.get('visibility') in (None, 'public'))
 
 
-def _transcript(path, m, root):
+def _transcript(path, m, root, *, gaps=None):
     """Read JSONL once. Never serialize the raw message, details, metadata or reasoning blocks."""
     require(path.is_absolute() and path == checked_path(path), 'Recover the exact unlinked session JSONL.')
     hashed = hashlib.sha256()
@@ -103,6 +105,9 @@ def _transcript(path, m, root):
     entries = {}
     calls = {}
     children = set()
+    pending = set()
+    if gaps is None:
+        gaps = set()
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
         info = os.fstat(stream.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1 and not info.st_mode & 0o077,
@@ -140,8 +145,11 @@ def _transcript(path, m, root):
                 # Never reveal system prompts, summaries, injected extension context or private payloads.
                 require(not (row.get('type') == 'custom_message' and row.get('attribution') == 'user'),
                         'Inspect the custom owner interaction; this transcript format is not supported for close-out.')
+                if row.get('type') not in ('model_change', 'thinking_level_change', 'session_info'):
+                    gaps.add('opaque_history')
                 continue
             if not _visible(row):
+                gaps.add('opaque_history')
                 continue
             msg = row['message']
             require(isinstance(msg, dict), 'Inspect the malformed native message.')
@@ -149,9 +157,16 @@ def _transcript(path, m, root):
             if role not in ('assistant', 'user', 'toolResult') or not _visible(msg):
                 require(role not in ('bashExecution', 'pythonExecution') and msg.get('attribution') != 'user',
                         'Inspect this additional execution or owner interaction before closing.')
+                gaps.add('opaque_history')
                 continue
             eid = _identifier(row['id'])
-            blocks = [b for b in _blocks(msg) if _visible(b)]
+            content = _blocks(msg)
+            blocks = [b for b in content if _visible(b)]
+            if any(b.get('type') != 'thinking' and (not _visible(b) or b.get('type') not in
+                   (('text', 'toolCall') if role == 'assistant' else ('text',))) for b in content):
+                gaps.add('opaque_history')
+            if pending and role != 'toolResult':
+                gaps.add('overlapping_calls')
             texts = [b['text'] for b in blocks if b.get('type') == 'text' and isinstance(b.get('text'), str)]
             attachment = any(b.get('type') in ('image','audio','file') or
                              b.get('type') == 'text' and not isinstance(b.get('text'), str) for b in blocks)
@@ -161,6 +176,7 @@ def _transcript(path, m, root):
                 require(call is not None and call['name'] == msg.get('toolName') and 'result' not in call,
                         'Reconcile the orphan, duplicate or mismatched native tool result.')
                 require(type(msg.get('isError')) is bool, 'Recover the native tool result with its error status.')
+                pending.discard(cid)
                 call['result'] = {'entry_id': eid, 'text': texts, 'is_error': msg['isError']}
                 if shape := team_readback.result_shape(blocks):
                     call['result']['readback_shape'] = shape
@@ -191,6 +207,9 @@ def _transcript(path, m, root):
                         continue
                     cid, name = _identifier(block['id']), _identifier(block['name'])
                     require(cid not in calls and isinstance(block.get('arguments'), dict), 'Inspect the ambiguous native tool call.')
+                    if pending:
+                        gaps.add('overlapping_calls')
+                    pending.add(cid)
                     calls[cid] = entries['call:' + cid] = {'role': 'tool', 'operation_id': cid, 'name': name,
                                                             'arguments': block['arguments']}
     require(header is not None, 'Recover the missing session header.')
@@ -226,7 +245,7 @@ def _gate_pin(path, *, remove_pin=None):
         os.close(fd)
 
 
-def _native(directory, m, *, pre_hello=False):
+def _native(directory, m, *, pre_hello=False, live_preview=False, gaps=None):
     sessions = directory / 'sessions'
     root = Path(m.get('session_file') or '')
     require(m.get('session_dir') == str(sessions) and root.parent == sessions and root.name.endswith('_' + m['session_id'] + '.jsonl'),
@@ -253,7 +272,7 @@ def _native(directory, m, *, pre_hello=False):
                     pins[str(path.relative_to(directory))] = _pin(path)
     ids, parents, named, requested, evidence = {}, {}, set(), set(), {}
     for path in sorted(files, key=lambda p: (p != root, p)):
-        header, entries, children, pin = _transcript(path, m, path == root)
+        header, entries, children, pin = _transcript(path, m, path == root, gaps=gaps)
         pins[str(path.relative_to(directory))] = pin
         if header is None:  # Pinned change journal, not a session or a held lease.
             continue
@@ -274,7 +293,8 @@ def _native(directory, m, *, pre_hello=False):
             current = parents[current]
     require(requested <= named, 'Recover every child transcript named in the native task results.')
     require(evidence or pre_hello, 'No public interaction evidence exists; recover the original session.')
-    _lease(m, list(ids))
+    if not live_preview:
+        _lease(m, list(ids))
     return evidence, pins, ids
 
 
@@ -435,14 +455,37 @@ def _testimony_links(dispositions, eligible, transcript):
     return by_entry
 
 
-def _review(directory, m, app, review_path):
-    require(team_launch.observe_terminal(m) == 'finished', 'Hand back owner work and exit the exact worker normally; keep its finished terminal for inspection.')
-    _lease(m, [m['session_id']])
-    transcript, native, ids = _native(directory, m)
+def _worker_identity(m, hello):
+    named = m.get('observed_name') == hello.get('observed_name') == m['name']
+    if not m.get('fleet_launch'):
+        return named
+    proof = m.get('native_identity')
+    return (m.get('fleet_launch') is True and (named or m['observed_name'] is None and hello['observed_name'] is None)
+            and isinstance(proof, dict) and type(proof.get('pid')) is int and proof['pid'] > 0
+            and isinstance(proof.get('start'), str) and proof['start'].strip()
+            and record_uuid(proof.get('instance')) == proof['instance'])
+
+
+def _review(directory, m, app, review_path, *, shadow=False):
+    terminal = team_launch.observe_terminal(m)
+    live = shadow and terminal == 'live'
+    require(live or terminal == 'finished', 'Hand back owner work and exit the exact worker normally; keep its finished terminal for inspection.')
+    if not live:
+        _lease(m, [m['session_id']])
+    gaps = set()
+    transcript, native, ids = _native(directory, m, live_preview=live, gaps=gaps)
     work = team_work.read_evidence(directory, m)
-    report = team_work.require_handback(work)
-    require(m.get('observed_name') == m['name'] and work['hello']['session_file'] == m['session_file'],
-            'Recover the observed worker name and exact verified hello.')
+    try:
+        report = team_work.require_handback(work)
+    except team_work.EvidenceError:
+        if not shadow or not work['hello'] or not work['report']:
+            raise
+        # Point out outstanding handback problems before exit, never waive
+        # them for a regular close or infer a disposition from this preview.
+        gaps.add('incomplete_handback')
+        report = work['report']
+    require(_worker_identity(m, work['hello']) and work['hello']['session_file'] == m['session_file'],
+            'Recover the verified worker identity and exact hello.')
     team_work.verify_context(m, m['session_file'], work['hello']['context_call_id'])
     events = {e['event_id']: e for e in work['journal']}
     outputs = {o['path']: o['sha256'] for o in report['outputs']}
@@ -488,12 +531,41 @@ def _review(directory, m, app, review_path):
                   and (e['kind'] != 'forwarded_proposal' or e['proposals'])}
     if reviewable:
         template['journal_disposition'] = {eid: {'disposition': '', 'reason': '', 'entries': []} for eid in sorted(reviewable)}
-    # This file is private, not stdout, not a prompt, and never copied into the task or durable close receipt.
-    save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template})
+
+    def observed_decision(ident):
+        try:
+            return _decision(app, m, ident)
+        except Incomplete:
+            return None
+
+    recommended, issues, signature = team_close_shadow.recommend(
+        directory, m, evidence, template, live=live, gaps=gaps, decision_pin=observed_decision)
+    parity, matches = 'not_eligible', 0
+    if signature:
+        try:
+            parity, matches = team_close_shadow.parity(app, m, signature)
+        except _FAILURES:
+            # Unavailable comparison history cannot authorize automation or block normal leader review.
+            parity = 'unavailable'
+    leader = not is_worker() and os.environ.get('HC_TERMINAL_ID') != m['terminal']
+    automatic = (not live and parity == 'matched' and m['state'] == 'ready' and leader and review_path is None)
+    if automatic:
+        require(worker_hold(m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], m['number']) == 'active',
+                'Inspect the current worker number hold before automated review.')
+    assessment = {'phase': 'before_exit' if live else 'after_exit', 'exceptions': sorted(issues),
+                  'parity': parity, 'matched_reviews': matches, 'automatic_eligible': automatic}
+    # Private projection only. Never use a previously saved recommendation as approval.
+    save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template,
+                 'recommended_review': recommended, 'exceptions': issues, 'assessment': assessment})
+    if shadow:
+        return {'status': 'shadow', **assessment, 'evidence_sha256': pin,
+                'evidence_file': str(directory / 'close-evidence.json'),
+                'next_action': ('Inspect the private recommendation and exceptions. No exit or cleanup was requested. '
+                                'After supervised exit, rerun ' + _command(directory))}
     if reviewable != unlinked.keys():
         raise ReviewNeeded(pin, 'Only non-authority worker testimony can be corroborated this way; forwarded proposals need file pins. '
-                                'Keep the private evidence for protected review; do not infer authority or change the journal.')
-    if review_path is None:
+                                'Keep the private evidence for protected review; do not infer authority or change the journal.', assessment)
+    if review_path is None and not automatic:
         action = ('Compare the private close-evidence.json with the journal, report, outputs and receipts. '
                   'Fill its review_template in an owner-private file outside the case; rerun close with --review FILE.')
         if not verified:
@@ -502,11 +574,10 @@ def _review(directory, m, app, review_path):
             action += ' For each legacy unlinked event, review the exact calls and fill journal_disposition; do not edit the journal.'
         if exceptions:
             action += ' Review each changed or missing deliverable in output_disposition. Do not claim the original bytes were verified.'
-        raise ReviewNeeded(pin, action)
-    path = _retained_path(directory, m, review_path)
-    doc = read_private(path)
+        raise ReviewNeeded(pin, action, assessment)
+    doc = recommended if automatic else read_private(_retained_path(directory, m, review_path))
     if not (doc.get('evidence_sha256') == pin and set(doc) == set(template) and set(doc['entries']) == set(transcript)):
-        raise ReviewNeeded(pin, 'Review the current evidence digest and every public interaction; the supplied review is stale or incomplete.')
+        raise ReviewNeeded(pin, 'Review the current evidence digest and every public interaction; the supplied review is stale or incomplete.', assessment)
     if not verified:
         require(doc['report_disposition'] == 'accept_as_testimony',
                 'No publication receipt: compare the staged or legacy report against the transcript, journal and outputs. '
@@ -633,7 +704,11 @@ def _review(directory, m, app, review_path):
     # Carry forward the pins the leader actually adjudicated. Only our own
     # generated review file changed in this snapshot.
     files['close-evidence.json'] = _pin(directory / 'close-evidence.json')
-    return {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc),
+    comparison = {}
+    if signature and leader:
+        comparison['shadow'] = {'policy': team_close_shadow.POLICY, 'class_sha256': signature,
+                                'reviewer': 'automatic' if automatic else 'leader', 'recommended_sha256': digest(recommended)}
+    return {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc), **comparison,
             'report_publication': {**publication, 'disposition': 'published' if verified else doc['report_disposition']},
             'verdict': report['verdict'], 'reason': report['summary'],
             **({'output_addendum': work['output_addendum'], 'output_addendum_sha256': digest(work['output_addendum'])}
@@ -675,6 +750,8 @@ def _finish(directory, receipt, app, receipt_name):
     # Pre-verdict receipts could only close complete work; keep their markers byte-compatible.
     if 'verdict' in receipt:
         marker['verdict'] = receipt['verdict']
+    if 'shadow' in receipt:
+        marker['shadow'] = receipt['shadow']
     closed = {'status': 'closed', 'assignment_id': m['assignment_id'], 'receipt': marker['receipt'],
               'verdict': receipt.get('verdict', 'complete')}
     if receipt['phase'] == 'closed':
@@ -683,6 +760,7 @@ def _finish(directory, receipt, app, receipt_name):
         _state(m, 'closed')  # Idempotent recovery if interrupted after the durable receipt.
         return closed
     if receipt['phase'] == 'cleanup':
+        require(not receipt.get('review_pending'), 'A replacement review was not accepted. Keep all native evidence and complete --review before cleanup.')
         # Check before telling the leader to delete native evidence, even on a retry.
         _task(app, m, closing=True)
     for p, row in receipt.get('output_disposition', {}).items():
@@ -734,6 +812,7 @@ def _finish(directory, receipt, app, receipt_name):
                         remaining = True
                 if remaining or root.with_suffix('').exists():
                     return {'status': 'cleanup_pending', 'receipt': str(directory.parent / receipt_name),
+                            'reviewer': receipt.get('shadow', {}).get('reviewer', 'leader'),
                             'session_id': m['session_id'], 'session_file': str(root),
                             'review_sha256': receipt['review_sha256'], 'evidence_sha256': receipt['evidence_sha256'],
                             'next_action': ('Keep deliverables and protected material outside omp artifacts. In the native omp /resume picker using this session directory, delete only the reviewed exact UUID/path and its artifacts after checking the lease. Never use /delete or remove shared indexes. Then rerun: ' + _command(directory))}
@@ -768,7 +847,7 @@ def _finish(directory, receipt, app, receipt_name):
 
 
 def _command(directory):
-    return 'maven-team close --directory ' + shlex.quote(str(directory))
+    return 'maven-fleet close --directory ' + shlex.quote(str(directory))
 
 
 def _pre_hello_history(entries, m):
@@ -880,6 +959,7 @@ def _never_started(directory, app, name, receipt, attestation):
 
 
 def close(args):
+    shadow = getattr(args, 'shadow', False)
     never_started = getattr(args, 'never_started', False)
     attestation = getattr(args, 'attest_unaccepted', None)
     directory = Path(args.directory)
@@ -894,6 +974,15 @@ def close(args):
         with team_case.case_lock(directory.parent):
             from .team_exit import active_holds
             require(not active_holds(directory), 'Exit/close is on hold. Preserve this assignment until each issuing leader releases its hold.')
+            if shadow:
+                require(not (never_started or attestation or args.resumable or args.review or args.reason or args.next_step),
+                        'Use --shadow separately from review, resume and handback modes.')
+                require(not os.path.lexists(directory.parent / receipt_name),
+                        'A durable disposition already exists. Preserve the reviewed evidence; do not replace it with a preview.')
+                with team_case.case_lock(directory):
+                    m = team_case.load_case(directory)
+                    _task(app, m, closing=True)
+                    return _review(directory, m, app, None, shadow=True)
             if os.path.lexists(directory.parent / receipt_name):
                 receipt = json.loads(team_case.private_bytes(directory.parent, receipt_name, 32 * 1024 * 1024))
                 require(not args.resumable, 'Cleanup is already recorded; preserve the original reviewed evidence.')
@@ -911,6 +1000,8 @@ def close(args):
                                 'Part of the original evidence has been removed. Do not rebaseline a partial case.')
                         current = team_case.load_case(directory)
                         _task(app, current, closing=True)
+                        receipt['review_pending'] = True
+                        team_case.private_write(directory.parent, receipt_name, receipt)
                         revised = _review(directory, current, app, args.review)
                         require(receipt['sessions'].items() <= revised['sessions'].items(),
                                 'One of the originally reviewed native session identities changed; retain the case.')
@@ -936,7 +1027,7 @@ def close(args):
                         team_case.save_case(directory, m)
                         _state(m, 'resumable')
                         next_command = (_command(directory) if os.path.lexists(directory / 'report.json') else
-                                        'maven-team resume --directory ' + shlex.quote(str(directory)))
+                                        'maven-fleet resume --directory ' + shlex.quote(str(directory)))
                         return {'status': 'resumable', 'reason': args.reason, 'next_step': args.next_step, 'next_action': next_command,
                                 'worker_resume_target': m['session_file'], 'worker_profile': m['profile']}
                     _task(app, m, closing=True)
@@ -954,6 +1045,7 @@ def close(args):
                         _state(m, 'incomplete')
                         result = {'status': 'incomplete', 'next_action': action}
                         if isinstance(exc, ReviewNeeded):
+                            result.update(exc.assessment)
                             result['evidence_sha256'] = exc.pin
                             result['evidence_file'] = str(directory / 'close-evidence.json')
                         return result
@@ -968,8 +1060,10 @@ def close(args):
                 raise
     except _FAILURES as exc:
         if isinstance(exc, ReviewNeeded):
-            return {'status': 'incomplete', 'next_action': str(exc), 'evidence_sha256': exc.pin, 'evidence_file': str(directory / 'close-evidence.json')}
-        action = str(exc) if isinstance(exc, Incomplete) else 'Inspect the original binding, held worker number, private case and durable receipt; fix the unavailable evidence and retry the same close command.'
+            return {'status': 'incomplete', **exc.assessment, 'next_action': str(exc), 'evidence_sha256': exc.pin, 'evidence_file': str(directory / 'close-evidence.json')}
+        action = str(exc) if isinstance(exc, (Incomplete, team_work.EvidenceError)) else 'Inspect the original binding, held worker number, private case and durable receipt; fix the unavailable evidence and retry the same close command.'
+        if shadow:
+            return {'status': 'incomplete', 'exceptions': ['evidence_unavailable'], 'next_action': action}
         if (never_started or isinstance(receipt, dict) and receipt.get('disposition') == 'never_started') and _HAND_BACK not in action:
             action += _HAND_BACK
         return {'status': 'incomplete', 'next_action': action}
@@ -980,6 +1074,7 @@ def close(args):
 def register(subparsers):
     parser = subparsers.add_parser('close', help='Reconcile and close one local assignment, or retain it for resume.')
     parser.add_argument('--directory', required=True)
+    parser.add_argument('--shadow', action='store_true', help='Preview recommendations and exceptions before or after exit; never advance close-out.')
     parser.add_argument('--review', help='Private leader adjudication, based on the current close-evidence.json review_template.')
     parser.add_argument('--never-started', action='store_true', help='Retain and hand back an exact stopped, never-ready assignment.')
     parser.add_argument('--attest-unaccepted', metavar='SHA256', help='Leader reviewed this pinned launch: no successful hello/ready or assignment work accepted.')

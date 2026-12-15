@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import team_case as case, team_exit, team_launch as launch, team_revival as revival
+from tools.coordination import CoordinationBusy, project_binding_lock
 from tools.reconcile import local_write
 from tools.turn_memory import LocalApplication
 import test_team_work as evidence_tests
@@ -24,10 +25,14 @@ class Core:
                     'foreground': {'pid': 12345}, 'turn': 7, 'status': {'state': 'idle'}}
         self.keys = []
         self.lose_reply = False
+        self.receipt = {'turn': 7}
+        self.on_call = None
 
     def __call__(self, method, **params):
         if params['terminal'] != 't4':
             raise AssertionError('Never resolve or operate on a second address')
+        if self.on_call:
+            self.on_call(method)
         if method == 'terminal.get':
             return deepcopy(self.row)
         if method != 'terminal.keys' or params != {'terminal':'t4', 'keys':['super+a', 'backspace', '/', 'e', 'x', 'i', 't', 'enter']}:
@@ -37,7 +42,7 @@ class Core:
         self.keys.append(params)
         if self.lose_reply:
             raise OSError('connection lost after input')
-        return {'turn': 7}
+        return self.receipt
 
 
 class ExitTests(unittest.TestCase):
@@ -46,13 +51,17 @@ class ExitTests(unittest.TestCase):
         w = self.w = evidence_tests.WorkerEvidenceTests()
         self.addCleanup(w.doCleanups)
         w.setUp()
-        w.m.update(terminal_created_at=23, launch_argv=['omp-fixture'])
+        w.m.update(terminal_created_at=23, launch_argv=['omp-fixture'], omp_environment={'HOME': str(w.home.parent)})
         case.save_case(w.directory, w.m)
         w.start()
         self.d = w.directory
         self.core = Core(w.m, self.d)
         self.enterContext(patch.object(launch, '_core', lambda machine: nullcontext(self.core) if machine == 'work-node' else self.fail('wrong core')))
-        self.enterContext(patch.object(launch, '_peer', return_value=w.m['name']))
+        # Historical hello has a callsign, but the worker no longer has
+        # Collective presence. Require fresh native proof, including ancestry.
+        self.identity = {**w.m['native_identity'], 'terminal': w.m['terminal'], 'profile': w.m['profile'],
+                         'session_id': w.m['session_id'], 'session_file': str(w.session_file), 'role': 'worker', 'cwd': w.m['cwd']}
+        self.enterContext(patch('tools.fleet_identity.observe', return_value=self.identity))
         self.enterContext(patch.object(launch, '_session_file', return_value=str(w.session_file)))
         self.enterContext(patch.object(launch, '_process_start', return_value='worker process start'))
         self.ancestor = self.enterContext(patch.object(revival, '_caller_pid', return_value=True))
@@ -88,6 +97,102 @@ class ExitTests(unittest.TestCase):
         result = self.attest(request)
         self.assertEqual(result['status'], 'ready_to_exit', result)
         return request
+
+    def change_at_final_get(self, change):
+        gets = 0
+        def observe(method):
+            nonlocal gets
+            if method == 'terminal.get':
+                gets += 1
+                if gets == 2:
+                    change()
+        self.core.on_call = observe
+
+    def edit_task(self, **fields):
+        m = self.w.m
+        with LocalApplication().local(m['cwd'], project_id=m['project_id']) as store:
+            token = store.orient()['token']
+            data = store.lookup(m['assignment_id'], token)['record']['data']
+            local_write(store, token, 'task', {**data, **fields}, 'Synthetic task update', record_id=m['assignment_id'])
+
+    def test_native_proof_without_presence_requires_ack_and_current_incarnation(self):
+        self.publish()
+        m = case.load_case(self.d)
+        case.save_case(self.d, {**m, 'start_acknowledged': False})
+        self.assertEqual(self.leader('--request')['status'], 'blocked')
+        case.save_case(self.d, m)
+        req = self.request()
+        self.assertEqual(self.attest(req)['status'], 'ready_to_exit')
+        with patch.dict(self.identity, instance=evidence_tests.uid()):
+            self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertFalse(self.core.keys)
+        self.assertEqual(self.execute(req)['status'], 'incomplete')
+        self.assertEqual(case.load_case(self.d)['observed_name'], m['observed_name'])
+
+    def test_get_and_keys_allow_exclusive_project_and_case_access(self):
+        req = self.ready()
+        def unlocked(method):
+            with patch('tools.coordination.LOCK_TIMEOUT', 0), case.case_lock(self.d.parent, timeout=0), \
+                    case.case_lock(self.d, timeout=0), project_binding_lock(self.w.home, self.w.root, shared=False):
+                if method == 'terminal.keys':
+                    self.assertEqual(case.private_read(self.d, 'manifest.json')['exit_request']['phase'], 'attempted')
+        self.core.on_call = unlocked
+        self.assertEqual(self.execute(req)['status'], 'incomplete')
+        self.assertEqual(len(self.core.keys), 1)
+
+    def test_last_observation_cannot_overwrite_concurrent_hold_or_release(self):
+        req = self.ready()
+        source = team_exit.SOURCES[0]
+        def intervene():
+            self.assertEqual(self.leader('--hold', source)['status'], 'hold')
+            self.assertEqual(self.leader('--release-hold', source)['status'], 'released')
+        self.change_at_final_get(intervene)
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertFalse(self.core.keys)
+
+    def test_hold_during_reserved_keys_stops_close_without_replaying(self):
+        req = self.ready()
+        source = team_exit.SOURCES[1]
+        def intervene(method):
+            if method == 'terminal.keys':
+                self.assertEqual(self.leader('--hold', source)['status'], 'hold')
+                self.core.row['state'] = 'finished'
+        self.core.on_call = intervene
+        self.assertEqual(self.execute(req)['status'], 'hold')
+        self.assertEqual(self.leader('--release-hold', source)['status'], 'released')
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertEqual(self.leader('--verify')['status'], 'finished')
+        self.assertEqual(len(self.core.keys), 1)
+
+    def test_task_edit_during_observation_blocks_reservation_even_while_active(self):
+        req = self.ready()
+        self.change_at_final_get(lambda: self.edit_task(title='Revised assignment'))
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertEqual(case.load_case(self.d)['exit_request']['phase'], 'ready')
+        self.assertFalse(self.core.keys)
+
+    def test_late_generation_change_is_not_replaced_by_stale_consent(self):
+        req = self.ready()
+        replacement = {**case.load_case(self.d), 'launch_id': evidence_tests.uid()}
+        self.change_at_final_get(lambda: case.save_case(self.d, replacement))
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertEqual(case.load_case(self.d), replacement)
+        self.assertFalse(self.core.keys)
+
+    def test_busy_before_attempt_then_invalid_receipt_never_replays(self):
+        req = self.ready()
+        with patch.object(case, 'case_lock', side_effect=CoordinationBusy('busy')):
+            self.assertEqual(self.execute(req)['error'], 'worker_case_busy')
+        self.assertFalse(self.core.keys)
+        self.core.receipt = {'turn': False}
+        result = self.execute(req)
+        self.assertEqual(result['status'], 'unknown')
+        self.assertIn('maven-fleet exit --directory', result['next_action'])
+        self.assertEqual(self.execute(req)['status'], 'blocked')
+        self.assertEqual(self.leader('--request')['status'], 'blocked')
+        self.assertEqual(self.leader('--verify')['status'], 'incomplete')
+        self.assertEqual(len(self.core.keys), 1)
 
     def test_no_missing_readiness_or_unpublished_report_shortcut(self):
         self.assertEqual(self.leader('--request')['status'], 'blocked')
@@ -220,7 +325,7 @@ class ExitTests(unittest.TestCase):
         self.core.row['state'] = 'finished'
         verified = self.leader('--verify')
         self.assertEqual((verified['status'], verified['terminal']), ('finished','t4'))
-        self.assertIn('maven-team close --directory', verified['next_action'])
+        self.assertIn('maven-fleet close --directory', verified['next_action'])
         self.assertEqual(len(self.core.keys), 1)
 
     def test_worker_last_tool_turn_settles_before_keys_idle_is_not_finished(self):
@@ -262,18 +367,12 @@ class ExitTests(unittest.TestCase):
 
     def test_foreign_closed_or_paused_task_cannot_exit(self):
         req = self.ready()
-        m = self.w.m
         with patch.dict(os.environ, MAVEN_ROLE='leader'):
-            def update(**fields):
-                with LocalApplication().local(m['cwd'], project_id=m['project_id']) as store:
-                    token = store.orient()['token']
-                    data = store.lookup(m['assignment_id'], token)['record']['data']
-                    local_write(store, token, 'task', {**data, **fields}, 'Synthetic task update', record_id=m['assignment_id'])
-            update(state='blocked')
+            self.edit_task(state='blocked')
             self.assertEqual(self.execute(req)['status'], 'blocked')
-            update(state='completed')
+            self.edit_task(state='completed')
             self.assertEqual(self.execute(req)['status'], 'blocked')  # exact task changed after consent
             self.assertNotEqual(req, self.request())  # still the very same claimed assignment
-            update(team_close={'session_id': evidence_tests.uid()})
+            self.edit_task(team_close={'session_id': evidence_tests.uid()})
             self.assertEqual(self.leader('--request')['status'], 'blocked')
         self.assertFalse(self.core.keys)

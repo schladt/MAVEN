@@ -40,6 +40,142 @@ class PlacementTests(TestCase):
         self.writes += 1
         return {'version':self.version}
 
+    def task(self, name='project-mac-w1', terminal='t2'):
+        m = dict(cwd=self.cwd, name=name, terminal=None)
+        m['placement'] = layout.plan(self.rpc, m, 'tab')
+        m['terminal'] = terminal
+        return m
+
+    def lose_reply(self, method, **params):
+        result = self.rpc(method, **params)
+        if method == 'doc.set':
+            raise CoreError('timeout')
+        return result
+
+    def test_concurrent_tasks_get_separate_named_tabs_in_leader_space_without_changing_focus(self):
+        os.environ['HC_TERMINAL_ID'] = 't1'
+        self.doc['spaces'][1]['folder'] = self.cwd
+        self.doc['focus'] = 'leader-pane'
+        before = deepcopy(self.doc)
+        first, second = self.task(), self.task('project-mac-w2', 't3')
+        self.assertEqual(self.writes, 0)
+        receipts = {}
+
+        def contend(method, **params):
+            if method == 'doc.set' and not receipts:
+                receipts['t3'] = layout.place(self.rpc, second)
+            return self.rpc(method, **params)
+
+        receipts['t2'] = layout.place(contend, first)
+        leader, other, worker = self.doc['spaces'][0]['tabs']
+        self.assertEqual(leader, before['spaces'][0]['tabs'][0])
+        self.assertEqual(self.doc['spaces'][1], before['spaces'][1])
+        self.assertEqual(self.doc['focus'], 'leader-pane')
+        self.assertNotEqual(worker['id'], other['id'])
+        for m, tab in ((first, worker), (second, other)):
+            pane, = tab['root']['children']
+            self.assertEqual((tab['name'], pane['content']), (m['name'], {'terminal': m['terminal']}))
+            self.assertEqual((tab['id'], pane['id']), (m['placement']['tab'], m['placement']['pane']))
+            self.assertEqual(receipts[m['terminal']], dict(mode='tab', space='A', tab=tab['id'], pane=pane['id']))
+
+    def test_lost_response_recovers_renamed_tab_by_id_not_display_name(self):
+        m = self.task()
+        persisted = deepcopy(m)
+        with self.assertRaises(CoreError):
+            layout.place(self.lose_reply, m)
+        leader, tab = self.doc['spaces'][0]['tabs']
+        leader['name'] = m['name']
+        tab['name'] = 'owner renamed this'
+        tab['root']['children'][0]['title'] = 'edited pane'
+        self.version += 1
+        before = deepcopy(self.doc)
+        receipt = layout.place(self.rpc, persisted)
+        self.assertEqual((receipt['tab'], receipt['pane']), (tab['id'], tab['root']['children'][0]['id']))
+        self.assertEqual(self.writes, 1)
+        self.assertEqual(self.doc, before)
+
+    def test_ambiguous_or_repurposed_task_slot_never_appends_or_replaces_a_pane(self):
+        m = self.task()
+        layout.place(self.rpc, m)
+        original = self.doc
+        for change in ('duplicate tab', 'duplicate pane', 'duplicate terminal', 'moved tab',
+                       'new pane id', 'reused pane', 'removed pane', 'new tab id'):
+            with self.subTest(change=change):
+                self.doc = deepcopy(original)
+                space, other = self.doc['spaces']
+                leader, tab = space['tabs']
+                pane, = tab['root']['children']
+                if change == 'duplicate tab':
+                    space['tabs'].append(deepcopy(tab))
+                elif change == 'duplicate pane':
+                    leader['root']['children'][0]['id'] = pane['id']
+                elif change == 'duplicate terminal':
+                    leader['root']['children'][0]['content'] = pane['content']
+                elif change == 'moved tab':
+                    other['tabs'].append(space['tabs'].pop())
+                elif change == 'new pane id':
+                    pane['id'] = 'owner-pane'
+                elif change == 'reused pane':
+                    pane['content'] = {'terminal': 'owner'}
+                elif change == 'removed pane':
+                    tab['root']['children'].clear()
+                else:
+                    tab['id'] = tab['root']['id'] = 'owner-tab'
+                with self.assertRaises(layout.PlacementError):
+                    layout.place(self.rpc, m)
+                self.assertEqual(self.writes, 1)
+
+    def test_resume_replaces_only_exact_predecessor_and_recovers_lost_reply(self):
+        m = self.task()
+        receipt = m['placement_receipt'] = layout.place(self.rpc, m)
+        tab = self.doc['spaces'][0]['tabs'][1]
+        tab['name'] = 'keep this name'
+        tab['root']['children'][0]['size'] = {'weight': 3}
+        tab['root']['children'].append(dict(id='notes', type='block', content={'mod': 'notes'}))
+        expected = deepcopy(self.doc)
+        expected['spaces'][0]['tabs'][1]['root']['children'][0]['content']['terminal'] = 't3'
+        target = layout.plan(self.rpc, m, 'tab')
+        resumed = dict(placement=target, name=m['name'], terminal='t3', prior_launch=m)
+        for key in ('mode', 'space', 'tab', 'pane'):
+            wrong = m | {'placement_receipt': receipt | {key: 'other'}}
+            with self.subTest(key=key), self.assertRaisesRegex(layout.PlacementError, 'predecessor'):
+                layout.place(self.rpc, resumed | {'prior_launch': wrong})
+        with self.assertRaises(CoreError):
+            layout.place(self.lose_reply, resumed)
+        self.assertEqual(layout.place(self.rpc, resumed), receipt)
+        self.assertEqual(self.doc, expected)
+        self.assertEqual(self.writes, 2)
+
+    def test_resume_restores_the_reserved_ids_when_herdr_closed_exited_tab(self):
+        m = self.task()
+        receipt = m['placement_receipt'] = layout.place(self.rpc, m)
+        self.doc['spaces'][0]['tabs'].pop()
+        self.version += 1
+        target = layout.plan(self.rpc, m, 'tab')
+        resumed = dict(placement=target, name=m['name'], terminal='t3', prior_launch=m)
+        self.assertEqual(layout.place(self.rpc, resumed), receipt)
+        leader, worker = self.doc['spaces'][0]['tabs']
+        self.assertEqual(worker['name'], m['name'])
+        self.assertEqual(worker['root']['children'][0]['content'], {'terminal': 't3'})
+
+    def test_resume_rechecks_predecessor_after_conflicting_user_edit(self):
+        m = self.task()
+        m['placement_receipt'] = layout.place(self.rpc, m)
+        target = layout.plan(self.rpc, m, 'tab')
+        resumed = dict(placement=target, name=m['name'], terminal='t3', prior_launch=m)
+
+        def contend(method, **params):
+            if method == 'doc.set':
+                self.doc['spaces'][0]['tabs'][1]['root']['children'][0]['content'] = {'terminal': 'owner'}
+                self.version += 1
+            return self.rpc(method, **params)
+
+        with self.assertRaisesRegex(layout.PlacementError, 'predecessor'):
+            layout.place(contend, resumed)
+        with self.assertRaisesRegex(layout.PlacementError, 'predecessor'):
+            layout.plan(self.rpc, m, 'tab')
+        self.assertEqual(self.writes, 1)
+
     def test_workers_share_one_tab_without_modifying_leader_or_unrelated_space(self):
         before = deepcopy(self.doc)
         self.manifest['placement'] = layout.plan(self.rpc, self.manifest, 'workers')
@@ -94,8 +230,9 @@ class PlacementTests(TestCase):
 
     def test_ambiguous_missing_or_unsupported_layout_never_mutates_any_space(self):
         self.doc['spaces'][1]['folder'] = self.cwd
-        with self.assertRaisesRegex(layout.PlacementError, 'exactly one'):
-            layout.plan(self.rpc, self.manifest, 'workers')
+        for mode in ('workers', 'tab'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(layout.PlacementError, 'exactly one'):
+                layout.plan(self.rpc, self.manifest, mode)
         with self.assertRaisesRegex(layout.PlacementError, 'own Herdr pane'):
             layout.plan(self.rpc, self.manifest, 'below-leader')
         os.environ['HC_TERMINAL_ID'] = 't1'

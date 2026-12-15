@@ -7,12 +7,14 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from tools import team_case as case, team_close, team_launch as launch, team_revival as revival, team_work
+from tools import team_case as case, team_close, team_exit, team_launch as launch, team_revival as revival, team_work
 from tools.address_local import handover, register_leader
+from tools.coordination import CoordinationBusy, project_binding_lock
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.turn_memory import LocalApplication
@@ -31,9 +33,12 @@ class SyntheticCore:
         self.submissions = 0
         self.editor = 'prepopulated\nnot an instruction'
         self.lose_reply = False
+        self.on_call = None
 
     def __call__(self, method, **args):
         row = self.rows[args['terminal']]
+        if self.on_call:
+            self.on_call(method, args['terminal'])
         if method == 'terminal.get':
             return deepcopy(row)
         if method != 'terminal.keys' or set(args) != {'terminal', 'keys'} or 'terminal.keys' not in self.methods:
@@ -98,8 +103,13 @@ class RevivalTests(unittest.TestCase):
                  'content': [{'type': 'text', 'text': json.dumps({'status': 'consulted', 'team_role': 'worker',
                   'active': {'project_id': self.project, 'root': str(self.root)}})}]}}]
         native.write_text(''.join(json.dumps(row) + '\n' for row in rows)); native.chmod(0o600)
+        identity = {'pid': 102, 'start': 'start 102', 'instance': uid()}
         self.m.update(terminal='t2', terminal_created_at=102, launch_argv=['fixture'], state='ready', session_dir=str(sessions),
-                      session_file=str(native), observed_name=self.m['name'], omp_environment={'HOME': str(self.base)})
+                      session_file=str(native), observed_name=self.m['name'], omp_environment={'HOME': str(self.base)},
+                      fleet_launch=True, start_acknowledged=True, native_identity=identity)
+        self.proof = {**identity, 'terminal': 't2', 'profile': 'fixture', 'session_id': self.worker,
+                      'session_file': str(native), 'role': 'worker', 'cwd': str(self.root)}
+        self.enterContext(patch('tools.fleet_identity.observe', return_value=self.proof))
         self.core.rows['t2'].update(name=self.m['name'], argv=['fixture'], labels=launch._labels(self.m))
         case.save_case(self.d, self.m)
         hello = {k: self.m[k] for k in ('schema', *team_work.IDS, 'machine', 'profile', 'cwd', 'terminal', 'observed_name',
@@ -124,7 +134,7 @@ class RevivalTests(unittest.TestCase):
 
     def peer(self, pid, terminal, session, name):
         self.core.rows[terminal] = {'pid': pid, 'address': terminal, 'created_ms': pid, 'state': 'live',
-                                    'status': {'state': 'idle'}, 'foreground': {'pid': pid}, 'cwd': str(self.root)}
+                                    'status': {'state': 'idle'}, 'foreground': {'pid': pid}, 'turn': 3, 'cwd': str(self.root)}
         scope = self.base / '.agent-collective' / 'fixture'
         (scope / 'names').mkdir(parents=True, exist_ok=True)
         presence = {'v': 2, 'via': 'omp', 'pid': pid, 'sessionId': session, 'callsign': name, 'cwd': str(self.root),
@@ -144,6 +154,107 @@ class RevivalTests(unittest.TestCase):
         if due is not None:
             options.extend(['--due-at', str(due)])
         return self.cmd('revive', '--to', to or self.worker, '--request-id', request or uid(), *options)
+
+    def test_worker_without_presence_can_receive_and_send_by_verified_uuid(self):
+        (self.base / '.agent-collective/fixture/102.json').unlink()
+        self.assertEqual(self.send()['status'], 'sent')
+        self.caller = 102
+        with patch.dict(os.environ, HC_TERMINAL_ID='t2', MAVEN_ROLE='worker'):
+            self.assertEqual(self.send(self.leader)['status'], 'sent')
+        self.assertTrue(self.core.sent[-1]['text'].startswith(f'[agent via herdr from {self.worker}, assignment {self.task}]'))
+
+    def test_absent_unproven_partner_or_sender_still_refused(self):
+        scope = self.base / '.agent-collective/fixture'
+        (scope / '103.json').unlink()
+        self.assertEqual(self.send(self.partner)['outcome'], 'endpoint_unavailable')
+        (scope / '101.json').unlink()
+        with self.assertRaises(launch.CollectiveError):
+            self.send()
+        self.assertFalse(self.core.sent)
+
+    def test_release_without_ack_or_replaced_native_worker_cannot_receive(self):
+        case.save_case(self.d, {**self.m, 'start_acknowledged': False})
+        with self.assertRaisesRegex(case.TeamInputError, 'active'):
+            self.send()
+        case.save_case(self.d, self.m)
+        with patch.dict(self.proof, instance=uid()):
+            self.assertEqual(self.send()['outcome'], 'endpoint_unavailable')
+        self.assertFalse(self.core.sent)
+
+    def test_no_project_or_case_locks_across_transport_and_pause_survives_ack(self):
+        def unlocked(method, terminal):
+            with patch('tools.coordination.LOCK_TIMEOUT', 0), case.case_lock(self.d.parent, timeout=0), \
+                    case.case_lock(self.d, timeout=0), project_binding_lock(self.home, self.root, shared=False):
+                if method == 'terminal.keys':
+                    self.assertEqual(self.journal()['attempts'][-1]['result'], 'unknown')
+            if method == 'terminal.keys':
+                self.assertEqual(self.cmd('pause-revivals')['status'], 'paused')
+        self.core.on_call = unlocked
+        self.assertEqual(self.send()['status'], 'sent')
+        self.assertEqual(self.send()['outcome'], 'paused')
+        self.assertEqual(self.journal()['notice'], 'paused')
+        self.assertEqual(len(self.core.sent), 1)
+
+    def test_changed_active_task_during_preflight_cannot_reserve(self):
+        def change(method, terminal):
+            if terminal == 't2':
+                self.core.on_call = None
+                with LocalApplication().local(self.root, project_id=self.project) as store:
+                    token = store.inventory()['token']
+                    task = store.lookup(self.task, token)['record']['data']
+                    local_write(store, token, 'task', {**task, 'title': 'Reassigned'}, 'Synthetic edit', record_id=self.task)
+        self.core.on_call = change
+        with self.assertRaisesRegex(case.TeamInputError, 'task'):
+            self.send()
+        self.assertEqual((self.journal()['attempts'], self.core.sent), ([], []))
+
+    def test_hold_during_observation_stops_input_even_after_release(self):
+        def intervene(method, terminal):
+            if terminal == 't2':
+                self.core.on_call = None
+                source = team_exit.SOURCES[0]
+                with case.case_lock(self.d.parent):
+                    team_exit._set_hold(self.d, source, False)
+                    team_exit._set_hold(self.d, source, True)
+        self.core.on_call = intervene
+        with self.assertRaisesRegex(case.TeamInputError, 'holds'):
+            self.send()
+        self.assertEqual((self.journal()['attempts'], self.core.sent), ([], []))
+
+    def test_busy_before_reservation_neither_sends_nor_spends_an_attempt(self):
+        with patch.object(case, 'case_lock', side_effect=CoordinationBusy('busy')):
+            self.assertEqual(self.send()['error'], 'worker_case_busy')
+        self.assertEqual((self.journal()['attempts'], self.core.sent), ([], []))
+
+    def test_later_turn_and_changed_launch_cannot_inherit_preflight(self):
+        gets = 0
+        def change(method, terminal):
+            nonlocal gets
+            if method == 'terminal.get' and terminal == 't2':
+                gets += 1
+                if gets == 2:
+                    self.core.rows['t2']['turn'] += 1
+                elif gets == 4:
+                    case.save_case(self.d, {**self.m, 'launch_id': uid()})
+        self.core.on_call = change
+        self.assertEqual(self.send()['outcome'], 'endpoint_unavailable')
+        with self.assertRaisesRegex(case.TeamInputError, 'launch'):
+            self.send()
+        self.assertEqual((len(self.journal()['attempts']), self.core.sent), (1, []))
+
+    def test_busy_during_receipt_leaves_durable_unknown_for_all_request_ids(self):
+        request = uid()
+        lock = case.case_lock
+        def contend(directory):
+            if self.core.sent:
+                raise CoordinationBusy('busy')
+            return lock(directory)
+        with patch.object(case, 'case_lock', side_effect=contend):
+            self.assertEqual(self.send(request=request)['status'], 'unknown')
+        self.assertTrue(self.send(request=request)['duplicate_request'])
+        self.assertEqual(self.send()['outcome'], 'unknown')
+        self.assertEqual(self.journal()['attempts'][0]['result'], 'unknown')
+        self.assertEqual(len(self.core.sent), 1)
 
     def test_shared_limit_literal_prefix_and_checkin_notice(self):
         self.assertEqual(self.send()['status'], 'sent')
@@ -282,8 +393,36 @@ class RevivalTests(unittest.TestCase):
             self.send()
         self.assertFalse(self.core.sent)
 
+    def test_completed_concurrent_send_invalidates_preflight(self):
+        def intervene(method, terminal):
+            if terminal == 't2':
+                self.core.on_call = None
+                self.assertEqual(self.send()['status'], 'sent')
+        self.core.on_call = intervene
+        with self.assertRaisesRegex(case.TeamInputError, 'journal changed'):
+            self.send()
+        self.assertEqual((len(self.core.sent), len(self.journal()['attempts'])), (1, 1))
+
     def test_concurrent_callers_cannot_exceed_shared_budget(self):
+        self.assertEqual(self.send()['outcome'], 'sent')
+        request = uid()
+        started, release = Event(), Event()
+        check = self.core.before_delivery
+        def in_flight(text):
+            check(text)
+            started.set()
+            self.assertTrue(release.wait(5))
+        self.core.before_delivery = in_flight
         with ThreadPoolExecutor(max_workers=3) as pool:
-            results = list(pool.map(lambda _: self.send()['outcome'], range(3)))
-        self.assertCountEqual(results, ['sent', 'sent', 'limit'])
+            second = pool.submit(self.send, request=request)
+            try:
+                self.assertTrue(started.wait(5))
+                duplicate = pool.submit(self.send, request=request)
+                other = pool.submit(self.send)
+                self.assertTrue(duplicate.result(timeout=3)['duplicate_request'])
+                self.assertEqual(other.result(timeout=3)['outcome'], 'unknown')
+            finally:
+                release.set()
+            self.assertEqual(second.result(timeout=3)['outcome'], 'sent')
+        self.assertEqual(self.send()['outcome'], 'limit')
         self.assertEqual(len(self.core.sent), 2)

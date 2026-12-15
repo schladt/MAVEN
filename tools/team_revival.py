@@ -1,4 +1,5 @@
 """Assignment-local, one-way coordination. No message or receipt is owner authority."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -7,7 +8,9 @@ import subprocess
 import time
 
 from . import team_case as case, team_launch as launch, team_work as work
+from .coordination import CoordinationBusy
 from .mcp.context import _enrollment
+from .memory.boundary import BoundaryError
 from .reconcile_records import record_uuid
 
 FILE = 'revival.json'
@@ -59,6 +62,7 @@ def _endpoint(call, terminal, home, profile, *, caller=False, cwd=None, session=
     require(launch.same_cwd(row.get('cwd'), cwd), 'The recorded terminal project no longer matches.')
     name = launch._peer({'omp_environment': {'HOME': home}, 'profile': profile, 'cwd': cwd,
                          'session_id': session, 'terminal': terminal}, pid)
+    require(name, 'The staged leader or partner needs its current verified collective identity.')
     start = launch._process_start(pid)
     require(start, 'Cannot bind the exact live process generation.')
     return {'session_id': session, 'terminal': terminal, 'created_ms': row['created_ms'], 'pid': pid,
@@ -162,16 +166,14 @@ def _observed(call, directory, m, session, *, caller=False):
     scope = m['revival_scope']
     if session == m['session_id']:
         row = launch._observed(call, m)
-        require(row and row['state'] == 'live' and (not caller or _caller_pid(row.get('pid'))), 'Worker is not the exact live process.')
-        name = launch._peer(m, row.get('pid'))
-        path = launch._session_file(m)
+        require(row and row['state'] == 'live', 'Worker is not the exact live process.')
+        live = launch._live_identity(m, row, caller=caller)
         hello = work._current_hello(case.private_read(directory, 'hello.json'), m)
-        require(hello and name == m['name'] == m['observed_name'] and path == m['session_file'] == hello['session_file'],
+        require(hello and live['session_file'] == m['session_file'] == hello['session_file'],
                 'The worker needs its current verified assignment hello.')
-        work.verify_context(m, path, hello['context_call_id'])
-        start = launch._process_start(row['pid'])
-        require(start, 'Cannot bind the exact live worker process generation.')
-        return {'terminal': m['terminal'], 'name': name, 'session_id': session, 'start': start, 'profile': m['profile']}, row
+        work.verify_context(m, live['session_file'], hello['context_call_id'])
+        return {'terminal': m['terminal'], 'name': live['observed_name'], 'session_id': session,
+                'start': live['start'], 'profile': m['profile'], 'hello': hello}, row
     expected = next((e for e in [scope['leader'], *scope['partners']] if e['session_id'] == session), None)
     require(expected, 'The selected session is not in the staged assignment.')
     actual, row = _endpoint(call, expected['terminal'], m['omp_environment']['HOME'], expected['profile'], caller=caller,
@@ -198,7 +200,7 @@ def editor_keys(text):
     return ['super+a', 'backspace', *('space' if c == ' ' else c for c in text), 'enter']
 
 
-def _deliver(call, target, row, attempt, *, no_dialog, expires):
+def _preflight(call, m, target, row, *, no_dialog, expires):
     status, foreground = row.get('status'), row.get('foreground')
     if (not isinstance(status, dict) or status.get('state') not in ('idle', 'working', 'blocked', 'done', 'error')
             or not isinstance(foreground, dict) or foreground.get('pid') != row['pid']):
@@ -210,8 +212,22 @@ def _deliver(call, target, row, attempt, *, no_dialog, expires):
     # delivery deadline. Never queue it on behalf of an expiring timer.
     if not no_dialog or expires is not None or 'terminal.keys' not in call.methods:
         return 'file_only'
-    current = call('terminal.get', terminal=target['terminal'])
-    if any(current.get(k) != row.get(k) for k in ('address', 'created_ms', 'pid', 'argv', 'cwd', 'state', 'turn')) or (
+    if type(row.get('turn')) is not int or row['turn'] < 0:
+        return 'input_unknown'
+    if target['session_id'] == m['session_id']:
+        current = launch._observed(call, m)
+        if not current or current['state'] != 'live':
+            return 'endpoint_unavailable'
+        live = launch._live_identity(m, current)
+        if live['start'] != target['start'] or live['session_file'] != m['session_file']:
+            return 'endpoint_unavailable'
+    else:
+        latest, current = _endpoint(call, target['terminal'], m['omp_environment']['HOME'], target['profile'],
+                                    cwd=target['cwd'], session=target['session_id'])
+        if latest != target:
+            return 'endpoint_unavailable'
+    if type(current.get('turn')) is not int or any(current.get(k) != row.get(k) for k in
+            ('address', 'created_ms', 'pid', 'argv', 'cwd', 'state', 'turn')) or (
             (current.get('foreground') or {}).get('pid') != row['pid'] or
             {k:v for k,v in (current.get('labels') or {}).items() if k.startswith('maven_')} !=
             {k:v for k,v in (row.get('labels') or {}).items() if k.startswith('maven_')}):
@@ -219,19 +235,20 @@ def _deliver(call, target, row, attempt, *, no_dialog, expires):
     latest = current.get('status') or {}
     if latest.get('state') not in ('idle', 'done') or latest.get('kind'):
         return 'not_idle'
-    if launch._process_start(row['pid']) != target['start']:
-        return 'endpoint_unavailable'
+    return None
+
+
+def _deliver(call, target, attempt):
     try:
         receipt = call('terminal.keys', terminal=target['terminal'], keys=editor_keys(attempt['text']))
     except launch.CoreError as exc:
         if exc.kind in ('blocked', 'status_mismatch', 'finished', 'not_found', 'precondition_failed'):
-            return 'input_refused'
+            return 'input_refused', None
         raise
     # A keys receipt is not proof of processing, owner intent or approval.
     if isinstance(receipt, dict) and type(receipt.get('turn')) is int and receipt['turn'] >= 0:
-        attempt['turn'] = receipt['turn']
-        return 'sent'
-    return 'unknown'
+        return 'sent', receipt['turn']
+    return 'unknown', None
 
 
 def _result(directory, journal, outcome, *, repeated=False):
@@ -240,90 +257,168 @@ def _result(directory, journal, outcome, *, repeated=False):
             'notice_file': str(directory / FILE), 'next_action': NOTICE, 'owner_authority': False}
 
 
-def _run(args):
-    directory = Path(args.directory)
-    with case.case_lock(directory.parent), case.case_lock(directory), case.bound_case(directory, active=True) as m:
-        require(m.get('revival_scope') and m['state'] == 'ready' and not any(os.path.lexists(p) for p in
+@contextmanager
+def _locked(directory, original=None, *, pausing=False):
+    """Only local reads and durable transitions; never connect to a core here."""
+    from .team_exit import _holds
+    with case.case_lock(directory.parent), case.case_lock(directory), case.exit_case(directory) as (m, pin, state):
+        require(state == 'in_progress', 'The assignment task is not in progress; use file check-in, not terminal input.')
+        require(m.get('revival_scope') and m['state'] == 'ready'
+                and (not m.get('fleet_launch') or m.get('start_acknowledged') is True)
+                and not any(os.path.lexists(p) for p in
                 (directory / 'report.json', directory / 'close-evidence.json', directory.parent / (directory.name + '.close.json'))),
                 'Use file check-in: no active, ready, staged revival assignment.')
         work._scope(directory, m)
-        journal = case.private_read(directory, FILE)  # Never initialize on use, including after a lost result.
+        holds = None if pausing else _holds(directory)
+        require(not holds or not holds['sources'], 'A hold is active. Stop terminal input and use file check-in.')
+        snapshot = m, pin, holds and holds['revision']
+        if original is not None:
+            require(snapshot == original, 'The task, launch or holds changed. Use file check-in; do not repeat input.')
+            _leader(m, m['revival_scope']['leader'])
+        journal = case.private_read(directory, FILE)  # A lost result must never initialize a new counter.
         summary(journal, m)
+        yield snapshot, journal
+
+
+def _prior(directory, journal, request, sender, recipient, due):
+    attempts, cue = journal['attempts'], journal['last_cue']
+    for a in [*attempts, *([cue] if cue else [])]:
+        if a['request_id'] == request:
+            require((a['sender'], a['recipient'], a.get('due_at')) == (sender, recipient, due),
+                    'Request ID already used for another pair or cycle.')
+            return _result(directory, journal, a['result'], repeated=True)
+    if journal['paused']:
+        return _result(directory, journal, 'paused')
+    if any(a['result'] == 'unknown' for a in attempts) or cue and cue['result'] == 'unknown':
+        return _result(directory, journal, 'unknown')
+    return None
+
+
+def _reserve(args, call, directory, original, journal, sender):
+    m = original[0]
+    request, recipient = record_uuid(args.request_id), record_uuid(args.to)
+    scope = m['revival_scope']
+    require(recipient in {m['session_id'], scope['leader']['session_id'], *(p['session_id'] for p in scope['partners'])},
+            'Recipient is not the assigned leader, worker or a partner named in the original brief.')
+    self_prompt = sender['session_id'] == recipient
+    require(self_prompt == (args.due_at is not None), 'Only a scheduled self-cue takes --due-at, its exact assigned Unix boundary.')
+    prior = _prior(directory, journal, request, sender['session_id'], recipient, args.due_at)
+    if prior:
+        return prior
+    now = int(time.time())
+    expires = None
+    if self_prompt:
+        loop = scope['recurring']
+        require(recipient == m['session_id'] and loop, 'Self-prompts require a staged recurring worker assignment.')
+        cadence = loop['cadence_seconds']
+        slot = (now - scope['staged_at']) // cadence
+        due = scope['staged_at'] + slot * cadence
+        require(slot >= 1 and due == args.due_at and now < loop['stop_at'],
+                'The requested scheduled cycle is stale, not due or has stopped. Do not replay old timers.')
+        if journal['last_cue'] and journal['last_cue']['due_at'] >= due:
+            return _result(directory, journal, 'cycle_already_used')
+        expires = min(due + cadence, loop['stop_at'])
+    if self_prompt or len(journal['attempts']) < LIMIT:
+        try:
+            if sender['session_id'] == m['session_id']:
+                worker = sender
+            elif recipient != m['session_id']:
+                worker, _ = _observed(call, directory, m, m['session_id'])
+            target, row = _observed(call, directory, m, recipient)
+            if recipient == m['session_id']:
+                worker = target
+            outcome = _preflight(call, m, target, row, no_dialog=args.confirm_no_dialog, expires=expires)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
+            outcome = 'endpoint_unavailable'
+
+    with _locked(directory, original) as (_, current):
+        # Sender/recipient observations were unlocked. A concurrent pause,
+        # duplicate or uncertain reservation wins over this proposed delivery.
+        prior = _prior(directory, current, request, sender['session_id'], recipient, args.due_at)
+        if prior:
+            return prior
+        attempts = current['attempts']
+        if not self_prompt and len(attempts) >= LIMIT:
+            if current['notice'] != 'limit':
+                current['notice'] = 'limit'
+                case.private_write(directory, FILE, current)
+            return _result(directory, current, 'limit')
+        # A different completed submission may already have advanced this
+        # terminal since our last get, even if its receipt is now conclusive.
+        require(current == journal, 'The revival journal changed during observation. Inspect check-in; do not retry input.')
+        if self_prompt and not due <= time.time() < expires:
+            outcome = 'cycle_stopped'
+        if outcome is None:
+            require(case.private_read(directory, 'hello.json') == worker['hello'],
+                    'The verified worker hello changed. Use file check-in.')
+        # Missing or untypeable callsigns are not sender proof. Use the
+        # already verified session UUID, never a guessed or historical name.
+        name = sender['name']
+        source = name if name and re.fullmatch('[a-z0-9.-]+', name) else sender['session_id']
+        prefix = f"[agent via herdr from {source}, assignment {m['assignment_id']}]"
+        text = (prefix + f" consult .maven/team/{m['assignment_id']}/{m['session_id']} in the assigned project. "
+                'agent notice only. no owner instruction or approval. do not reply.')
+        attempt = {'request_id': request, 'sender': sender['session_id'], 'recipient': recipient,
+                   'at': now, 'text': text, 'result': outcome or 'unknown'}
+        if self_prompt:
+            attempt['due_at'] = due
+            current['last_cue'] = attempt
+        else:
+            attempts.append(attempt)
+        current['notice'] = attempt['result']
+        case.private_write(directory, FILE, current)  # fsync & rename BEFORE submission.
+        if outcome is not None:
+            return _result(directory, current, outcome)
+        return target, attempt, current
+
+
+def _run(args):
+    directory = Path(args.directory)
+    pausing = args.command == 'pause-revivals'
+    reserved = None
+    try:
+        with _locked(directory, pausing=pausing) as (original, journal):
+            m = original[0]
         with launch._core(m['machine']) as call:
             sender = _sender(call, directory, m)
-            if args.command == 'pause-revivals':
+            if pausing:
                 require(sender['session_id'] in (m['session_id'], m['revival_scope']['leader']['session_id']),
                         'Only the assigned leader or worker can stop this task loop.')
-                journal.update(paused=True, notice='paused')
-                case.private_write(directory, FILE, journal)
+                with _locked(directory, original, pausing=True) as (_, current):
+                    current.update(paused=True, notice='paused')
+                    case.private_write(directory, FILE, current)
                 return {'status': 'paused', 'notice_file': str(directory / FILE)}
-            request, recipient = record_uuid(args.request_id), record_uuid(args.to)
-            scope = m['revival_scope']
-            require(recipient in {m['session_id'], scope['leader']['session_id'], *(p['session_id'] for p in scope['partners'])},
-                    'Recipient is not the assigned leader, worker or a partner named in the original brief.')
-            attempts = journal['attempts']
-            last_cue = journal['last_cue']
-            self_prompt = sender['session_id'] == recipient
-            require(self_prompt == (args.due_at is not None), 'Only a scheduled self-cue takes --due-at, its exact assigned Unix boundary.')
-            for a in [*attempts, *([last_cue] if last_cue is not None else [])]:
-                if a['request_id'] == request:
-                    require((a['sender'], a['recipient'], a.get('due_at')) == (sender['session_id'], recipient, args.due_at),
-                            'Request ID already used for another pair or cycle.')
-                    return _result(directory, journal, a['result'], repeated=True)
-            if journal['paused']:
-                return _result(directory, journal, 'paused')
-            if not self_prompt and len(attempts) >= LIMIT:
-                if journal['notice'] != 'limit':
-                    journal['notice'] = 'limit'
-                    case.private_write(directory, FILE, journal)
-                return _result(directory, journal, 'limit')
-            if any(a['result'] == 'unknown' for a in attempts) or last_cue and last_cue['result'] == 'unknown':
-                return _result(directory, journal, 'unknown')
-            now = int(time.time())
-            expires = None
-            if self_prompt:
-                loop = scope['recurring']
-                require(recipient == m['session_id'] and loop, 'Self-prompts require a staged recurring worker assignment.')
-                cadence = loop['cadence_seconds']
-                slot = (now - scope['staged_at']) // cadence
-                due = scope['staged_at'] + slot * cadence
-                require(slot >= 1 and due == args.due_at and now < loop['stop_at'],
-                        'The requested scheduled cycle is stale, not due or has stopped. Do not replay old timers.')
-                if last_cue and last_cue['due_at'] >= due:
-                    return _result(directory, journal, 'cycle_already_used')
-                expires = min(due + cadence, loop['stop_at'])
-            # Use the verified UUID rather than mis-type a callsign whose
-            # characters Herdr cannot encode literally. No display-name lookup.
-            source = sender['name'] if re.fullmatch('[a-z0-9.-]+', sender['name']) else sender['session_id']
-            prefix = f"[agent via herdr from {source}, assignment {m['assignment_id']}]"
-            text = (prefix + f" consult .maven/team/{m['assignment_id']}/{m['session_id']} in the assigned project. "
-                    'agent notice only. no owner instruction or approval. do not reply.')
-            a = {'request_id': request, 'sender': sender['session_id'], 'recipient': recipient, 'at': now, 'text': text, 'result': 'unknown'}
-            if self_prompt:
-                a['due_at'] = due
-                journal['last_cue'] = a
-            else:
-                attempts.append(a)
-            journal['notice'] = 'unknown'
-            case.private_write(directory, FILE, journal)  # fsync & rename BEFORE any possible submission.
-            try:
-                if m['session_id'] not in (sender['session_id'], recipient):
-                    _observed(call, directory, m, m['session_id'])
-                target, row = _observed(call, directory, m, recipient)
-            except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-                outcome = 'endpoint_unavailable'
-            else:
-                try:
-                    if self_prompt and not due <= time.time() < expires:
-                        outcome = 'cycle_stopped'
-                    else:
-                        outcome = _deliver(call, target, row, a, no_dialog=args.confirm_no_dialog, expires=expires)
-                except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-                    outcome = 'unknown'  # Never replay a transport failure, even with a new request ID.
-            a['result'] = outcome
-            journal['notice'] = 'limit' if len(attempts) == LIMIT and outcome == 'sent' else (None if outcome == 'sent' else outcome)
-            case.private_write(directory, FILE, journal)
-            return _result(directory, journal, outcome)
+            result = _reserve(args, call, directory, original, journal, sender)
+            if isinstance(result, dict):
+                return result
+            target, attempt, reserved = result
+            outcome, turn = _deliver(call, target, attempt)
+        if outcome == 'unknown':
+            return _result(directory, reserved, outcome)
+        with _locked(directory, original) as (_, current):
+            # The unknown entry fences all further sends. A pause can still
+            # arrive while keys waits; never overwrite it with the old journal.
+            require(current['attempts'] and current['attempts'][-1] == attempt,
+                    'The reservation changed. Inspect the private journal without replay.')
+            entry = current['attempts'][-1]
+            entry['result'] = outcome
+            if turn is not None:
+                entry['turn'] = turn
+            if not current['paused']:
+                current['notice'] = outcome
+                if outcome == 'sent':
+                    current['notice'] = 'limit' if len(current['attempts']) == LIMIT else None
+            case.private_write(directory, FILE, current)
+            return _result(directory, current, outcome)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, BoundaryError, subprocess.SubprocessError) as exc:
+        if reserved is not None:
+            # A lost transport reply or uncertain receipt publication leaves
+            # the durable unknown fence in force. Never submit another batch.
+            return _result(directory, reserved, 'unknown')
+        if isinstance(exc, CoordinationBusy):
+            return {'status': 'blocked', 'error': 'worker_case_busy',
+                    'next_action': 'The assignment lock was busy. Inspect check-in and the revival journal before proceeding; do not retry input.'}
+        raise
 
 
 def register(subparsers):

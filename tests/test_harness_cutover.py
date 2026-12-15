@@ -6,10 +6,12 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
+from fleet_install_fixture import install_fleet_launcher
 from tools.harness import (
-    HARNESS_PATHS, LIFECYCLE_PATHS, TURN_PATHS, apply_integration, apply_reviewed_integration, integration_plan,
-    validate_default_profiles,
+    FLEET_PATH, HARNESS_PATHS, LIFECYCLE_PATHS, TURN_PATHS, apply_integration, apply_reviewed_integration,
+    integration_plan, validate_default_profiles,
 )
 from tools.uninstall.common import read_private
 from tools.uninstall.local import MANIFEST, record_installation
@@ -22,6 +24,7 @@ class HarnessIntegrationTests(unittest.TestCase):
         self.user = Path(self.directory.name).resolve()
         self.home = self.user / "instance with spaces ' and ; characters"
         self.home.mkdir(mode=0o700)
+        self.fleet = install_fleet_launcher(self.home)
         self.enterContext(patch.dict(os.environ, {'MAVEN_HOME': str(self.home)}))
         self.source = Path(__file__).resolve().parents[1]
         self.home_patch = patch.object(Path, 'home', return_value=self.user)
@@ -118,7 +121,7 @@ class HarnessIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(config.read_text()), document)
         document['mcpServers']['maven'] = legacy
         config.write_text(json.dumps(document))
-        change, _ = self.apply(['omp'])
+        change = self.apply(['omp'])[0]
         migrated = json.loads(config.read_text())['mcpServers']['maven']
         self.assertNotEqual(migrated, legacy)
         current = next(i for i in read_private(self.home / MANIFEST)['integrations'] if i['path'] == str(config))
@@ -142,7 +145,10 @@ class HarnessIntegrationTests(unittest.TestCase):
                     self.assertNotIn('hooks', json.loads(target.read_text()))
                 else:
                     self.assertFalse(target.exists())
-        self.assertEqual({c.receipt['target'] for c in changes}, {'config', 'context'})
+        extension, = [c for c in changes if c.receipt['target'] == 'extension']
+        self.assertEqual(extension.path, stage / FLEET_PATH)
+        self.assertIn(json.dumps(str(self.fleet)), extension.path.read_text())
+        self.assertNotIn('__MAVEN_FLEET_BIN__', extension.path.read_text())
         again = integration_plan(self.home, HARNESS_PATHS, user_home=stage)
         self.assertTrue(all(c.before == c.after and not c.receipt.get('conflict') for c in again))
         plan = local.plan_machine(self.home, offline=True)
@@ -152,6 +158,71 @@ class HarnessIntegrationTests(unittest.TestCase):
         for c in changes:
             self.assertFalse(c.path.exists(), c.path)
         self.assertFalse(any((self.user / path[0]).exists() for path in HARNESS_PATHS.values()))
+
+    def test_fleet_refresh_uses_checkout_bytes_and_preserves_an_owner_edit_on_removal(self):
+        from tools.harness import installed_targets, recorded_integration_plan
+        from tools.uninstall.local import plan_machine
+        from tools.update import local_report
+
+        old = self.user / 'old.js'
+        old.write_text('const BIN = __MAVEN_FLEET_BIN__;\n')
+        self.apply(['omp'], fleet_template=old)
+        target = self.user / FLEET_PATH
+        self.assertEqual(target.read_text(), 'const BIN = ' + json.dumps(str(self.fleet)) + ';\n')
+        targets = installed_targets(self.home)
+        self.assertEqual(targets['unresolved'], [])
+        with patch('tools.update._git', return_value={}):
+            report = local_report(self.home, self.source)
+        self.assertIn(str(target), report['integration_changes'])
+        change, = [c for c in recorded_integration_plan(self.home, targets) if c.path == target]
+        apply_reviewed_integration(self.home, self.source, change)
+        self.assertNotEqual(target.read_bytes(), change.before)
+        self.assertEqual(target.read_bytes(), change.after)
+        edited = change.after + b'// local customization\n'
+        target.write_bytes(edited)
+        attempts = self.apply(['omp'])
+        self.assertEqual([c.path for c in attempts if c.receipt.get('conflict')], [target])
+        removal = plan_machine(self.home, offline=True)
+        self.assertTrue(any(r['path'] == str(target) and 'maven-fleet' in r['reason'] for r in removal['retained']))
+        self.assertFalse(any(a['target'] == str(target) for a in removal['actions']))
+        self.assertEqual(target.read_bytes(), edited)
+
+    def test_new_fleet_extension_never_adopts_existing_code_or_a_review_race(self):
+        target = self.user / FLEET_PATH
+        target.parent.mkdir(parents=True)
+        target.write_text('owner code')
+        changes = self.apply(['omp'])
+        self.assertEqual([c.path for c in changes if c.receipt.get('conflict')], [target])
+        self.assertEqual(target.read_text(), 'owner code')
+        target.unlink()
+        change, = [c for c in integration_plan(self.home, ['omp']) if c.path == target]
+        target.write_text('owner won the race')
+        with self.assertRaisesRegex(ValueError, 'changed since review'):
+            apply_reviewed_integration(self.home, self.source, change)
+        self.assertFalse(any(r['path'] == str(target) for r in read_private(self.home / MANIFEST)['integrations']))
+        self.assertEqual(target.read_text(), 'owner won the race')
+
+    def test_fleet_publication_requires_the_selected_installed_wheel_launcher(self):
+        change, = [c for c in integration_plan(self.home, ['omp']) if c.path == self.user / FLEET_PATH]
+        original = self.fleet.read_bytes()
+        self.fleet.write_bytes(b'owner replacement')
+        with self.assertRaisesRegex(ValueError, 'installed wheel'):
+            apply_reviewed_integration(self.home, self.source, change)
+        self.assertFalse(change.path.exists())
+        self.assertFalse((self.home / MANIFEST).exists())
+        other = self.fleet.with_name('other')
+        self.fleet.rename(other)
+        other.write_bytes(original)
+        self.fleet.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, 'Symlink launcher'):
+            apply_reviewed_integration(self.home, self.source, change)
+        self.assertFalse(change.path.exists())
+
+    def test_nonstandard_omp_profile_never_guesses_an_extension_site(self):
+        config = self.user / 'isolated/mcp.json'
+        self.apply(['omp'], paths={'omp': (config, config.with_name('AGENTS.md'))})
+        self.assertFalse((config.parent / 'extensions').exists())
+        self.assertFalse((self.user / '.omp').exists())
 
     def test_modified_subscription_is_preserved_while_other_exact_entries_retire(self):
         path = self.user / TURN_PATHS['claude']
@@ -224,7 +295,7 @@ class HarnessIntegrationTests(unittest.TestCase):
         # Isolate subprocess/package installation; the real planner, locks,
         # manifest, selective mutations and review digest run end to end.
         runtime = self.home / 'venv'
-        (runtime / 'bin').mkdir(parents=True)
+        (runtime / 'bin').mkdir(parents=True, exist_ok=True)
         (runtime / 'pyvenv.cfg').write_text('home = fixture\n')
         (runtime / 'bin/python').touch()
         launcher = runtime / 'bin/maven-mcp'
@@ -255,6 +326,8 @@ class HarnessIntegrationTests(unittest.TestCase):
                 raw = value.encode() if isinstance(value, str) else json.dumps(
                     value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
                 self.assertIn(f'{target} | maven-turn | SHA256 {hashlib.sha256(raw).hexdigest()}', review)
+            self.assertIn(str(inactive / FLEET_PATH), review)
+            self.assertIn(json.dumps(str(self.fleet)), review)
             self.assertNotIn('previously installed extension', review)
             self.assertNotIn('tools.turn_hook', review)
             token = review.split('--approve-harness-review ')[-1].split()[0]
@@ -262,6 +335,8 @@ class HarnessIntegrationTests(unittest.TestCase):
             prerequisites.assert_called_with(require_aws=False)
             pip.assert_called_once()
         self.assertEqual(runtime.stat().st_ino, runtime_ino)
+        self.assertTrue((inactive / FLEET_PATH).is_file())
+        self.assertFalse((self.user / FLEET_PATH).exists())
         self.assertEqual(settings.read_text(), 'OWNER=unchanged\n')
         for name, (config, context, skills) in HARNESS_PATHS.items():
             self.assertTrue((inactive / config).exists())
@@ -523,7 +598,7 @@ class HarnessIntegrationTests(unittest.TestCase):
         from maven_resources import resource_path
         from tools.tui.harness import configure_harnesses
         launcher = self.home / 'venv/bin/maven-mcp'
-        launcher.parent.mkdir(parents=True)
+        launcher.parent.mkdir(parents=True, exist_ok=True)
         launcher.write_text('#!/fixture/python\n')
         launcher.chmod(0o755)
         roots = {self.user / value[2] for value in HARNESS_PATHS.values()} | {self.user / 'custom skills'}
@@ -574,7 +649,7 @@ class HarnessIntegrationTests(unittest.TestCase):
         from tools.tui.harness import configure_harnesses
         from tools.uninstall.common import save_private
         launcher = self.home / 'venv/bin/maven-mcp'
-        launcher.parent.mkdir(parents=True)
+        launcher.parent.mkdir(parents=True, exist_ok=True)
         launcher.write_text('#!/fixture/python\n')
         launcher.chmod(0o755)
         ui = Mock()
@@ -594,6 +669,88 @@ class HarnessIntegrationTests(unittest.TestCase):
         self.assertTrue(read_private(pending)['completed'])
         self.assertIn({'target': str(target), 'status': 'reconciled'}, result['targets'])
 
+
+
+class LegacyWorkerUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.base / 'install'
+        self.home.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, HOME=str(self.base), MAVEN_HOME=str(self.home)))
+        launcher = self.home / 'venv/bin/maven-team'
+        launcher.parent.mkdir(parents=True)
+        launcher.touch(mode=0o755)
+        self.project = str(uuid4())
+
+    def _worker(self, state):
+        from tools.address_local import worker_number, worker_state
+        assignment, session = str(uuid4()), str(uuid4())
+        number = worker_number(self.home, 'machine', self.project, assignment, session=session, occupied=[])
+        worker_state(self.home, 'machine', self.project, assignment, session, state)
+        return dict(machine='machine', project_id=self.project, assignment_id=assignment,
+                    session_id=session, number=number, state=state)
+
+    def test_software_only_upgrade_names_every_managed_case_before_mutating_runtime(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        import install
+        import io
+        from tools.address_local import worker_number
+
+        active = self._worker('active')
+        held = self._worker('incomplete')
+        closed = self._worker('closed')
+        interactive = str(uuid4())
+        worker_number(self.home, 'machine', self.project, interactive, occupied=[])
+        registry = self.home / 'runtime/addressing.sqlite3'
+        original = registry.read_bytes()
+        with patch.object(install, '_prerequisites'), patch.object(install, '_team_cli_notice', return_value=''), \
+                patch.object(install, '_install_command') as pip, redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(install.main(['--local-only', '--home', str(self.home)]), 1)
+        for worker in (active, held):
+            self.assertIn(f".maven/team/{worker['assignment_id']}/{worker['session_id']}", errors.getvalue())
+        self.assertNotIn(interactive, errors.getvalue())
+        self.assertNotIn(closed['session_id'], errors.getvalue())
+        self.assertIn('--legacy-case', errors.getvalue())
+        self.assertEqual(original, registry.read_bytes())
+        self.assertFalse((self.home / 'runtime/runtime-installations').exists())
+        pip.assert_not_called()
+
+    def test_retained_case_requires_clear_joint_native_leases_and_original_identity(self):
+        from tools.fleet_cutover import legacy_case_review
+        from tools.uninstall.common import save_private
+
+        worker = self._worker('resumable')
+        session = worker['session_id']
+        directory = self.base / '.maven/team' / worker['assignment_id'] / session
+        directory.parent.mkdir(parents=True, mode=0o700)
+        directory.mkdir(mode=0o700)
+        sessions = directory / 'sessions'
+        sessions.mkdir(mode=0o700)
+        root = sessions / f'root_{session}.jsonl'
+        child = root.with_suffix('') / 'child.jsonl'
+        child.parent.mkdir(mode=0o700)
+        child_id = str(uuid4())
+        save_private(root, dict(type='session', id=session, version=3, cwd=str(self.base)))
+        save_private(child, dict(type='session', id=child_id, version=3, forkTrigger='task', parentSession=str(root)))
+        manifest = dict(worker, schema=1, home=str(self.home), cwd=str(self.base), worker_omp='/verified/omp',
+                        omp_environment={}, session_file=str(root), session_dir=str(sessions))
+        save_private(directory / 'manifest.json', manifest)
+        original = (directory / 'manifest.json').read_bytes()
+        with patch('tools.team_launch.shutil.which', return_value=manifest['worker_omp']), \
+                patch('tools.team_close.subprocess.run') as native:
+            for held, unknown in (([child_id], []), ([], [session])):
+                native.return_value = Mock(returncode=0, stdout=json.dumps(dict(held=held, unknown=unknown)))
+                with self.assertRaisesRegex(ValueError, 'not verified'), legacy_case_review(self.home, [directory]):
+                    self.fail('A held or unknown lease must stop replacement')
+            native.return_value = Mock(returncode=0, stdout='{"held":[],"unknown":[]}')
+            with legacy_case_review(self.home, [directory]) as review:
+                self.assertIn(str(directory), review[0])
+                self.assertEqual(set(native.call_args.args[0][-2:]), {session, child_id})
+            self.assertEqual((directory / 'manifest.json').read_bytes(), original)
+            save_private(directory / 'manifest.json', {**manifest, 'project_id': str(uuid4())})
+            with self.assertRaisesRegex(ValueError, 'not verified'), legacy_case_review(self.home, [directory]):
+                self.fail('A different project must never satisfy a retained worker registration')
 
 
 if __name__ == '__main__':

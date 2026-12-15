@@ -14,6 +14,7 @@ import tomllib
 from unittest.mock import Mock, patch
 
 import install
+from fleet_install_fixture import install_fleet_launcher
 from tools.interaction import OperationPaused, using
 from tools.harness import (
     HARNESS_PATHS, apply_integration, integration_plan, removal_content, remove_integration, retired_skill_plan,
@@ -411,11 +412,7 @@ with using(object()):
                 (path / 'pyvenv.cfg').write_text('test runtime; never executed\n')
                 (path / 'bin/python').write_text('test interpreter; never executed\n')
             def install_package(command):
-                dist = home / 'venv/lib/python3.14/site-packages/maven_cloud_memory-0.1.0.dist-info'
-                dist.mkdir(parents=True, exist_ok=True)
-                (dist / 'RECORD').write_text('')
-                (dist / 'METADATA').write_text('Name: maven-cloud-memory\nVersion: 0.1.0\n')
-                (dist / 'entry_points.txt').write_text('[console_scripts]\n')
+                install_fleet_launcher(home)
                 launcher = home / 'venv/bin/maven-mcp'
                 launcher.write_text('#!/test-only/python\n')
                 launcher.chmod(0o775)
@@ -507,6 +504,7 @@ with using(object()):
     def test_stdio_formats_round_trip_without_adopting_existing_entries(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            install_fleet_launcher(root / 'instance with spaces')
             with patch.dict(os.environ, {'AWS_SECRET_ACCESS_KEY': 'never-copy', 'MODEL_API_KEY': 'never-copy'}):
                 changes = integration_plan(root / 'instance with spaces', HARNESS_PATHS, user_home=root)
             for change in changes:
@@ -559,6 +557,7 @@ with using(object()):
             owner = root / 'owner'
             owner.write_text('{}')
             target.symlink_to(owner)
+            install_fleet_launcher(root / 'instance')
             changes = integration_plan(root / 'instance', ['claude', 'omp'], user_home=root)
             self.assertTrue(any(change.receipt.get('conflict') for change in changes))
             for change in changes:
@@ -724,6 +723,7 @@ class HarnessFinishTests(unittest.TestCase):
         self.launcher.write_text('#!/test-only/python\nprint("launcher")\n')
         self.launcher.chmod(0o775)
         (self.launcher.parent / 'python').write_text('fixture interpreter; never executed\n')
+        install_fleet_launcher(self.home)
         self.user_patch = patch.object(Path, 'home', return_value=self.user)
         self.user_patch.start()
         self.addCleanup(self.user_patch.stop)

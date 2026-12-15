@@ -1,6 +1,6 @@
 """Stdlib-only, reviewable harness configuration with selective ownership.
 
-The installer manages stdio MCP and standing instructions. Obsolete hook
+The installer manages stdio MCP, standing instructions and the OMP fleet extension. Obsolete hook
 registrations are removed only against private installation receipts.
 """
 from __future__ import annotations
@@ -34,6 +34,8 @@ RETIRED_SKILLS = ('maven-setup', 'maven-connect', 'maven-skill-use', 'maven-star
                   'maven-reconcile', 'maven-secrets', 'maven-update')
 _SKILL_SUFFIXES = tuple(Path(name) for name in SKILL_FILES) + tuple(
     Path(name, 'SKILL.md') for name in RETIRED_SKILLS)
+FLEET_PATH = '.omp/agent/extensions/maven-fleet.js'
+FLEET_BIN = 'venv/bin/maven-fleet'
 CLAUDE_SETTINGS = '.claude/settings.json'
 LIFECYCLE_PATHS = {
     'omp': '.omp/agent/extensions/maven-lifecycle.js',
@@ -333,8 +335,8 @@ def _read(path: Path) -> bytes | None:
 
 
 @contextmanager
-def _launcher(home: Path):
-    path = home / 'venv/bin/maven-mcp'
+def _launcher(home: Path, relative='venv/bin/maven-mcp'):
+    path = home / relative
     for part in (path, *path.parents):
         if part.is_symlink():
             raise ValueError(f'Symlink launcher target preserved: {part}')
@@ -344,7 +346,7 @@ def _launcher(home: Path):
         mode = stat.S_IMODE(info.st_mode)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1 or not mode & 0o100
-                or (mode != 0o775 and mode & 0o7022)):
+                or (mode & 0o7022 and not (relative == 'venv/bin/maven-mcp' and mode == 0o775))):
             raise ValueError(f'Unsafe launcher preserved: {path}; require an owner-owned, single-link executable.')
         yield descriptor
     finally:
@@ -456,6 +458,38 @@ def _text_change(path: Path, body: str, *, toml=False, prior: dict | None = None
     return Change(path, before, after, receipt)
 
 
+def _fleet_path(config, context):
+    """Only the documented OMP layout, including its inactive staging equivalent."""
+    suffix = Path(HARNESS_PATHS['omp'][0]).parts
+    if config.parts[-len(suffix):] == suffix:
+        base = config.parents[len(suffix) - 1]
+        if context == base / HARNESS_PATHS['omp'][1]:
+            return base / FLEET_PATH
+    return None
+
+
+def _fleet_change(home, path, pair, receipts, template):
+    before = _read(path)
+    prior = receipts.get((str(path), 'file', 'maven-fleet'))
+    if prior and before is not None and before != prior['value'].encode():
+        raise ValueError(f'Modified MAVEN fleet extension preserved: {path}')
+    template = template or resource_path('templates/harness/maven-fleet.js')
+    source = template.read_text(encoding='utf-8')
+    if source.count('__MAVEN_FLEET_BIN__') != 1:
+        raise ValueError('Review the packaged fleet extension: expected exactly one launcher placeholder.')
+    body = source.replace('__MAVEN_FLEET_BIN__', json.dumps(str(home / FLEET_BIN)))
+    after = body.encode()
+    if before != after:
+        if before is not None and not prior:
+            raise ValueError(f'Existing unowned OMP extension preserved: {path}')
+        _require_unshared(home, path)
+    return Change(path, before, after, {
+        'path': str(path), 'format': 'file', 'key': 'maven-fleet', 'value': body,
+        'created': before is None or bool(prior and prior.get('created')),
+        'owned': before is None or bool(prior), 'harness': 'omp', 'target': 'extension',
+        'profile': list(map(str, pair)), 'home': str(home)})
+
+
 def installed_targets(home: Path) -> dict:
     """Recover recorded destinations, never substitute defaults for unknown custom paths."""
     home = Path(home).expanduser().absolute()
@@ -484,6 +518,11 @@ def installed_targets(home: Path) -> dict:
             target = path if role == 'adapter' else Path(item['adapter_path']) if item.get('adapter_path') else None
             if target is not None:
                 adapter_sites.setdefault((harness, config, context), set()).add(target)
+        if item.get('key') == 'maven-fleet':
+            if not (valid_profile and harness == 'omp' and role == 'extension' and item['format'] == 'file'
+                    and path == _fleet_path(*map(Path, profile))):
+                unresolved.append(str(path))
+            continue
         if item.get('key') == 'maven-turn':
             if valid_profile and role == 'adapter':
                 retired.append((harness, item))
@@ -563,7 +602,8 @@ def _conflict(path, error, harness, target, key='maven'):
 
 def integration_plan(home: Path, harnesses, *, user_home: Path | None = None,
                      ca_bundle: Path | None = None, paths=None, statusline: bool = False,
-                     guidance: str | None = None, claude_settings: Path | None = None, recorded=None) -> list[Change]:
+                     guidance: str | None = None, claude_settings: Path | None = None, recorded=None,
+                     fleet_template: Path | None = None, verify_launcher=False) -> list[Change]:
     """Plan independent harness targets; conflicts never suppress safe optional targets."""
     home = Path(home).expanduser().absolute()
     user_home = (user_home or Path.home()).expanduser().absolute()
@@ -599,6 +639,9 @@ def integration_plan(home: Path, harnesses, *, user_home: Path | None = None,
                                    and (pair[1] == base / context or harness == 'codex'
                                         and pair[1] == (base / context).with_name('AGENTS.override.md'))), None)
     destinations = [path for pair in profiles.values() for path in pair]
+    fleet = _fleet_path(*profiles['omp']) if 'omp' in profiles else None
+    if fleet is not None:
+        destinations.append(fleet)
     for harness, (config, context) in profiles.items():
         for role, path in (('config', config), ('context', context)):
             try:
@@ -619,6 +662,20 @@ def integration_plan(home: Path, harnesses, *, user_home: Path | None = None,
                 changes.append(change)
             except (OSError, ValueError) as error:
                 changes.append(_conflict(path, error, harness, role))
+    if fleet is not None:
+        try:
+            if destinations.count(fleet) != 1:
+                raise ValueError('Fleet extension overlaps a configuration or context file.')
+            if any(c.path == profiles['omp'][0] and c.receipt.get('conflict') for c in changes):
+                raise ValueError('Resolve the OMP MAVEN server conflict before installing the fleet extension.')
+            if '..' in home.parts:
+                raise ValueError('Select a literal absolute MAVEN home without parent traversal.')
+            if verify_launcher:
+                from tools.update import verify_fleet_launcher
+                verify_fleet_launcher(home)
+            changes.append(_fleet_change(home, fleet, profiles['omp'], receipts, fleet_template))
+        except (OSError, ValueError) as error:
+            changes.append(_conflict(fleet, error, 'omp', 'extension', 'maven-fleet'))
     if statusline:
         if 'claude' not in harnesses:
             raise ValueError('The MAVEN status line is a Claude Code option; select the claude harness.')
@@ -708,17 +765,20 @@ def _retire_hook(home, harness, receipt, changes):
         return [conflict(error)]
 
 
-def recorded_integration_plan(home, targets, *, ca_bundle=None, guidance=None):
+def recorded_integration_plan(home, targets, *, ca_bundle=None, guidance=None, fleet_template=None):
     """Refresh every recorded profile, including multiple staged/custom profiles of one harness."""
     changes = []
     profiles_only = {**targets, 'retired_hooks': []}
     used, overlap = set(), set()
     for name, config, context in targets['profiles']:
         pair = (config, context)
-        overlap.update(used.intersection(pair))
-        used.update(pair)
-        changes.extend(integration_plan(home, [name], paths={name: pair}, ca_bundle=ca_bundle,
-                                        guidance=guidance, recorded=profiles_only))
+        planned = integration_plan(home, [name], paths={name: pair}, ca_bundle=ca_bundle,
+                                   guidance=guidance, recorded=profiles_only, fleet_template=fleet_template)
+        for change in planned:
+            if change.path in used:
+                overlap.add(change.path)
+            used.add(change.path)
+        changes.extend(planned)
     if overlap:
         changes = [_conflict(c.path, 'Overlapping recorded profiles; target preserved.', c.receipt['harness'],
                              c.receipt['target']) if c.path in overlap else c for c in changes]
@@ -760,8 +820,11 @@ def apply_reviewed_integration(home, source, change):
         if change.before != change.after or receipt.get('retired'):
             _require_unshared(home, change.path)
         if not receipt.get('retired'):
-            record_installation(home, source, [], [], integrations=[receipt], registry_locked=True)
-            apply_integration(change)
+            if receipt['key'] == 'maven-fleet' and receipt['home'] != str(home):
+                raise ValueError('Fleet extension review belongs to another installation.')
+            def journal():
+                record_installation(home, source, [], [], integrations=[receipt], registry_locked=True)
+            apply_integration(change, journal=journal)
             return
         original = {k: v for k, v in receipt.items() if k != 'retired'}
         manifest = read_private(home / MANIFEST)
@@ -897,10 +960,15 @@ def _replace(path: Path, before: bytes | None, after: bytes) -> None:
             os.unlink(temporary)
 
 
-def apply_integration(change: Change) -> dict | None:
-    """Apply a reviewed change, returning ownership or an unowned reference."""
+def apply_integration(change: Change, *, journal=None) -> dict | None:
+    """Check executable identity before journaling ownership and publishing reviewed bytes."""
     if change.receipt.get('conflict'):
         return change.receipt
+    if change.receipt['key'] == 'maven-fleet':
+        from tools.update import verify_fleet_launcher
+        verify_fleet_launcher(Path(change.receipt['home']))
+    if journal:
+        journal()
     if change.before != change.after:
         if change.after is None:
             if _read(change.path) != change.before:

@@ -48,8 +48,9 @@ export default function fixture(pi) {
       const stream = new AssistantMessageEventStream();
       const lastUser = context.messages.findLastIndex(m => m.role === 'user');
       const results = context.messages.slice(lastUser + 1).filter(m => m.role === 'toolResult');
-      const finishing = JSON.stringify(context.messages[lastUser]).includes('Finalize the synthetic fixture');
-      const confirming = /Confirm synthetic exit request ([0-9a-f-]{36})\./.exec(JSON.stringify(context.messages[lastUser]));
+      const prompt = JSON.stringify(context.messages[lastUser]) ?? '';
+      const finishing = prompt.includes('Finalize the synthetic fixture');
+      const confirming = /Confirm synthetic exit request ([0-9a-f-]{36})\./.exec(prompt);
       const dir = process.env.MAVEN_TEAM_DIRECTORY;
       const shellQuote = s => /^[a-zA-Z0-9_./-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
       let command;
@@ -62,7 +63,7 @@ export default function fixture(pi) {
       } else if (confirming) {
         id = `confirm-${t}-${results.length}`;
         if (!results.length)
-          command = `maven-team ready-to-exit --directory ${shellQuote(dir)} --request-id ${confirming[1]} --nothing-pending`;
+          command = `maven-fleet ready-to-exit --directory ${shellQuote(dir)} --request-id ${confirming[1]} --nothing-pending`;
         else {
           const m = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json')));
           fs.writeFileSync(path.join(process.env.HOME, `confirmed-${m.session_id}-${t}`), results[0].content
@@ -77,7 +78,7 @@ export default function fixture(pi) {
           command = `printf '%s\\n' 'synthetic success' > ${file}`;
         } else {
           const output = {path:file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')};
-          const submit = (verb, doc) => `printf '%s' ${shellQuote(JSON.stringify(doc))} | maven-team ${verb} --directory ${shellQuote(dir)}`;
+          const submit = (verb, doc) => `printf '%s' ${shellQuote(JSON.stringify(doc))} | maven-fleet ${verb} --directory ${shellQuote(dir)}`;
           if (results.length === 1) command = submit('journal',{...common,event_id:randomUUID(),scope:m.assignment_id,
             kind:'action',actor:'worker',operation:'Create the synthetic deliverable',operation_id:results[0].toolCallId,
             status:'confirmed',outputs:[output],proposals:[]});
@@ -89,10 +90,13 @@ export default function fixture(pi) {
           }
         }
       } else if (!results.length) {
-        command = 'mcp__maven_context ' + shellQuote(process.cwd()) + ' --view receipt';
+        // Without Collective, /callsign may reach the model as a separate message.
+        // Only the actual startup prompt should trigger the worker handshake.
+        if (prompt.includes('mcp__maven_context '))
+          command = 'mcp__maven_context ' + shellQuote(process.cwd()) + ' --view receipt';
       } else if (results.length === 1) {
-        command = 'maven-team hello --wait-ready --directory ' + shellQuote(dir);
-      } else if (results.length === 2 && results[1].content.some(block =>
+        command = 'maven-fleet hello --wait-ready --directory ' + shellQuote(dir);
+      } else if (results.length === 2 && !results[1].isError && results[1].content.some(block =>
         block.type === 'text' && /"status"\s*:\s*"ready"/.test(block.text))) {
         fs.writeFileSync(path.join(process.env.HOME, `released-${t}`), 'worker observed leader release');
       }

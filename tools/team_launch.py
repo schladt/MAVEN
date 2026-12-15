@@ -16,9 +16,14 @@ from uuid import uuid4
 from . import team_placement
 from .address_names import occupied_workers
 from .project import instance_home
-from .team_case import TeamInputError, assignment_path, case_lock, init_case, load_case, private_bytes, private_read, save_case
+from .coordination import CoordinationBusy
+from .reconcile_records import record_uuid
+from .team_case import (TeamInputError, assignment_path, bound_case, case_lock, init_case,
+                        load_case, private_bytes, private_read, save_case)
+from .team_policy import is_worker
 
-REQUIRED_CLIS = ('hc', 'herdr-app', 'omp', 'maven-team')
+REQUIRED_CLIS = ('hc', 'herdr-app', 'omp', 'maven-fleet')
+_LEGACY_CLIS = ('hc', 'herdr-app', 'omp', 'maven-team')
 
 
 def staged_clis(names):
@@ -32,10 +37,17 @@ def staged_clis(names):
     return commands
 
 
-def required_clis(m):
-    if 'required_clis' not in m:  # Assignment prepared before CLI requirements were recorded.
-        return list(REQUIRED_CLIS)
+def required_clis(m, *, fleet=False):
+    """Old task claims hash the original list. Translate only the next launch, not its evidence."""
+    if 'required_clis' not in m:
+        return list(REQUIRED_CLIS if fleet or m.get('fleet_launch') else _LEGACY_CLIS)
     commands = m['required_clis']
+    if isinstance(commands, list) and commands[:len(_LEGACY_CLIS)] == list(_LEGACY_CLIS):
+        extra = commands[len(_LEGACY_CLIS):]
+        if len(commands) > 64 or any(c in _LEGACY_CLIS for c in extra):
+            raise TeamInputError('Restore the original staged CLI requirements, including the defaults.')
+        current = staged_clis(extra)
+        return current if fleet or m.get('fleet_launch') else commands
     if staged_clis(commands) != commands:
         raise TeamInputError('Restore the original staged CLI requirements, including the defaults.')
     return commands
@@ -273,8 +285,8 @@ class CollectiveError(ValueError):
                 'terminal': terminal, 'profile': profile, 'next_action':
                 f'Keep terminal {terminal} (profile {profile}); do not spawn another worker. {action} '
                 f'Once the exact grant is current, in the original worker bash tool run mcp__maven_context '
-                f'{shlex.quote(m["cwd"])} --view receipt, then maven-team hello --wait-ready --directory '
-                f'{shlex.quote(str(directory))}. Leader: maven-team status --directory {shlex.quote(str(directory))}.'}
+                f'{shlex.quote(m["cwd"])} --view receipt, then maven-fleet hello --wait-ready --directory '
+                f'{shlex.quote(str(directory))}. Leader: maven-fleet status --directory {shlex.quote(str(directory))}.'}
 
 
 def _peer(m, terminal_pid):
@@ -336,13 +348,43 @@ def _session_file(m):
     return str(path)
 
 
+def _live_identity(m, row, *, caller=False):
+    """Bind this terminal generation to the active native session, not a persisted header alone."""
+    from .fleet_identity import observe
+    from .team_revival import _caller_pid
+
+    if not row or row['state'] != 'live':
+        raise ValueError('No verified live worker terminal')
+    pid = row.get('pid')
+    start = _process_start(pid)
+    if not start or caller and not _caller_pid(pid):
+        raise ValueError('Cannot verify the exact worker process generation and caller.')
+    path = _session_file(m)
+    proof = observe(pid, home=Path(m['omp_environment']['HOME']))
+    identity = {'pid': pid, 'start': start}
+    if proof is not None:
+        if (proof.get('pid') != pid or proof.get('session_id') != m['session_id']
+                or proof.get('terminal') != m['terminal'] or proof.get('profile') != m['profile']
+                or proof.get('role') != 'worker' or not same_cwd(proof.get('cwd'), m['cwd'])
+                or not same_cwd(proof.get('session_file'), path)):
+            raise ValueError('Live OMP session does not match the assigned worker. Keep the original evidence.')
+        identity['instance'] = record_uuid(proof.get('instance'))
+    elif m.get('fleet_launch') or m.get('native_identity'):
+        raise ValueError('Live OMP session proof unavailable. Check the fleet extension in the original worker.')
+    if m.get('native_identity', identity) != identity:
+        raise ValueError('Worker process or OMP incarnation changed. Do not adopt the replacement.')
+    try:
+        name = _worker_grant(m, pid)
+    except CollectiveError as exc:
+        if proof is None or exc.code not in ('collective_presence_missing', 'collective_claim_inactive'):
+            raise
+        name = None
+    return {**identity, 'terminal': m['terminal'], 'observed_name': name, 'session_file': path}
+
+
 def worker_observation(manifest):
     with _core(manifest['machine']) as call:
-        row = _observed(call, manifest)
-        if not row or row['state'] != 'live':
-            raise ValueError('No verified live worker terminal')
-        return {'terminal': manifest['terminal'], 'observed_name': _worker_grant(manifest, row.get('pid')),
-                'session_file': _session_file(manifest)}
+        return _live_identity(manifest, _observed(call, manifest), caller=True)
 
 
 def lease_environment(manifest):
@@ -378,12 +420,13 @@ def _prepare(directory, m, path):
 def _launch_intent(directory, m, selector):
     argv = ['/bin/sh', '-c', 'umask 077; exec "$@"', 'maven-worker', m['worker_omp'],
             '--session-dir', m['session_dir'], *selector, '--no-title']
-    prompt = ('Use this omp worker terminal’s bash tool for maven-team, not an eval kernel or another shell. '
+    prompt = ('Use this omp worker terminal’s bash tool for maven-fleet, not an eval kernel or another shell. '
               f'In this worker connection call maven_context with exact cwd {m["cwd"]} and view="receipt" '
               f'(through bash, run exactly: mcp__maven_context {shlex.quote(m["cwd"])} --view receipt). '
-              f'Then run maven-team hello --wait-ready --directory {shlex.quote(str(directory))}. '
+              f'Then run maven-fleet hello --wait-ready --directory {shlex.quote(str(directory))}. '
               'Only when it returns ready, load normal context and immediately carry out your brief. '
-              'No separate start message is needed. Otherwise follow next_action; do not start on a timeout. '
+              'No separate start message is needed. On awaiting_leader repeat only the same hello wait once. '
+              'Otherwise follow next_action; never start on a timeout or repeat prior work. '
               'Use normal MAVEN tools within your scope, including direct local memory capture. '
               'Owner approvals, grants and evidence checks still apply. Leave all database reconcile operations, '
               'including inspect and verify, to the leader. '
@@ -394,17 +437,38 @@ def _launch_intent(directory, m, selector):
         prompt += ' This is a resumed session: obtain a new worker context result; do not replay earlier actions.'
     # OMP submits positionals in order after interactive startup; these must be separate messages.
     # A loaded extension handles /callsign before the brief. Only its observed claim proves the grant.
-    m.update(launch_argv=[*argv, '--', '/callsign ' + m['name'], prompt], state='launching')
+    m.update(launch_argv=[*argv, '--', '/callsign ' + m['name'], prompt], state='launching',
+             fleet_launch=True, start_acknowledged=False)
+    m.pop('native_identity', None)
     save_case(directory, m)  # durable BEFORE terminal.run, including its ambiguous-failure window
+
+
+def _record_terminal(directory, m, row):
+    with case_lock(directory):
+        current = load_case(directory)
+        if current.get('launch_id') != m.get('launch_id') or current['session_id'] != m['session_id']:
+            raise TeamInputError('Launch generation changed; inspect the original assignment.')
+        _match(row, current)
+        if current['state'] == 'launching':
+            current.update(terminal=row['address'], terminal_created_at=row['created_ms'], state='launched')
+            save_case(directory, current)
+        return current
 
 
 def _run_worker(call, directory, m, path):
     env = {**m['omp_environment'], 'PATH': path, 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
            'MAVEN_TEAM_DIRECTORY': str(directory), 'MAVEN_PROPOSAL_DIR': str(directory)}
-    row = _match(call('terminal.run', argv=m['launch_argv'], name=m['name'], cwd=m['cwd'],
-                      labels=_labels(m), env=env, outlive_parent=True, no_notify=True), m)
-    m.update(terminal=row['address'], terminal_created_at=row['created_ms'], state='launched')
-    save_case(directory, m)
+    row = call('terminal.run', argv=m['launch_argv'], name=m['name'], cwd=m['cwd'],
+               labels=_labels(m), env=env, outlive_parent=True, no_notify=True)
+    return _record_terminal(directory, m, row)
+
+
+def _result(directory, m):
+    return {k: m.get(k) for k in ('project_id', 'assignment_id', 'session_id', 'cwd', 'machine', 'profile',
+                                  'name', 'state', 'terminal', 'terminal_created_at', 'session_file',
+                                  'observed_name', 'launch_id')} | {
+        'directory': str(directory), 'placement': m.get('placement_receipt'),
+        'start_acknowledged': m.get('start_acknowledged') is True}
 
 
 def _hold(directory, m, reason):
@@ -413,166 +477,252 @@ def _hold(directory, m, reason):
     elif m['state'] == 'launching':
         action = 'Inspect the original case and use status to recover its labelled terminal. Do not replay the launch.'
     elif m['state'] in ('launched', 'ready'):
-        action = ('Inspect this exact terminal; do not relaunch or act on the brief. If exited, inspect close-out evidence. '
-                  'If still starting, resolve any startup dialog there; run worker context and hello, then recheck leader status.')
+        action = ('Inspect this exact terminal; do not relaunch or repeat work. If exited, inspect close-out evidence. '
+                  'If still starting, resolve any startup dialog there; use maven-fleet status on this directory.')
     else:
         action = 'Inspect the retained assignment or close-out receipt; do not start another session for this assignment.'
-    return {'status': 'hold', 'state': m['state'], 'directory': str(directory), 'session_id': m['session_id'],
-            'expected_name': m['name'], 'observed_name': m.get('observed_name'), 'terminal': m.get('terminal'),
-            'reason': str(reason), 'next_action': action, 'placement': m.get('placement_receipt')} | (
-                reason.diagnostic(directory, m) if isinstance(reason, CollectiveError) else {})
+    return _result(directory, m) | {'status': 'hold', 'expected_name': m['name'], 'reason': str(reason),
+                                   'next_action': action} | (
+        reason.diagnostic(directory, m) if isinstance(reason, CollectiveError) else {})
 
 
 def _status(directory, m, call):
+    """One observed transition. Never hold the worker's publication lock over a core call."""
+    from .team_work import path_blocked, validate_hello, verify_context
+
     if m['state'] == 'launching' and not m.get('terminal'):
         listing = call('terminal.list', all=True, labels=_labels(m))
         rows = [row for row in listing['terminals'] if '/' not in row['address']]
         if len(rows) != 1:
             return _hold(directory, m, 'Launch outcome unknown: no unique terminal receipt. Never replay terminal.run.')
-        row = _match(rows[0], m)
-        m.update(terminal=row['address'], terminal_created_at=row['created_ms'], state='launched')
-        save_case(directory, m)
+        m = _record_terminal(directory, m, rows[0])
     if m['state'] not in ('launched', 'ready'):
         return _hold(directory, m, 'Assignment is not in a launchable or active state')
-    name = session = terminal_status = None
-    try:
-        row = _observed(call, m)
-        if not row or row['state'] != 'live':
-            raise ValueError('Worker terminal absent or exited; inspect close-out evidence')
-        terminal_status = (row.get('status') or {}).get('state')
-        if m.get('placement') and not m.get('placement_receipt'):
-            try:
-                m['placement_receipt'] = team_placement.place(call, m)
-            except (ValueError, OSError) as exc:
-                return _hold(directory, m, f'Herdr pane placement: {exc}') | {
-                    'next_action': 'Restore the original project layout on this core and rerun maven-team status '
-                                   'for this directory. Keep the existing terminal; do not spawn a replacement.'}
-            save_case(directory, m)
-        name = _worker_grant(m, row.get('pid'))
-        session = _session_file(m)
-        from .team_work import path_blocked, validate_hello, verify_context
-        blocked = path_blocked(m)
-        if blocked:
+    row = _observed(call, m)
+    if not row or row['state'] != 'live':
+        return _hold(directory, m, 'Worker terminal absent or exited; inspect close-out evidence')
+    terminal_status = (row.get('status') or {}).get('state')
+    if m.get('placement') and not m.get('placement_receipt'):
+        try:
+            receipt = team_placement.place(call, m)
+        except (ValueError, OSError) as exc:
+            return _hold(directory, m, f'Herdr pane placement: {exc}') | {
+                'next_action': 'Restore the original project layout on this core and rerun maven-fleet status '
+                               'for this directory. Keep the existing terminal; do not spawn a replacement.'}
+        with case_lock(directory):
+            current = load_case(directory)
+            _match(row, current)
+            if current['state'] not in ('launched', 'ready') or current['placement'] != m['placement']:
+                return _hold(directory, current, 'Worker placement changed during startup.')
+            if current.get('placement_receipt', receipt) != receipt:
+                return _hold(directory, current, 'Conflicting worker placement receipts.')
+            current['placement_receipt'] = receipt
+            save_case(directory, current)
+            m = current
+
+    # Pair the hello with its committed native pin, even if publication raced
+    # placement or the leading terminal observation.
+    with case_lock(directory):
+        m = load_case(directory)
+        _match(row, m)
+        if m['state'] not in ('launched', 'ready'):
+            return _hold(directory, m, 'Launch changed before release.')
+        if blocked := path_blocked(m):
             return _hold(directory, m, 'Required executables are missing from the worker shell.') | blocked
         try:
             hello = private_read(directory, 'hello.json')
         except FileNotFoundError:
-            raise ValueError('The collective grant and native session match; waiting for the worker hello.') from None
-        validate_hello(hello, {**m, 'observed_name': name, 'session_file': session})
-        if hashlib.sha256(private_bytes(directory, 'brief.md', 65536)).hexdigest() != m['brief_sha256']:
-            raise ValueError('Staged brief differs from the worker hello; preserve both and resolve the scope')
-        if hello.get('observed_name') != name or hello.get('session_file') != session:
-            raise ValueError('Current worker presence disagrees with hello')
+            hello = None
+    prior = m.get('prior_launch')
+    if hello is None or prior and hello == prior['hello']:
+        return _hold(directory, m, 'Waiting for the current worker hello.') | {
+            'waiting_for': 'hello', 'terminal_status': terminal_status}
+    try:
+        observation = _live_identity(m, row)
+        session = observation['session_file']
+        validate_hello(hello, m)
+        if (hello['session_file'] != session or m.get('fleet_launch') and
+                m.get('native_identity') != {k: observation[k] for k in ('pid', 'start', 'instance')}):
+            raise ValueError('The worker hello does not identify this live OMP generation.')
         verify_context(m, session, hello['context_call_id'])
-        prior = m.get('prior_launch')
-        if prior and not prior['retired']:
-            # Only after a *new* role receipt exists may the stopped predecessor disappear.
-            from .address_local import worker_state
-            _remove_finished(call, _predecessor(m))
-            worker_state(m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], 'active')
-            prior['retired'] = True
-    except (ValueError, OSError) as exc:
-        if isinstance(exc, CollectiveError):
-            name = exc.observed_name
-        updates = dict(state='launched', observed_name=name)
-        if m['state'] == 'ready':
-            updates['ever_ready'] = True
-        if session:
-            updates['session_file'] = session
-        if any(m.get(k) != v for k, v in updates.items()):
-            m.update(updates)
-            save_case(directory, m)
+        if hashlib.sha256(private_bytes(directory, 'brief.md', 65536)).hexdigest() != m['brief_sha256']:
+            raise TeamInputError('Staged brief differs from the worker hello; preserve both and resolve the scope')
+        if m['state'] == 'launched':
+            if is_worker() or os.environ.get('HC_TERMINAL_ID') == m['terminal']:
+                raise TeamInputError('Only the leader can release this worker.')
+            if m.get('revival_scope') or 'MAVEN_FLEET_INSTANCE' in os.environ:
+                from .fleet_presence import endpoint
+                leader = endpoint(call, m['machine'], os.environ.get('HC_TERMINAL_ID'), caller=True)
+                expected = m.get('revival_scope', {}).get('leader')
+                if (not leader or leader['project_id'] != m['project_id'] or leader['cwd'] != m['cwd']
+                        or expected and expected['session_id'] != leader['session_id']):
+                    raise TeamInputError('Have the registered leader recover the exact assignment; do not relaunch.')
+            if prior and not prior['retired']:
+                _remove_finished(call, _predecessor(m))
+            with case_lock(directory), bound_case(directory, active=True) as current:
+                if current != m or private_read(directory, 'hello.json') != hello:
+                    return _hold(directory, current, 'Startup evidence changed. Check this exact launch again.')
+                if prior and not prior['retired']:
+                    from .address_local import worker_state
+                    worker_state(m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], 'active')
+                    prior['retired'] = True
+                m.update(state='ready', ever_ready=True, observed_name=hello['observed_name'], session_file=session)
+                save_case(directory, m)
+        elif m.get('session_file') != session or m.get('observed_name') != hello['observed_name']:
+            raise TeamInputError('Saved release disagrees with the current hello; retain this assignment for review.')
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
         return _hold(directory, m, exc) | {'terminal_status': terminal_status}
-    if m.get('state') != 'ready' or m.get('session_file') != session or m.get('observed_name') != name:
-        m.update(state='ready', ever_ready=True, observed_name=name, session_file=session)
-        save_case(directory, m)
-    return {k: m[k] for k in ('project_id','assignment_id','session_id','cwd','machine','profile','name','terminal','session_file')} | {
-        'status': 'ready', 'directory': str(directory), 'observed_name': name, 'role': 'worker',
-        'terminal_status': terminal_status, 'placement': m.get('placement_receipt')}
+    if m.get('fleet_launch') and m.get('start_acknowledged') is not True:
+        return _hold(directory, m, 'Leader released this launch; waiting for the worker to acknowledge it.') | {
+            'waiting_for': 'start_acknowledgement', 'terminal_status': terminal_status,
+            'next_action': 'Keep this worker. If its hello wait expired, repeat only hello --wait-ready in that worker; '
+                           'never repeat the work or dispatch another worker.'}
+    return _result(directory, m) | {'status': 'ready', 'role': 'worker', 'terminal_status': terminal_status,
+                                   'collective_available': observation['observed_name'] is not None}
+
+
+def _deadline(args, default):
+    seconds = getattr(args, 'wait_seconds', default)
+    if type(seconds) is not int or not 0 <= seconds <= 300:
+        raise TeamInputError('Use an integer --wait-seconds between 0 and 300.')
+    return time.monotonic() + seconds
+
+
+def _drive(directory, m, deadline):
+    """Wait only on the original assignment. A timeout or restart never reissues terminal.run."""
+    generation = m.get('launch_id')
+    while True:
+        try:
+            with _core(m['machine']) as call:
+                result = _status(directory, m, call)
+            waiting = result.get('waiting_for')
+            if not waiting or result.get('terminal_status') in ('blocked', 'error'):
+                return result
+            # Check the small local records between observations, not a fresh
+            # network connection or transcript scan on each wait tick.
+            refresh = time.monotonic() + 3
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return result
+                time.sleep(min(remaining, 0.2))
+                seen = private_read(directory, 'manifest.json')
+                if seen.get('launch_id') != generation or seen.get('session_id') != m['session_id']:
+                    return _hold(directory, m, 'Original launch was superseded. Inspect the current assignment.')
+                if (time.monotonic() >= refresh or seen.get('worker_path_blocked')
+                        or seen['state'] != result['state'] or seen.get('start_acknowledged')):
+                    break
+                if waiting == 'hello' and (directory / 'hello.json').exists():
+                    if not seen.get('prior_launch') or private_read(directory, 'hello.json') != seen['prior_launch']['hello']:
+                        break
+            m = load_case(directory)
+            if m.get('launch_id') != generation:
+                return _hold(directory, m, 'Launch changed during the wait. Inspect its original receipt.')
+        except (OSError, ValueError, CoordinationBusy, subprocess.SubprocessError) as exc:
+            return _hold(directory, m, exc)
 
 
 def status(args):
     directory = Path(args.directory)
-    with case_lock(directory):
-        m = load_case(directory)
-        try:
-            with _core(m['machine']) as call:
-                return _status(directory, m, call)
-        except (ValueError, OSError) as exc:
-            return _hold(directory, m, exc)
+    return _drive(directory, load_case(directory), _deadline(args, 0))
 
 
 def spawn(args):
+    deadline = _deadline(args, 90)
     _profile(args.profile)
     with Path(args.brief_file).open('rb') as f:
         brief = f.read(65537).decode('utf-8')
     with _core(args.machine) as call:
-        directory, _ = init_case(Path(args.cwd), args.project, args.assignment, args.machine, args.nickname,
-                                 args.profile, brief=brief, core=call, asserted_slug=args.slug)
-        with case_lock(directory):
-            m = load_case(directory)
+        directory, m = init_case(Path(args.cwd), args.project, args.assignment, args.machine, args.nickname,
+                                 args.profile, brief=brief, core=call, asserted_slug=getattr(args, 'slug', None))
+        if m['state'] == 'prepared':
             try:
-                if m['state'] == 'prepared':
-                    m['placement'] = team_placement.plan(call, m, args.placement)
-                    path = worker_path()
-                    _prepare(directory, m, path)
-                    _run_worker(call, directory, m, path)
-                return _status(directory, m, call)
-            except (ValueError, OSError) as exc:
-                return _hold(directory, m, exc)
+                target = team_placement.plan(call, m, getattr(args, 'placement', 'tab'))
+                path = worker_path()
+                with case_lock(directory), bound_case(directory, active=True) as current:
+                    launch = current['state'] == 'prepared'
+                    if launch:
+                        current['placement'] = target
+                        _prepare(directory, current, path)
+                    m = current
+                if launch:
+                    m = _run_worker(call, directory, m, path)
+            except (OSError, ValueError, CoordinationBusy, subprocess.SubprocessError) as exc:
+                if m['state'] != 'launching':
+                    return _hold(directory, m, exc)
+                # Recover a lost run reply on a fresh connection by its durable labels.
+                m = load_case(directory)
+    return _drive(directory, m, deadline)
 
 
 def resume(args):
     from .team_close import verify_stopped_session
     from .team_work import pin_resume_boundary, read_evidence, verify_context
+    deadline = _deadline(args, 90)
     directory = Path(args.directory)
-    with case_lock(directory.parent), case_lock(directory):
-        m = load_case(directory)
-        try:
-            with _core(m['machine']) as call:
-                if m['state'] != 'resumable':
-                    if m.get('launch_id') and m['state'] in ('launching', 'launched', 'ready'):
-                        return _status(directory, m, call)  # repair a lost receipt, never relaunch
-                    return _hold(directory, m, 'Only an explicitly retained resumable assignment can be resumed.')
-                if not m.get('reason') or not m.get('next_step'):
-                    raise ValueError('Missing retained reason or next step; do not resume')
-                if os.path.lexists(directory / 'report.json') or os.path.lexists(directory / 'close-evidence.json'):
-                    raise ValueError('A final report or close review already exists; complete close-out, not a resume.')
-                if m.get('prior_launch') and not m['prior_launch']['retired']:
-                    raise ValueError('Prior cutover is incomplete; inspect its terminal and receipt before proceeding.')
-                old = _observed(call, m)
-                if not old or old['state'] != 'finished':
-                    raise ValueError('Resume requires the exact previous finished Herdr terminal.')
-                if m['omp_environment'] != _environment(m):
-                    raise ValueError('Restore the original OMP profile and storage environment before resuming.')
-                verify_stopped_session(directory, m)
-                session = _session_file(m)
-                if session != m.get('session_file'):
-                    raise ValueError('The native resume path no longer matches the prior launch.')
-                hello = read_evidence(directory, m)['hello']
-                if not hello or m.get('observed_name') != m['name']:
-                    raise ValueError('No verified hello for the previous launch; retain the session for close-out.')
-                verify_context(m, session, hello['context_call_id'])
-                boundary = pin_resume_boundary(session)
-                target = team_placement.plan(call, m, m.get('placement', {}).get('mode', 'workers'))
-                # Prior launches are evidence, not mutable targets. Only the immediate predecessor
-                # can be awaiting retirement. Older receipts are never traversed for removal.
+    m = load_case(directory)
+    if m['state'] != 'resumable':
+        if m.get('launch_id') and m['state'] in ('launching', 'launched', 'ready'):
+            return _drive(directory, m, deadline)
+        return _hold(directory, m, 'Only an explicitly retained resumable assignment can be resumed.')
+    try:
+        if not m.get('reason') or not m.get('next_step'):
+            raise ValueError('Missing retained reason or next step; do not resume')
+        if os.path.lexists(directory/'report.json') or os.path.lexists(directory/'close-evidence.json'):
+            raise ValueError('A final report or close review already exists; complete close-out, not a resume.')
+        if m.get('prior_launch') and not m['prior_launch']['retired']:
+            raise ValueError('Prior cutover is incomplete; inspect its terminal and receipt before proceeding.')
+        with _core(m['machine']) as call:
+            old = _observed(call, m)
+            if not old or old['state'] != 'finished':
+                raise ValueError('Resume requires the exact previous finished Herdr terminal.')
+            if m['omp_environment'] != _environment(m):
+                raise ValueError('Restore the original OMP profile and storage environment before resuming.')
+            target = team_placement.plan(call, m, m.get('placement', {}).get('mode', 'workers'))
+            path = worker_path()
+            # Read-only native probes can wait on omp. Keep the retained assignment
+            # intact; reserve only after rechecking every launch input under lock.
+            verify_stopped_session(directory, m)
+            session = _session_file(m)
+            if session != m.get('session_file'):
+                raise ValueError('The native resume path no longer matches the prior launch.')
+            with case_lock(directory):
+                evidence = read_evidence(directory, m)
+            hello = evidence['hello']
+            if evidence['report'] or not hello or hello['observed_name'] != m.get('observed_name'):
+                raise ValueError('No verified hello for the previous launch; retain the session for close-out.')
+            verify_context(m, session, hello['context_call_id'])
+            boundary = pin_resume_boundary(session)
+            stamp = Path(session).lstat()
+            old = _observed(call, m)
+            if not old or old['state'] != 'finished':
+                raise ValueError('The retained terminal changed during verification; do not resume.')
+            with case_lock(directory.parent), case_lock(directory), bound_case(directory, active=True) as current:
+                live = Path(session).lstat()
+                if (current != m or os.path.lexists(directory/'close-evidence.json')
+                        or os.path.lexists(directory.parent / (m['session_id'] + '.close.json'))
+                        or read_evidence(directory, current) != evidence
+                        or (live.st_dev, live.st_ino, live.st_size, live.st_ctime_ns) !=
+                           (boundary['dev'], boundary['ino'], boundary['size'], stamp.st_ctime_ns)):
+                    raise ValueError('Retained launch changed. Inspect this assignment before resuming.')
                 if m.get('prior_launch'):
                     m.setdefault('launch_history', []).append(m['prior_launch'])
                 m['prior_launch'] = {key:m[key] for key in ('terminal','terminal_created_at','launch_argv','reason','next_step')}
                 m['prior_launch'].update(hello=hello, retired=False, launch_id=m.get('launch_id'),
+                                         native_identity=m.get('native_identity'), fleet_launch=m.get('fleet_launch', False),
                                          resume_boundary=m.get('resume_boundary'),
                                          placement_receipt=m.pop('placement_receipt', None))
                 m['placement'] = target
-                path = worker_path()
-                m.pop('worker_path_blocked', None)  # An observation belongs to its launch, not the resumed shell.
+                m.pop('worker_path_blocked', None)
                 m.update(launch_id=str(uuid4()), resume_boundary=boundary, terminal=None, terminal_created_at=None,
                          observed_name=None)
                 _launch_intent(directory, m, ['--resume', session])
-                _run_worker(call, directory, m, path)
-                return _status(directory, m, call)
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            m = _run_worker(call, directory, m, path)
+    except (ValueError, OSError, CoordinationBusy, subprocess.SubprocessError) as exc:
+        if m['state'] != 'launching':
             return _hold(directory, m, exc)
+        m = load_case(directory)
+    return _drive(directory, m, deadline)
 
 
 def register(subparsers):
@@ -580,8 +730,8 @@ def register(subparsers):
     for option in ('cwd','project','assignment','machine','nickname','profile','brief-file'):
         launch.add_argument('--' + option, required=True)
     launch.add_argument('--slug', help='optional assertion of the project label or stored slug; never overrides its address')
-    launch.add_argument('--placement', choices=('workers', 'below-leader'), default='workers',
-                        help='place this terminal in the project workers tab (default), or split below this leader pane')
+    launch.add_argument('--placement', choices=('tab', 'workers', 'below-leader'), default='tab',
+                        help='create a named background tab (default), share the workers tab, or split below this leader')
     launch.set_defaults(run=spawn)
     reopen = subparsers.add_parser('resume', help='resume one explicitly retained, stopped worker by its exact session file')
     reopen.add_argument('--directory', required=True)
@@ -589,3 +739,6 @@ def register(subparsers):
     query = subparsers.add_parser('status', help='recover a launch receipt and verify a fresh worker hello')
     query.add_argument('--directory', required=True)
     query.set_defaults(run=status)
+    for parser, default in ((launch, 90), (reopen, 90), (query, 0)):
+        parser.add_argument('--wait-seconds', type=int, default=default,
+                            help=f'wait up to 0–300 seconds for worker acknowledgement (default: {default})')

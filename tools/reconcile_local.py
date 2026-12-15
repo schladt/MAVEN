@@ -79,6 +79,14 @@ def _batch(values):
         raise ValueError(f"expected a list of at most {MAX_BATCH} records")
 
 
+def _record_ids(ids):
+    _batch(ids)
+    for key in ids:
+        record_uuid(key)
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate record ID")
+
+
 def _decode(row):
     return {"record": json.loads(row[0]), "history": json.loads(row[1])}
 
@@ -184,15 +192,17 @@ class LocalStore:
             return token, receipt, entry
 
     @staticmethod
-    def _proposal_target(db, record_id):
+    def _version(db, record_id, *, proposal=False):
         # summarize() indexes the full envelope digest, including history. Never mistake a tombstone for absence.
         row = db.execute("SELECT kind, json_extract(item,'$.digest') FROM records WHERE id=?", (record_id,)).fetchone()
-        return ('erased' if row[0] == 'erased' else row[1]) if row else 'absent'
+        if row is None:
+            return 'absent'
+        return 'erased' if proposal and row[0] == 'erased' else row[1]
 
     def proposal_target(self, record_id, expected_token):
         with self._transaction() as (db, token):
             self._guard(token, expected_token)
-            return self._proposal_target(db, record_id)
+            return self._version(db, record_id, proposal=True)
 
     def routing_records(self, expected_token):
         """Stream only routing inputs from one pinned SQLite snapshot, without history."""
@@ -268,11 +278,7 @@ class LocalStore:
             return self._lookup(db, record_id)
 
     def read(self, ids: list[str], expected_token: str, *, include_history=True) -> list[dict]:
-        _batch(ids)
-        for key in ids:
-            record_uuid(key)
-        if len(set(ids)) != len(ids):
-            raise ValueError("duplicate record ID")
+        _record_ids(ids)
         with self._transaction() as (db, token):
             self._guard(token, expected_token)
             result = []
@@ -283,8 +289,42 @@ class LocalStore:
                 result.append(envelope)
             return result
 
+    def read_for_write(self, ids, expected_token, *, include_history=False):
+        """Observe the exact target and dependencies, including absence, at the caller's original snapshot."""
+        _record_ids(ids)
+        if not ids:
+            raise ValueError("select a write target")
+        with self._transaction() as (db, token):
+            self._guard(token, expected_token)
+            versions = {}
+            records = []
+            fields = "record, history" if include_history else "record"
+            query = f"SELECT {fields}, json_extract(item,'$.digest') FROM records WHERE id=?"
+            for key in ids:
+                row = db.execute(query, (key,)).fetchone()
+                if row is None:
+                    versions[key] = 'absent'
+                    records.append({'id': key, 'absent': True})
+                else:
+                    versions[key] = row[-1]
+                    records.append(_decode(row) if include_history else {'record': json.loads(row[0])})
+            return records, versions
+
+    def _guard_versions(self, db, record_id, versions):
+        if not isinstance(versions, dict) or len(versions) > MAX_BATCH or record_id not in versions:
+            raise ValueError("expected the observed target and its dependencies")
+        for key, version in versions.items():
+            if self._version(db, record_uuid(key)) != version:
+                raise StaleView("record or dependency changed; read the exact records again")
+
+    def capture_base(self, record_id, versions):
+        """Use only the observed version to compose history; apply rechecks under BEGIN IMMEDIATE."""
+        with self._transaction() as (db, _):
+            self._guard_versions(db, record_id, versions)
+            return self._lookup(db, record_id)
+
     def apply(self, changes: list[dict], expected_token: str, *, strict_current=True, handoff=None,
-              expected_target=None) -> dict:
+              expected_target=None, expected_versions=None) -> dict:
         _batch(changes)
         encoded = {}
         for envelope in changes:
@@ -294,12 +334,20 @@ class LocalStore:
                 raise ValueError("duplicate record ID")
             encoded[key] = (canonical(envelope["record"]), canonical(envelope["history"]), envelope)
         with self._transaction(write=True) as (db, token):
-            if expected_target is None:
+            if expected_versions is not None:
+                if len(encoded) != 1 or not strict_current or handoff is not None or expected_target is not None:
+                    raise ValueError("record guard requires one ordinary local capture")
+                key = next(iter(encoded))
+                self._guard_versions(db, key, expected_versions)
+                new = encoded[key][2]['record']
+                if new.get('kind') == 'plan' and new['data']['task_id'] not in expected_versions:
+                    raise TaxonomyError('Include plan.task_id after the target in the for_write read')
+            elif expected_target is None:
                 self._guard(token, expected_token)
             else:
                 if len(encoded) != 1 or handoff is None or handoff[2] != [next(iter(encoded))]:
                     raise ValueError("target guard requires one receipted proposal record")
-                if self._proposal_target(db, handoff[2][0]) != expected_target:
+                if self._version(db, handoff[2][0], proposal=True) != expected_target:
                     raise StaleView("proposal target changed; review its exact version")
             if handoff is not None:
                 # This additive, content-free journal remains invisible to older
@@ -332,7 +380,15 @@ class LocalStore:
                     raise ValueError('duplicate address registries; resolve competing records before updating')
                 if strict_current:
                     old = previous['record'] if previous else {}
-                    new = envelope['record']
+                    if expected_versions is not None and not new.get('erased'):
+                        # Only lifecycle operations write claim/close evidence. An ordinary
+                        # correction must not drop the claim and make a second launch possible.
+                        before = old['data'] if old.get('kind') == 'task' else {}
+                        after = new['data'] if new.get('kind') == 'task' else {}
+                        for field in ('team_assignment', 'team_close'):
+                            if (field in before) != (field in after) or (
+                                    field in before and canonical(before[field]) != canonical(after[field])):
+                                raise TaxonomyError('Keep team_assignment and team_close unchanged on a task')
                     if old.get('kind') == 'task' and new.get('kind') not in (None, 'task'):
                         retyped_tasks.append(key)
                 item = summarize(envelope)

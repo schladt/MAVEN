@@ -4,7 +4,21 @@ import re
 import shlex
 
 from tools.memory.validation import MemoryError as InvalidJSON, decode_json
-from tools.team_work import IDS, _AWAITING_LEADER_ACTION, _RECEIPT_RECOVERY
+from tools.team_work import IDS, _AWAITING_LEADER_ACTION, _BUSY_RECOVERY, _LIVE_RECOVERY, _RECEIPT_RECOVERY
+
+
+# Retain the exact diagnostics issued by the old executable. Do not accept a
+# historical command with a new diagnostic or vice versa.
+_OLD_WAIT = ('Hello is saved. Ask the leader to check maven-team status for this directory; '
+             'rerun hello --wait-ready in this worker. Do not start on a timeout.')
+_OLD_RECEIPT = ('In the assigned worker connection call maven_context with the exact project cwd and view="receipt" '
+                '(bash: mcp__maven_context <shell-quoted-project-root> --view receipt, with no pipe or wrapper), '
+                'then rerun maven-team hello in that terminal.')
+_OLD_LIVE = ('Cannot verify the live terminal, collective grant and native session. Have the leader inspect '
+             'maven-team status for this case; do not publish from another process or terminal.')
+_OLD_BUSY = ('The bounded wait for the installation or project lock expired before publication. '
+             'This invocation published nothing. Let the current operation finish, then submit '
+             'the same command and unchanged evidence in the original worker; do not replay the work.')
 
 
 def result_shape(blocks):
@@ -24,7 +38,7 @@ def result_shape(blocks):
     return 'text' if len(blocks) == 1 else None
 
 
-def _hello_args(args, directory, *, bound_result, wait_only=False):
+def _hello_args(args, directory, program, *, bound_result, wait_only=False):
     # Compare source text to literal invocations. shlex.split loses whether a shell
     # would expand a quoted argument, and cannot prove absence of substitutions.
     if (args.keys() - {'i', 'command', 'timeout', 'pty', 'async', 'name', 'ready', 'notify'} or
@@ -44,8 +58,8 @@ def _hello_args(args, directory, *, bound_result, wait_only=False):
     if not any(c in path for c in ('$', '`', '"', '\\', '!')):
         words.add('"' + path + '"')
     for word in words:
-        command = 'maven-team hello --directory ' + word
-        if args.get('command') in (command + ' --wait-ready', 'maven-team hello --wait-ready --directory ' + word):
+        command = program + ' hello --directory ' + word
+        if args.get('command') in (command + ' --wait-ready', program + ' hello --wait-ready --directory ' + word):
             return True
         if not wait_only and args.get('command') == command:
             return True
@@ -59,8 +73,13 @@ _EXIT_TWO = ('[exit code 2]', 'Command exited with code 2')
 def _routine_hello(text, args, directory, saved_hello):
     # Keep the strict JSON decoder. Outside the object accept only the shell's
     # exit-2 line and, optionally, its elapsed-time line in either position.
-    if len(text) > 8192:
+    command = args.get('command')
+    if len(text) > 8192 or not isinstance(command, str):
         return False
+    program = command.partition(' ')[0]
+    if program not in ('maven-fleet', 'maven-team'):
+        return False
+    legacy = program == 'maven-team'
     end = text.rfind('}') + 1
     suffix = text[end:]
     if not suffix.startswith(('\n', '\r\n')):
@@ -83,20 +102,17 @@ def _routine_hello(text, args, directory, saved_hello):
         # hello rather than treating the wait timeout as no effect or release.
         return (saved_hello is not None and error.keys() == {'status', *IDS, 'resolved_clis', 'next_action'}
                 and all(k in saved_hello and error[k] == saved_hello[k] for k in (*IDS, 'resolved_clis'))
-                and error['next_action'] == _AWAITING_LEADER_ACTION and _hello_args(args, directory, bound_result=True, wait_only=True))
+                and error['next_action'] == (_OLD_WAIT if legacy else _AWAITING_LEADER_ACTION)
+                and _hello_args(args, directory, program, bound_result=True, wait_only=True))
     if error.get('status') != 'blocked':
         return False
     code = error.get('error')
     if set(error) == {'status', 'error', 'next_action'}:
-        known = (code == 'worker_case_busy' and error['next_action'] ==
-                'The bounded wait for the installation or project lock expired before publication. '
-                'This invocation published nothing. Let the current operation finish, then submit '
-                'the same command and unchanged evidence in the original worker; do not replay the work.' or
-                code == 'worker_evidence_unavailable' and error['next_action'] in (
-                    _RECEIPT_RECOVERY, 'Check launch status. Only a verified ready worker can publish evidence.',
-                    'Cannot verify the live terminal, collective grant and native session. Have the leader inspect '
-                    'maven-team status for this case; do not publish from another process or terminal.'))
-        return known and _hello_args(args, directory, bound_result=False)
+        known = (code == 'worker_case_busy' and error['next_action'] == (_OLD_BUSY if legacy else _BUSY_RECOVERY) or
+                 code == 'worker_evidence_unavailable' and error['next_action'] in (
+                     _OLD_RECEIPT if legacy else _RECEIPT_RECOVERY, _OLD_LIVE if legacy else _LIVE_RECOVERY,
+                     'Check launch status. Only a verified ready worker can publish evidence.'))
+        return known and _hello_args(args, directory, program, bound_result=False)
     # These typed observations are issued *before* any hello or journal
     # publication. Identity conflicts and grant mismatches are not routine noise.
     return (code in ('collective_presence_missing', 'collective_claim_inactive') and
@@ -105,7 +121,7 @@ def _routine_hello(text, args, directory, saved_hello):
             error['assignment_id'] == directory.parent.name and error['session_id'] == directory.name and
             error['observed_name'] is None and all(isinstance(error[k], str) and error[k].strip()
                     for k in ('project_id', 'reason', 'next_action', 'expected_name', 'terminal', 'profile')) and
-            _hello_args(args, directory, bound_result=True))
+            _hello_args(args, directory, program, bound_result=True))
 
 
 def routine_nonmaterial(item, row, directory, *, saved_hello=None):

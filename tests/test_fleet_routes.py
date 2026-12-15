@@ -1,0 +1,278 @@
+"""Real temporary bindings, seats, name claims and receipts; no live host or agent input."""
+import argparse
+import base64
+from contextlib import nullcontext
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+from uuid import UUID
+
+from team_home_fixture import configure_addresses
+from tools import address_local, fleet_identity, fleet_presence, fleet_routes, team_case, team_launch
+from tools.address_registry import enroll_machine, stored_slug
+from tools.memory.boundary import save_private
+from tools.reconcile import local_write
+from tools.turn_memory import LocalApplication
+
+
+def uid(n):
+    return str(UUID(int=n))
+
+
+class RouteTests(TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.home = self.base / 'install'
+        self.home.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, {'HOME': str(self.base), 'MAVEN_HOME': str(self.home),
+                                                 'HC_TERMINAL_ID': 't1', 'MAVEN_ROLE': 'leader'}, clear=True))
+        self.proofs, self.rows = {}, {}
+        for n, label in [(1, 'Source'), (2, 'Books')]:
+            root = self.base / label
+            root.mkdir(mode=0o700)
+            save_private(root, '.maven/project.json', dict(root=str(root), schema=2, project_id=uid(n),
+                                                         instance_id=uid(10), recovery_epoch=uid(11)))
+            configure_addresses(self.home, root, label)
+            address_local.register_leader(self.home, 'local', uid(n), uid(100 + n))
+            self.terminal(n, root, uid(100 + n))
+        stored_slug(self.home, uid(2), 'Books')
+        for stable, nickname in [('local', 'src'), ('other', 'lab'), ('offline', 'off')]:
+            enroll_machine(self.home, stable, nickname)
+        address_local.save_routes(self.home, 'local', {'local': 'self', 'other': 'BOX', 'offline': 'AWAY'})
+        self.remote = dict(project_id=uid(2), machine_id='other', session_id=uid(103), role='leader', profile='default',
+                           label='Books', cwd='/work/books', instance=uid(203), start='before', terminal='t3',
+                           created_ms=22, pid=33, binding='other-binding', generation=0)
+        self.rows['BOX/t3'] = dict(address='BOX/t3', state='live', created_ms=22, pid=33,
+                                   foreground=dict(pid=33, cwd='/work/books'), status={'state': 'idle'})
+        self.machine, self.sent, self.probes = 'other', [], []
+        self.on_send = None
+        self.enterContext(patch.object(team_launch, '_core', lambda expected=None: nullcontext(self.rpc)))
+        self.enterContext(patch.object(fleet_identity, 'observe', lambda pid, **kw: self.proofs.get(pid)))
+        self.enterContext(patch.object(team_launch, '_process_start', return_value='start'))
+        self.enterContext(patch.object(fleet_presence, '_caller_pid', return_value=True))
+        self.parser = argparse.ArgumentParser()
+        fleet_routes.register(self.parser.add_subparsers(dest='command'))
+
+    def terminal(self, n, root, session, role='leader'):
+        pid, address = n + 10, 't' + str(n)
+        self.proofs[pid] = dict(pid=pid, instance=uid(200 + n), profile='default', session_id=session, role=role,
+                                terminal=address, cwd=str(root), requests=[uid(50)], session_file=str(root / 'session'))
+        self.rows[address] = dict(address=address, state='live', created_ms=n, cwd=str(root), pid=pid,
+                                  foreground=dict(pid=pid, cwd=str(root)), status={'state': 'idle'})
+
+    def rpc(self, op, **params):
+        if op == 'server.status':
+            return {'core': {'id': 'local'}}
+        if op == 'machine.list':
+            return {'machines': [dict(name='BOX', id=self.machine, state='connected'),
+                                 dict(name='AWAY', id='offline', state='needs_login')]}
+        if op == 'machine.exec':
+            self.probes.append(params['on'])
+            body = dict(status='observed', machine_id='other', leaders=[self.remote], unverified=[])
+            return dict(code=0, timed_out=False, truncated=False, stdout=base64.b64encode(json.dumps(body).encode()))
+        if op == 'terminal.list':
+            return {'terminals': list(self.rows.values())}
+        if op == 'terminal.get':
+            return self.rows[params['terminal']]
+        if op == 'terminal.send':
+            self.sent.append(params)
+            if self.on_send:
+                raise self.on_send
+            return {'turn': 4}
+        self.fail(op)
+
+    def cli(self, *argv, body='Inspect the totals.'):
+        args = self.parser.parse_args(argv)
+        with patch('sys.stdin', io.StringIO(body)):
+            return args.run(args)
+
+    def test_prefer_local_project_but_never_redirect_machine_or_stale_pin(self):
+        found = self.cli('find', '--project', 'books')
+        self.assertEqual(found['target']['session_id'], uid(102))
+        self.assertEqual(found['unreachable'], ['offline'])
+        self.assertEqual({r['machine_id'] for r in found['leaders']}, {'local', 'other'})
+        self.assertEqual(self.cli('find', '--label', 'Books', '--machine', 'lab')['target']['session_id'], uid(103))
+        self.assertEqual(self.cli('find', '--project', uid(2), '--machine', 'off')['status'], 'unavailable')
+        self.assertEqual(self.cli('find', '--project', uid(2), '--session', uid(404))['status'], 'unavailable')
+        self.proofs[12]['instance'] = uid(500)
+        result = self.cli('send', '--project', uid(2), '--pin', found['target']['pin'], '--request', uid(50))
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertFalse(self.sent)
+
+    def test_duplicate_live_identity_is_ambiguous_not_first_terminal(self):
+        self.terminal(4, self.base / 'Books', uid(102))
+        result = self.cli('send', '--project', uid(2), '--request', uid(50))
+        self.assertEqual(result['error'], 'ambiguous')
+        self.assertFalse(self.sent)
+
+    def test_unbound_socket_or_replaced_seat_is_not_a_verified_leader(self):
+        self.proofs[12]['terminal'] = 't9'
+        result = self.cli('list', '--machine', 'local', '--project', uid(2))
+        self.assertEqual(result['leaders'], [])
+        self.assertEqual(result['unverified'], ['local'])
+        self.proofs[12]['terminal'] = 't2'
+        address_local.handover(self.home, 'local', uid(2), uid(102), uid(105))
+        self.assertEqual(self.cli('list', '--machine', 'local', '--project', uid(2))['leaders'], [])
+        address_local.handover(self.home, 'local', uid(2), uid(105), uid(102))
+        with sqlite3.connect(self.home / 'runtime/addressing.sqlite3') as db:
+            db.row_factory = sqlite3.Row
+            self.assertEqual(address_local.seat_generation(db, 'local', uid(2), uid(102)), 2)
+        db.close()
+
+    def test_caller_requires_invoking_pid_and_live_instance(self):
+        with patch.dict(os.environ, MAVEN_FLEET_PID='11', MAVEN_FLEET_INSTANCE=uid(201)):
+            self.assertEqual(fleet_routes.current_leader()['requests'], [uid(50)])
+            os.environ['MAVEN_FLEET_INSTANCE'] = uid(403)
+            with self.assertRaises(ValueError):
+                fleet_routes.current_leader()
+        with patch.object(fleet_presence, '_caller_pid', return_value=False), self.assertRaises(ValueError):
+            fleet_routes.current_leader()
+
+    def test_remapped_alias_neither_probed_nor_used_for_checkin(self):
+        self.machine = 'unexpected'
+        result = self.cli('find', '--project', uid(2), '--machine', 'other')
+        self.assertEqual(result['unreachable'], ['other'])
+        self.assertFalse(self.probes)
+        with self.assertRaises(ValueError):
+            fleet_routes.verified_route('local', 'other')
+
+    def test_only_remote_verified_target_receives_ordinary_pinned_agent_prompt(self):
+        del self.proofs[12]
+        args = ('send', '--project', uid(2), '--request', uid(51))
+        self.assertEqual(self.cli(*args)['status'], 'sent')
+        self.assertTrue(self.cli(*args)['duplicate_request'])
+        self.assertEqual(self.cli(*args, body='Changed request')['status'], 'conflict')
+        self.assertEqual(len(self.sent), 1)
+        sent = self.sent[0]
+        self.assertEqual((sent['terminal'], sent['if'], sent.get('force', False)), ('BOX/t3', 'idle', False))
+        self.assertTrue(sent['text'].startswith('[agent via Herdr: request=' + uid(51)))
+        self.assertIn('not owner input', sent['text'])
+        self.assertIn('machine=local terminal=t1', sent['text'])
+
+    def test_completed_turn_is_deliverable_without_forcing_a_dialog(self):
+        self.rows['BOX/t3']['status'] = {'state': 'done'}
+        result = self.cli('send', '--project', uid(2), '--machine', 'other', '--request', uid(85))
+        self.assertEqual(result['status'], 'sent')
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn('if', self.sent[0])
+        self.assertFalse(self.sent[0].get('force'))
+        self.rows['BOX/t3']['status']['kind'] = 'confirmation'
+        self.assertEqual(self.cli('send', '--project', uid(2), '--machine', 'other', '--request', uid(86))['status'], 'blocked')
+        self.assertEqual(len(self.sent), 1)
+
+    def test_recycled_remote_terminal_and_refused_input_never_retarget(self):
+        self.rows['BOX/t3']['created_ms'] += 1
+        result = self.cli('send', '--project', uid(2), '--machine', 'other', '--request', uid(52))
+        self.assertEqual(result['status'], 'blocked')
+        self.rows['t2']['status'] = {'state': 'blocked'}
+        self.assertEqual(self.cli('send', '--project', uid(2), '--request', uid(53))['status'], 'blocked')
+        self.assertFalse(self.sent)
+
+    def test_no_replay_after_timeout_or_refusal(self):
+        for n, exc, status in [(1, TimeoutError(), 'unknown'), (2, team_launch.CoreError('blocked'), 'blocked')]:
+            self.on_send = exc
+            args = ('send', '--project', uid(2), '--machine', 'local', '--request', uid(60 + n))
+            self.assertEqual(self.cli(*args)['status'], status)
+            self.assertEqual(self.cli(*args)['status'], status)
+            self.assertEqual(len(self.sent), n)
+
+    def test_no_control_sequences_or_slash_commands(self):
+        for body in ('/exit', '  /clear ', 'Hello\n/exit', 'insert\x1b[A'):
+            self.assertEqual(self.cli('send', '--project', uid(2), '--request', uid(61), body=body)['status'], 'blocked')
+        self.assertFalse(self.sent)
+
+    def claims(self):
+        scope = self.base / '.agent-collective/default'
+        (scope / 'names').mkdir(parents=True)
+        for pid, proof in self.proofs.items():
+            name = 'peer' + str(pid)
+            fields = dict(v=2, via='omp', cwd=proof['cwd'], sessionId=proof['session_id'], pid=pid, start='start',
+                          callsign=name, where={'herdr': {'terminal': proof['terminal']}})
+            save_private(scope, f'{pid}.json', fields)
+            save_private(scope, 'names/' + name, fields)
+
+    def test_native_peer_handoff_is_content_bound_and_single_use(self):
+        self.claims()
+        args = ('send', '--project', uid(2), '--request', uid(70))
+        result = self.cli(*args)
+        self.assertEqual((result['status'], result['to']), ('peer_send_required', 'peer12'))
+        self.assertTrue(result['message'].startswith('[agent via Collective: request=' + uid(70)))
+        receipt = self.home / 'runtime/fleet-messages' / (uid(70) + '.json')
+        self.assertNotIn('Inspect the totals.', receipt.read_text())
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        check = ('peer-check', '--request', uid(70))
+        body = {k: result[k] for k in ('to', 'message')}
+        self.assertEqual(self.cli(*check, body=json.dumps(dict(body, message='changed')))['status'], 'blocked')
+        self.assertEqual(self.cli(*check, body=json.dumps(body))['status'], 'verified')
+        self.assertEqual(self.cli(*check, body=json.dumps(body))['status'], 'blocked')
+        self.assertEqual(self.cli(*args)['status'], 'unknown')
+        self.assertFalse(self.sent)
+
+    def test_handover_back_to_same_uuid_invalidates_pending_peer_send(self):
+        self.claims()
+        result = self.cli('send', '--project', uid(2), '--request', uid(71))
+        address_local.handover(self.home, 'local', uid(2), uid(102), uid(105))
+        address_local.handover(self.home, 'local', uid(2), uid(105), uid(102))
+        body = json.dumps({k: result[k] for k in ('to', 'message')})
+        self.assertEqual(self.cli('peer-check', '--request', uid(71), body=body)['status'], 'blocked')
+        self.assertFalse(self.sent)
+
+    def test_different_profile_does_not_use_same_named_peer(self):
+        self.claims()
+        self.proofs[12]['profile'] = 'another'
+        result = self.cli('send', '--project', uid(2), '--request', uid(72))
+        self.assertEqual((result['status'], result['transport']), ('sent', 'herdr'))
+
+    def worker(self):
+        root = self.base / 'Source'
+        with LocalApplication().local(root) as store:
+            local_write(store, store.orient()['token'], 'task', dict(title='Review', state='open', added_on='2026-12-11'),
+                        'Fixture scope', record_id=uid(80))
+        directory, m = team_case.init_case(root, uid(1), uid(80), 'local', 'src', 'default', brief='Review.', occupied=[])
+        self.terminal(5, root, m['session_id'], 'worker')
+        sessions = directory / 'sessions'
+        sessions.mkdir(mode=0o700)
+        transcript = sessions / ('test_' + m['session_id'] + '.jsonl')
+        team_case.private_create(sessions, transcript.name, dict(type='session', id=m['session_id'], cwd=m['cwd']))
+        self.proofs[15]['session_file'] = str(transcript)
+        m.update(terminal='t5', terminal_created_at=5, session_dir=str(sessions), session_file=str(transcript),
+                 state='ready', start_acknowledged=True, fleet_launch=True, native_identity=dict(pid=15, start='start', instance=uid(205)),
+                 launch_argv=['omp'], observed_name=None, omp_environment={'HOME': str(self.base)})
+        self.rows['t5'].update(argv=m['launch_argv'], name=m['name'], labels=team_launch._labels(m))
+        team_case.save_case(directory, m)
+        hello = {k: m[k] for k in ('schema', 'project_id', 'assignment_id', 'session_id', 'machine', 'profile', 'cwd',
+                                      'terminal', 'observed_name', 'session_file', 'brief_sha256')}
+        team_case.private_create(directory, 'hello.json', {**hello, 'role': 'worker', 'context_call_id': 'ctx',
+                                 'resolved_clis': {name: '/fixture/' + name for name in team_launch.required_clis(m)}})
+        return directory, m
+
+    def test_followup_only_to_acknowledged_original_worker_and_not_after_report(self):
+        directory, m = self.worker()
+        send = dict(directory=directory, machine='local', session_id=m['session_id'], request_id=uid(81), message='Inspect totals.')
+        with patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)) as leader:
+            for change in ({'machine': 'other'}, {'session_id': uid(104)}):
+                self.assertEqual(fleet_routes.send_followup(**(send | change))['status'], 'blocked')
+            leader.return_value = (uid(101), 1)
+            self.assertEqual(fleet_routes.send_followup(**send)['status'], 'blocked')
+            leader.return_value = (uid(101), 0)
+            self.assertEqual(fleet_routes.send_followup(**send)['status'], 'sent')
+            team_case.private_create(directory, 'report.json', {})
+            self.assertEqual(fleet_routes.send_followup(**dict(send, request_id=uid(82)))['status'], 'blocked')
+        self.assertEqual([s['terminal'] for s in self.sent], ['t5'])
+
+    def test_worker_sender_must_have_its_own_live_assignment_and_cannot_dispatch(self):
+        directory, m = self.worker()
+        with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(directory)), \
+                patch('tools.team_revival._caller_pid', return_value=True):
+            with self.assertRaises(ValueError):
+                fleet_routes.current_leader()
+            self.assertEqual(self.cli('send', '--project', uid(1), '--request', uid(83))['status'], 'sent')
+            self.assertIn('role=worker', self.sent[0]['text'])
+            self.proofs[15]['session_id'] = uid(107)
+            self.assertEqual(self.cli('send', '--project', uid(1), '--request', uid(84))['status'], 'blocked')
+            self.assertEqual(len(self.sent), 1)

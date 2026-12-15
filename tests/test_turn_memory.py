@@ -11,11 +11,11 @@ from tools.home import save_home
 from tools.memory.boundary import save_private
 from tools.project import ProjectError
 from tools.project_switch import barrier_path
-from tools.reconcile_records import make_change
+from tools.reconcile_records import combine_history, make_change
 from tools.reconcile_local import LocalStore, StaleView
 from tools.reconcile_redaction import Replica
 from tools.setup_common import SetupPending
-from tools.turn_memory import LocalApplication, capture, consult
+from tools.turn_memory import LocalApplication, capture, consult, read_for_write
 
 
 def uid():
@@ -223,6 +223,96 @@ class TurnMemoryTests(unittest.TestCase):
         inventory = self.project.inventory()
         self.assertEqual([r['id'] for r in inventory['items']], [created['id']])
         self.assertEqual(len(self.project.lookup(created['id'], inventory['token'])['history']), 1)
+
+    def guard(self, view, *ids):
+        return read_for_write(self.app, self.project.root, project_id=view['project_id'], use_home=view['use_home'],
+                              expected_token=view['token'], ids=list(ids))['write_guard']
+
+    def test_guard_cannot_be_retargeted_rebound_or_obtained_from_a_stale_view(self):
+        view = consult(self.app, self.project.root)['active']
+        target, dependency = uid(), uid()
+        guard = self.guard(view, target, dependency)
+        with self.assertRaises(ValueError):
+            self.write(view, write_guard=guard)
+        with self.assertRaises(StaleView):
+            self.write(view, record_id=dependency, write_guard=guard)
+        with self.assertRaises(StaleView):
+            self.write(view, record_id=target, write_guard={**guard, 'versions': {target: 'absent'}})
+        clone = self.bind(self.base / 'clone', self.project.project_id)
+        shutil.copytree(self.project.path.parent, clone.path.parent)
+        other = consult(self.app, clone.root)['active']
+        for token in (view['token'], other['token']):
+            with self.assertRaises(StaleView):
+                self.write(other, cwd=clone.root, record_id=target, expected_token=token, write_guard=guard)
+        self.assertEqual(clone.inventory()['items'], [])
+        self.write(view, record_id=dependency)
+        with self.assertRaises(StaleView):
+            self.guard(view, target)
+        with self.assertRaises(StaleView):
+            self.write(view, record_id=target, write_guard=guard)
+        self.assertEqual([item['id'] for item in self.project.inventory()['items']], [dependency])
+
+    def test_guard_requires_same_recovery_epoch_even_when_the_database_is_unchanged(self):
+        key = uid()
+        view = consult(self.app, self.project.root)['active']
+        guard = self.guard(view, key)
+        self.bind(self.project.root, self.project.project_id, recovery_epoch=uid())
+        with self.assertRaises(StaleView):
+            self.write(view, record_id=key, write_guard=guard)
+        self.assertEqual(self.project.inventory()['items'], [])
+
+    def test_guarded_task_progress_preserves_the_assignment_and_cannot_forge_a_close(self):
+        task = {'title': 'Check results', 'state': 'in_progress', 'added_on': '2026-12-14'}
+        claimed = {**task, 'team_assignment': {'session_id': uid()}}
+        key = self.seed(self.project, 'task', claimed)
+        view = consult(self.app, self.project.root)['active']
+        guard = self.guard(view, key)
+        for invalid in (task, {**claimed, 'team_close': {'verdict': 'done'}}):
+            with self.assertRaisesRegex(ValueError, 'team_assignment'):
+                self.write(view, record_id=key, write_guard=guard, kind='task', data=invalid)
+        self.write(view)
+        progress = {**claimed, 'results': 'Observed missing logs'}
+        self.write(view, record_id=key, write_guard=guard, kind='task', data=progress)
+        self.assertEqual(self.project.lookup(key, self.project.inventory()['token'])['record']['data'], progress)
+
+    def test_guard_detects_history_only_merge_and_does_not_erase_it(self):
+        key = self.seed(self.project, 'risk', {'title': 'Current', 'state': 'open'})
+        view = consult(self.app, self.project.root)['active']
+        guard = self.guard(view, key)
+        token = self.project.inventory()['token']
+        original = self.project.lookup(key, token)
+        branch = make_change(None, 'risk', {'title': 'Another observation', 'state': 'open'},
+                             'Independent branch', record_id=key)
+        merged = combine_history(original['record'], [original, branch], 'Keep both observations')
+        current = self.project.apply([merged], token)['token']
+        with self.assertRaises(StaleView):
+            self.write(view, record_id=key, write_guard=guard)
+        with self.assertRaises(StaleView):
+            capture(self.app, self.project.root, project_id=view['project_id'], use_home=False,
+                    expected_token=view['token'], write_guard=guard, record_id=key, erase=True, reason='Exact erasure')
+        self.assertEqual(self.project.lookup(key, current), merged)
+
+    def test_guarded_home_preference_keeps_scope_and_obeys_replica_markers(self):
+        key = self.seed(self.nexus, 'preference', preference('nexus', 'Original instruction'))
+        home = consult(self.app, self.project.root)['nexus']
+        guard = self.guard(home, key)
+        self.seed(self.nexus, 'risk', {'title': 'Separate local work', 'state': 'open'})
+        result = self.write(home, record_id=key, kind='preference', data=preference('nexus', 'Correction'),
+                            write_guard=guard)
+        fresh = consult(self.app, self.project.root)['nexus']
+        self.assertEqual(fresh['token'], result['token'])
+        self.assertEqual(fresh['preferences'][0]['summary'], 'Correction')
+        guard = self.guard(fresh, key)
+        with self.assertRaises(ProjectError):
+            self.write(fresh, record_id=key, kind='preference', data=preference('project', 'Move scope'),
+                       write_guard=guard)
+        replica = Replica(self.home, self.ident['instance_id'])
+        with replica.locked():
+            replica.remember([{'kind': 'project_record', 'project_id': home['project_id'], 'id': key}])
+        with self.assertRaises(StaleView):
+            self.write(fresh, record_id=key, kind='preference', data=preference('nexus', 'Restore'),
+                       write_guard=guard)
+        self.assertEqual(consult(self.app, self.project.root)['nexus']['preferences'], [])
 
     def test_erasure_requires_exact_active_id_no_payload_and_current_scope(self):
         key = self.seed(self.project, 'note', {'summary': 'Displaced local wording'})

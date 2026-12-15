@@ -156,6 +156,72 @@ class LocalStoreTests(unittest.TestCase):
         self.assertEqual(results.count(None), 1)
         self.assertEqual(len(self.store.inventory()["items"]), 1)
 
+    def test_record_writers_race_after_composing_changes_from_the_same_snapshot(self):
+        first, second = str(uuid4()), str(uuid4())
+        for keys, winners in [([first, second], 2), ([first, first], 1)]:
+            token = self.store.inventory()['token']
+            barrier = Barrier(2)
+
+            def writer(pair):
+                index, key = pair
+                peer = LocalStore(self.root, self.project)
+                _, versions = peer.read_for_write([key], token)
+                prior = peer.capture_base(key, versions)
+                change = note(f'Writer {index} round {winners}', key, prior=prior)
+                barrier.wait(timeout=5)
+                try:
+                    return peer.apply([change], token, expected_versions=versions)['token']
+                except StaleView:
+                    return None
+
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(writer, enumerate(keys)))
+            self.assertEqual(results.count(None), 2 - winners)
+            self.assertIn(self.store.inventory()['token'], results)
+            with self.assertRaises(StaleView):
+                self.store.apply([note('Old project snapshot')], token)
+        current = self.store.inventory()['token']
+        self.assertEqual(self.store.lookup(first, current)['history'][0]['record']['data']['name'], 'Writer 0 round 2')
+        self.assertEqual(self.store.lookup(second, current)['record']['data']['name'], 'Writer 1 round 2')
+
+    def test_guarded_plan_requires_the_observed_task_at_commit_even_when_it_remains_a_task(self):
+        task_id, plan_id = str(uuid4()), str(uuid4())
+        task = make_change(None, 'task', {'state': 'open', 'title': 'Review', 'added_on': '2026-12-14'},
+                           'New task', record_id=task_id)
+        plan = make_change(None, 'plan', {'state': 'approved', 'steps': ['Review'], 'completion_check': 'Checked',
+                                         'task_id': task_id}, 'Approved plan', record_id=plan_id)
+        token = self.store.apply([task], self.store.inventory()['token'])['token']
+        _, incomplete = self.store.read_for_write([plan_id], token)
+        with self.assertRaisesRegex(ValueError, 'plan.task_id'):
+            self.store.apply([plan], token, expected_versions=incomplete)
+        _, versions = self.store.read_for_write([plan_id, task_id], token)
+        self.assertIsNone(self.store.capture_base(plan_id, versions))
+        paused = make_change(task, 'task', {**task['record']['data'], 'state': 'blocked'}, 'Paused', record_id=task_id)
+        current = self.store.apply([paused], token)['token']
+        with self.assertRaises(StaleView):
+            self.store.apply([plan], token, expected_versions=versions)
+        self.assertIsNone(self.store.lookup(plan_id, current))
+        _, fresh = self.store.read_for_write([plan_id, task_id], current)
+        self.store.apply([note('Unrelated record')], current)
+        saved = self.store.apply([plan], current, expected_versions=fresh)['token']
+        self.assertEqual(self.store.lookup(plan_id, saved), plan)
+
+    def test_record_guard_is_never_a_batch_or_proposal_guard_and_cannot_write_over_redaction(self):
+        first, second = note('First'), note('Second')
+        keys = [entry['record']['id'] for entry in (first, second)]
+        token = self.store.inventory()['token']
+        _, versions = self.store.read_for_write(keys, token)
+        receipt = (str(uuid4()), 'a' * 64, [keys[0]])
+        with self.assertRaises(ValueError):
+            self.store.apply([first, second], token, expected_versions=versions)
+        with self.assertRaises(ValueError):
+            self.store.apply([first], token, handoff=receipt, expected_versions=versions)
+        self.assertIsNone(self.store.handoff_digest(receipt[0], token))
+        self.store.install_redactions([keys[0]])
+        with self.assertRaises(StaleView):
+            self.store.apply([first], token, expected_versions=versions)
+        self.assertTrue(self.store.lookup(keys[0], self.store.inventory()['token'])['record']['erased'])
+
     def test_erasure_physically_purges_managed_content_and_atomically_fences_stale_imports(self):
         original = note("managed wording to scrub A" * 500)
         key = original["record"]["id"]

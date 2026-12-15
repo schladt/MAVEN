@@ -6,7 +6,7 @@ from pathlib import Path
 
 from tools.coordination import ensure_available, project_binding_lock
 from tools.project import ProjectError, instance_home, load_project, require_binding
-from tools.reconcile import local_write, select_project
+from tools.reconcile import RecordCapture, local_write, select_project
 from tools.reconcile_local import LocalStore, StaleView
 from tools.reconcile_records import digest
 from tools.reconcile_redaction import Replica
@@ -218,9 +218,48 @@ def consult(app, cwd):
 
 
 @contextmanager
+def _capture_store(app, cwd, project_id, use_home):
+    if type(use_home) is not bool:
+        raise ValueError('invalid capture selection')
+    tracked = select_project(cwd, app.home)  # Never equate a broken binding with an untracked directory.
+    selected = select_project(cwd, app.home, use_home=True) if use_home else tracked
+    if not selected or selected['project_id'] != project_id:
+        raise ProjectError('workspace does not select the requested project')
+    active = tracked is None or tracked == selected
+    cohort = None
+    if not active:
+        # Cross-project Home capture cannot escape a retired/inaccessible workspace.
+        with _destination(app, cwd, tracked, tracked, active=True) as (_, _, identity):
+            cohort = identity
+    with _destination(app, cwd, tracked, selected, active=active, cohort=cohort) as (store, binding, _):
+        yield store, binding, active
+
+
+def _capture_token(binding, expected_token):
+    prefix = binding + '.'
+    if not isinstance(expected_token, str) or not expected_token.startswith(prefix):
+        raise StaleView('workspace context is not bound to this destination; reload context')
+    return expected_token[len(prefix):]
+
+
+def _write_pin(expected_token, record_id, versions):
+    # Bind the read set to one target and the original destination (including root, projection and epoch).
+    return digest(['local-capture-v1', expected_token, record_id, versions])
+
+
+def read_for_write(app, cwd, *, project_id, use_home, expected_token, ids, include_history=False):
+    """Return the records and their guard from the same context-pinned SQLite read."""
+    with _capture_store(app, cwd, project_id, use_home) as (store, binding, _):
+        token = _capture_token(binding, expected_token)
+        records, versions = store.read_for_write(ids, token, include_history=include_history)
+        return {'status': 'local', 'records': records, 'cloud_checked': False,
+                'write_guard': {'versions': versions, 'pin': _write_pin(expected_token, ids[0], versions)}}
+
+
+@contextmanager
 def capture_destination(app, cwd, *, project_id, use_home, reason, kind, data, record_id, erase=False):
     """Keep binding/replica protection through a conditional capture and any readback."""
-    if type(use_home) is not bool or type(erase) is not bool:
+    if type(erase) is not bool:
         raise ValueError('invalid capture selection')
     if erase:
         if not record_id or kind is not None or data is not None:
@@ -229,38 +268,34 @@ def capture_destination(app, cwd, *, project_id, use_home, reason, kind, data, r
             raise ValueError('erasure requires a reason')
     elif not isinstance(data, dict):
         raise ValueError('invalid capture selection or data')
-    tracked = select_project(cwd, app.home)  # Never equate a broken binding with an untracked directory.
-    selected = select_project(cwd, app.home, use_home=True) if use_home else tracked
-    if not selected or selected['project_id'] != project_id:
-        raise ProjectError('workspace does not select the requested project')
-    active = tracked is None or tracked == selected
-    preference = not erase and kind == 'preference'
-    if preference:
-        scope = data.get('scope')
-        if (scope == 'nexus' and selected['mode'] != 'home') or (scope == 'project' and not active):
-            raise ProjectError('preference scope does not match the selected destination')
-    elif not active and kind not in ('profile', 'reference'):
-        raise ProjectError('ordinary capture belongs to the active project')
+    with _capture_store(app, cwd, project_id, use_home) as (store, binding, active):
+        if kind == 'preference':
+            scope = data.get('scope')
+            if (scope == 'nexus' and store.selection['mode'] != 'home') or (scope == 'project' and not active):
+                raise ProjectError('preference scope does not match the selected destination')
+        elif not active and kind not in ('profile', 'reference'):
+            raise ProjectError('ordinary capture belongs to the active project')
 
-    cohort = None
-    if not active:
-        # Cross-project Home capture cannot escape a retired/inaccessible workspace.
-        with _destination(app, cwd, tracked, tracked, active=True) as (_, _, identity):
-            cohort = identity
-    with _destination(app, cwd, tracked, selected, active=active, cohort=cohort) as (store, binding, _):
-        def write(expected_token, *, proposal=None):
-            return _capture_at(store, binding, active, expected_token, reason, kind, data, record_id, erase, proposal)
+        def write(expected_token, *, proposal=None, write_guard=None):
+            token = _capture_token(binding, expected_token)
+            conditional = None
+            if write_guard is not None:
+                if (proposal is not None or not record_id or not isinstance(write_guard, dict)
+                        or write_guard.keys() != {'versions', 'pin'} or not isinstance(write_guard['versions'], dict)):
+                    raise ValueError('supply the original write guard and explicit target ID')
+                versions = write_guard['versions']
+                if write_guard['pin'] != _write_pin(expected_token, record_id, versions):
+                    raise StaleView('write guard does not match this target and context')
+                conditional = RecordCapture(store.capture_base(record_id, versions), versions)
+            return _capture_at(store, binding, active, token, reason, kind, data, record_id, erase, proposal, conditional)
 
         yield store, binding, write
 
 
-def _capture_at(store, binding, active, expected_token, reason, kind, data, record_id, erase, proposal):
-    prefix = binding + '.'
-    if not isinstance(expected_token, str) or not expected_token.startswith(prefix):
-        raise StaleView('workspace context is not bound to this destination; reload context')
-    token = expected_token[len(prefix):]
+def _capture_at(store, binding, active, token, reason, kind, data, record_id, erase, proposal, conditional):
     if record_id and (not active and kind == 'reference' or not erase and kind == 'preference'):
-        previous = proposal.prior if proposal is not None else store.lookup(record_id, token)
+        snapshot = proposal or conditional
+        previous = snapshot.prior if snapshot is not None else store.lookup(record_id, token)
     if not active and kind == 'reference' and record_id:
         if previous and previous['record'].get('kind') != 'reference':
             raise ProjectError('only an existing Home reference may be edited across project boundaries')
@@ -276,12 +311,14 @@ def _capture_at(store, binding, active, expected_token, reason, kind, data, reco
                     raise ProjectError('a correction cannot change preference scope')
             elif not active:
                 raise ProjectError('only a Nexus preference may be corrected across project boundaries')
-    result = local_write(store, token, kind, data, reason, record_id=record_id, erase=erase, proposal=proposal)
-    return {**result, 'changed': bool(result['changed']), 'token': prefix + result['token']}
+    result = local_write(store, token, kind, data, reason, record_id=record_id, erase=erase,
+                         proposal=proposal, conditional=conditional)
+    return {**result, 'changed': bool(result['changed']), 'token': binding + '.' + result['token']}
 
 
-def capture(app, cwd, *, project_id, use_home, expected_token, reason, kind=None, data=None, record_id=None, erase=False):
+def capture(app, cwd, *, project_id, use_home, expected_token, reason, kind=None, data=None, record_id=None,
+            erase=False, write_guard=None):
     """Capture at the explicitly selected destination; the caller obtains the owner's preference scope."""
     with capture_destination(app, cwd, project_id=project_id, use_home=use_home, reason=reason, kind=kind,
                              data=data, record_id=record_id, erase=erase) as (_, _, write):
-        return write(expected_token)
+        return write(expected_token, write_guard=write_guard)

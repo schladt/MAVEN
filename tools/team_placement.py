@@ -63,11 +63,44 @@ def _workers(space, leader):
     return matches[0] if matches else None
 
 
-def _destination(call, spaces, target):
+def _task_slot(spaces, space, target, terminal, prior):
+    """A title is editable. Only the reserved IDs can identify this task after a lost reply."""
+    previous = prior.get('terminal')
+    tab = pane = None
+    for s in spaces:
+        for t in s['tabs']:
+            if t['id'] == target['tab']:
+                _require(s is space and tab is None, 'The reserved task tab moved or its ID is ambiguous.')
+                tab = t
+            for node in _nodes(t['root']):
+                if node['id'] == target['tab']:
+                    _require(node is t['root'], 'The reserved task tab ID is in use by another layout node.')
+                if node['id'] == target['pane']:
+                    _require(t is tab and pane is None and node['type'] == 'block',
+                             'The reserved task pane moved or its ID is ambiguous.')
+                    pane = node
+                address = node.get('content', {}).get('terminal')
+                if address and address in (terminal, previous):
+                    _require(node is pane, 'The worker already has a pane outside its reserved task slot.')
+    if tab is not None:
+        _require(pane is not None, 'The reserved task tab was edited; restore the original worker pane.')
+        address = pane['content'].get('terminal')
+        if not terminal or address != terminal:
+            receipt = prior.get('placement_receipt')
+            _require(previous and address == previous and receipt and
+                     all(receipt.get(k) == target[k] for k in ('mode', 'space', 'tab', 'pane')),
+                     'The task pane no longer matches the exact predecessor receipt.')
+    return tab, pane
+
+
+def _destination(call, spaces, target, terminal=None, prior=None):
     matches = [s for s in spaces if s['id'] == target['space']]
     _require(len(matches) == 1 and matches[0]['folder'] == target['space_folder'],
              'Restore the original project space on this core before placing the worker.')
     space = matches[0]
+    if target['mode'] == 'tab':
+        tab, pane = _task_slot(spaces, space, target, terminal, prior or {})
+        return space, tab, pane
     leader = target.get('leader')
     if target['mode'] == 'workers':
         return space, _workers(space, leader), None
@@ -82,12 +115,13 @@ def _destination(call, spaces, target):
 def plan(call, manifest, mode):
     from .team_revival import _caller_pid
     from .team_launch import same_cwd
-    _require(mode in ('workers', 'below-leader'), 'Select --placement workers or --placement below-leader.')
+    _require(mode in ('tab', 'workers', 'below-leader'), 'Select --placement tab, workers or below-leader.')
     doc, _ = _snapshot(call)
     spaces = doc['spaces']
     if existing := manifest.get('placement'):
         _require(mode == existing['mode'], 'Use the original placement for this retained worker.')
-        _destination(call, spaces, existing)
+        # On resume the stopped worker is still current until the new intent is saved.
+        _destination(call, spaces, existing, prior=manifest)
         return existing
     leader = None
     if terminal := os.environ.get('HC_TERMINAL_ID'):
@@ -100,13 +134,20 @@ def plan(call, manifest, mode):
         space, tab, pane = locations[0]
         leader = dict(terminal=terminal, created_ms=row['created_ms'], tab=tab['id'], pane=pane['id'])
     else:
-        _require(mode == 'workers', 'Run --placement below-leader inside the project leader’s own Herdr pane.')
+        _require(mode != 'below-leader', 'Run --placement below-leader inside the project leader’s own Herdr pane.')
         matches = [s for s in spaces if Path(s['folder']).is_absolute() and Path(s['folder']).resolve() == Path(manifest['cwd'])]
         _require(len(matches) == 1, 'Open exactly one Herdr space for this project root, or run spawn in its leader pane.')
         space = matches[0]
-    if mode == 'workers':
+    target = {'mode': mode, 'space': space['id'], 'space_folder': space['folder']}
+    if leader:
+        target['leader'] = leader
+    if mode == 'tab':
+        # Persist both IDs with launch intent, not after terminal.run or a layout write.
+        target.update(tab='maven-tab-' + uuid4().hex, pane='maven-pane-' + uuid4().hex)
+        _destination(call, spaces, target)
+    elif mode == 'workers':
         _workers(space, leader)
-    return {'mode': mode, 'space': space['id'], 'space_folder': space['folder'], **({'leader': leader} if leader else {})}
+    return target
 
 
 def _under(root, anchor, pane):
@@ -127,48 +168,60 @@ def _below(root, anchor, pane):
     raise PlacementError('The leader pane has no splittable parent.')
 
 
+def _shared_slot(spaces, space, tab, anchor, terminal, prior):
+    found = _locations(spaces, terminal)
+    if found:
+        _require(len(found) == 1 and found[0][0] is space and found[0][1] is tab,
+                 'The worker already has a pane outside its target. Inspect it in Herdr; do not launch another worker.')
+        pane = found[0][2]
+        if anchor:
+            _require(_under(tab['root'], anchor, pane), 'The worker already has a pane, but not below the leader. Inspect it in Herdr.')
+        return pane
+    receipt = prior.get('placement_receipt')
+    old = _locations([space], prior['terminal']) if receipt and tab else []
+    if (len(old) == 1 and old[0][1] is tab and old[0][2]['id'] == receipt['pane']
+            and (not anchor or _under(tab['root'], anchor, old[0][2]))):
+        return old[0][2]
+    return None
+
+
 def place(call, manifest):
     """CAS only. On a lost acknowledgement the next status finds the existing exact pane."""
     from .team_launch import CoreError
-    target = manifest['placement']
+    target, terminal = manifest['placement'], manifest['terminal']
+    prior = manifest.get('prior_launch') or {}
+    dedicated = target['mode'] == 'tab'
     for _ in range(3):
         doc, version = _snapshot(call)
         spaces = doc['spaces']
-        space, tab, anchor = _destination(call, spaces, target)
-        found = _locations(spaces, manifest['terminal'])
-        if found:
-            _require(len(found) == 1 and found[0][0] is space and found[0][1] is tab,
-                     'The worker already has a pane outside its target. Inspect it in Herdr; do not launch another worker.')
-            pane = found[0][2]
-            if anchor:
-                _require(_under(tab['root'], anchor, pane), 'The worker already has a pane, but not below the leader. Inspect it in Herdr.')
-        else:
-            # The app usually removes an exited pane. If it is still present at cutover,
-            # keep its slot, but only for this exact predecessor receipt.
-            prior = manifest.get('prior_launch') or {}
-            receipt = prior.get('placement_receipt') or {}
-            old = _locations([space], prior['terminal']) if receipt and tab else []
-            if (len(old) == 1 and old[0][1] is tab and old[0][2]['id'] == receipt['pane']
-                    and (not anchor or _under(tab['root'], anchor, old[0][2]))):
-                pane = old[0][2]
-                pane['content']['terminal'] = manifest['terminal']
+        space, tab, anchor = _destination(call, spaces, target, terminal, prior)
+        pane = anchor if dedicated else _shared_slot(spaces, space, tab, anchor, terminal, prior)
+        if pane is None:
+            pane_id = target['pane'] if dedicated else 'maven-pane-' + uuid4().hex
+            pane = dict(id=pane_id, type='block', content={'terminal': terminal})
+            if tab is None:
+                tab_id = target['tab'] if dedicated else 'maven-tab-' + uuid4().hex
+                name = manifest['name'] if dedicated else 'workers'
+                tab = dict(id=tab_id, name=name, root=dict(id=tab_id, type='row', children=[pane]))
+                space['tabs'].append(tab)
+            elif anchor:
+                _below(tab['root'], anchor, pane)
             else:
-                pane = dict(id='maven-pane-' + uuid4().hex, type='block', content={'terminal': manifest['terminal']})
-                if tab is None:
-                    tab_id = 'maven-tab-' + uuid4().hex
-                    tab = dict(id=tab_id, name='workers', root=dict(id=tab_id, type='row', children=[pane]))
-                    space['tabs'].append(tab)
-                elif anchor:
-                    _below(tab['root'], anchor, pane)
-                else:
-                    tab['root']['children'].append(pane)
-            try:
-                result = call('doc.set', name='herdr-app', version=version, value=doc)
-            except CoreError as exc:
-                if exc.kind != 'conflict':
-                    raise
-                continue  # Re-resolve against the user's new layout; never overwrite a stale revision.
-            _require(type(result.get('version')) is int and result['version'] > version,
-                     'Unconfirmed Herdr layout write. Inspect this assignment with status; do not respawn.')
-        return {'mode': target['mode'], 'space': space['id'], 'tab': tab['id'], 'pane': pane['id']}
-    raise PlacementError('Herdr layout changed concurrently. Recheck status on this assignment after layout changes settle.')
+                tab['root']['children'].append(pane)
+        elif pane['content']['terminal'] == terminal:
+            break
+        else:
+            # Herdr may not yet have removed the exited predecessor. Keep all user edits.
+            pane['content']['terminal'] = terminal
+        try:
+            result = call('doc.set', name='herdr-app', version=version, value=doc)
+        except CoreError as exc:
+            if exc.kind != 'conflict':
+                raise
+            continue  # Re-resolve against the user's new layout; never overwrite a stale revision.
+        _require(isinstance(result, dict) and type(result.get('version')) is int and result['version'] > version,
+                 'Unconfirmed Herdr layout write. Inspect this assignment with status; do not respawn.')
+        break
+    else:
+        raise PlacementError('Herdr layout changed concurrently. Recheck status on this assignment after layout changes settle.')
+    return {'mode': target['mode'], 'space': space['id'], 'tab': tab['id'], 'pane': pane['id']}

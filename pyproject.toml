@@ -28,7 +28,7 @@ maven-project = "tools.project:main"
 maven-handoff = "tools.handoff_cli:main"
 maven-address = "tools.address_cli:main"
 maven-proposal = "tools.team_proposals:main"
-maven-team = "tools.team_cli:main"
+maven-fleet = "tools.team_cli:main"
 maven-taxonomy = "tools.taxonomy_conversion:main"
 maven-uninstall = "tools.uninstall.cli:main"
 maven-mcp = "tools.mcp.server:main"
@@ -45,7 +45,7 @@ include = ["tools", "tools.*", "maven_resources"]
 
 [tool.setuptools.package-data]
 maven_resources = [
-  "config/*.json", "templates/*.example", "templates/harness/*.md", "infra/memory/*.json",
+  "config/*.json", "templates/*.example", "templates/harness/*.md", "templates/harness/maven-fleet.js", "infra/memory/*.json",
   "templates/skills/maven/SKILL.md",
   "templates/skills/maven/references/project.md", "templates/skills/maven/references/reconcile.md",
   "templates/skills/maven/references/secrets.md", "templates/skills/maven/references/update.md",

@@ -11,6 +11,7 @@ from uuid import uuid4
 from team_home_fixture import configure_addresses
 from tools import team_case as case
 from tools import team_launch as launch
+from tools.coordination import CoordinationBusy, fleet_timing
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.turn_memory import LocalApplication
@@ -42,6 +43,23 @@ class TeamCaseTests(unittest.TestCase):
         args = dict(cwd=self.root, project_id=self.project, assignment_id=self.task, machine='node1',
                     nick='mac', profile='fixture', occupied={1}, brief='Check synthetic inputs only.')
         return case.init_case(**(args | changes))
+
+    def test_case_contention_is_bounded_and_staging_does_not_block_other_dispatchers(self):
+        from tools import team_revival
+        original = team_revival.stage
+        def observe(core, manifest, brief):
+            parent = self.root / '.maven/team' / self.task
+            with case.case_lock(parent, timeout=0):
+                with self.assertRaises(CoordinationBusy), case.case_lock(parent, timeout=0):
+                    self.fail('nested operation entered a contended assignment')
+            return original(core, manifest, brief)
+        with fleet_timing() as metrics, patch.object(team_revival, 'stage', side_effect=observe):
+            directory, m = self.start()
+        self.assertEqual(metrics['timeouts'], 1)
+        self.assertGreater(metrics['longest_lock_ms'], 0)
+        self.assertGreater(metrics['lock_wait_ms'], 0)
+        with case.case_lock(directory, timeout=0):
+            self.assertEqual(case.load_case(directory), m)
 
     def test_tool_only_brief_pins_requirements_without_requiring_revival(self):
         brief = 'MAVEN-Team: {"required_clis":["jq","g++","omp"]}\nReview synthetic data.'

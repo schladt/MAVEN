@@ -81,7 +81,15 @@ class ProposalCapture(NamedTuple):
     expected_target: str | None  # None retains the legacy project-token guard.
 
 
-def local_write(store, expected_token, kind, data, reason, *, record_id=None, erase=False, proposal=None):
+class RecordCapture(NamedTuple):
+    prior: dict | None
+    versions: dict[str, str]
+
+
+def local_write(store, expected_token, kind, data, reason, *, record_id=None, erase=False, proposal=None,
+                conditional=None):
+    if conditional is not None and (not record_id or proposal is not None):
+        raise ValueError('record guard requires an explicit ordinary capture ID')
     if not erase:
         validate_current_data(kind, data)
     if kind == 'profile':
@@ -103,7 +111,8 @@ def local_write(store, expected_token, kind, data, reason, *, record_id=None, er
     if erase and (not record_id or kind is not None or data is not None):
         raise ValueError('erasure requires an existing exact ID and no kind or data')
     record_id = record_id or str(uuid4())
-    prior = proposal.prior if proposal is not None else store.lookup(record_id, expected_token)
+    snapshot = proposal or conditional
+    prior = snapshot.prior if snapshot is not None else store.lookup(record_id, expected_token)
     if create_registry and prior:
         raise ValueError('address registry already exists; update it by exact record ID and token')
     if erase and prior is None:
@@ -112,7 +121,9 @@ def local_write(store, expected_token, kind, data, reason, *, record_id=None, er
         raise ValueError('erased records cannot be restored')
     entry = (tombstone(prior, record_id=record_id) if erase else
              make_change(prior, kind, data, reason, record_id=record_id))
-    if proposal is None:
+    if conditional is not None:
+        result = store.apply([entry], expected_token, strict_current=True, expected_versions=conditional.versions)
+    elif proposal is None:
         result = store.apply([entry], expected_token, strict_current=True)
     else:
         journal = (proposal.delivery_id, proposal.sha256 + ':' + digest(entry), [record_id])

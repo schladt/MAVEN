@@ -8,7 +8,7 @@ so client PATH differences cannot select another installation. Do not put creden
 in MCP configuration. Preserve unrelated entries and use the selected profile/custom
 destination. No public endpoint, listening port or mandatory OMP plugin is needed.
 
-All five clients use one standing instruction and the same [MAVEN skill](../maven_resources/templates/skills/maven/SKILL.md). No MAVEN prompt, tool or stop hooks are needed.
+All five clients use one standing instruction and the same [MAVEN skill](../maven_resources/templates/skills/maven/SKILL.md) for ordinary memory. [MAVEN Fleet](../maven_resources/templates/skills/maven/references/team.md) requires the reviewed omp extension and Herdr. Only a registered interactive leader routes owner work; ordinary memory remains available without either. Restart omp after a reviewed upgrade. Use `/fleet` to refresh a newly registered seat. The local proof socket answers identity challenges only; it cannot accept commands. Agent notices must be labelled: terminal typing alone does not prove a person's identity or approval.
 
 | Client | MCP config | Standing instruction |
 | --- | --- | --- |

@@ -38,14 +38,14 @@ def serving_build(root):
     return {'source': 'unavailable', 'version': None, 'sha256': None}
 
 
-def _enrollment(home, project, session, role):
+def _enrollment(home, project, session, role, *, timeout=0):
     # address_local's writing transaction would create the schema and reserve roles.
     runtime = home / 'runtime'
     path = runtime / 'addressing.sqlite3'
     _directory(home, private=True, create=False)
     _directory(runtime, private=True, create=False)
     _private_database(path, create=False)
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=timeout)) as db:
         db.execute('PRAGMA trusted_schema=OFF')
         rows = db.execute('SELECT machine, NULL, NULL FROM leaders WHERE project=? AND session=?' if role == 'leader'
                           else "SELECT w.machine, w.assignment, w.number FROM workers w WHERE w.project=? AND "

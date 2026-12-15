@@ -6,10 +6,12 @@ The administration controller applies cloud changes only after their own reviews
 from __future__ import annotations
 
 import base64
+import configparser
 import csv
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -24,6 +26,35 @@ _STATEFUL = frozenset(('AWS::RDS::DBCluster', 'AWS::RDS::DBInstance', 'AWS::Secr
 def _record_path(prefix: Path) -> Path | None:
     matches = sorted(Path(prefix).glob('lib/python*/site-packages/maven_cloud_memory-*.dist-info/RECORD'))
     return matches[0] if len(matches) == 1 else None
+
+
+def verify_fleet_launcher(home: Path) -> None:
+    """Bind generated JavaScript to the selected wheel's exact console script, never PATH."""
+    from tools.harness import FLEET_BIN, _active_manifest, _launcher, _launcher_entry, _same_skill_receipt
+    from tools.uninstall.common import checked_path
+
+    venv = home / 'venv'
+    target = home / FLEET_BIN
+    record = _record_path(venv)
+    if record is None:
+        raise ValueError(f'No unique installed MAVEN distribution for {target}; run the reviewed local update.')
+    with _launcher(home, FLEET_BIN) as descriptor:
+        actual = _launcher_entry(descriptor)
+    previous = _active_manifest(home).get('owned', {}).get(str(venv), {}).get('bin/maven-fleet')
+    if previous and not _same_skill_receipt({'': actual}, {'': previous}):
+        raise ValueError(f'Modified fleet launcher preserved: {target}. Inspect its installer receipt before updating.')
+    scripts = configparser.ConfigParser(interpolation=None)
+    try:
+        scripts.read_string(checked_path(record.with_name('entry_points.txt')).read_text(encoding='utf-8'))
+    except configparser.Error as error:
+        raise ValueError('Invalid installed MAVEN entry points; inspect the selected installation.') from error
+    relative = os.path.relpath(target, record.parent.parent)
+    with checked_path(record).open(encoding='utf-8', newline='') as stream:
+        matches = [row for row in csv.reader(stream) if row and row[0] == relative]
+    encoded = base64.urlsafe_b64encode(bytes.fromhex(actual['sha256'])).rstrip(b'=').decode()
+    if (scripts.get('console_scripts', 'maven-fleet', fallback=None) != 'tools.team_cli:main'
+            or matches != [[relative, 'sha256=' + encoded, str(actual['size'])]]):
+        raise ValueError(f'Fleet launcher does not match its installed wheel: {target}. Inspect the selected runtime.')
 
 
 def _record_digest(prefix: Path) -> str | None:
@@ -185,7 +216,8 @@ def local_report(home: Path, checkout: Path) -> dict:
                           'reason': 'No canonical skill root recorded for this profile; select --skill-dir.'}
                          for name in harnesses)
     guidance = (templates / 'harness/startup.md').read_text() if harnesses else ''
-    integrations = recorded_integration_plan(home, targets, guidance=guidance)
+    integrations = recorded_integration_plan(home, targets, guidance=guidance,
+                                             fleet_template=templates / 'harness/maven-fleet.js')
     changed_integrations = [str(change.path) for change in integrations if not change.receipt.get('conflict')
                             and (change.before != change.after or change.receipt.get('retired'))]
     conflicts.extend({'target': str(change.path), 'component': change.receipt.get('target'),
@@ -193,6 +225,11 @@ def local_report(home: Path, checkout: Path) -> dict:
                      if change.receipt.get('conflict'))
     metadata_current = _package_inputs_current(home, checkout)
     integrity_failures = _installed_integrity(home / 'venv')
+    if metadata_current and not integrity_failures and any(c.receipt['key'] == 'maven-fleet' for c in integrations):
+        try:
+            verify_fleet_launcher(home)
+        except (OSError, ValueError):
+            integrity_failures.append('bin/maven-fleet')
     current = software['installed'] and metadata_current and not integrity_failures and not (
         software['changed'] or software['added'] or software['removed'] or skills or retired or changed_integrations
         or conflicts or pending or targets['unresolved'])

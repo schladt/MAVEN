@@ -242,6 +242,62 @@ class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(context['active']['token'], captured['token'])
                 self.assertEqual(context['active']['brief']['data']['purpose'], 'Worker-authored fixture')
 
+    async def test_worker_and_leader_can_create_and_correct_disjoint_ids_from_one_view(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, home = base / 'enabled', base / 'instance'
+            root.mkdir(mode=0o700)
+            home.mkdir(mode=0o700)
+            project, first, second = (str(uuid4()) for _ in range(3))
+            save_private(root, '.maven/project.json', {'schema': 2, 'root': str(root), 'project_id': project,
+                         'recovery_epoch': str(uuid4()), 'instance_id': str(uuid4())})
+            selected = {'cwd': str(root), 'project_id': project}
+
+            @asynccontextmanager
+            async def connect(role):
+                params = StdioServerParameters(command=sys.executable, args=server_args(home), env={'MAVEN_ROLE': role})
+                async with stdio_client(params) as (rx, tx), ClientSession(rx, tx) as client:
+                    await client.initialize()
+                    yield client
+
+            async def call(client, tool, args, *, conflict=False):
+                result = await client.call_tool(tool, args)
+                self.assertEqual(result.is_error, conflict, result.content)
+                if conflict:
+                    self.assertEqual(result.structured_content['error'], 'view_conflict')
+                return result.structured_content
+
+            async def observe(client, key):
+                context = await call(client, 'maven_context', {'cwd': str(root)})
+                args = {**selected, 'expected_token': context['active']['token']}
+                read = await call(client, 'maven_local_read', {**args, 'ids': [key], 'for_write': True})
+                return read['records'][0], {**args, 'id': key, 'write_guard': read['write_guard'],
+                                           'kind': 'risk', 'reason': 'Independent finding'}
+
+            async with connect('worker') as worker, connect('leader') as leader:
+                missing, a = await observe(worker, first)
+                self.assertEqual(missing, {'id': first, 'absent': True})
+                _, b = await observe(leader, second)
+                _, collision = await observe(leader, first)
+                one = {'title': 'Missing logs', 'state': 'open'}
+                two = {'title': 'Missing alerts', 'state': 'open'}
+                await call(leader, 'maven_local_write', {**b, 'data': two})
+                await call(worker, 'maven_local_write', {**a, 'data': one})
+                await call(leader, 'maven_local_write', {**collision, 'data': two}, conflict=True)
+
+                current, a = await observe(worker, first)
+                self.assertEqual(current['record']['data'], one)
+                self.assertNotIn('history', current)
+                _, b = await observe(leader, second)
+                _, collision = await observe(leader, first)
+                await call(worker, 'maven_local_write', {**a, 'data': {**one, 'state': 'closed'}})
+                saved = await call(leader, 'maven_local_write', {**b, 'data': {**two, 'state': 'mitigated'}})
+                await call(leader, 'maven_local_write', {**collision, 'data': one}, conflict=True)
+                read = await call(worker, 'maven_local_read', {**selected, 'ids': [first, second],
+                                  'expected_token': saved['token'], 'include_history': True, 'for_write': True})
+                self.assertEqual([item['record']['data']['state'] for item in read['records']], ['closed', 'mitigated'])
+                self.assertEqual([item['history'][0]['record']['data'] for item in read['records']], [one, two])
+
     async def test_independent_harnesses_see_durable_local_knowledge_without_login_or_exit_steps(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

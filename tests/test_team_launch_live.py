@@ -1,9 +1,11 @@
 """Opt-in macOS smoke: MAVEN_TEST_TEAM_HC_OMP=1 python -m unittest discover -s tests -p test_team_launch_live.py
 
-Requires installed hc, herdr-app, omp, sandbox-exec and the reviewed agent-collective 0.5.4 source package.
+Requires the project's MCP dependencies, hc, herdr-app, omp, sandbox-exec, codesign and
+agent-collective 0.5.4 (MAVEN_TEST_COLLECTIVE_SOURCE may point to its reviewed package directory).
 No installation, real provider, live project, user socket, user registry or credentials.
 Only disposable OMP editors on the private core receive keys, including the confirmed resumed worker's exit.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -13,7 +15,6 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -29,12 +30,19 @@ from tools.turn_memory import LocalApplication
 @unittest.skipUnless(os.environ.get('MAVEN_TEST_TEAM_HC_OMP') == '1', 'opt-in isolated real hc/omp fixture')
 class LiveSmoke(unittest.TestCase):
     def test_genuine_grant_and_role_hello(self):
+        self._lifecycle(collective=True)
+
+    def test_publication_without_collective(self):
+        self._lifecycle(collective=False)
+
+    def _lifecycle(self, *, collective):
         hc, app, omp, sandbox = (shutil.which(x) for x in ('hc','herdr-app','omp','sandbox-exec'))
         if sys.platform != 'darwin' or not all((hc, app, omp, sandbox)):
             self.skipTest('isolated lifecycle smoke requires macOS with sandbox-exec, hc, herdr-app and omp on PATH')
         user = Path.home().resolve()
-        plugin = Path(os.environ.get('MAVEN_TEST_COLLECTIVE_SOURCE',user/'.omp/plugins/node_modules/agent-collective')).resolve(strict=True)
-        self.assertEqual(json.loads((plugin/'package.json').read_text())['version'],'0.5.4')
+        if collective:
+            plugin = Path(os.environ.get('MAVEN_TEST_COLLECTIVE_SOURCE',user/'.omp/plugins/node_modules/agent-collective')).resolve(strict=True)
+            self.assertEqual(json.loads((plugin/'package.json').read_text())['version'],'0.5.4')
         source = Path(__file__).resolve().parent.parent
         base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='mv-',dir='/tmp'))).resolve()
         self.addCleanup(os.chdir, os.getcwd())
@@ -43,13 +51,19 @@ class LiveSmoke(unittest.TestCase):
         profile = home/'.omp/agent'
         for path in (home,install,project,bindir,tmp,profile):
             path.mkdir(mode=0o700,parents=True,exist_ok=True)
-        # Copy ONLY reviewed extension source from its package, never profile configuration or live data.
-        plugin_copy = base/'plugin'
-        plugin_copy.mkdir()
-        for filename in ('index.ts','store.ts','tui.ts','package.json'):
-            shutil.copyfile(plugin/filename, plugin_copy/filename)
+        extensions = []
+        if collective:
+            # Copy ONLY reviewed extension source from its package, never profile configuration or live data.
+            plugin_copy = base/'plugin'
+            plugin_copy.mkdir()
+            for filename in ('index.ts','store.ts','tui.ts','package.json'):
+                shutil.copyfile(plugin/filename, plugin_copy/filename)
+            extensions.extend(['--trusted-extension',str(plugin_copy/'index.ts')])
         provider = base/'fixture.js'
         shutil.copyfile(source/'tests/team_smoke_provider.js',provider)
+        fleet = base/'maven-fleet.js'
+        template = (source/'maven_resources/templates/harness/maven-fleet.js').read_text()
+        fleet.write_text(template.replace('__MAVEN_FLEET_BIN__', json.dumps(str(bindir/'maven-fleet'))))
         core_client = base/'client'/'hc'
         core_client.parent.mkdir()
         shutil.copy2(hc,core_client)
@@ -81,10 +95,13 @@ class LiveSmoke(unittest.TestCase):
         clean = ['/usr/bin/env','-i',*(f'{k}={v}' for k,v in env.items())]
         lease_only = ('if [ "$1" = session ]; then [ "$2" = lease ] && [ "$3" = --json ] && [ "$4" = -- ] || exit 2\n'
                       'exec ' + shlex.join([*clean,sandbox,'-p',policy,omp]) + ' "$@"\nfi\n')
-        script = ('#!/bin/sh\n' + lease_only + 'exec ' + shlex.join(clean) +
+        # Only the worker loads the real identity extension. Leave the positional probe unmodified.
+        worker_extension = ('if [ -n "$MAVEN_TEAM_DIRECTORY" ]; then set -- --trusted-extension ' +
+                            shlex.quote(str(fleet)) + ' "$@"; fi\n')
+        script = ('#!/bin/sh\n' + lease_only + worker_extension + 'exec ' + shlex.join(clean) +
                   ' HC_TERMINAL_ID="$HC_TERMINAL_ID" MAVEN_ROLE="$MAVEN_ROLE" MAVEN_TEAM_DIRECTORY="$MAVEN_TEAM_DIRECTORY"' +
                   ' MAVEN_PROPOSAL_DIR="$MAVEN_PROPOSAL_DIR" ' + shlex.join([sandbox,'-p',policy,omp,'--no-extensions',
-                  '--trusted-extension',str(plugin_copy/'index.ts'),'--trusted-extension',str(provider),'--model','maven-fixture/worker',
+                  *extensions,'--trusted-extension',str(provider),'--model','maven-fixture/worker',
                   '--no-title','--no-pty','--no-lsp','--no-skills','--no-context-files','--no-rules','--offline','--only-mcp','maven']) + ' "$@"\n')
         (bindir/'omp').write_text(script)
         (bindir/'omp').chmod(0o700)
@@ -103,7 +120,7 @@ class LiveSmoke(unittest.TestCase):
             bootstrap = (f'import sys,os;os.defpath={str(process_tools)!r}+os.pathsep+os.defpath;'
                          f'sys.path[:0]={[str(source),str(packages)]!r};from {mod} import main;sys.exit(main())')
             return [python,'-c',bootstrap]
-        for binary, mod in (('maven-team','tools.team_cli'),('maven-mcp','tools.mcp.server')):
+        for binary, mod in (('maven-fleet','tools.team_cli'),('maven-mcp','tools.mcp.server')):
             launcher = bindir/binary
             launcher.write_text('#!/bin/sh\nexec '+shlex.join(module(mod))+' "$@"\n')
             launcher.chmod(0o700)
@@ -123,6 +140,12 @@ class LiveSmoke(unittest.TestCase):
         self.assertFalse(any(k in env for k in ('PI_SESSION_FILE','PI_SESSION_ID','HC_TERMINAL_ID','SSH_AUTH_SOCK','AWS_PROFILE')))
         def hc_run(*args, timeout=20, check=True):
             return subprocess.run([hc,*args],capture_output=True,text=True,timeout=timeout,env=env,cwd=project,check=check)
+        from tools import fleet_identity, team_exit
+        # The Unix socket directory is keyed by our random disposable HOME, outside the temporary tree.
+        # Claim it exclusively and clean it after the private core stops, even on interrupted worker exits.
+        socket_dir = fleet_identity.endpoint(os.getpid(), home).parent
+        socket_dir.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree,socket_dir)
         started = json.loads(hc_run('server','start').stdout)
         self.assertTrue(Path(env['HC_SOCKET']).is_socket() and started['live']==started['finished']==0)
         self.addCleanup(lambda: hc_run('server','stop'))
@@ -148,45 +171,47 @@ class LiveSmoke(unittest.TestCase):
                 row=rpc('terminal.get',terminal=address)
                 self.assertEqual((row['labels'],row['state']),(labels,'finished'))
                 rpc('terminal.rm',terminal=address)
-        # The positional command probe is never sent to any worker. Only this fixture's
-        # empty disposable instance receives it as a startup argument, never as keys.
-        probe_id = str(uuid4())
-        labels = {'fixture':probe_id}
-        with launch._core(machine) as rpc:
-            row = rpc('terminal.run',argv=[str(bindir/'omp'),'--session-dir',str(base/'probe-sessions'),
-                '--session-id',probe_id,'/callsign positional-fixture'],cwd=str(project),name='fixture-pos',labels=labels,no_notify=True)
-        pos = row['address']
-        hc_run('wait',pos,'--output','collective callsign: positional-fixture','--timeout','5',check=False)
-        recorddir = home/'.agent-collective/default'
-        grants = [json.loads(p.read_bytes()) for p in recorddir.glob('[0-9]*.json')]
-        observed = [g['callsign'] for g in grants if g.get('sessionId')==probe_id]
-        self.assertEqual(len(observed),1,read_screen(pos))
-        self.assertTrue(observed==['positional-fixture'] or (home/'positional-model-turn').is_file(),read_screen(pos))
-        print('Positional /callsign:', 'granted' if observed==['positional-fixture'] else 'model input only')
         def prime_editor(session, address):
             (home/f'prime-{session}-{address}').touch()
             hc_run('wait',address,'--output',f'Fixture editor primed {address}.','--timeout','5',check=False)
             self.assertTrue((home/f'primed-{session}-{address}').is_file(), 'Disposable multiline editor did not initialize')
-        prime_editor(probe_id, pos)
-        (home/f'capture-{pos}').touch()
-        from tools import team_revival
-        notice = f'[agent via herdr from fixture, assignment {probe_id}] consult the assignment files. do not reply.'
-        with launch._core(machine) as rpc:
-            observed = rpc('terminal.get', terminal=pos)
-            self.assertEqual((observed['labels'], observed['address'], observed['cwd']), (labels, pos, str(project)))
-            target = {'terminal':pos, 'start':launch._process_start(observed['pid'])}
-            self.assertEqual(team_revival._deliver(rpc, target, observed, {'text':notice}, no_dialog=True, expires=None), 'sent')
-        hc_run('wait',pos,'--output',f'Offline fixture turn finished {pos}.','--timeout','5',check=False)
-        self.assertEqual((home/f'received-{pos}').read_text(), notice)
-        (home/f'open-modal-{probe_id}-{pos}').touch()
-        hc_run('wait',pos,'--output',f'Fixture modal {pos}','--timeout','5',check=False)
-        self.assertTrue((home/f'modal-open-{probe_id}-{pos}').is_file())
-        with launch._core(machine) as rpc:
-            observed = rpc('terminal.get', terminal=pos)
-            self.assertIn(team_revival._deliver(rpc, target, observed, {'text':notice}, no_dialog=False, expires=None),
-                          ('not_idle', 'file_only'))
-        self.assertFalse((home/f'modal-answered-{probe_id}-{pos}').exists())
-        end_owned(pos,labels)
+        recorddir = home/'.agent-collective/default'
+        if collective:
+            # The positional command probe is never sent to any worker. Only this fixture's
+            # empty disposable instance receives it as a startup argument, never as keys.
+            probe_id = str(uuid4())
+            labels = {'fixture':probe_id}
+            with launch._core(machine) as rpc:
+                row = rpc('terminal.run',argv=[str(bindir/'omp'),'--session-dir',str(base/'probe-sessions'),
+                    '--session-id',probe_id,'/callsign positional-fixture'],cwd=str(project),name='fixture-pos',labels=labels,no_notify=True)
+            pos = row['address']
+            hc_run('wait',pos,'--output','collective callsign: positional-fixture','--timeout','5',check=False)
+            grants = [json.loads(p.read_bytes()) for p in recorddir.glob('[0-9]*.json')]
+            observed = [g['callsign'] for g in grants if g.get('sessionId')==probe_id]
+            self.assertEqual(len(observed),1,read_screen(pos))
+            self.assertTrue(observed==['positional-fixture'] or (home/'positional-model-turn').is_file(),read_screen(pos))
+            print('Positional /callsign:', 'granted' if observed==['positional-fixture'] else 'model input only')
+            prime_editor(probe_id, pos)
+            (home/f'capture-{pos}').touch()
+            from tools import team_revival
+            notice = f'[agent via herdr from fixture, assignment {probe_id}] consult the assignment files. do not reply.'
+            with launch._core(machine) as rpc:
+                target, observed = team_revival._endpoint(rpc, pos, str(home), 'default', session=probe_id)
+                self.assertEqual((observed['labels'], observed['address'], observed['cwd']), (labels, pos, str(project)))
+                sender = {'session_id':str(uuid4()), 'omp_environment':{'HOME':str(home)}}
+                self.assertIsNone(team_revival._preflight(rpc, sender, target, observed, no_dialog=True, expires=None))
+                self.assertEqual(team_revival._deliver(rpc, target, {'text':notice})[0], 'sent')
+            hc_run('wait',pos,'--output',f'Offline fixture turn finished {pos}.','--timeout','5',check=False)
+            self.assertEqual((home/f'received-{pos}').read_text(), notice)
+            (home/f'open-modal-{probe_id}-{pos}').touch()
+            hc_run('wait',pos,'--output',f'Fixture modal {pos}','--timeout','5',check=False)
+            self.assertTrue((home/f'modal-open-{probe_id}-{pos}').is_file())
+            with launch._core(machine) as rpc:
+                observed = rpc('terminal.get', terminal=pos)
+                self.assertIn(team_revival._preflight(rpc, sender, target, observed, no_dialog=False, expires=None),
+                              ('not_idle', 'file_only'))
+            self.assertFalse((home/f'modal-answered-{probe_id}-{pos}').exists())
+            end_owned(pos,labels)
         project_id,assignment = str(uuid4()),str(uuid4())
         save_private(project,'.maven/project.json',dict(schema=2,root=str(project),project_id=project_id,
                      instance_id=str(uuid4()),recovery_epoch=str(uuid4())))
@@ -196,48 +221,70 @@ class LiveSmoke(unittest.TestCase):
                         'Synthetic smoke only',record_id=assignment)
         brief=base/'brief'
         brief.write_text('Inspect the synthetic fixture only after a genuine ready status.')
-        args=SimpleNamespace(cwd=str(project),project=project_id,assignment=assignment,machine=machine,nickname='box',
-                             slug=None,profile='default',brief_file=brief,placement='workers')
+        parser = argparse.ArgumentParser(prog='maven-fleet')
+        commands = parser.add_subparsers(dest='command', required=True)
+        launch.register(commands)
+        team_exit.register(commands)
+        def invoke(*argv):
+            args = parser.parse_args(argv)
+            return args.run(args)
         # Disposable machine's shared layout only; no app, window or screen-local view.
         tab = {'id':'tb1', 'name':'leader', 'root':{'id':'tb1', 'type':'row', 'children':[
             {'id':'p1', 'type':'block', 'content':{'mod':'fixture'}}]}}
+        shared = {'id':'tb2', 'name':'workers', 'root':{'id':'tb2', 'type':'row', 'children':[
+            {'id':'p2', 'type':'block', 'content':{'mod':'fixture'}}]}}
         with launch._core(machine) as rpc:
             before = rpc('doc.get', name='herdr-app')
             self.assertIsNone(before['value'])
             rpc('doc.set', name='herdr-app', version=before['version'], value={
-                'spaces':[{'id':'sp1', 'folder':str(project), 'name':'Practice', 'tabs':[tab]}]})
-        result=launch.spawn(args)
-        self.assertEqual(result['status'],'hold',result)
-        terminal=result['terminal']
-        self.assertIsNotNone(terminal,result)
-        def verify_placement(address):
+                'spaces':[{'id':'sp1', 'folder':str(project), 'name':'Practice', 'tabs':[tab,shared]}]})
+        def verify_ready(state, m):
+            # No status command: spawn/resume themselves must release and wait for this worker's acknowledgement.
+            address = state['terminal']
+            if state['status'] != 'ready':
+                self.fail((state,read_screen(address)))
+            self.assertEqual((m['state'], m['terminal']), ('ready', address))
+            self.assertIs(m['start_acknowledged'], True)
+            self.assertEqual((state['name'],state['role'],state['cwd'],state['profile']),
+                             ('demo-box-worker-1','worker',str(project),'default'))
+            self.assertEqual(state['observed_name'],state['name'] if collective else None)
             with launch._core(machine) as rpc:
+                row = rpc('terminal.get', terminal=address)
                 tabs = rpc('doc.get', name='herdr-app')['value']['spaces'][0]['tabs']
-            self.assertEqual(tabs[0], tab)
-            self.assertEqual(len(tabs), 2)
-            self.assertEqual(tabs[1]['name'], 'workers')
-            self.assertEqual([p['content']['terminal'] for p in tabs[1]['root']['children']], [address])
-        verify_placement(terminal)
-        self.addCleanup(end_owned,terminal,{'maven_project':project_id,'maven_assignment':assignment,'maven_session':result['session_id']})
-        def release_worker(address):
-            deadline = time.monotonic() + 15
-            while True:
-                state = launch.status(SimpleNamespace(directory=result['directory']))
-                if state['status'] == 'ready' or time.monotonic() >= deadline:
-                    break
-                time.sleep(0.15)
-            self.assertEqual(state['status'], 'ready', state)
-            hc_run('wait',address,'--output',f'Offline fixture turn finished {address}.','--timeout','12',check=False)
-            self.assertTrue((home/f'released-{address}').is_file(), read_screen(address))
-            return state
-        status=release_worker(terminal)
-        self.assertEqual(status['status'],'ready',(status,read_screen(terminal)))
-        self.assertEqual((status['observed_name'],status['role'],status['cwd'],status['profile']),
-                         ('demo-box-worker-1','worker',str(project),'default'))
-        print('Actual grant, private transcript, worker MCP role and hello verified:',status['observed_name'])
+            self.assertEqual(tabs[:2], [tab,shared])
+            self.assertEqual(len(tabs), 3)
+            worker = tabs[2]
+            self.assertTrue(worker['name'] and worker['name'] != 'workers')
+            self.assertEqual([p['content']['terminal'] for p in worker['root']['children']], [address])
+            pane = m['placement_receipt']
+            self.assertEqual((pane['mode'],pane['space'],pane['tab'],pane['pane']),
+                             ('tab','sp1',worker['id'],worker['root']['children'][0]['id']))
+            # Check a real fresh challenge, not just the Collective grant or a transcript left on disk.
+            proof = fleet_identity.observe(row['pid'], home=home)
+            self.assertIsNotNone(proof)
+            for key in ('session_id','terminal','profile','role'):
+                self.assertEqual(proof[key],state[key])
+            self.assertEqual(Path(proof['session_file']).resolve(strict=True),Path(state['session_file']))
+            self.assertEqual((proof['pid'],Path(proof['cwd']).resolve()), (row['pid'],project))
+            self.assertEqual(m['native_identity']['instance'],proof['instance'])
+            self.assertEqual((recorddir/f"{row['pid']}.json").is_file(),collective)
+            released = home/f'released-{address}'
+            if not released.is_file():
+                hc_run('wait',address,'--output',f'Offline fixture turn finished {address}.','--timeout','12',check=False)
+                if not released.is_file():
+                    self.fail(read_screen(address))
+            return proof['instance']
+        status = invoke('spawn','--cwd',str(project),'--project',project_id,'--assignment',assignment,
+                        '--machine',machine,'--nickname','box','--profile','default','--brief-file',str(brief))
+        terminal = status['terminal']
+        self.assertIsNotNone(terminal,status)
+        session = status['session_id']
+        self.addCleanup(end_owned,terminal,{'maven_project':project_id,'maven_assignment':assignment,'maven_session':session})
+        directory = Path(status['directory'])
+        instance = verify_ready(status,launch.load_case(directory))
+        print('Private transcript, native session, worker MCP role and acknowledged start verified. Collective:',
+              status['observed_name'] if collective else 'not loaded')
         from tools import team_close
-        directory = Path(result['directory'])
-        session = result['session_id']
         def close(**options):
             return team_close.close(SimpleNamespace(**({'directory':str(directory),'resumable':False,'review':None,
                                                         'reason':None,'next_step':None} | options)))
@@ -251,19 +298,16 @@ class LiveSmoke(unittest.TestCase):
         stop_session(terminal)
         retained = close(resumable=True,reason='Paused synthetic assignment',next_step='Produce fixture deliverable')
         self.assertEqual(retained['status'],'resumable',retained)
-        resumed = launch.resume(SimpleNamespace(directory=directory))
-        self.assertEqual(resumed['status'],'hold',resumed)
+        resumed = invoke('resume','--directory',str(directory))
         new_terminal = resumed['terminal']
         self.assertTrue(new_terminal and new_terminal != terminal,resumed)
-        verify_placement(new_terminal)
         m = launch.load_case(directory)
         cleanup_labels = launch._labels(m)
         self.addCleanup(end_owned,new_terminal,cleanup_labels)
-        ready = release_worker(new_terminal)
-        self.assertEqual(ready['status'],'ready',(ready,read_screen(new_terminal)))
-        self.assertEqual((ready['session_id'],ready['session_file'],ready['observed_name']),
+        self.assertNotEqual(verify_ready(resumed,m),instance)
+        self.assertEqual((resumed['session_id'],resumed['session_file'],resumed['observed_name']),
                          (session,status['session_file'],status['observed_name']))
-        m = launch.load_case(directory)
+        self.assertEqual(m['placement_receipt']['tab'],m['prior_launch']['placement_receipt']['tab'])
         self.assertEqual(m['prior_launch']['hello'],old_hello)
         self.assertNotEqual(json.loads((directory/'hello.json').read_bytes())['context_call_id'],old_hello['context_call_id'])
         self.assertTrue(m['prior_launch']['retired'])
@@ -282,13 +326,8 @@ class LiveSmoke(unittest.TestCase):
         self.assertTrue((directory/'report.json').is_file(),read_screen(new_terminal))
         # Sole input writer: no user, peers, pending messages or dialogs in this
         # disposable core. Have the native worker attest from its own environment.
-        from tools import team_exit
-        import argparse
-        parser = argparse.ArgumentParser()
-        team_exit.register(parser.add_subparsers(dest='command', required=True))
         def supervised(*args):
-            parsed = parser.parse_args(['exit', '--directory', str(directory), *args])
-            return parsed.run(parsed)
+            return invoke('exit', '--directory', str(directory), *args)
         requested = supervised('--request')
         self.assertEqual(requested['status'], 'exit_requested', requested)
         confirmation = home/f'confirm-{session}-{new_terminal}'

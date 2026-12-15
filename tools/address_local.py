@@ -129,6 +129,30 @@ def assign_role(home, machine, project, session, *, occupied):
         return {'role': 'worker', 'worker_number': _number(db, key, session, session, occupied)}
 
 
+def seat_generation(db, machine, project, session):
+    """Inspect a seat in the caller's transaction, including handovers back to the same UUID."""
+    key = machine_id(machine), record_uuid(project)
+    holder = db.execute('SELECT session FROM leaders WHERE machine=? AND project=?', key).fetchone()
+    if holder is None or holder[0] != record_uuid(session):
+        raise ValueError('No matching current leader seat')
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leader_generations'").fetchone():
+        return 0  # Pre-fleet seat, never transferred under the new protocol.
+    row = db.execute('SELECT revision FROM leader_generations WHERE machine=? AND project=?', key).fetchone()
+    return row[0] if row else 0
+
+
+def leader_generation(home, machine, project, session):
+    home = Path(home)
+    path = home / 'runtime' / 'addressing.sqlite3'
+    _directory(home, private=True, create=False)
+    _directory(path.parent, private=True, create=False)
+    _private_database(path, create=False)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+        db.execute('PRAGMA trusted_schema=OFF')
+        db.execute('BEGIN')
+        return seat_generation(db, machine, project, session)
+
+
 def handover(home, machine, project, expected_session, successor):
     key = machine_id(machine), record_uuid(project)
     expected_session, successor = record_uuid(expected_session), record_uuid(successor)
@@ -138,4 +162,8 @@ def handover(home, machine, project, expected_session, successor):
         if db.execute('UPDATE leaders SET session=? WHERE machine=? AND project=? AND session=?',
                       (successor, *key, expected_session)).rowcount != 1:
             raise ValueError('leader changed or not registered; check the current assignment before handover')
+        db.execute('CREATE TABLE IF NOT EXISTS leader_generations (machine TEXT, project TEXT, revision INTEGER NOT NULL, '
+                   'PRIMARY KEY(machine, project))')
+        db.execute('INSERT INTO leader_generations VALUES (?,?,1) ON CONFLICT(machine,project) '
+                   'DO UPDATE SET revision=revision+1', key)
     return {'role': 'leader', 'session_id': successor}

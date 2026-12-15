@@ -13,7 +13,6 @@ import sys
 import time
 
 from tools import team_case as case
-from tools.address_local import read_routes
 from tools.address_names import canonical_name, machine_id
 from tools.coordination import CoordinationBusy
 from tools.memory.validation import MemoryError as InvalidJSON, decode_json, reject_secrets
@@ -225,7 +224,9 @@ def _report(doc, m, events=None):
 
 def _missing_clis(resolved, manifest):
     # Validate the worker's testimony, not the reader's (possibly remote) filesystem.
-    names = required_clis(manifest)
+    # An assignment predating CLI pins can still have a historical PATH receipt.
+    unpinned = 'required_clis' not in manifest
+    names = required_clis(manifest, fleet=unpinned and isinstance(resolved, dict) and 'maven-team' not in resolved)
     _require(isinstance(resolved, dict) and resolved.keys() <= set(names) and
              all(isinstance(path, str) and path.isprintable() and Path(path).is_absolute()
                  and Path(path).name == name for name, path in resolved.items()),
@@ -246,13 +247,13 @@ def path_blocked(manifest):
         raise EvidenceError('Credential-shaped material is not worker CLI evidence.') from None
     return {**{k: manifest[k] for k in IDS}, 'status': 'blocked', 'error': 'worker_clis_missing', **check,
             'next_action': 'Make the missing executables available on PATH in the assigned worker shell, '
-                           'then rerun maven-team hello in that terminal.'}
+                           'then rerun maven-fleet hello in that terminal.'}
 
 
 def _worker_paths(manifest):
     path = os.environ.get('PATH', '')  # Never substitute the leader's PATH or a platform default.
     resolved, missing = {}, []
-    for name in required_clis(manifest):
+    for name in required_clis(manifest, fleet='required_clis' not in manifest):
         found = shutil.which(name, path=path)
         if found is None:
             missing.append(name)
@@ -268,11 +269,12 @@ def validate_hello(doc, m):
              and doc['brief_sha256'] == m['brief_sha256'], 'Worker hello does not bind the recorded assignment brief.')
     _require(isinstance(doc['terminal'], str) and re.fullmatch(r't[0-9a-z]+', doc['terminal'])
              and machine_id(doc['profile']) == doc['profile'] and machine_id(doc['machine']) == doc['machine'])
-    _require(all(doc[k] == m[k] for k in keys) and doc['role'] == 'worker' and doc['observed_name'] == m['name']
+    _require(all(doc[k] == m[k] for k in keys) and doc['role'] == 'worker'
+             and (doc['observed_name'] == m['name'] or doc['observed_name'] is None and m.get('native_identity'))
              and isinstance(doc['session_file'], str) and Path(doc['session_file']).is_absolute()
              and (not m.get('session_file') or doc['session_file'] == m['session_file']))
     _id(doc['context_call_id'])
-    if 'required_clis' in m or 'resolved_clis' in doc:
+    if m.get('fleet_launch') or 'required_clis' in m or 'resolved_clis' in doc:
         _require(not _missing_clis(doc.get('resolved_clis'), m), 'Worker hello lacks a required CLI path.')
         # Executable names (e.g. passwd) are data, not credential field names.
         _base({**doc, 'resolved_clis': list(doc['resolved_clis'].values())}, m)
@@ -310,9 +312,18 @@ def _scope(directory, m):
              'The staged assignment scope changed. Preserve the case for the leader; do not publish evidence.')
 
 
+def _prior_hello(m):
+    prior = m['prior_launch']
+    # The task retains its original CLI pin. Apply the launch version and process
+    # identity of the worker that actually supplied this receipt, not its successor's.
+    return validate_hello(prior['hello'], {**m, 'terminal': prior['terminal'],
+                           'fleet_launch': prior.get('fleet_launch'), 'native_identity': prior.get('native_identity')})
+
+
 def _current_hello(doc, manifest):
-    if (doc is None or 'worker_path_blocked' in manifest or
-            ('resume_boundary' in manifest and doc == manifest['prior_launch']['hello'])):
+    if doc is None or 'worker_path_blocked' in manifest:
+        return None
+    if 'resume_boundary' in manifest and doc == _prior_hello(manifest):
         return None  # Historical testimony cannot identify a currently verified worker.
     return validate_hello(doc, manifest)
 
@@ -554,7 +565,7 @@ def _verify_journal_operation(path, m, doc):
     role = roles.get(ident)
     _require(role and role != 'ambiguous',
              'operation_id must identify one visible native tool call or public interaction in this worker session. '
-             'Use maven-team journal-ids --directory "$MAVEN_TEAM_DIRECTORY"; for delegated work cite the actual '
+             'Use maven-fleet journal-ids --directory "$MAVEN_TEAM_DIRECTORY"; for delegated work cite the actual '
              'root task call and describe what it established. Do not replay work or invent a label.')
     _require((doc['actor'] != 'owner' and doc['kind'] != 'owner_decision') or role == 'user',
              'Owner testimony must cite a genuine public owner interaction, not an agent message or a tool call.')
@@ -585,7 +596,7 @@ def _context_matches(text, view, m):
 
 _RECEIPT_RECOVERY = ('In the assigned worker connection call maven_context with the exact project cwd and view="receipt" '
                      '(bash: mcp__maven_context <shell-quoted-project-root> --view receipt, with no pipe or wrapper), '
-                     'then rerun maven-team hello in that terminal.')
+                     'then rerun maven-fleet hello in that terminal.')
 
 
 def _worker_context(path, m, required_id=None):
@@ -656,9 +667,16 @@ def verify_context(manifest, session_file, context_call_id):
              'Hello does not identify a successful worker context result in this session.')
 
 
-def _worker_terminal(directory, m):
+def _worker_environment(directory):
+    terminal = os.environ.get('HC_TERMINAL_ID')
     _require(os.environ.get('MAVEN_ROLE') == 'worker' and os.environ.get('MAVEN_TEAM_DIRECTORY') == str(directory)
-             and m.get('terminal') and os.environ.get('HC_TERMINAL_ID') == m['terminal'],
+             and terminal and re.fullmatch(r't[0-9a-z]+', terminal),
+             'Run this inside the assigned worker terminal with its launch environment.')
+    return terminal
+
+
+def _worker_terminal(directory, m):
+    _require(_worker_environment(directory) == m.get('terminal'),
              'Run this inside the assigned worker terminal with its launch environment.')
 
 
@@ -666,7 +684,7 @@ def _submission(action, directory, input_file):
     if input_file is None:
         raw = sys.stdin.buffer.read(DOC_LIMIT + 1)
         _require(len(raw) <= DOC_LIMIT, 'Evidence exceeds 64 KiB. Use protected pointers and minimal summaries.')
-        _require(raw and not raw.isspace(), f'No {action} JSON on stdin. Redirect one UTF-8 JSON object into maven-team {action}, '
+        _require(raw and not raw.isspace(), f'No {action} JSON on stdin. Redirect one UTF-8 JSON object into maven-fleet {action}, '
                               'or use --input-file NAME for a private draft in this case.')
     else:
         _require(input_file not in ('journal.jsonl', 'report.json', REPORT_RECEIPT, OUTPUT_ADDENDUM),
@@ -723,23 +741,118 @@ def require_handback(evidence):
     return report
 
 
-def _worker_command(action, directory, *, input_file=None, before=None):
-    with case.case_lock(directory):
-        try:
-            m = case.load_case(directory)
-        except CoordinationBusy:
-            return {'status': 'blocked', 'error': 'worker_case_busy',
-                    'next_action': 'The bounded wait for the installation or project lock expired before publication. '
-                                   'This invocation published nothing. Let the current operation finish, then submit '
-                                   'the same command and unchanged evidence in the original worker; do not replay the work.'}
-        states = ('launched', 'ready') if action == 'hello' else ('ready',)
-        _require(m['state'] in states, 'Check launch status. Only a verified ready worker can publish evidence.')
-        _scope(directory, m)
-        _worker_terminal(directory, m)
-        if action == 'hello':
-            # Check before observing the terminal: the observation itself needs hc.
-            resolved, missing = _worker_paths(m)
-            if missing:
+_LIVE_RECOVERY = ('Cannot verify the live worker terminal, native session and caller. Have the leader inspect '
+                  'maven-fleet status for this case; do not publish from another process or terminal.')
+_BUSY_RECOVERY = ('The bounded wait for the case, installation or project lock expired before publication. '
+                  'This invocation published nothing. Let the current operation finish, then submit '
+                  'the same command and unchanged evidence in the original worker; do not replay the work.')
+_ALREADY_STARTED = ('This launch already acknowledged release. Check maven-fleet status and checkin with the leader '
+                    'before continuing in this worker. Do not restart the brief or repeat any work.')
+
+
+def _same_launch(launch, current):
+    fields = (*IDS, 'machine', 'profile', 'cwd', 'name', 'brief_sha256', 'required_clis', 'fleet_launch',
+              'launch_id', 'launch_argv', 'resume_boundary')
+    if launch['state'] != 'launching' or launch.get('terminal') is not None:
+        fields += ('terminal', 'terminal_created_at')
+    _require(all(current.get(k) == launch.get(k) for k in fields) and
+             all(not launch.get(k) or current.get(k) == launch[k] for k in ('native_identity', 'session_file')),
+             'Worker launch changed during verification. Do not start work or publish from this terminal.')
+
+
+def _worker_case(action, directory, launch=None, *, startup_deadline=None):
+    m = case.load_case(directory)
+    if startup_deadline is not None and m['state'] == 'launching' and m.get('terminal') is None:
+        # The process can start before the leader records (or recovers) terminal.run.
+        # Observe only this intent; never claim a terminal from the worker's environment.
+        _worker_environment(directory)
+        launch = m
+        while m['state'] == 'launching' and m.get('terminal') is None:
+            remaining = startup_deadline - time.monotonic()
+            _require(remaining > 0, 'No terminal receipt yet. Have the leader recover this launch with maven-fleet status, '
+                     'then repeat hello --wait-ready in this worker. Do not begin work or launch another worker.')
+            time.sleep(min(remaining, 0.5))
+            m = case.private_read(directory, 'manifest.json')
+            _same_launch(launch, m)
+        m = case.load_case(directory)
+    if launch is not None:
+        _same_launch(launch, m)
+    _worker_terminal(directory, m)
+    states = ('launched', 'ready') if action == 'hello' else ('ready',)
+    _require(m['state'] in states, 'Check launch status. Only a verified ready worker can publish evidence.')
+    if action != 'hello' and m.get('fleet_launch'):
+        _require(m.get('start_acknowledged') is True and m.get('native_identity'),
+                 'Wait for maven-fleet hello --wait-ready to acknowledge this launch before publishing evidence.')
+    _scope(directory, m)
+    return m
+
+
+def _observed_identity(m, obs):
+    _require(obs['terminal'] == m['terminal'] and (not m.get('session_file') or obs['session_file'] == m['session_file'])
+             and (obs['observed_name'] == m['name'] or obs['observed_name'] is None and m.get('fleet_launch')),
+             _LIVE_RECOVERY)
+    if not m.get('fleet_launch') and not m.get('native_identity'):
+        return None  # A legacy grant cannot manufacture a native instance pin.
+    identity = {k: obs[k] for k in ('pid', 'start', 'instance')}
+    _require(all(identity.values()) and (not m.get('native_identity') or m['native_identity'] == identity), _LIVE_RECOVERY)
+    return identity
+
+
+def _save_hello(directory, m, obs, context_call_id, resolved):
+    identity = _observed_identity(m, obs)
+    raw = _optional(directory, 'hello.json', DOC_LIMIT)
+    previous = _decode(raw) if raw is not None else None
+    prior = _prior_hello(m) if 'resume_boundary' in m else None
+    doc = {**{k: m[k] for k in (*IDS, 'machine', 'profile', 'cwd', 'brief_sha256')}, 'schema': 1, 'role': 'worker',
+           **{k: obs[k] for k in ('observed_name', 'terminal', 'session_file')},
+           'context_call_id': context_call_id, 'resolved_clis': resolved}
+    if raw is None:
+        _require(prior is None, 'The pinned prior hello is missing. Preserve the case for recovery.')
+    elif prior is not None and previous == prior:
+        _require(_optional(directory, 'report.json', DOC_LIMIT) is None,
+                 'A final report already exists. Preserve the evidence for leader close-out, not a new hello.')
+        _require(prior['context_call_id'] != context_call_id, 'Resumed worker reused an old context call ID.')
+        _require(_optional(directory, 'journal.jsonl', JOURNAL_LIMIT) is not None,
+                 'The prior journal is missing. Preserve the original case for recovery.')
+    else:
+        validate_hello(previous, m)
+        _require(previous['session_file'] == doc['session_file'], 'Existing hello identifies a different native session.')
+        # A grant appearing or disappearing later does not change the original observation.
+        doc['observed_name'] = previous['observed_name']
+        if prior is not None and previous['context_call_id'] != context_call_id:
+            verify_context(m, obs['session_file'], previous['context_call_id'])
+    pin = identity is not None and not m.get('native_identity')
+    if pin:
+        m['native_identity'] = identity
+    validate_hello(doc, m)
+    _require(len(canonical(doc).encode()) + 1 <= DOC_LIMIT, 'Worker hello exceeds the evidence size limit.')
+    if pin:
+        case.save_case(directory, m)  # A nameless hello must never precede its independently observed pin.
+    if raw is None:
+        if _optional(directory, 'journal.jsonl', JOURNAL_LIMIT) is None:
+            case.private_write_bytes(directory, 'journal.jsonl', b'')
+        case.private_create(directory, 'hello.json', doc)
+    elif previous != doc:
+        case.private_write(directory, 'hello.json', doc)
+    if 'worker_path_blocked' in m:
+        del m['worker_path_blocked']
+        case.save_case(directory, m)
+    return doc
+
+
+def _worker_command(action, directory, *, input_file=None, before=None, wait_ready=False):
+    from tools.team_launch import worker_observation
+    deadline = time.monotonic() + 90 if wait_ready else None
+    launch = _worker_case(action, directory, startup_deadline=deadline)
+    if action == 'hello':
+        _require(not wait_ready or launch.get('start_acknowledged') is not True, _ALREADY_STARTED)
+        # Check before observing the terminal: the observation itself needs hc.
+        resolved, missing = _worker_paths(launch)
+        if missing:
+            with case.case_lock(directory):
+                m = _worker_case(action, directory, launch)
+                # An accepted start is irreversible, even if a later shell loses its PATH.
+                _require(m.get('start_acknowledged') is not True, _ALREADY_STARTED)
                 check = {'resolved_clis': resolved, 'missing_clis': missing}
                 changed = m.get('worker_path_blocked') != check or m['state'] != 'launched'
                 if m['state'] == 'ready':
@@ -749,62 +862,41 @@ def _worker_command(action, directory, *, input_file=None, before=None):
                 if changed:
                     case.save_case(directory, m)
                 return result
-        from tools.team_launch import worker_observation
-        try:
-            obs = worker_observation(m)
-        except CollectiveError as exc:
-            return {'status': 'blocked', **{k: m[k] for k in IDS}, **exc.diagnostic(directory, m)}
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            raise EvidenceError('Cannot verify the live terminal, collective grant and native session. Have the leader inspect '
-                                'maven-team status for this case; do not publish from another process or terminal.') from None
-        if action == 'hello':
-            resumed = 'resume_boundary' in m
-            raw = _optional(directory, 'hello.json', DOC_LIMIT)
-            previous = _decode(raw) if raw is not None else None
-            prior = m['prior_launch']['hello'] if resumed else None
-            if resumed and previous == prior:
-                _require(_optional(directory, 'report.json', DOC_LIMIT) is None,
-                         'A final report already exists. Preserve the evidence for leader close-out, not a new hello.')
-            doc = {**{k: m[k] for k in (*IDS, 'machine', 'profile', 'cwd', 'brief_sha256')}, 'schema': 1, 'role': 'worker',
-                   **{k: obs[k] for k in ('observed_name', 'terminal', 'session_file')},
-                   'context_call_id': _worker_context(obs['session_file'], m), 'resolved_clis': resolved}
-            validate_hello(doc, m)
-            _require(len(canonical(doc).encode()) + 1 <= DOC_LIMIT, 'Worker hello exceeds the evidence size limit.')
-            if raw is None:
-                _require(prior is None, 'The pinned prior hello is missing. Preserve the case for recovery.')
-                if _optional(directory, 'journal.jsonl', JOURNAL_LIMIT) is None:
-                    case.private_write_bytes(directory, 'journal.jsonl', b'')
-                case.private_create(directory, 'hello.json', doc)
-            else:
-                if resumed and previous == prior:
-                    _require(prior['context_call_id'] != doc['context_call_id'], 'Resumed worker reused an old context call ID.')
-                    _require(_optional(directory, 'journal.jsonl', JOURNAL_LIMIT) is not None,
-                             'The prior journal is missing. Preserve the original case for recovery.')
-                    case.private_write(directory, 'hello.json', doc)
-                else:
-                    validate_hello(previous, m)
-                    _require(all(previous[k] == v for k, v in doc.items() if k not in ('context_call_id', 'resolved_clis')),
-                             'Existing hello is not the prior launch pinned by the leader.')
-                    if resumed:
-                        verify_context(m, obs['session_file'], previous['context_call_id'])
-                    if previous.get('resolved_clis') != resolved or previous['context_call_id'] != doc['context_call_id']:
-                        case.private_write(directory, 'hello.json', doc)
-            if 'worker_path_blocked' in m:
-                del m['worker_path_blocked']
-                case.save_case(directory, m)
-            return {'status': 'hello', **{k: m[k] for k in IDS}, 'resolved_clis': resolved}
+    elif action != 'journal-ids' and input_file is None:
+        # Never hold the case lock (or let a live observation age) waiting on a pipe.
+        doc = _submission(action, directory, None)
+    # Neither a core call nor a slow native context scan may stall leader release.
+    try:
+        obs = worker_observation(launch)
+    except CollectiveError as exc:
+        return {'status': 'blocked', **{k: launch[k] for k in IDS}, **exc.diagnostic(directory, launch)}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        raise EvidenceError(_LIVE_RECOVERY) from None
+    if action == 'hello':
+        context_call_id = _worker_context(obs['session_file'], launch)
+        with case.case_lock(directory):
+            m = _worker_case(action, directory, launch)
+            _require(not wait_ready or m.get('start_acknowledged') is not True, _ALREADY_STARTED)
+            doc = _save_hello(directory, m, obs, context_call_id, resolved)
+        if wait_ready:
+            return _wait_for_leader(directory, doc, launch=m, until=deadline)
+        return {'status': 'hello', **{k: doc[k] for k in (*IDS, 'resolved_clis')}}
+    with case.case_lock(directory):
+        m = _worker_case(action, directory, launch)
+        _observed_identity(m, obs)
         raw_hello = _optional(directory, 'hello.json', DOC_LIMIT)
-        _require(raw_hello is not None, 'The ready worker hello is missing. Preserve this case and have the leader inspect status.')
-        hello = validate_hello(_decode(raw_hello), m)
+        hello = _current_hello(_decode(raw_hello) if raw_hello is not None else None, m)
+        _require(hello is not None, 'The ready worker hello is missing. Preserve this case and have the leader inspect status.')
         _require(hello['session_file'] == obs['session_file'],
                  'The live native session differs from the verified worker hello. Preserve this case; do not publish.')
         if action == 'journal-ids':
             return _journal_ids(obs['session_file'], m, before)
-        doc = _submission(action, directory, input_file)
+        if input_file is not None:
+            doc = _submission(action, directory, input_file)
         # Accept explicit worker-authored spellings only here, after the live observation.
         # Stored testimony and authority remain canonical and strictly validated.
         if isinstance(doc, dict):
-            if action == 'journal' and doc.get('actor') == obs['observed_name']:
+            if action == 'journal' and doc.get('actor') == m['name']:
                 doc['actor'] = 'worker'
             elif action == 'report' and doc.get('verdict') == 'completed':
                 doc['verdict'] = 'complete'
@@ -894,7 +986,8 @@ def _remote(args, directory):
     home = instance_home()
     project = select_project(args.cwd, home)
     _require(project is not None, 'Select a locally bound project before pulling evidence.')
-    route = read_routes(home, args.observer).get(args.machine)
+    from tools.fleet_routes import verified_route
+    route = verified_route(args.observer, args.machine)
     _require(route and route != 'self', 'No configured remote Herdr route. Check the local machine directory; do not guess an alias.')
 
     def document(name, optional=False):
@@ -947,31 +1040,70 @@ def _page(m, hello, entries, report, publication, offset, more, transport, reviv
     return result
 
 
-_AWAITING_LEADER_ACTION = ('Hello is saved. Ask the leader to check maven-team status for this directory; '
-                           'rerun hello --wait-ready in this worker. Do not start on a timeout.')
+_AWAITING_LEADER_ACTION = ('Hello is saved. Ask the leader to check maven-fleet status for this directory; '
+                           'repeat hello --wait-ready once in this worker. Do not start on a timeout.')
 
 
-def _wait_for_leader(directory, hello, timeout=45):
-    """Observe the leader's verified release without holding the lock it needs."""
-    until = time.monotonic() + timeout
+def _acknowledge(directory, m, hello, until):
+    from tools.team_launch import worker_observation
+    try:
+        obs = worker_observation(m)
+        _observed_identity(m, obs)
+        _require(m['session_file'] == hello['session_file'] == obs['session_file'] and
+                 m.get('observed_name') == hello['observed_name'] and
+                 _worker_context(obs['session_file'], m) == hello['context_call_id'])
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        # Unlike a failed initial observation, this follows hello publication.
+        raise EvidenceError('Hello was saved, but the live session or worker context changed before release. '
+                            'Do not start. Have the leader inspect maven-fleet status for this case.') from None
+    try:
+        with case.case_lock(directory), case.bound_case(directory, active=True) as current:
+            _same_launch(m, current)
+            _worker_terminal(directory, current)
+            _scope(directory, current)
+            _require(current.get('start_acknowledged') is not True, _ALREADY_STARTED)
+            _require(current['state'] == 'ready' and current.get('observed_name') == hello['observed_name'],
+                     'Leader release changed. Check maven-fleet status; do not begin work.')
+            saved = _decode(case.private_bytes(directory, 'hello.json', DOC_LIMIT))
+            _require(_current_hello(saved, current) == hello, 'Worker hello changed before release. Do not begin work.')
+            if time.monotonic() >= until:
+                return False
+            current['start_acknowledged'] = True
+            case.save_case(directory, current)
+            return True
+    except CoordinationBusy:
+        raise EvidenceError('Hello is saved, but the release check could not acquire the case or task lock. '
+                            'Repeat hello --wait-ready in this worker after contention clears. Do not start yet.') from None
+    except OSError:
+        raise EvidenceError('Start acknowledgement is unconfirmed. Check maven-fleet status with the leader '
+                            'before continuing; do not restart the brief or repeat work.') from None
+
+
+def _wait_for_leader(directory, hello, timeout=90, *, launch=None, until=None):
+    """Observe release, then commit this worker's acknowledgement before authorizing work."""
+    if until is None:
+        until = time.monotonic() + timeout
+    result = {k: hello[k] for k in (*IDS, 'resolved_clis')}
     while True:
         m = case.private_read(directory, 'manifest.json')
         _worker_terminal(directory, m)
         _require(all(m.get(key) == hello[key] for key in IDS),
                  'Assignment identity changed during startup. Do not begin work.')
-        if m['state'] == 'ready':
-            # Validate the bound task is still active, not just an old ready marker.
-            with case.bound_case(directory, active=True) as current:
-                _worker_terminal(directory, current)
-                if current['state'] == 'ready':
-                    return {**hello, 'status': 'ready',
-                            'next_action': 'Load normal project context and carry out your staged brief now.'}
-        elif m['state'] != 'launched':
-            raise EvidenceError('This launch is no longer awaiting release. Do not begin work; check with the leader.')
+        if launch is None:
+            launch = m
+        _same_launch(launch, m)
+        _require(m['state'] in ('launched', 'ready'),
+                 'This launch is no longer awaiting release. Do not begin work; check with the leader.')
         remaining = until - time.monotonic()
         if remaining <= 0:
-            return {**hello, 'status': 'awaiting_leader', 'next_action': _AWAITING_LEADER_ACTION}
+            break
+        if m['state'] == 'ready':
+            if not _acknowledge(directory, m, hello, until):
+                break
+            return {**result, 'status': 'ready',
+                    'next_action': 'Load normal project context and carry out your staged brief now. Do not repeat earlier work.'}
         time.sleep(min(remaining, 0.5))
+    return {**result, 'status': 'awaiting_leader', 'next_action': _AWAITING_LEADER_ACTION}
 
 
 def _run(args):
@@ -982,10 +1114,11 @@ def _run(args):
                  'Select the exact absolute assignment/session directory.')
         if action != 'checkin':
             input_file = getattr(args, 'input_file', None)
-            result = _worker_command(action, directory, input_file=input_file, before=getattr(args, 'before', None))
-            if action == 'hello' and getattr(args, 'wait_ready', False) and result['status'] == 'hello':
-                return _wait_for_leader(directory, result)
-            return result
+            try:
+                return _worker_command(action, directory, input_file=input_file, before=getattr(args, 'before', None),
+                                       wait_ready=getattr(args, 'wait_ready', False))
+            except CoordinationBusy:
+                return {'status': 'blocked', 'error': 'worker_case_busy', 'next_action': _BUSY_RECOVERY}
         _require(1 <= args.offset <= MAX_EVENTS + 1 and 1 <= args.limit <= 64, 'Use a one-based offset and a limit of 1–64.')
         if any((args.machine, args.observer, args.cwd, args.assignment_id, args.session_id)):
             return _remote(args, directory)
@@ -1005,7 +1138,7 @@ def _run(args):
 
 
 def register(subparsers):
-    for name, help_text in [('hello', 'Verify the worker PATH, MCP context, terminal, session and granted name.'),
+    for name, help_text in [('hello', 'Verify the worker PATH, MCP context, terminal, native session and any observed grant.'),
                             ('journal', 'Append one sanitized, scoped material event.'),
                             ('journal-ids', 'List the latest 32 public root interaction and tool-call IDs, oldest first; no contents.'),
                             ('report', 'Publish the final sanitized, scoped worker report.'),
@@ -1032,7 +1165,7 @@ def register(subparsers):
         if name == 'journal-ids':
             parser.add_argument('--before', metavar='ID', help='List the preceding page ending just before this native ID.')
         if name == 'hello':
-            parser.add_argument('--wait-ready', action='store_true', help='Wait for leader verification and start the brief when ready.')
+            parser.add_argument('--wait-ready', action='store_true', help='Wait up to 90 seconds for leader verification and acknowledge release once.')
         if name == 'checkin':
             parser.add_argument('--offset', type=int, default=1, help='First journal event (one-based).')
             parser.add_argument('--limit', type=int, default=16, help='At most 1–64 journal events per page.')

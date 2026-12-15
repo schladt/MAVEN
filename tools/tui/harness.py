@@ -114,7 +114,8 @@ def configure_harnesses(ui, home, *, ca_bundle=None, context=''):
                          description=('Select any installed harnesses, or leave all unchecked to skip. '
                                       'Recorded destinations are retained; new selections use default profiles. Differing MAVEN '
                                       'entries and unrelated files will be preserved. Exact installer-owned obsolete '
-                                      'hooks are retired. No credentials are copied.'),
+                                      'hooks are retired. The standard OMP profile includes the MAVEN fleet '
+                                      'extension for bound projects. No credentials are copied.'),
                          submit='Review selected / Skip', back=True)
         if values is None:
             return result
@@ -166,7 +167,7 @@ def configure_harnesses(ui, home, *, ca_bundle=None, context=''):
                 _launcher_owned(home, prior, launcher_repair)
             if ca_bundle is None and os.environ.get('AWS_CA_BUNDLE'):
                 ca_bundle = Path(os.environ['AWS_CA_BUNDLE']).expanduser().absolute()
-            profile_options = dict(ca_bundle=ca_bundle, statusline=statusline and 'claude' in available,
+            profile_options = dict(ca_bundle=ca_bundle, statusline=statusline and 'claude' in available, verify_launcher=True,
                                    paths={name: destinations[name] for name in available if name in destinations})
             changes = integration_plan(home, available, **profile_options)
             skills, retired, ready_roots = skill_cutover_plan(home, roots, conflicts=conflicts)

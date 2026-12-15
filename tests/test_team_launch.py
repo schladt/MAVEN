@@ -1,5 +1,6 @@
 """No live lookups: synthetic Herdr connection, collective claims and local transcript files."""
 from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from threading import Barrier
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -14,6 +16,7 @@ from uuid import uuid4
 from team_home_fixture import configure_addresses
 from tools import team_launch as launch
 from tools import team_case as case
+from tools import fleet_identity, team_work
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.turn_memory import LocalApplication
@@ -38,7 +41,7 @@ class LaunchTests(TestCase):
         brief = self.base / 'brief'
         brief.write_text('Review synthetic shape')
         self.args = SimpleNamespace(cwd=str(self.cwd), project=self.project, assignment=self.task, machine='fake-core',
-                                    nickname='mac', slug=None, profile='sample', brief_file=str(brief), placement='workers')
+                                    nickname='mac', slug=None, profile='sample', brief_file=str(brief), wait_seconds=0)
         os.environ.pop('HC_TERMINAL_ID', None)  # Host shell must never identify a synthetic leader.
         self.layout = {'spaces': [{'id':'sp1', 'folder':str(self.cwd), 'tabs':[
             {'id':'tab1', 'name':'leader', 'root':{'id':'tab1', 'type':'row', 'children':[
@@ -49,7 +52,7 @@ class LaunchTests(TestCase):
         for directory in (self.owner_bin, self.maven_bin):
             directory.mkdir(parents=True)
         for name in launch.REQUIRED_CLIS:
-            command = (self.maven_bin if name in ('omp', 'maven-team') else self.owner_bin) / name
+            command = (self.maven_bin if name in ('omp', 'maven-fleet') else self.owner_bin) / name
             # Only the native lease probe may run; the Herdr connection is a protocol fixture.
             command.write_text('#!/bin/sh\n' + ('[ "$1 $2" = "session lease" ] || exit 1\n'
                                'echo \'{"held":[],"unknown":[]}\'\n' if name == 'omp' else 'exit 1\n'))
@@ -67,7 +70,8 @@ class LaunchTests(TestCase):
         if op == 'doc.get':
             return {'version':self.version, 'value':deepcopy(self.layout)}
         if op == 'doc.set':
-            self.assertEqual(params['version'], self.version)
+            if params['version'] != self.version:
+                raise launch.CoreError('conflict')
             self.version += 1
             self.layout = deepcopy(params['value'])
             return {'version':self.version}
@@ -105,7 +109,7 @@ class LaunchTests(TestCase):
         self.assertEqual(len(entries), len(set(entries)))
         self.assertTrue({'/opt/homebrew/bin', '/usr/bin', '/bin'} <= set(entries))
         for name in launch.REQUIRED_CLIS:
-            expected = (self.maven_bin if name in ('omp', 'maven-team') else self.owner_bin) / name
+            expected = (self.maven_bin if name in ('omp', 'maven-fleet') else self.owner_bin) / name
             self.assertEqual(shutil.which(name, path=path), str(expected))
         argv = request['argv']
         self.assertEqual(argv[:10], ['/bin/sh', '-c', 'umask 077; exec "$@"', 'maven-worker', str(self.maven_bin/'omp'),
@@ -123,11 +127,11 @@ class LaunchTests(TestCase):
     def test_legacy_resume_refreshes_path_not_storage_or_profile(self):
         # Simulate the pre-S4.2 staging format: no required_clis on its manifest or hello.
         with patch('tools.team_revival.stage', return_value=None):
-            directory, old = self.resumable_case()
+            directory, old = self.resumable_case(legacy=True)
         self.assert_launch_path(directory, '--session-id', old['session_id'])
         caller_bin = self.base / 'login bin'
         caller_bin.mkdir()
-        args = SimpleNamespace(directory=directory)
+        args = SimpleNamespace(directory=directory, wait_seconds=0)
         with patch.dict(os.environ, PI_CODING_AGENT_DIR=str(self.base/'unrelated')):
             self.assertIn('original OMP profile and storage', launch.resume(args)['reason'])
         with patch.dict(os.environ, PATH=f':relative:{caller_bin}:.:{caller_bin}'):
@@ -136,6 +140,23 @@ class LaunchTests(TestCase):
         self.assertEqual(self.assert_launch_path(directory, '--resume', old['session_file'])[0], str(caller_bin))
         new = case.load_case(directory)
         self.assertEqual((new['omp_environment'], new['session_id']), (old['omp_environment'], old['session_id']))
+
+    def test_old_cli_hello_resumes_without_mutating_the_task_claim_or_requiring_an_old_executable(self):
+        def legacy_stage(_core, manifest, _brief):
+            manifest['required_clis'] = ['hc', 'herdr-app', 'omp', 'maven-team', 'jq']
+        with patch('tools.team_revival.stage', side_effect=legacy_stage):
+            directory, old = self.resumable_case(legacy=True)
+        prior = case.private_read(directory, 'hello.json')
+        self.assertIn('maven-team', prior['resolved_clis'])
+        self.assertIsNone(shutil.which('maven-team', path=launch.worker_path()))
+        result = launch.resume(SimpleNamespace(directory=directory, wait_seconds=0))
+        self.assertEqual(result['terminal'], 't2', result)
+        current = case.load_case(directory)
+        self.assertEqual(current['prior_launch']['hello'], prior)
+        self.assertEqual(current['required_clis'], old['required_clis'])
+        self.assertEqual(launch.required_clis(current), [*launch.REQUIRED_CLIS, 'jq'])
+        self.assertFalse(current['start_acknowledged'])
+        self.assertIn('maven-fleet hello', current['launch_argv'][-1])
 
     def test_first_spawn_claims_slug_from_binding_then_keeps_it_after_rename(self):
         from tools.project import load_project, save_project_name
@@ -162,7 +183,7 @@ class LaunchTests(TestCase):
     @patch.dict(os.environ, MAVEN_ROLE='worker')
     def test_lost_response_recovers_without_replaying_launch_or_guessing_a_name(self):
         first = launch.spawn(self.args)
-        self.assertEqual((first['status'], first['state'], first['terminal']), ('hold', 'launching', None))
+        self.assertEqual((first['status'], first['state'], first['terminal']), ('hold', 'launched', 't1'))
         second = launch.spawn(self.args)
         self.assertEqual((second['status'], second['state'], second['terminal'], second['observed_name']),
                          ('hold','launched','t1',None))
@@ -170,6 +191,35 @@ class LaunchTests(TestCase):
         self.row = None
         self.assertEqual(launch.spawn(self.args)['status'], 'hold')
         self.assertEqual(self.launched, 1)
+
+    def test_lost_run_with_no_unique_receipt_does_not_retry_even_after_restart(self):
+        def uncertain(op, **kw):
+            if op == 'terminal.list':
+                return {'terminals': []}
+            return self.reply(op, **kw)
+        self.calls.side_effect = uncertain
+        first = launch.spawn(self.args)
+        self.assertEqual((first['state'], first['terminal']), ('launching', None))
+        again = launch.spawn(self.args)
+        self.assertEqual((again['status'], again['terminal'], self.launched), ('hold', None, 1))
+        self.calls.side_effect = self.reply
+        recovered = launch.status(SimpleNamespace(directory=again['directory']))
+        self.assertEqual((recovered['session_id'], recovered['terminal'], self.launched), (first['session_id'], 't1', 1))
+
+    def test_cancel_after_hello_does_not_release_or_start(self):
+        directory = Path(launch.spawn(self.args)['directory'])
+        m = case.load_case(directory)
+        proof = self.proof(m, self.native_session(m))
+        with patch.object(launch, '_process_start', return_value='now'), \
+                patch.object(fleet_identity, 'observe', return_value=proof):
+            self.assertEqual(self.worker_hello(directory)['status'], 'hello')
+            with LocalApplication().local(self.cwd, project_id=self.project) as store:
+                token = store.orient()['token']
+                data = store.lookup(self.task, token)['record']['data']
+                local_write(store, token, 'task', dict(data, state='cancelled'), 'Stop assignment', record_id=self.task)
+            result = launch.status(SimpleNamespace(directory=directory))
+            self.assertEqual((result['status'], result['state'], result['start_acknowledged']), ('hold', 'launched', False))
+            self.assertFalse(case.load_case(directory).get('ever_ready'))
 
     def test_missing_layout_blocks_spawn_and_uncertain_pane_commit_recovers_without_relaunch(self):
         self.lose_reply = False
@@ -187,7 +237,7 @@ class LaunchTests(TestCase):
         self.calls.side_effect = lost_commit
         held = launch.spawn(self.args)
         self.assertEqual((held['status'], held['terminal'], held['placement']), ('hold', 't1', None))
-        self.assertIn('rerun maven-team status', held['next_action'])
+        self.assertIn('rerun maven-fleet status', held['next_action'])
         recovered = launch.status(SimpleNamespace(directory=held['directory']))
         self.assertEqual(recovered['placement']['tab'], self.layout['spaces'][0]['tabs'][1]['id'])
         self.assertEqual((self.launched, self.version), (1, 2))
@@ -242,22 +292,106 @@ class LaunchTests(TestCase):
             claim('sample',3,0,103,False)
             self.assertEqual(launch._occupied(self.base,'test','mac'), {1,3})
 
-    def test_late_registration_recovers_same_worker_only_with_current_exact_grant_and_hello(self):
-        from tools import team_work
+    def proof(self, m, path):
+        return {'pid': 101, 'instance': str(uuid4()), 'role': 'worker', 'session_id': m['session_id'],
+                'session_file': str(path), 'terminal': m['terminal'], 'profile': m['profile'], 'cwd': m['cwd']}
+
+    def worker_hello(self, directory, wait=False):
+        m = case.load_case(directory)
+        args = SimpleNamespace(directory=str(directory), work_action='hello', wait_ready=wait)
+        with patch.dict(os.environ, MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(directory),
+                        HC_TERMINAL_ID=m['terminal'], PATH=launch.worker_path()), \
+                patch('tools.team_revival._caller_pid', return_value=True):
+            return team_work._run(args)
+
+    def test_new_worker_needs_active_session_proof_not_a_header_or_stale_incarnation(self):
         self.lose_reply = False
         initial = launch.spawn(self.args)
         directory = Path(initial['directory'])
         m = case.load_case(directory)
-        args = SimpleNamespace(directory=str(directory), work_action='hello')
-        def hello():
-            with patch.dict(os.environ, MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(directory),
-                            HC_TERMINAL_ID=m['terminal'], PATH=launch.worker_path()):
-                return team_work._run(args)
+        path = self.native_session(m)
+        proof = self.proof(m, path)
+        self.assertEqual(initial['waiting_for'], 'hello')
+        with patch.object(launch, '_process_start', return_value='now'), \
+                patch.object(fleet_identity, 'observe') as native:
+            for other in (None, proof | {'pid': 102}, proof | {'role': 'leader'},
+                          proof | {'session_id': str(uuid4())}, proof | {'profile': 'other'},
+                          proof | {'terminal': 't2'}, proof | {'session_file': str(self.args.brief_file)}):
+                with self.subTest(proof=other):
+                    native.return_value = other
+                    self.assertEqual(self.worker_hello(directory)['status'], 'blocked')
+                    self.assertFalse((directory/'hello.json').exists())
+            native.return_value = proof
+            with patch('tools.team_revival._caller_pid', return_value=False), self.assertRaises(ValueError):
+                launch.worker_observation(m)
+            self.assertEqual(self.worker_hello(directory)['status'], 'hello')
+            native.return_value = proof | {'instance': str(uuid4())}
+            self.assertEqual(launch.status(SimpleNamespace(directory=directory))['status'], 'hold')
+            self.assertEqual(case.load_case(directory)['state'], 'launched')
+            native.return_value = proof
+            with patch.dict(os.environ, MAVEN_ROLE='worker'):
+                self.assertIn('leader', launch.status(SimpleNamespace(directory=directory))['reason'])
+            self.assertEqual(launch.status(SimpleNamespace(directory=directory))['waiting_for'], 'start_acknowledgement')
+            self.assertEqual(self.worker_hello(directory, wait=True)['status'], 'ready')
+            final = launch.spawn(self.args)
+            self.assertTrue(final['start_acknowledged'])
+            self.assertFalse(final['collective_available'])
+            self.assertEqual((final['status'], final['session_id'], self.launched), ('ready', initial['session_id'], 1))
+            native.return_value = None
+            self.assertEqual(launch.status(SimpleNamespace(directory=directory))['status'], 'hold')
+            self.assertEqual(case.load_case(directory)['state'], 'ready')
 
-        self.assertEqual((initial['status'], initial['error']), ('hold', 'collective_presence_missing'))
-        self.assertIn('/collective', initial['next_action'])
-        self.assertEqual(hello()['error'], 'collective_presence_missing')
+    def test_delayed_hello_lost_run_reply_and_leader_restart_recover_one_accepted_launch(self):
+        self.args.wait_seconds = 5
+        observed = []
+        def transit(_delay):
+            directory = next((self.cwd/'.maven/team'/self.task).iterdir())
+            with case.case_lock(directory, timeout=0):
+                m = case.load_case(directory)
+            if m['state'] == 'launched':
+                native.return_value = self.proof(m, self.native_session(m))
+                observed.append(self.worker_hello(directory)['status'])
+            elif m['state'] == 'ready':
+                observed.append(self.worker_hello(directory, wait=True)['status'])
+            else:
+                self.fail('Unexpected generation before worker startup')
+        with patch.object(launch, '_process_start', return_value='start'), \
+                patch.object(fleet_identity, 'observe') as native, patch.object(launch.time, 'sleep', side_effect=transit):
+            ready = launch.spawn(self.args)
+            again = launch.spawn(self.args)
+        self.assertEqual(observed, ['hello', 'ready'])
+        self.assertEqual((ready['status'], again, self.launched), ('ready', ready, 1))
+        self.assertEqual((ready['placement']['mode'], len(self.layout['spaces'][0]['tabs'])), ('tab', 2))
+        self.assertTrue(ready['start_acknowledged'])
+        self.assertFalse(any(c.args[0] == 'terminal.keys' for c in self.calls.call_args_list))
 
+    def test_concurrent_dispatchers_reserve_once_and_never_hold_a_case_lock_over_launch(self):
+        self.lose_reply = False
+        rendezvous = Barrier(2)
+        original = launch.team_placement.plan
+        def simultaneous(*args):
+            plan = original(*args)
+            rendezvous.wait(timeout=5)
+            return plan
+        def reply(op, **kw):
+            if op == 'terminal.run':
+                d = Path(kw['env']['MAVEN_TEAM_DIRECTORY'])
+                with case.case_lock(d):
+                    self.assertEqual(case.load_case(d)['state'], 'launching')
+            return self.reply(op, **kw)
+        self.calls.side_effect = reply
+        with patch.object(launch.team_placement, 'plan', side_effect=simultaneous), ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(launch.spawn, (self.args, self.args)))
+        self.assertEqual(self.launched, 1)
+        self.assertEqual(results[0]['session_id'], results[1]['session_id'])
+        receipt = launch.spawn(self.args)
+        self.assertEqual((receipt['terminal'], len(self.layout['spaces'][0]['tabs'])), ('t1', 2))
+
+    def test_missing_collective_is_distinct_from_a_conflicting_identity(self):
+        self.lose_reply = False
+        directory = Path(launch.spawn(self.args)['directory'])
+        m = case.load_case(directory)
+        proof = self.proof(m, self.native_session(m))
         scope = self.base / '.agent-collective' / 'sample'
         names = scope / 'names'
         names.mkdir(parents=True)
@@ -265,33 +399,25 @@ class LaunchTests(TestCase):
         row = claim | {'v':2, 'where':{'herdr':{'terminal':m['terminal']}}}
         def presence(name, **changes):
             (scope/'101.json').write_text(json.dumps(row | {'callsign':name} | changes))
-
-        # A real extension can suffix even a maximum-length requested name.
-        other = 'abcdefghijklmnopqrstuvwx-002'
-        presence(other)
-        (names/other).write_text(json.dumps(claim))
-        with patch.object(launch, '_process_start', return_value='now'):
-            for result in (launch.status(args), hello()):
-                self.assertEqual((result['error'], result['observed_name']), ('collective_grant_mismatch', other))
-                self.assertIn('/callsign ' + m['name'], result['next_action'])
-
-        presence(m['name'], sessionId=str(uuid4()))
-        self.assertEqual(launch.status(args)['error'], 'collective_identity_conflict')
-        presence(m['name'])
-        self.assertEqual(hello()['error'], 'collective_claim_inactive')  # Presence alone, no claim.
-        (names/m['name']).write_text(json.dumps(claim))
-        with patch.object(launch, '_process_start', return_value='reused'):
-            stale = launch.status(args)
-            self.assertEqual((stale['error'], stale['observed_name']), ('collective_claim_inactive', None))
-        self.assertFalse((directory/'hello.json').exists())
-
-        self.native_session(m)
-        with patch.object(launch, '_process_start', return_value='now'):
-            self.assertIn('waiting for the worker hello', launch.status(args)['reason'])
-            self.assertEqual(hello()['status'], 'hello')
+        with patch.object(launch, '_process_start', return_value='now'), \
+                patch.object(fleet_identity, 'observe', return_value=proof):
+            other = 'abcdefghijklmnopqrstuvwx-002'
+            presence(other)
+            (names/other).write_text(json.dumps(claim))
+            self.assertEqual(self.worker_hello(directory)['error'], 'collective_grant_mismatch')
+            presence(m['name'], sessionId=str(uuid4()))
+            self.assertEqual(self.worker_hello(directory)['error'], 'collective_identity_conflict')
+            presence(m['name'])
+            (names/m['name']).write_text(json.dumps(claim))
+            self.assertEqual(self.worker_hello(directory)['status'], 'hello')
+            (scope/'101.json').unlink()
+            args = SimpleNamespace(directory=directory)
+            self.assertEqual(launch.status(args)['waiting_for'], 'start_acknowledgement')
+            self.assertEqual(self.worker_hello(directory, wait=True)['status'], 'ready')
             ready = launch.status(args)
-        self.assertEqual((ready['status'], ready['observed_name']), ('ready', m['name']))
-        self.assertEqual((ready['session_id'], ready['terminal'], self.launched), (initial['session_id'], initial['terminal'], 1))
+            self.assertEqual((ready['status'], ready['observed_name'], ready['collective_available']),
+                             ('ready', m['name'], False))
+            self.assertEqual(case.load_case(directory)['observed_name'], m['name'])
 
     def test_transcript_must_bind_header_not_filename_or_user_text(self):
         self.lose_reply = False
@@ -317,9 +443,13 @@ class LaunchTests(TestCase):
         case.private_create(directory,'hello.json',hello | {'schema':1,'role':'worker','observed_name':m['name'],
                                                             'session_file':str(path),'context_call_id':'from-chat',
                                                             'resolved_clis':{n:'/fixture/'+n for n in m['required_clis']}})
-        with patch.object(launch,'_peer',return_value=m['name']):
+        proof = self.proof(m, path)
+        m['native_identity'] = {'pid': 101, 'start': 'now', 'instance': proof['instance']}
+        case.save_case(directory, m)
+        with patch.object(launch,'_peer',return_value=m['name']), patch.object(launch, '_process_start', return_value='now'), \
+                patch.object(fleet_identity, 'observe', return_value=proof):
             result = launch.status(SimpleNamespace(directory=directory))
-        self.assertEqual((result['status'],result['observed_name']),('hold',m['name']))
+        self.assertEqual(result['status'],'hold')
         self.assertIn('maven_context',result['reason'])
 
     def native_session(self, m):
@@ -335,12 +465,19 @@ class LaunchTests(TestCase):
         path.chmod(0o600)
         return path
 
-    def resumable_case(self):
+    def resumable_case(self, *, legacy=False):
         self.lose_reply = False
         directory = Path(launch.spawn(self.args)['directory'])
         m = case.load_case(directory)
         path = self.native_session(m)
         m.update(state='resumable',reason='Paused',next_step='Review results',observed_name=m['name'],session_file=str(path))
+        if legacy:
+            del m['fleet_launch'], m['start_acknowledged']
+            m['launch_argv'][-1] = m['launch_argv'][-1].replace('maven-fleet', 'maven-team')
+            self.row['argv'] = list(m['launch_argv'])
+        else:
+            m['native_identity'] = {'pid': 101, 'start': 'then', 'instance': str(uuid4())}
+            m['start_acknowledged'] = True
         case.save_case(directory,m)
         hello = {key:m[key] for key in ('schema','project_id','assignment_id','session_id','machine','profile','cwd',
                                         'brief_sha256','terminal','observed_name','session_file')}
@@ -355,12 +492,12 @@ class LaunchTests(TestCase):
         directory, old = self.resumable_case()
         hello = (directory/'hello.json').read_bytes()
         self.lose_reply = True
-        args = SimpleNamespace(directory=directory)
+        args = SimpleNamespace(directory=directory, wait_seconds=0)
         with patch('tools.team_close._lease') as lease, patch.object(launch,'_peer',return_value=old['name']):
             first = launch.resume(args)
             second = launch.resume(args)
         self.assertTrue(lease.called)
-        self.assertEqual((first['status'],first['terminal'],second['status'],second['terminal']),('hold',None,'hold','t2'))
+        self.assertEqual((first['status'],first['terminal'],second['status'],second['terminal']),('hold','t2','hold','t2'))
         self.assertEqual(self.launched,2)
         new = case.load_case(directory)
         self.assertEqual((old['session_id'],old['assignment_id'],old['number']),
@@ -379,9 +516,20 @@ class LaunchTests(TestCase):
             launch.remove_terminal(new)
         self.assertIn('t1',self.prior_rows)
 
+    def test_resume_does_not_hold_case_locks_across_native_probes_or_adopt_changed_evidence(self):
+        directory, m = self.resumable_case()
+        def inspect(*_):
+            with case.case_lock(directory.parent, timeout=0), case.case_lock(directory, timeout=0):
+                case.save_case(directory, m | {'state': 'incomplete'})
+        with patch('tools.team_close.verify_stopped_session', side_effect=inspect):
+            outcome = launch.resume(SimpleNamespace(directory=directory, wait_seconds=0))
+        self.assertEqual(outcome['status'], 'hold')
+        self.assertIn('changed', outcome['reason'])
+        self.assertEqual((self.launched, case.load_case(directory)['state']), (1, 'incomplete'))
+
     def test_never_resume_frozen_report_active_lease_or_unverified_previous_terminal(self):
         directory,m = self.resumable_case()
-        args = SimpleNamespace(directory=directory)
+        args = SimpleNamespace(directory=directory, wait_seconds=0)
         case.private_create(directory,'report.json',{'frozen':True})
         self.assertIn('final report',launch.resume(args)['reason'])
         self.assertTrue((directory/'report.json').is_file())
