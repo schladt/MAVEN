@@ -19,7 +19,7 @@ from .address_names import occupied_workers
 from .project import instance_home
 from .coordination import CoordinationBusy
 from .reconcile_records import record_uuid
-from .team_case import (TeamInputError, assignment_path, bound_case, case_lock, init_case,
+from .team_case import (TeamInputError, _regular, assignment_path, bound_case, case_lock, init_case,
                         load_case, private_bytes, private_read, save_case)
 from .team_policy import is_worker
 
@@ -469,19 +469,12 @@ def _launch_intent(directory, m, selector):
               f'In this worker connection call maven_context with exact cwd {m["cwd"]} and view="receipt" '
               f'(through bash, run exactly: mcp__maven_context {shlex.quote(m["cwd"])} --view receipt). '
               f'Then run maven-fleet hello --wait-ready --directory {shlex.quote(str(directory))}. '
-              'Only when it returns ready, load normal context and immediately carry out your brief. '
-              'No separate start message is needed. On awaiting_leader repeat only the same hello wait once. '
-              'Otherwise follow next_action; never start on a timeout or repeat prior work. '
-              'Use normal MAVEN tools within your scope, including direct local memory capture. '
-              'Owner approvals, grants and evidence checks still apply. Leave all database reconcile operations, '
-              'including inspect and verify, to the leader. '
-              f'Your staged brief is {directory / "brief.md"}. For routine completed work run '
-              f'maven-fleet report --directory {shlex.quote(str(directory))} --summary "what you verified" '
-              'with --output relative/path to check a deliverable. Use the team skill for exceptions. '
-              'After publication reply with your summary. On "Confirm exit request UUID." only if nothing is pending, run '
-              f'maven-fleet ready-to-exit --directory {shlex.quote(str(directory))} --request-id UUID --nothing-pending '
-              'with that ID and reply "Ready to exit." Leave the terminal open. '
-              'Do not use terminal input to rename yourself.')
+              'Only when it returns ready, load normal context and carry out the staged brief. '
+              'On awaiting_leader repeat only the same hello wait once. Otherwise follow next_action; '
+              'never start on a timeout or repeat prior work. Owner approvals and grants still apply. '
+              'Save local project results normally; leave database reconcile to the leader. '
+              f'Your brief is {directory / "brief.md"}. End your turn with a plain-language summary of results, '
+              'output paths, checks and anything still pending. Leave this terminal open for the leader.')
     if m.get('prior_launch'):
         prompt += ' This is a resumed session: obtain a new worker context result; do not replay earlier actions.'
     # OMP submits positionals in order after interactive startup; these must be separate messages.
@@ -569,7 +562,7 @@ def _launch_leader(call, m, *, spawning=False, managed=False):
 
 
 def _status(directory, m, call):
-    """One observed transition. Never hold the worker's publication lock over a core call."""
+    """One observed transition. Never hold the worker's case lock over a core call."""
     from .team_work import path_blocked, validate_hello, verify_context
 
     if m['state'] == 'launching' and not m.get('terminal'):
@@ -582,7 +575,7 @@ def _status(directory, m, call):
         return _hold(directory, m, 'Assignment is not in a launchable or active state')
     row = _observed(call, m)
     if not row or row['state'] != 'live':
-        return _hold(directory, m, 'Worker terminal absent or exited; inspect close-out evidence')
+        return _hold(directory, m, 'Worker terminal absent or exited; inspect the original worker')
     terminal_status = (row.get('status') or {}).get('state')
     if m.get('placement') and not m.get('placement_receipt'):
         try:
@@ -744,9 +737,60 @@ def spawn(args):
     return _drive(directory, m, deadline)
 
 
+def verify_stopped_session(directory, m):
+    """Verify the native session needed for resume, never for ordinary close."""
+    if directory != assignment_path(m['cwd'], m['assignment_id'], m['session_id']):
+        raise TeamInputError('Select the original stopped assignment directory.')
+    if is_agy(m):
+        from . import fleet_agy
+        fleet_agy._check_history_root(m)
+        session = fleet_agy._transcript(m, m['conversation_id'])
+        if (str(session) != m['session_file'] or session.resolve(strict=True) != session):
+            raise TeamInputError('Restore the original Antigravity conversation path before resuming.')
+        fleet_agy.verify_resumable(m)
+        return str(session)
+    session = _session_file(m)
+    if session != m['session_file']:
+        raise TeamInputError('The original OMP session path changed.')
+    _lease(m, session)
+    return session
+
+
+def _lease(m, session):
+    """Check native leases without interpreting or retaining the conversation."""
+    exe = shutil.which('omp', path=worker_path())
+    if not exe or exe != m['worker_omp'] or not Path(exe).is_absolute():
+        raise TeamInputError('Restore the verified OMP executable before resuming.')
+    if m.get('route'):
+        from .fleet_catalog import verify_worker
+        verify_worker(Path(m['home']), m)
+    allowed = {'HOME', 'PI_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'OMP_PROFILE', 'PI_PROFILE',
+               'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR'}
+    if not m['omp_environment'].keys() <= allowed:
+        raise TeamInputError('The stored OMP environment contains unexpected variables.')
+    ids = [m['session_id']]
+    artifacts = Path(session).with_suffix('')
+    if os.path.lexists(artifacts):
+        for path in _safe_dir(artifacts).rglob('*'):
+            if path.is_symlink() or path.name.endswith('.jsonl.gz'):
+                raise TeamInputError('Cannot verify leases in the original OMP session tree.')
+            if path.suffix != '.jsonl':
+                continue
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                _regular(os.fstat(stream.fileno()))
+                header = json.loads(stream.readline(65536))
+                if header.get('type') == 'title':
+                    header = json.loads(stream.readline(65536))
+            if header.get('type') == 'session':
+                ids.append(record_uuid(header['id']))
+    result = subprocess.run([exe, 'session', 'lease', '--json', '--', *ids], env=lease_environment(m),
+                            cwd=m['cwd'], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False)
+    if result.returncode or json.loads(result.stdout) != {'held': [], 'unknown': []}:
+        raise TeamInputError('The original OMP session or a child has a live or unknown lease.')
+
+
 def resume(args):
-    from .team_close import verify_stopped_session
-    from .team_work import pin_resume_boundary, read_evidence, verify_context
+    from .team_work import _current_hello, pin_resume_boundary, verify_context
     deadline = _deadline(args, 90)
     directory = Path(args.directory)
     m = load_case(directory)
@@ -757,8 +801,6 @@ def resume(args):
     try:
         if not m.get('reason') or not m.get('next_step'):
             raise ValueError('Missing retained reason or next step; do not resume')
-        if os.path.lexists(directory/'report.json') or os.path.lexists(directory/'close-evidence.json'):
-            raise ValueError('A final report or close review already exists; complete close-out, not a resume.')
         if m.get('prior_launch') and not m['prior_launch']['retired']:
             raise ValueError('Prior cutover is incomplete; inspect its terminal and receipt before proceeding.')
         with _core(m['machine']) as call:
@@ -776,35 +818,30 @@ def resume(args):
             path = worker_path()
             # Read-only native probes can wait on omp. Keep the retained assignment
             # intact; reserve only after rechecking every launch input under lock.
-            verify_stopped_session(directory, m)
-            session = m['session_file'] if is_agy(m) else _session_file(m)
-            if session != m.get('session_file'):
-                raise ValueError('The native resume path no longer matches the prior launch.')
+            session = verify_stopped_session(directory, m)
             with case_lock(directory):
-                evidence = read_evidence(directory, m)
-            hello = evidence['hello']
-            if evidence['report'] or not hello or hello['observed_name'] != m.get('observed_name'):
-                raise ValueError('No verified hello for the previous launch; retain the session for close-out.')
-            verify_context(m, session, hello['context_call_id'])
-            if is_agy(m):
-                from . import fleet_agy, fleet_agy_history
-                evidence_path = fleet_agy_history.history_path(m)
-                boundary = pin_resume_boundary(session, m)
-            else:
-                evidence_path = Path(session)
-                boundary = pin_resume_boundary(session)
+                hello = _current_hello(private_read(directory, 'hello.json'), m)
+            if not hello or hello['session_file'] != session:
+                raise ValueError('No matching previous hello; retain the session for close-out.')
+            evidence_path = Path(session)
             stamp = evidence_path.lstat()
+            native = is_agy(m)
+            if native:
+                from . import fleet_agy
+                boundary = None  # A new agy launch obtains its own MCP receipt.
+            else:
+                verify_context(m, session, hello['context_call_id'])
+                boundary = pin_resume_boundary(session)
             old = _observed(call, m)
             if not old or old['state'] != 'finished':
                 raise ValueError('The retained terminal changed during verification; do not resume.')
             _launch_leader(call, m)
+            from .team_exit import active_holds
             with case_lock(directory.parent), case_lock(directory), bound_case(directory, active=True) as current:
                 live = evidence_path.lstat()
-                if (current != m or os.path.lexists(directory/'close-evidence.json')
-                        or os.path.lexists(directory.parent / (m['session_id'] + '.close.json'))
-                        or read_evidence(directory, current) != evidence
-                        or (live.st_dev, live.st_ino, live.st_size, live.st_ctime_ns) !=
-                           (boundary['dev'], boundary['ino'], boundary['size'], stamp.st_ctime_ns)):
+                if (current != m or active_holds(directory)
+                        or _current_hello(private_read(directory, 'hello.json'), current) != hello
+                        or not os.path.samestat(live, stamp) or live.st_ctime_ns != stamp.st_ctime_ns):
                     raise ValueError('Retained launch changed. Inspect this assignment before resuming.')
                 if m.get('prior_launch'):
                     m.setdefault('launch_history', []).append(m['prior_launch'])
@@ -815,11 +852,13 @@ def resume(args):
                                          placement_receipt=m.pop('placement_receipt', None))
                 m['placement'] = target
                 m.pop('worker_path_blocked', None)
-                m.update(launch_id=str(uuid4()), resume_boundary=boundary, terminal=None, terminal_created_at=None,
-                         observed_name=None)
-                if is_agy(m):
+                m.pop('exit_attempt', None)
+                m.update(launch_id=str(uuid4()), terminal=None, terminal_created_at=None, observed_name=None)
+                if native:
+                    m.pop('resume_boundary', None)
                     fleet_agy.prepare(directory, m, path, resume=True)
                 else:
+                    m['resume_boundary'] = boundary
                     _launch_intent(directory, m, ['--resume', session])
             m = _run_worker(call, directory, m, path)
     except (ValueError, OSError, CoordinationBusy, subprocess.SubprocessError) as exc:

@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -236,7 +237,7 @@ class LaunchTests(TestCase):
 
     def test_interactive_agy_lost_launch_reply_pinned_hello_permission_hold_and_ack(self):
         self.registered(managed=True)
-        from tools import fleet_agy, fleet_agy_history
+        from tools import fleet_agy
         home = self.maven_bin.parent.parent
         for path in (self.maven_bin/'python', self.owner_bin/'agy'):
             path.write_text('#!/bin/sh\nexit 1\n')
@@ -260,14 +261,15 @@ class LaunchTests(TestCase):
         path.parent.mkdir(parents=True)
         path.write_text('{"opaque":"synthetic native data"}\n')
         path.chmod(0o600)
-        hook = dict(cwd=m['cwd'], rootConversationId=conversation, conversationId=conversation, transcriptPath=str(path))
-        fleet_agy_history.record(directory, m, {**hook, 'hookEventName':'SessionStart'})
-        hook.update(stepIdx=1, toolCall=dict(id='context', name='mcp_maven_maven_context', args=dict(cwd=m['cwd'])))
-        fleet_agy_history.record(directory, m, {**hook, 'hookEventName':'PreToolUse'})
-        context = dict(status='consulted', team_role='worker', active=dict(root=m['cwd'], project_id=m['project_id']))
-        fleet_agy_history.record(directory, m, {**hook, 'hookEventName':'PostToolUse', 'result': json.dumps(context)})
         evidence = dict(pid=101, start='now', instance=str(uuid4()), conversation_id=conversation, session_file=str(path),
                         observed_name=None, terminal=m['terminal'], status='working', turn=0)
+        case.private_create(directory, fleet_agy._record_name(m), {
+            **{k: m[k] for k in ('launch_id','session_id','terminal','terminal_created_at')},
+            'token_sha256': hashlib.sha256(m['agy_token'].encode()).hexdigest(),
+            'identity': {k: evidence[k] for k in ('pid','start','instance')}, 'native': {},
+            'context': dict(id=str(uuid4()), conversation_id=conversation, file_id=fleet_agy._transcript_identity(path),
+                            project_id=m['project_id'], root_sha256=hashlib.sha256(m['cwd'].encode()).hexdigest()),
+        })
         with patch.object(fleet_agy, 'live', return_value=evidence):
             self.assertEqual(self.worker_hello(directory)['status'], 'hello')
             self.assertEqual(case.private_read(directory, 'hello.json')['conversation_id'], conversation)
@@ -598,7 +600,7 @@ class LaunchTests(TestCase):
         m = case.load_case(directory)
         path = Path(m['session_dir']) / ('fixture_' + m['session_id'] + '.jsonl')
         payload = {'status':'consulted','active':{'project_id':m['project_id'],'root':m['cwd']},'team_role':'worker'}
-        header = {'type':'session','id':m['session_id'],'cwd':m['cwd']}
+        header = {'type':'session','version':3,'id':m['session_id'],'cwd':m['cwd']}
         pasted = {'type':'message','message':{'role':'user','content':json.dumps(payload)}}
         path.write_text(json.dumps(header) + '\n' + json.dumps(pasted) + '\n')
         path.chmod(0o600)
@@ -648,7 +650,6 @@ class LaunchTests(TestCase):
         if 'required_clis' in m:
             hello['resolved_clis'] = {n:'/fixture/'+n for n in m['required_clis']}
         case.private_create(directory,'hello.json',hello | {'role':'worker','context_call_id':'old-context'})
-        case.private_write_bytes(directory,'journal.jsonl',b'')
         self.row['state'] = 'finished'
         return directory,m
 
@@ -657,7 +658,7 @@ class LaunchTests(TestCase):
         hello = (directory/'hello.json').read_bytes()
         self.lose_reply = True
         args = SimpleNamespace(directory=directory, wait_seconds=0)
-        with patch('tools.team_close._lease') as lease, patch.object(launch,'_peer',return_value=old['name']):
+        with patch.object(launch, '_lease') as lease, patch.object(launch,'_peer',return_value=old['name']):
             first = launch.resume(args)
             second = launch.resume(args)
         self.assertTrue(lease.called)
@@ -685,20 +686,17 @@ class LaunchTests(TestCase):
         def inspect(*_):
             with case.case_lock(directory.parent, timeout=0), case.case_lock(directory, timeout=0):
                 case.save_case(directory, m | {'state': 'incomplete'})
-        with patch('tools.team_close.verify_stopped_session', side_effect=inspect):
+            return m['session_file']
+        with patch.object(launch, 'verify_stopped_session', side_effect=inspect):
             outcome = launch.resume(SimpleNamespace(directory=directory, wait_seconds=0))
         self.assertEqual(outcome['status'], 'hold')
         self.assertIn('changed', outcome['reason'])
         self.assertEqual((self.launched, case.load_case(directory)['state']), (1, 'incomplete'))
 
-    def test_never_resume_frozen_report_active_lease_or_unverified_previous_terminal(self):
+    def test_never_resume_active_lease_or_unverified_previous_terminal(self):
         directory,m = self.resumable_case()
         args = SimpleNamespace(directory=directory, wait_seconds=0)
-        case.private_create(directory,'report.json',{'frozen':True})
-        self.assertIn('final report',launch.resume(args)['reason'])
-        self.assertTrue((directory/'report.json').is_file())
-        (directory/'report.json').unlink()  # separate synthetic precondition
-        with patch('tools.team_close._lease',side_effect=ValueError('active lease')):
+        with patch.object(launch, '_lease', side_effect=ValueError('active lease')):
             self.assertEqual(launch.resume(args)['status'],'hold')
         self.row['state'] = 'live'
         self.assertIn('previous finished',launch.resume(args)['reason'])

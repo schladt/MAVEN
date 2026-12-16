@@ -289,13 +289,12 @@ def _result(directory, journal, outcome, *, repeated=False):
 @contextmanager
 def _locked(directory, original=None, *, pausing=False):
     """Only local reads and durable transitions; never connect to a core here."""
-    from .team_exit import _holds
+    from .team_exit import _attempted, _holds
     with case.case_lock(directory.parent), case.case_lock(directory), case.exit_case(directory) as (m, pin, state):
         require(state == 'in_progress', 'The assignment task is not in progress; use file check-in, not terminal input.')
         require(m.get('revival_scope') and m['state'] == 'ready'
                 and (not m.get('fleet_launch') or m.get('start_acknowledged') is True)
-                and not any(os.path.lexists(p) for p in
-                (directory / 'report.json', directory / 'close-evidence.json', directory.parent / (directory.name + '.close.json'))),
+                and not _attempted(m),
                 'Use file check-in: no active, ready, staged revival assignment.')
         work._scope(directory, m)
         holds = None if pausing else _holds(directory)

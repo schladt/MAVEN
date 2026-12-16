@@ -1,4 +1,4 @@
-"""Run and reconcile a MAVEN worker assignment locally; never cloud-reconcile as part of close-out."""
+"""Run, observe and close a MAVEN worker assignment locally."""
 import argparse
 import json
 import sqlite3
@@ -30,12 +30,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     with fleet_timing() as timing:
         result = _run(args)
-    # Do not change worker evidence or the schemas of private receipts.
+    # Keep timings out of the native startup receipt.
     if args.command in ('dispatch', 'select', 'cancel', 'revise', 'recover', 'supervise', 'spawn', 'resume', 'status', 'list', 'find', 'send', 'followup'):
         result = {**result, 'timing': timing}
     print(json.dumps(result, ensure_ascii=True))
     return 2 if result.get('status') in ('blocked', 'hold', 'unknown', 'incomplete', 'conflict', 'unavailable',
-                                        'cleanup_pending', 'review_required', 'awaiting_leader', 'error',
+                                        'awaiting_leader', 'error',
                                         'ambiguous', 'unreachable', 'refused', 'offline') else 0
 
 

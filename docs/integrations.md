@@ -22,7 +22,7 @@ The agent loads local context once, reuses it, saves qualifying changes before r
 
 The optional Claude status line identifies the **local** selected project, not a live cloud connection. During a reviewed integration update, retire only exact, unmodified installer-owned legacy hooks and skills; preserve edited, shared or unowned files for owner review.
 
-For each stopped legacy worker the installer lists, supply `--legacy-case ABSOLUTE_CASE_DIRECTORY`. A resumable worker needs its native session tree. If an incomplete worker already lost that tree, the installer can instead check its saved close evidence, matching published handback, terminal and all recorded session leases. An upgrade never retires workers or releases numbers. Keep missing or conflicting evidence for investigation; never delete a session to make an upgrade pass.
+For each stopped legacy worker the installer lists, supply `--legacy-case ABSOLUTE_CASE_DIRECTORY`. It must match the original finished Herdr terminal. A resumable worker also needs its original native session without active leases. An upgrade never retires workers, releases numbers or deletes sessions.
 
 ### Installation and update boundaries
 

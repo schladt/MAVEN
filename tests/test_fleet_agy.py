@@ -4,9 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -71,8 +73,8 @@ class NativeAgyTests(TestCase):
                             product='antigravity', workspace={'current_dir': m['cwd'], 'project_dir': m['cwd']},
                             model={'id': 'test-model', 'display_name': 'Test model', 'effort': 'high'}, agent_state='working',
                             email='SYNTHETIC@example.invalid', plan_tier='Ultra', cycle_mode='auto', sandbox={'enabled': True})
-        self.hook = dict(cwd=m['cwd'], workspacePaths=[m['cwd']], conversationId=self.root, rootConversationId=self.root,
-                         transcriptPath=str(self.file), lastUserInput=agy._prompt(m))
+        self.context = dict(cwd=m['cwd'], receipt=dict(status='consulted', team_role='worker',
+                            project_id=m['project_id'], root_sha256=hashlib.sha256(m['cwd'].encode()).hexdigest()))
         self.account = self.enterContext(patch.object(agy, '_verify_account'))
         self.enterContext(patch.object(launch, '_process_start', return_value='fixture'))
         self.parent = self.enterContext(patch.object(wire, 'parent', return_value=self.child.pid))
@@ -85,81 +87,29 @@ class NativeAgyTests(TestCase):
         self.worker.authorize(op, 12346)
         return self.worker.callback(op, 12346, event | overrides)
 
-    def event(self, name, **fields):
-        return self.callback(name, {**self.hook, 'hookEventName': name, **fields})
-
     def start(self):
-        self.event('SessionStart')
         self.callback('status', self.payload)
         self.callback('mcp')
-        self.event('PreInvocation')
-
-    def stop(self):
-        self.event('Stop', fullyIdle=True)
-        self.callback('status', dict(self.payload, agent_state='idle'))
-        self.worker.finish()
+        self.callback('context', self.context)
 
     def test_cli_display_path_and_delayed_plan_bind_only_the_private_transcript(self):
         displayed = self.profile/'.gemini/antigravity/brain'/self.file.relative_to(self.cli/'brain')
-        self.hook['transcriptPath'] = self.payload['transcript_path'] = str(displayed)
-        self.event('SessionStart')
+        self.payload['transcript_path'] = str(displayed)
         self.callback('mcp')
+        self.callback('context', self.context)
         pending = self.payload.copy()
         del pending['plan_tier']
         self.callback('status', pending)
-        self.assertEqual(self.event('PreInvocation'), {'waiting': True})
         self.account.assert_not_called()
-        self.callback('status', self.payload)
-        self.assertEqual(self.event('PreInvocation'), {})
-        self.assertEqual(self.worker.observe()['session_file'], str(self.file))
         with self.assertRaises(ValueError):
-            self.event('PreInvocation', transcriptPath=str(displayed).replace(self.root, uid()))
+            agy.worker_context(self.file, self.m)
+        self.callback('status', self.payload)
+        self.assertEqual(self.worker.observe()['session_file'], str(self.file))
+        agy.worker_context(self.file, self.m)  # Receipt received before status can now bind.
         displayed.parent.mkdir(parents=True)
         displayed.touch(mode=0o600)
         with self.assertRaises(ValueError):
             self.callback('status', self.payload)
-
-    def test_native_full_hook_log_and_early_invocation_bind_only_the_public_transcript(self):
-        full = self.file.with_name('transcript_full.jsonl')
-        self.hook['transcriptPath'] = str(full)
-        self.payload['transcript_path'] = str(self.profile/'.gemini/antigravity/brain'/self.file.relative_to(self.cli/'brain'))
-        self.event('SessionStart')
-        self.assertTrue(self.event('PreInvocation')['waiting'])
-        full.write_bytes(b'private native data without a complete line')
-        full.chmod(0o600)
-        self.callback('mcp')
-        self.callback('status', dict(self.payload, agent_state='initializing'))
-        self.assertTrue(self.event('PreInvocation')['waiting'])
-        self.assertFalse(self.worker.invoked)
-        self.callback('status', self.payload)
-        self.assertEqual(self.event('PreInvocation'), {})
-        self.assertEqual(self.worker.observe()['session_file'], str(self.file))
-        self.stop()
-        self.assertEqual(agy.verify_record(self.m)['session_file'], str(self.file))
-        history = case.private_read(self.directory, 'agy-history.json')
-        self.assertEqual(history['files'][self.root]['ino'], self.file.stat().st_ino)
-
-    def test_full_transcript_hint_is_hook_only_private_and_exact(self):
-        full = self.file.with_name('transcript_full.jsonl')
-        with self.assertRaises(ValueError):
-            self.callback('status', dict(self.payload, transcript_path=str(full)))
-        with self.assertRaises(ValueError):
-            self.event('SessionStart', transcriptPath=str(full).replace(self.root, uid()))
-        full.symlink_to(self.file)
-        with self.assertRaises(ValueError):
-            self.event('SessionStart', transcriptPath=str(full))
-        full.unlink()
-        full.touch()
-        full.chmod(0o644)
-        with self.assertRaises(ValueError):
-            self.event('SessionStart', transcriptPath=str(full))
-
-    def test_scratch_or_empty_workspace_is_not_the_trusted_project(self):
-        scratch = self.cli/'brain'/self.root/'scratch'
-        scratch.mkdir()
-        for cwd in (scratch, self.cwd):
-            with self.subTest(cwd=cwd), self.assertRaises(ValueError):
-                self.event('SessionStart', cwd=str(cwd), workspacePaths=[])
 
     def test_status_id_must_match_independent_readback_not_display_or_cli_selector(self):
         self.worker.status_model = 'Synthetic Worker (High)'
@@ -218,9 +168,9 @@ class NativeAgyTests(TestCase):
         lookup = Path(self.route['executable'])
         updated = lookup.rename(self.profile/'updated-agy')
         lookup.symlink_to(updated)
-        # Native CLI success, even with a Herdr completion, isn't Fleet success.
+        # A native exit does not imply a successful startup or context lookup.
         spawn.return_value = SimpleNamespace(pid=12345, poll=lambda: 0, returncode=0)
-        self.assertEqual(run(args), 1)
+        self.assertEqual(run(args), 0)
         self.assertEqual(spawn.call_args.args[0], args[1:])
         self.assertEqual(spawn.call_args.kwargs['executable'], str(updated))
         self.native.assert_called_once_with(12345, os.getpid(), str(updated))
@@ -230,18 +180,15 @@ class NativeAgyTests(TestCase):
         self.assertEqual(child['HC_SESSION'], 'fixture')
         self.assertEqual(child['XDG_RUNTIME_DIR'], str(self.profile/'runtime'))
         self.assertNotIn('GEMINI_API_KEY', child)
-        self.assertTrue(case.private_read(self.directory, agy._record_name(m))['invalid'])
+        with self.assertRaises(ValueError):
+            agy.worker_context(self.file, m)
 
-    def test_ordinary_native_session_has_no_fleet_tools_or_hook_decisions(self):
+    def test_ordinary_native_session_has_no_fleet_tools(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
         env = {'HOME': str(self.profile), 'MAVEN_ROLE': 'leader'}
         args = ['-B', '-m', 'tools.fleet_agy']
-        for event in agy.EVENTS:
-            result = subprocess.run([sys.executable, *args, event], input=b'{}', env=env,
-                                    capture_output=True, check=True, timeout=10)
-            self.assertEqual(json.loads(result.stdout), {})
 
         async def tools():
             params = StdioServerParameters(command=sys.executable, args=[*args, 'mcp'], env=env)
@@ -250,13 +197,41 @@ class NativeAgyTests(TestCase):
                 return (await client.list_tools()).tools
         self.assertEqual(asyncio.run(tools()), [])
 
-    def test_partial_launch_never_gets_personal_hook_behavior(self):
+    def test_partial_launch_cannot_connect_native_mcp(self):
         for env in ({'MAVEN_ROLE': 'worker'}, {'MAVEN_AGY_LAUNCH': uid()}, {'MAVEN_TEAM_DIRECTORY': str(self.directory)}):
-            for op, key, expected in (('PreInvocation', 'terminationBehavior', 'terminate'),
-                                      ('PreToolUse', 'decision', 'deny')):
-                result = subprocess.run([sys.executable, '-B', '-m', 'tools.fleet_agy', op], input=b'{}',
-                                        env={'HOME': str(self.profile), **env}, capture_output=True, check=True, timeout=10)
-                self.assertEqual(json.loads(result.stdout)[key], expected)
+            result = subprocess.run([sys.executable, '-B', '-m', 'tools.fleet_agy', 'mcp'],
+                                    env={'HOME': str(self.profile), **env}, capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'Unverified Fleet worker connection', result.stderr)
+
+    def test_exact_legacy_hooks_are_a_noop_without_conferring_a_receipt(self):
+        def old_handler(event):
+            command = f'exec {shlex.quote(str(self.home / "venv/bin/python"))} -I -m tools.fleet_agy {event}'
+            return {'type': 'command', 'command': command, 'timeout': 15}
+
+        hooks = {'maven-fleet': {
+            'SessionStart': [old_handler('SessionStart')],
+            'PreInvocation': [old_handler('PreInvocation')],
+            'PreToolUse': [{'matcher': '*', 'hooks': [old_handler('PreToolUse')]}],
+            'PostToolUse': [{'matcher': '*', 'hooks': [old_handler('PostToolUse')]}],
+            'Stop': [old_handler('Stop')],
+        }}
+        case.private_create(self.config, 'hooks.json', hooks)
+        agy.prepare(self.directory, self.m, self.path)
+        with patch.dict(os.environ, self.env), patch.object(wire, 'request') as request:
+            for event in hooks['maven-fleet']:
+                stdin = SimpleNamespace(buffer=io.BytesIO(b'not a native event'))
+                with patch.object(sys, 'argv', ['fleet_agy', event]), patch.object(sys, 'stdin', stdin), \
+                        patch('builtins.print') as output:
+                    agy.main()
+                    output.assert_called_once_with('{}')
+            request.assert_not_called()
+        changed = deepcopy(hooks)
+        changed['maven-fleet']['PreInvocation'][0]['timeout'] = 16
+        case.private_write(self.config, 'hooks.json', changed)
+        with self.assertRaisesRegex(ValueError, 'only the retired Fleet bridge'):
+            agy.prepare(self.directory, self.m, self.path)
+        self.assertEqual(case.private_read(self.config, 'hooks.json'), changed)
 
     def test_shared_home_is_pinned_across_launch_history_and_resume(self):
         other = self.profile/'other'
@@ -275,7 +250,6 @@ class NativeAgyTests(TestCase):
 
     def test_first_use_displays_bridge_without_installing_or_changing_native_directories(self):
         mcp, hooks = self.config/'mcp_config.json', self.config/'hooks.json'
-        hooks.unlink()
         mcp.write_bytes(b'')
         mcp.chmod(0o644)
         self.config.chmod(0o755)
@@ -294,10 +268,9 @@ class NativeAgyTests(TestCase):
         # The owner, not discovery or launch, supplies the displayed values.
         bridge = json.loads(displayed.stdout)
         self.assertNotIn('MAVEN_ROLE', displayed.stdout.decode())
-        for path in (mcp, hooks):
-            path.touch(mode=0o600)
-            path.chmod(0o600)
-            path.write_text(json.dumps(bridge[path.name]))
+        self.assertEqual(bridge.keys(), {'mcp_config.json'})
+        mcp.chmod(0o600)
+        mcp.write_text(json.dumps(bridge[mcp.name]))
         agy.prepare(self.directory, self.m, self.path)
         self.assertEqual(self.m['agy_environment']['HOME'], str(self.profile))
         self.assertEqual(settings.read_bytes(), original)
@@ -329,12 +302,16 @@ class NativeAgyTests(TestCase):
             self.assertEqual(json.loads(settings.read_bytes()), conflict)
         settings.unlink()
         for name in ('mcp_config.json', 'hooks.json'):
-            value = case.private_read(self.config, name)
+            path = self.config / name
+            value = case.private_read(self.config, name) if path.exists() else None
             case.private_write(self.config, name, {'other': {}})
             with self.assertRaisesRegex(ValueError, 'Preserve existing'):
                 agy.prepare(self.directory, self.m, self.path)
             self.assertEqual(case.private_read(self.config, name), {'other': {}})
-            case.private_write(self.config, name, value)
+            if value is None:
+                path.unlink()
+            else:
+                case.private_write(self.config, name, value)
 
     def test_insecure_or_redirected_shared_home_is_not_usable(self):
         link = self.profile/'alias'
@@ -381,17 +358,59 @@ class NativeAgyTests(TestCase):
         with self.assertRaisesRegex(ValueError, 'subscription'):
             agy.prepare(self.directory, self.m, self.path)
 
-    def test_startup_requires_mcp_identity_and_bootstrap_not_another_prompt(self):
-        self.event('SessionStart')
-        self.assertTrue(self.event('PreInvocation')['waiting'])
+    def test_only_bound_mcp_and_exact_scope_can_attest_startup(self):
+        self.file.write_text(json.dumps(self.context))
         self.callback('status', self.payload)
-        self.assertTrue(self.event('PreInvocation')['waiting'])
+        with self.assertRaises(ValueError):
+            self.callback('context', self.context)
         with self.assertRaises(ValueError):
             self.callback('mcp', role='leader')
         self.callback('mcp')
         with self.assertRaises(ValueError):
-            self.event('PreInvocation', lastUserInput='unrelated message')
-        self.assertFalse(self.worker.invoked)
+            self.worker.authorize('context', 12347)
+        for data in (self.context | {'cwd': str(self.home)},
+                     self.context | {'receipt': self.context['receipt'] | {'project_id': uid()}},
+                     self.context | {'receipt': self.context['receipt'] | {'root_sha256': '0'*64}},
+                     self.context | {'receipt': self.context['receipt'] | {'team_role': 'leader'}}):
+            with self.assertRaises(ValueError):
+                self.callback('context', data)
+        with self.assertRaises(ValueError):
+            agy.worker_context(self.file, self.m)
+        self.callback('context', self.context)
+        call = agy.worker_context(self.file, self.m)
+        with self.assertRaises(ValueError):
+            agy.worker_context(self.file, self.m, uid())
+        self.callback('context', self.context)
+        self.assertEqual(agy.worker_context(self.file, self.m, call), call)
+        with self.assertRaises(ValueError):
+            agy.worker_context(self.file, dict(self.m, terminal_created_at=9999))
+        with self.assertRaises(ValueError):
+            agy.worker_context(self.file, dict(self.m, project_id=uid()))
+        with self.assertRaises(FileNotFoundError):
+            agy.worker_context(self.file, dict(self.m, launch_id=uid()))
+        self.file.rename(self.file.with_suffix('.previous'))
+        self.file.touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            agy.worker_context(self.file, self.m)
+
+    def test_mcp_receipt_mode_binds_server_readback_but_full_context_does_not(self):
+        from tools.mcp import server
+
+        self.callback('status', self.payload)
+        self.callback('mcp')
+        active = {'project_id': self.m['project_id'], 'root': self.m['cwd']}
+        endpoint = server.create_server(SimpleNamespace(home=self.home),
+                                        context_observer=lambda cwd, receipt:
+                                        self.callback('context', {'cwd': cwd, 'receipt': receipt}))
+        with patch.dict(os.environ, MAVEN_ROLE='worker'), \
+                patch.object(server, 'consult', side_effect=lambda *_: {'status': 'consulted', 'active': active}):
+            full = asyncio.run(endpoint.call_tool('maven_context', {'cwd': self.m['cwd']}))
+            self.assertEqual(full.structured_content['active'], active)
+            with self.assertRaises(ValueError):
+                agy.worker_context(self.file, self.m)
+            receipt = asyncio.run(endpoint.call_tool('maven_context', {'cwd': self.m['cwd'], 'view': 'receipt'}))
+        self.assertEqual(receipt.structured_content, self.context['receipt'])
+        agy.worker_context(self.file, self.m)
 
     def test_challenge_binds_terminal_account_and_native_caller(self):
         self.start()
@@ -437,16 +456,16 @@ class NativeAgyTests(TestCase):
                                   SimpleNamespace(returncode=0, stdout=f'{tty} 111 111')]
                 self.assertEqual(self.native_process(112, 111, '/native/agy'), 'Tue Dec 15 10:00:00 2026')
 
-    def test_native_hook_accepts_only_a_verified_alias_of_the_assigned_root(self):
+    def test_native_status_accepts_only_a_verified_alias_of_the_assigned_root(self):
         alias = self.profile/'project-alias'
         alias.symlink_to(self.cwd)
-        self.hook.update(cwd=str(alias), workspacePaths=[str(alias)])
+        self.payload.update(cwd=str(alias), workspace={'current_dir': str(alias), 'project_dir': str(alias)})
         self.start()
         self.assertEqual(self.worker.observe()['cwd'], str(self.cwd))
         alias.unlink()
         alias.symlink_to(self.profile)
         with self.assertRaises(ValueError):
-            self.event('Stop', fullyIdle=True)
+            self.callback('status', self.payload)
 
     def test_native_process_must_be_in_original_foreground_group_and_tty(self):
         child = '111 ttys004 111 111 stamp'
@@ -466,7 +485,7 @@ class NativeAgyTests(TestCase):
             info.return_value.st_nlink = 1
             self.assertEqual(wire.executable(112), '/native/agy (deleted)')
 
-    def test_only_one_native_bridge_can_parent_hooks_and_mcp(self):
+    def test_mcp_may_have_original_native_bridge_but_status_must_not(self):
         self.parent.side_effect = {12346: 789, 789: self.child.pid}.__getitem__
         with patch.object(wire, 'executable', return_value='/some/other/language_server') as exe:
             with self.assertRaises(ValueError):
@@ -476,146 +495,38 @@ class NativeAgyTests(TestCase):
             lookup = Path(self.route['executable'])
             updated = lookup.rename(self.profile/'updated-agy')
             lookup.symlink_to(updated)
-            self.event('SessionStart')
+            self.worker.authorize('context', 12346)
             with patch.object(wire, 'executable', return_value=str(updated)), self.assertRaises(ValueError):
                 self.worker.authorize('mcp', 12346)
             with self.assertRaises(ValueError):
                 self.callback('status', self.payload)  # never via a bridge
             with patch.object(launch, '_process_start', return_value='replacement'):
                 with self.assertRaises(ValueError):
-                    self.worker.authorize('mcp', 12346)
+                    self.worker.authorize('context', 12346)
             self.parent.side_effect = {12346: 790, 790: self.child.pid}.__getitem__
             with self.assertRaises(ValueError):
-                self.worker.authorize('PreInvocation', 12346)
+                self.worker.authorize('context', 12346)
 
-    def test_transient_hold_denies_tool_without_extending_or_invalidating_proof(self):
-        self.start()
-        self.worker.observed -= agy.MAX_AGE + 1
-        expired = self.worker.observed
-        call = {'id': 'old', 'name': 'run_command', 'args': {'CommandLine': 'fixture'}}
-        self.assertEqual(self.event('PreToolUse', toolCall=call, stepIdx=1)['decision'], 'deny')
-        self.assertEqual(self.worker.observed, expired)
-        self.callback('status', dict(self.payload, tool_confirmation_pending=True))
-        self.assertEqual(self.event('PreToolUse', toolCall=dict(call, id='blocked'), stepIdx=2)['decision'], 'deny')
-        self.callback('status', self.payload)
-        self.assertEqual(self.event('PreToolUse', toolCall=call, stepIdx=3)['decision'], 'deny')
-        with self.assertRaises(ValueError):
-            self.event('PostToolUse', toolCall=call, stepIdx=1, result='unexpected')
-        self.assertEqual(self.event('PreToolUse', toolCall=dict(call, id='new'), stepIdx=4), {})
-        self.assertEqual(self.worker.observe()['status'], 'working')
-        history = case.private_bytes(self.directory, 'agy-history.jsonl', 65536)
-        self.assertIn(b'\"id\":\"new\"', history)
-        self.assertNotIn(b'\"id\":\"old\"', history)
 
-    def test_fresh_empty_status_can_only_support_stopped_uninvoked_review(self):
-        self.callback('status', dict(self.payload, conversation_id='', session_id='', transcript_path='', agent_state='idle'))
-        self.worker.finish()
-        self.assertEqual(agy.verify_uninvoked(self.m), {'conversation_id': None, 'session_file': None})
-        with self.assertRaises(ValueError):
-            agy.verify_record(self.m)
-        with self.assertRaises(ValueError):
-            agy.verify_uninvoked(dict(self.m, terminal_created_at=9999))
-        case.private_create(self.directory, 'agy-history.json', {})
-        with self.assertRaises(ValueError):
-            agy.verify_uninvoked(self.m)
-
-    def test_uninvoked_session_requires_matching_checkpoint(self):
-        self.event('SessionStart')
-        self.callback('status', dict(self.payload, agent_state='idle'))
-        self.worker.finish()
-        self.assertEqual(agy.verify_uninvoked(self.m)['conversation_id'], self.root)
-        case.private_write(self.directory, 'agy-history.json', {'root': self.root, 'files': {self.root: None}})
-        with self.assertRaises(ValueError):
-            agy.verify_uninvoked(self.m)
-
-    def test_unsettled_stop_cannot_be_handed_back_as_uninvoked(self):
-        self.event('SessionStart')
-        self.callback('status', dict(self.payload, agent_state='idle'))
-        self.event('Stop', fullyIdle=False)
-        self.worker.finish()
-        self.assertIsNone(agy.verify_uninvoked(self.m))
-        self.assertTrue(self.worker.proof['invalid'])
-
-    def test_stale_session_cannot_be_handed_back_as_uninvoked(self):
-        self.callback('status', dict(self.payload, conversation_id='', session_id='', transcript_path='', agent_state='idle'))
-        self.worker.observed -= agy.MAX_AGE + 1
-        self.worker.finish()
-        self.assertIsNone(agy.verify_uninvoked(self.m))
-        self.assertTrue(self.worker.proof['invalid'])
-
-    def test_mcp_seen_without_invocation_is_not_a_pre_mcp_stop(self):
-        self.callback('status', dict(self.payload, conversation_id='', session_id='', transcript_path='', agent_state='idle'))
-        self.callback('mcp')
-        self.worker.finish()
-        self.assertIsNone(agy.verify_uninvoked(self.m))
-        self.assertTrue(self.worker.proof['invalid'])
-
-    def test_long_idle_live_challenge_does_not_refresh_action_authority(self):
-        self.start()
-        self.event('Stop', fullyIdle=True)
-        self.callback('status', dict(self.payload, agent_state='idle'))
-        self.worker.observed -= 86400
-        before = self.worker.observed
-        self.m.update(state='ready', conversation_id=self.root, session_file=str(self.file),
-                      native_identity=self.identity, start_acknowledged=True)
-        with wire.listener(self.m['launch_id']) as server, ThreadPoolExecutor(1) as pool:
-            def live(state='done', **kwargs):
-                future = pool.submit(wire.serve_one, server, self.worker)
-                try:
-                    return agy.live(self.m, dict(self.row, status={'state': state}), **kwargs)
-                finally:
-                    future.result()
-
-            for state in ('idle', 'done'):
-                result = live(state)
-                self.assertEqual((result['status'], result['turn'], result['conversation_id']), ('idle', 1, self.root))
-            for state in ('blocked', 'working', 'error'):
-                with self.subTest(state=state), self.assertRaises(ValueError):
-                    live(state)
-            with patch.dict(self.m, start_acknowledged=False), self.assertRaises(ValueError):
-                live()
-            with patch.dict(os.environ, self.env), patch.object(team_revival, '_caller_pid', return_value=True), \
-                    self.assertRaises(ValueError):
-                live(caller=True)
-            with patch.object(launch, '_process_start', side_effect=['fixture', 'dead']), self.assertRaises(ValueError):
-                live()
-            self.assertEqual(self.worker.observed, before)
-            self.assertEqual(self.event('PreInvocation'), {'waiting': True})
-            call = {'id': 'late', 'name': 'read_file', 'args': {'Path': 'fixture'}}
-            self.assertEqual(self.event('PreToolUse', toolCall=call, stepIdx=1)['decision'], 'deny')
-            self.callback('status', self.payload)
-            self.assertEqual(self.event('PreInvocation'), {})
-            self.assertEqual(live('working')['status'], 'working')
-
-    def test_idle_requires_unchanged_root_stop_and_no_pending_activity(self):
+    def test_native_idle_requires_no_pending_activity_or_permission_prompt(self):
         self.start()
         idle = dict(self.payload, agent_state='idle')
         self.callback('status', idle)
-        self.worker.observed -= agy.MAX_AGE + 1
-        with self.assertRaises(ValueError):
-            self.worker.observe()
-        self.event('Stop', fullyIdle=True)
         self.assertEqual(self.worker.observe()['status'], 'idle')
-        for change in (dict(tool_confirmation_pending=True), dict(pending_input_count=1), dict(task_count=1),
-                       dict(subagents=[{'status': 'running'}]), dict(agent_state='error')):
+        for change, expected in (
+                (dict(tool_confirmation_pending=True), 'blocked'), (dict(pending_input_count=1), 'working'),
+                (dict(task_count=1), 'working'), (dict(subagents=[{'status': 'running'}]), 'working'),
+                (dict(agent_state='error'), 'error')):
             self.callback('status', idle | change)
-            self.worker.observed -= agy.MAX_AGE + 1
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                self.worker.observe()
+            with self.subTest(change=change):
+                self.assertEqual(self.worker.observe()['status'], expected)
+                self.assertEqual(self.worker.observe()['active_child'], 'subagents' in change)
         self.callback('status', idle)
-        self.worker.observed -= agy.MAX_AGE + 1
-        with self.file.open('a') as stream:
-            stream.write('new activity without a hook\n')
-        with self.assertRaises(ValueError):
-            self.worker.observe()
+        self.assertEqual(self.worker.observe()['status'], 'idle')
 
-    def test_stale_status_dead_mcp_and_replaced_transcript_do_not_prove_liveness(self):
+    def test_dead_mcp_and_replaced_transcript_do_not_prove_liveness(self):
         self.start()
         self.worker.observe()
-        self.worker.observed -= agy.MAX_AGE + 1
-        with self.assertRaises(ValueError):
-            self.worker.observe()
-        self.callback('status', self.payload)
         self.parent.return_value = 999
         with self.assertRaises(ValueError):
             self.worker.observe()
@@ -636,17 +547,16 @@ class NativeAgyTests(TestCase):
             future.result()
 
     def test_only_authorized_callback_failure_can_invalidate_a_launch(self):
-        data = dict(self.hook, hookEventName='SessionStart', workspacePaths=[str(self.profile)])
+        data = dict(self.payload, workspace={'current_dir': str(self.profile), 'project_dir': self.m['cwd']})
         with patch.object(wire, 'parent', return_value=999):
-            self.refused_callback('SessionStart', data)
+            self.refused_callback('status', data)
         self.assertNotIn('invalid', case.private_read(self.directory, agy._record_name(self.m)))
-        self.refused_callback('SessionStart', data)
+        self.refused_callback('status', data)
         proof = case.private_read(self.directory, agy._record_name(self.m))
         self.assertIs(proof['invalid'], True)
-        self.assertIn('SessionStart', proof['reason'])
-        self.assertIn('workspace paths', proof['reason'])
+        self.assertIn('status', proof['reason'])
+        self.assertIn('workspace current_dir', proof['reason'])
         self.assertNotIn(str(self.profile), proof['reason'])
-        self.assertNotIn(self.hook['lastUserInput'], proof['reason'])
 
     def test_callback_conflict_is_sticky_even_if_original_conversation_returns(self):
         self.start()
@@ -655,7 +565,6 @@ class NativeAgyTests(TestCase):
         self.refused_callback('status', data)
         with self.assertRaises(ValueError):
             self.callback('status', self.payload)
-        self.worker.finish()
         proof = case.private_read(self.directory, agy._record_name(self.m))
         self.assertIs(proof['invalid'], True)
         self.assertIn('status', proof['reason'])
@@ -664,20 +573,21 @@ class NativeAgyTests(TestCase):
             self.assertNotIn(secret, proof['reason'])
 
     def test_incomplete_initial_status_is_bounded_and_cannot_refresh_identity(self):
-        self.event('SessionStart')
         self.callback('mcp')
+        self.callback('context', self.context)
         pending_mode = dict(self.payload, agent_state='idle')
         del pending_mode['cycle_mode']
         self.callback('status', pending_mode)
-        self.assertTrue(self.event('PreInvocation')['waiting'])
+        with self.assertRaises(ValueError):
+            agy.worker_context(self.file, self.m)
         self.account.assert_not_called()
         partial = dict(self.payload, transcript_path='')
         self.callback('status', partial)
-        self.assertTrue(self.event('PreInvocation')['waiting'])
+        with self.assertRaises(ValueError):
+            agy.worker_context(self.file, self.m)
         self.account.assert_not_called()
-        self.assertEqual(self.worker.observed, 0)
         self.callback('status', self.payload)
-        self.event('PreInvocation')
+        agy.worker_context(self.file, self.m)
         with self.assertRaises(ValueError):
             self.callback('status', pending_mode)
         with self.assertRaises(ValueError):
@@ -705,124 +615,39 @@ class NativeAgyTests(TestCase):
                        {'cwd': str(self.profile)}, {'transcript_path': str(self.profile)}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.callback('status', self.payload | change)
-        with self.assertRaises(ValueError):
-            self.event('PreInvocation', rootConversationId=uid())
 
-    def relay(self, intent='intent'):
-        from tools import fleet_routes
-        (self.home / 'runtime').mkdir(mode=0o700)
-        self.start()
-        self.event('Stop', fullyIdle=True)
-        self.callback('status', dict(self.payload, agent_state='idle'))
-        request = uid()
-        sender = dict(machine_id='fake', project_id=uid(), session_id=uid(), terminal='t1', role='leader', cwd=self.m['cwd'])
-        target = dict(machine_id='fake', project_id=self.m['project_id'], session_id=self.m['session_id'],
-                      terminal='t2', conversation_id=self.root, created_ms=1234, cwd=self.m['cwd'], **self.identity,
-                      activity=dict(foreground_pid=os.getpid(), status='idle', turn=self.worker.turn))
-        def rpc(op, **params):
-            if op == 'terminal.get':
-                return dict(self.row, status={'state':'idle'})
-            self.assertEqual(op, 'terminal.send')
-            self.event('PreInvocation', lastUserInput=params['text'])
-            raise TimeoutError('lost Herdr reply after native input')
-        with patch.dict(os.environ, MAVEN_HOME=str(self.home)):
-            result = fleet_routes._agy_send(rpc, sender, target, self.directory, request, intent, 'Check the result.')
-        self.assertEqual(result['status'], 'received')
-        return request
-
-    def test_only_exact_next_root_invocation_acknowledges_a_herdr_message(self):
-        self.relay()
-        self.assertEqual(self.worker.observe()['status'], 'working')
-
-    def test_stopped_launch_correlates_only_one_received_followup_without_storing_prompt(self):
-        request = self.relay('a' * 64)
-        self.stop()
-        proof = case.private_read(self.directory, agy._record_name(self.m))
-        self.assertEqual(proof['routine_handback'], {'request_id':request, 'intent':'a' * 64, 'settled_turn':2})
-        self.assertNotIn('Check the result.', json.dumps(proof))
-
-    def test_intervening_or_missing_native_input_prevents_routine_handback(self):
-        self.relay('a' * 64)
-        self.event('PreInvocation', lastUserInput='Additional owner request')
-        self.event('PreInvocation', lastUserInput=None)
-        self.stop()
-        proof = case.private_read(self.directory, agy._record_name(self.m))
-        self.assertNotIn('routine_handback', proof)
-        self.assertNotIn('Additional owner request', json.dumps(proof))
-
-    def test_ready_turn_settles_only_after_stop_and_native_idle(self):
-        self.start()
-        self.assertEqual(self.worker.observe()['turn'], 0)
-        self.callback('status', dict(self.payload, tool_confirmation_pending=True))
-        self.assertEqual(self.worker.observe()['status'], 'blocked')
-        self.callback('status', dict(self.payload, agent_state='idle'))
-        self.assertEqual(self.worker.observe()['status'], 'working')
-        self.event('Stop', fullyIdle=True)
-        self.assertEqual(self.worker.observe()['turn'], 1)
-        self.assertEqual(self.worker.observe()['status'], 'idle')
-        self.callback('status', dict(self.payload, agent_state='idle', pending_input_count=1))
-        self.assertEqual(self.worker.observe()['status'], 'working')
-
-    def test_upgrade_keeps_original_peer_for_followup_and_uses_current_target_for_history_and_resume(self):
-        from tools import fleet_agy_history as history
+    def test_upgrade_keeps_original_live_peer_and_probes_current_native_binary_for_resume(self):
         lookup = Path(self.route['executable'])
         original = lookup.rename(self.profile/'previous-agy')
         lookup.symlink_to(original)
         self.worker.proof['native']['executable'] = str(original)
         case.private_write(self.directory, agy._record_name(self.m), self.worker.proof)
         self.start()
-        self.event('Stop', fullyIdle=True)
         updated = self.profile/'updated-agy'
         updated.write_bytes(b'new installation')
         updated.chmod(0o700)
         lookup.unlink()
         lookup.symlink_to(updated)
         original.unlink()
-        self.callback('status', dict(self.payload, version='new-release', agent_state='idle'))
+        self.callback('status', dict(self.payload, agent_state='idle'))
         with patch.object(wire, 'request', return_value=self.worker.observe()):
             self.assertEqual(agy.live(self.m, self.row)['conversation_id'], self.root)
         self.native.assert_called_with(self.child.pid, os.getpid(), str(original))
-        self.assertEqual(self.event('PreInvocation', lastUserInput='Follow up.'), {})
-        self.native.assert_called_with(self.child.pid, os.getpid(), str(original))
-        self.stop()
-        retained = agy.verify_record(self.m)
-        # A retained pre-upgrade manifest may name a resolved target which no longer exists.
-        m = dict(self.m, **retained, worker_agy=str(original), prior_launch={'launch_id': self.m['launch_id']}, launch_id=uid())
-        result = subprocess.CompletedProcess([], 0, b'Saved conversations: 0\n', b'')
-        with patch.object(subprocess, 'run', return_value=result) as probe:
-            self.assertEqual(history._inventory(dict(self.m, worker_agy=str(original))), {})
-            self.assertEqual(probe.call_args.args[0][0], str(updated))
+        stopped = dict(self.m, conversation_id=self.root, session_file=str(self.file), worker_agy=str(original))
+        header = 'Saved conversations: 1\nID SIZE MODIFIED STATUS TITLE\n'
+        row = f'{self.root} 1 KB 2026-12-15 10:00 idle Fixture\n'
+        with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, (header+row).encode(), b'')) as probe:
+            agy.verify_resumable(stopped)
+            self.assertEqual(probe.call_args.args[0], [str(updated), 'conversations', 'list', '--limit', '0'])
             self.assertEqual(probe.call_args.kwargs['env']['HOME'], str(self.profile))
-        agy.prepare(self.directory, m, self.path, resume=True)
-        argv = m['launch_argv']
-        self.assertEqual(argv[argv.index('run') + 2], str(lookup))
-        self.assertEqual(argv[argv.index('--conversation') + 1], self.root)
-
-    def test_replacement_must_still_be_an_owner_controlled_executable(self):
-        from tools import fleet_agy_history as history
-        self.start()
-        lookup = Path(self.route['executable'])
-        replacement = self.profile/'replacement'
-        replacement.write_bytes(b'atomic upgrade')
-        replacement.chmod(0o700)
-        replacement.replace(lookup)
-        self.assertEqual(self.event('PreInvocation'), {})
-        for mode in (0o600, 0o722, 0o4700):
-            lookup.chmod(mode)
-            with self.subTest(mode=mode), patch.object(subprocess, 'run') as probe:
-                with self.assertRaises(ValueError):
-                    history._inventory(self.m)
+            for lines in (header+row.replace('idle', 'active'), header+row+row, header+row.replace(self.root, uid()),
+                          header.replace(': 1', ': 2')+row+row):
+                probe.return_value.stdout = lines.encode()
+                with self.subTest(lines=lines), self.assertRaises(ValueError):
+                    agy.verify_resumable(stopped)
+            for mode in (0o600, 0o722, 0o4700):
+                updated.chmod(mode)
+                probe.reset_mock()
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    agy.verify_resumable(stopped)
                 probe.assert_not_called()
-                with self.assertRaises(ValueError):
-                    self.event('PreInvocation')
-
-    def test_stopped_proof_rejects_checkpoint_rollback(self):
-        self.start()
-        earlier = case.private_read(self.directory, 'agy-history.json')
-        self.stop()
-        self.assertEqual(agy.verify_record(self.m)['session_file'], str(self.file))
-        with self.assertRaises(ValueError):
-            agy.verify_record(dict(self.m, terminal_created_at=9999))
-        case.private_write(self.directory, 'agy-history.json', earlier)
-        with self.assertRaisesRegex(ValueError, 'checkpoint'):
-            agy.verify_record(self.m)

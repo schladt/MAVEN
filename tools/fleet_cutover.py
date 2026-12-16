@@ -3,6 +3,7 @@ from contextlib import ExitStack, closing, contextmanager
 import fcntl
 import os
 import sqlite3
+import subprocess
 
 
 def _managed_workers(home):
@@ -36,8 +37,17 @@ def _managed_workers(home):
 
 
 def _stopped_case(home, worker, directory, locks):
-    from tools import team_case, team_close
+    from tools import team_case, team_launch
+    from tools.team_exit import active_holds
     from tools.uninstall.common import read_private
+
+    manifest = read_private(directory / 'manifest.json')
+    if (not isinstance(manifest, dict) or manifest.get('schema') != 1 or manifest.get('home') != str(home)
+            or any(manifest.get(key) != value for key, value in worker.items() if key != 'state')
+            or directory != team_case.assignment_path(manifest['cwd'], worker['assignment_id'], worker['session_id'])
+            or team_launch.observe_terminal(manifest) != 'finished'):
+        raise ValueError('Cannot verify the exact finished legacy Herdr terminal.')
+    session = team_launch.verify_stopped_session(directory, manifest) if worker['state'] == 'resumable' else None
 
     # The installer may already hold registry.lock. Never wait for a case
     # writer which may itself be waiting for project access under that lock.
@@ -45,23 +55,9 @@ def _stopped_case(home, worker, directory, locks):
         fd = os.open(team_case._private_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         locks.callback(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    manifest = read_private(directory / 'manifest.json')
-    if (not isinstance(manifest, dict) or manifest.get('schema') != 1 or manifest.get('home') != str(home)
-            or any(manifest.get(key) != value for key, value in worker.items())
-            or directory != team_case.assignment_path(manifest['cwd'], worker['assignment_id'], worker['session_id'])):
-        raise ValueError('Case does not match the original registration')
-    # Reuse the exact native session tree and joint root/child lease check,
-    # without opening mutable project stores, launching workers or closing cases.
-    if worker['state'] == 'incomplete' and not os.path.lexists(manifest['session_file']):
-        from tools.team_exit import active_holds
-        if active_holds(directory) or os.path.lexists(directory.parent / (directory.name + '.close.json')):
-            raise ValueError('Inspect the outstanding hold or interrupted handback.')
-        proof = team_close._stopped_incomplete(directory, manifest)
-        return proof['sessions'], proof['evidence_sha256']
-    _, _, sessions = team_close._native(directory, manifest, pre_hello=True)
-    if worker['session_id'] not in sessions:
-        raise ValueError('Missing original session')
-    return sorted(sessions), None
+    if read_private(directory / 'manifest.json') != manifest or active_holds(directory):
+        raise ValueError('The original assignment changed or a hold is active.')
+    return session
 
 
 @contextmanager
@@ -91,14 +87,12 @@ def legacy_case_review(home, directories):
             if worker['state'] == 'active' or not directory:
                 blocked.append(case)
                 continue
-            from tools import team_close
             try:
-                ids, retained = _stopped_case(home, worker, directory, locks)
-            except team_close._FAILURES:
-                blocked.append(case + ': original case or stopped root/child leases not verified')
+                session = _stopped_case(home, worker, directory, locks)
+            except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+                blocked.append(case + ': original case, finished terminal or resumable session not verified')
             else:
-                note = f'; missing native history, retained evidence {retained}; still incomplete' if retained else ''
-                reviewed.append(f'{case}: {directory}; stopped sessions: {", ".join(ids)}{note}')
+                reviewed.append(f'{case}: {directory}' + (f'; resumable session: {session}' if session else ''))
         if blocked:
             raise ValueError('Cannot replace maven-team while workers are active or unverified:\n' + '\n'.join(blocked)
                              + '\nUse the current installation to finish and close active workers or mark them resumable. '

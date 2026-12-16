@@ -13,14 +13,6 @@ export default function fixture(pi) {
   });
   pi.on('session_start', (_ev, ctx) => {
     const marker = name => path.join(process.env.HOME, `${name}-${ctx.sessionManager.getSessionId()}-${t}`);
-    if (!process.env.MAVEN_TEAM_DIRECTORY) {
-      // Capability observation only. Never acquire a lease or delete a session.
-      import('@oh-my-pi/pi-coding-agent').then(sdk => {
-        const ready = typeof sdk.FileSessionStorage?.prototype.deleteSessionWithArtifactsIf === 'function' &&
-          typeof sdk.tryAcquireSessionLease === 'function' && typeof sdk.probeSessionLeases === 'function';
-        fs.writeFileSync(marker('conditional-sdk'), ready ? 'available' : 'unsupported');
-      }, () => fs.writeFileSync(marker('conditional-sdk'), 'unavailable'));
-    }
     ctx.setInterval(() => {
       if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
       if (fs.existsSync(marker('open-modal'))) {
@@ -38,10 +30,6 @@ export default function fixture(pi) {
       } else if (fs.existsSync(marker('finish'))) {
         fs.unlinkSync(marker('finish'));
         pi.sendUserMessage('Finalize the synthetic fixture deliverable.');
-      } else if (fs.existsSync(marker('confirm'))) {
-        const request = fs.readFileSync(marker('confirm'), 'utf8');
-        fs.unlinkSync(marker('confirm'));
-        pi.sendUserMessage(`Confirm exit request ${request}.`);
       } else if (fs.existsSync(marker('exit'))) {
         ctx.shutdown();
       }
@@ -59,7 +47,6 @@ export default function fixture(pi) {
       const dir = process.env.MAVEN_TEAM_DIRECTORY;
       const automatic = dir && fs.existsSync(path.join(process.env.HOME, 'routine'));
       const finishing = prompt.includes('Finalize the synthetic fixture') || automatic && results.length >= 2;
-      const confirming = /Confirm exit request ([0-9a-f-]{36})\./.exec(prompt);
       const summary = 'Synthetic deliverable written and read back.';
       const shellQuote = s => /^[a-zA-Z0-9_./-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
       let command, write;
@@ -69,15 +56,6 @@ export default function fixture(pi) {
         const prompts = context.messages.filter(m => m.role === 'user');
         if (JSON.stringify(prompts).includes('/callsign positional-fixture'))
           fs.writeFileSync(path.join(process.env.HOME, 'positional-model-turn'), 'model received prompt');
-      } else if (confirming) {
-        id = `confirm-${t}-${results.length}`;
-        if (!results.length)
-          command = `maven-fleet ready-to-exit --directory ${shellQuote(dir)} --request-id ${confirming[1]} --nothing-pending`;
-        else {
-          const m = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json')));
-          fs.writeFileSync(path.join(process.env.HOME, `confirmed-${m.session_id}-${t}`), results[0].content
-            .filter(block => block.type === 'text').map(block => block.text).join('\n'));
-        }
       } else if (finishing) {
         const step = results.length - (automatic ? 2 : 0);
         if (automatic && !step) {
@@ -88,8 +66,8 @@ export default function fixture(pi) {
         id = `final-${t}-${step}`;
         if (!step)
           write = {i:'Writing synthetic deliverable',path:'fixture-result.txt',content:'synthetic success\n'};
-        else if (step === 1 && !results.at(-1).isError)
-          command = `maven-fleet report --directory ${shellQuote(dir)} --summary '${summary}' --output fixture-result.txt`;
+        else if (results.at(-1).isError)
+          throw new Error('Fixture output failed');
       } else if (!results.length) {
         // Without Collective, /callsign may reach the model as a separate message.
         // Only the actual startup prompt should trigger the worker handshake.
@@ -103,8 +81,7 @@ export default function fixture(pi) {
       }
       const content = write ? [{type:'toolCall',id,name:'write',arguments:write}]
         : command ? [{type:'toolCall',id,name:'bash',arguments:{i:'Checking synthetic assignment',command}}]
-        : [{type:'text',text:automatic && (confirming || finishing) ? (confirming ? 'Ready to exit.' : summary)
-          : `Offline fixture ${confirming ? 'confirmation' : finishing ? 'report' : 'turn'} finished ${t}.`}];
+        : [{type:'text',text:finishing ? summary : `Offline fixture turn finished ${t}.`}];
       const message = {role:'assistant',api:model.api,provider:model.provider,model:model.id,content,
         stopReason:command || write ? 'toolUse':'stop', timestamp:Date.now(), usage:{input:1,output:1,totalTokens:2,
         cacheRead:0,cacheWrite:0,cost:{input:0,output:0,total:0,cacheRead:0,cacheWrite:0}}};

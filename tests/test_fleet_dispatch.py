@@ -1,6 +1,5 @@
 """Real local task/queue/allocator; synthetic live leader and launch boundary, no external sessions."""
 import argparse
-from contextlib import closing, redirect_stdout
 import io
 import json
 import os
@@ -12,7 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from team_home_fixture import configure_addresses
-from tools import address_local, fleet_dispatch as fleet, team_case, team_cli, team_launch
+from tools import address_local, fleet_dispatch as fleet, team_case, team_launch
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.reconcile_records import digest
@@ -115,8 +114,7 @@ class FleetDispatchTests(TestCase):
     def close_worker(self, item, *, corrupt=False):
         directory = Path(item['directory'])
         m = team_case.load_case(directory)
-        receipt = dict(phase='closed', manifest=m | ({'terminal': 'twrong'} if corrupt else {}))
-        team_case.private_write(directory.parent, m['session_id'] + '.close.json', receipt)
+        team_case.save_case(directory, m | {'terminal': 'twrong' if corrupt else item['terminal']})
         address_local.worker_state(self.home, self.machine, self.project, m['assignment_id'], m['session_id'], 'closed')
 
     def mark(self, request):
@@ -216,21 +214,21 @@ class FleetDispatchTests(TestCase):
             observed.return_value = dict(state='live', status=dict(state='blocked', msg='Trust this folder?'))
             self.assertIn('folder trust', self.call('recover')['items'][0]['attention'])
             observed.return_value = dict(state='live', status=dict(state='done', msg='Task complete'))
-            result = self.call('recover')['items'][0]
-            self.assertIn('without a report', result['attention'])
-            self.assertEqual(result['state'], 'ready')
+            result = self.call('recover')
+            self.assertEqual(result['items'][0]['state'], 'ready')
+            self.assertEqual(result['closeouts'], [])
             with patch.object(fleet_agy, '_receipt', return_value=dict(invalid=True, reason='Check agy SessionStart')):
                 self.assertIn('SessionStart', self.call('queue', '--request', item['request_id'])['attention'])
         self.spawn.assert_called_once()
 
     def test_native_permission_hold_recovers_after_ack_without_relaunch(self):
-        from tools import fleet_agy, fleet_agy_history
+        from tools import fleet_agy
         self.route.update(harness='agy', provider='google', pool='ultra-gemini', model='gemini-4-neon-high',
                           executable='/fixture/agy')
         item = self.dispatch()
         directory = Path(item['directory'])
         m = team_case.load_case(directory)
-        team_case.save_case(directory, m)
+        team_case.save_case(directory, m | {'start_acknowledged': False})
         self.status.side_effect = None
         self.status.return_value = dict(status='hold', terminal_status='blocked')
         with patch.object(fleet_agy, '_receipt', return_value={}), patch.object(team_launch, '_core'), \
@@ -239,16 +237,15 @@ class FleetDispatchTests(TestCase):
             self.assertEqual(self.call('recover')['items'][0]['state'], 'hold')
             observed.return_value = dict(state='live', status=dict(state='done'))
             held = self.call('recover')['items'][0]
-            self.assertIn('without a report', held['attention'])
-            # The root Stop can arrive while the native status is still blocked.
-            team_case.private_write(directory, fleet_agy_history.CHECKPOINT, {'chain': 'new native hook'})
+            self.assertIn('before acknowledgment', held['attention'])
             self.status.reset_mock()
             self.assertEqual(self.call('recover')['items'][0]['state'], 'hold')
             self.status.return_value = dict(status='ready', terminal=m['terminal'], session_id=m['session_id'],
                                             launch_id=m['launch_id'], start_acknowledged=True)
             self.assertEqual(self.call('recover')['items'][0]['state'], 'hold')
-            self.status.assert_called_once()
-            team_case.private_write(directory, fleet_agy._record_name(m), {'idle_turn': 1})
+            self.status.assert_not_called()
+            team_case.save_case(directory, m)
+            team_case.private_write(directory, fleet_agy._record_name(m), {'status': 'idle'})
             self.assertEqual(self.call('recover')['items'][0]['state'], 'ready')
         self.spawn.assert_called_once()
 
@@ -580,102 +577,52 @@ class FleetDispatchTests(TestCase):
         self.assertEqual(self.starts, [items[1]['assignment_id']])
 
 
-class CompletedDispatchTests(TestCase):
-    """Exercise the CLI against an existing queue, real publication and a disposable worker."""
+    def test_automatic_exit_requires_completed_task_and_current_native_idle_permission(self):
+        first = self.dispatch()
+        task = first['assignment_id']
+        with patch.object(fleet.team_exit, 'supervise', return_value={'status': 'ready_to_exit'}) as inspect:
+            self.seat['can_exit'] = True
+            self.assertEqual(self.call('recover', '--exit-idle')['closeouts'], [])
+            inspect.assert_not_called()
+            with LocalApplication().local(self.root, project_id=self.project) as store:
+                token = store.inventory()['token']
+                data = store.lookup(task, token)['record']['data']
+                result = local_write(store, token, 'task', data | {'state': 'completed', 'pending_work': True},
+                                     'Synthetic pending owner work', record_id=task)
+                self.assertEqual(self.call('recover', '--exit-idle')['closeouts'][0]['status'], 'hold')
+                inspect.assert_not_called()
+                local_write(store, result['token'], 'task', data | {'state': 'completed', 'results': ['Confirmed fixture.']},
+                            'Checked the fixture', record_id=task)
+            self.call('recover', '--launch-only')
+            inspect.assert_not_called()
+            self.call('supervise')
+            self.assertFalse(inspect.call_args.kwargs['send'])
+            self.seat['can_exit'] = False
+            self.call('recover', '--exit-idle')
+            self.assertFalse(inspect.call_args.kwargs['send'])
+            self.seat['can_exit'] = True
+            self.call('recover', '--exit-idle')
+            self.assertTrue(inspect.call_args.kwargs['send'])
+            self.assertEqual(inspect.call_args.args[0], Path(first['directory']))
+            self.assertEqual(inspect.call_args.args[1]['session_id'], first['session_id'])
 
-    def setUp(self):
-        import test_team_exit
-        self.worker = test_team_exit.ExitTests()
-        self.addCleanup(self.worker.doCleanups)
-        self.worker.setUp()
-        w = self.worker.w
-        m = w.m
-        self.leader = uid()
-        self.seat = dict(role='leader', machine_id=m['machine'], project_id=m['project_id'], session_id=self.leader,
-                         instance=uid(), profile=m['profile'], nickname=m['nickname'], cwd=m['cwd'], generation=0,
-                         terminal='t1', requests=[], binding=digest([m['cwd'], m['binding']['instance_id'], m['binding']['recovery_epoch']]))
-        address_local.register_leader(w.home, m['machine'], m['project_id'], self.leader)
-        self.enterContext(patch.object(fleet.fleet_routes, 'current_leader', return_value=self.seat))
-        self.enterContext(patch('tools.fleet_presence.endpoint', return_value=self.seat))
-        # Recreate the pre-upgrade queue checkpoint without re-launching an
-        # already running fixture worker. No approval or new event touches it.
-        with closing(LocalApplication()) as app, closing(fleet._open(w.home)) as db:
-            q = fleet._Fleet(db, app, self.seat)
-            with patch.object(fleet, 'uuid5', return_value=m['assignment_id']):
-                q.submit(argparse.Namespace(request=uid(), origin='owner'),
-                         dict(title='Practice', brief=(w.directory / 'brief.md').read_text()))
-            q._record(db.execute('SELECT * FROM fleet_jobs').fetchone(), 'ready', m, fleet._stamp(w.directory))
-        self.worker.core.row['status']['state'] = 'done'
-        self.assertEqual(w.cmd('report', w.report(open_questions=['Which options should be retained?']))['status'], 'reported')
-
-    def run_cli(self, *words):
-        out = io.StringIO()
-        with patch.dict(os.environ, MAVEN_ROLE='leader', HC_TERMINAL_ID='t1'), redirect_stdout(out):
-            os.environ.pop('MAVEN_TEAM_DIRECTORY', None)
-            os.environ.pop('MAVEN_MCP_TEAM_DIRECTORY', None)
-            code = team_cli.main([*words, '--cwd', self.seat['cwd'], '--session', self.leader])
-        self.assertEqual(code, 0, out.getvalue())
-        return json.loads(out.getvalue())
-
-    def test_completion_after_approvals_recovers_exact_request_through_review(self):
-        w = self.worker
-        for state in ('in_progress', 'blocked', 'in_progress'):
-            w.edit_task(state=state)
-            self.assertEqual(self.run_cli('recover')['closeouts'], [])
-            self.assertNotIn('exit_request', team_case.load_case(w.d))
-        w.edit_task(state='completed', results=['Approved selections recorded; no execution.'])
-        self.run_cli('recover', '--launch-only')
-        self.assertNotIn('exit_request', team_case.load_case(w.d))
-        notice, = self.run_cli('supervise')['closeouts']
-        self.assertEqual(notice['status'], 'exit_requested', notice)
-        self.assertEqual((notice['session_id'], notice['directory'], notice['terminal']),
-                         (w.d.name, str(w.d), 't4'))
-        request = notice['request_id']
-        self.seat['instance'] = uid()
-        self.assertEqual(self.run_cli('recover')['closeouts'][0]['request_id'], request)
-        self.assertEqual(self.run_cli('supervise')['closeouts'][0]['request_id'], request)
-        self.assertEqual(w.attest(request)['status'], 'ready_to_exit')
-        ready, = self.run_cli('recover')['closeouts']
-        self.assertEqual((ready['status'], ready['request_id']), ('ready_to_exit', request))
-        self.assertFalse(w.core.keys)
-        self.assertEqual(w.execute(request)['status'], 'incomplete')
-        self.assertEqual(self.run_cli('recover')['closeouts'][0]['status'], 'verify_required')
-        w.core.row['state'] = 'finished'
-        notice, = self.run_cli('supervise')['closeouts']
-        self.assertEqual(notice['status'], 'incomplete', notice)
-        self.assertTrue(notice['next_action'])
-        self.assertEqual(len(w.core.keys), 1)
-        self.assertTrue((w.d / 'report.json').is_file())
-        self.assertFalse((w.d.parent / (w.d.name + '.close.json')).exists())
-
-    def test_recovery_distinguishes_reviewed_receipt_from_live_completion(self):
-        w = self.worker
-        w.edit_task(state='in_progress')
-        team_case.private_create(w.d.parent, w.d.name + '.close.json', {'phase': 'cleanup_pending'})
-        with patch.object(fleet.team_close, 'cleanup_reviewed', return_value={'status': 'cleanup_pending',
-                          'next_action': 'Verify the exact native deletion.'}) as cleanup:
-            self.run_cli('recover', '--launch-only')
-            cleanup.assert_not_called()
-            item, = self.run_cli('supervise')['closeouts']
-            self.assertEqual(item['status'], 'cleanup_pending')
-            self.assertEqual(cleanup.call_args.args[1]['session_id'], w.d.name)
-            self.assertNotIn('exit_request', team_case.load_case(w.d))
-            self.assertFalse(w.core.keys)
-
-    def test_pending_work_retention_and_handover_do_not_initiate(self):
-        w = self.worker
-        for fields in (dict(pending_approvals=['review']), dict(pending_approvals=[], pending_work=True)):
-            w.edit_task(state='completed', **fields)
-            self.assertEqual(self.run_cli('supervise')['closeouts'][0]['status'], 'hold')
-        w.edit_task(pending_work=False)
-        m = w.w.m
-        address_local.worker_state(w.w.home, m['machine'], m['project_id'], m['assignment_id'], m['session_id'], 'resumable')
-        self.assertEqual(self.run_cli('supervise')['closeouts'], [])
-        address_local.worker_state(w.w.home, m['machine'], m['project_id'], m['assignment_id'], m['session_id'], 'active')
-        successor = uid()
-        address_local.handover(w.w.home, m['machine'], m['project_id'], self.leader, successor)
-        self.leader = successor
-        self.seat.update(session_id=successor, generation=1)
-        self.assertEqual(self.run_cli('recover')['closeouts'], [])
-        self.assertNotIn('exit_request', team_case.load_case(w.d))
-        self.assertFalse(w.core.keys)
+    def test_finished_closes_without_report_and_releases_capacity(self):
+        self.call('configure', '--limit', '1')
+        first, second = self.dispatch(), self.dispatch()
+        self.assertEqual(second['state'], 'queued')
+        task = first['assignment_id']
+        with LocalApplication().local(self.root, project_id=self.project) as store:
+            token = store.inventory()['token']
+            completed = store.lookup(task, token)['record']['data'] | {'state': 'completed', 'results': ['Checked']}
+            local_write(store, token, 'task', completed, 'Verified the worker output', record_id=task)
+        with patch.object(fleet.team_exit, 'supervise', return_value={'status': 'finished'}), \
+                patch.object(team_launch, '_observed', return_value={'state': 'finished'}), \
+                patch.object(fleet.team_exit, '_leader', return_value=(self.leader, 0)), \
+                patch.object(team_launch, '_core'):
+            self.assertEqual(self.call('supervise')['closeouts'], [])
+        self.assertEqual(self.call('queue', '--assignment', task)['state'], 'closed')
+        self.assertTrue((Path(first['directory']) / 'manifest.json').is_file())
+        with LocalApplication().local(self.root, project_id=self.project) as store:
+            self.assertEqual(store.lookup(task, store.inventory()['token'])['record']['data'], completed)
+        self.call('recover')
+        self.assertEqual(self.starts, [task, second['assignment_id']])

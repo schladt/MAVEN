@@ -476,9 +476,6 @@ def _fleet_path(config, context):
 
 def _fleet_source(template, launcher):
     source = template.read_text(encoding='utf-8')
-    marker = '/*__MAVEN_FLEET_CLEANUP__*/'
-    if marker in source:
-        source = source.replace(marker, template.with_name('fleet-cleanup.js').read_text(encoding='utf-8'))
     if source.count('__MAVEN_FLEET_BIN__') != 1:
         raise ValueError('Review the packaged fleet extension: expected exactly one launcher placeholder.')
     return source.replace('__MAVEN_FLEET_BIN__', json.dumps(str(launcher)))

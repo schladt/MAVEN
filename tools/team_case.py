@@ -146,12 +146,12 @@ def _local_only(root, rel):
 
 
 @contextmanager
-def _binding(cwd, project, task, *, starting, active=False, exiting=False):
+def _binding(cwd, project, task, *, starting, active=False, exiting=False, exclusive=False):
     app = LocalApplication()
     try:
         # Ordinary observations share the replica. Only short, local transition
         # reservations must exclude task edits between the check and the fsync.
-        with app.local(cwd, project_id=project, exclusive=active or exiting) as store:
+        with app.local(cwd, project_id=project, exclusive=exclusive or active or exiting) as store:
             if store.root != cwd:
                 raise TeamInputError('Select the exact bound project root for this assignment.')
             token = store.context_view(active=False, nexus=False)['token']
@@ -208,7 +208,7 @@ def _claim_task(directory, m):
 
 
 @contextmanager
-def _bound_case(directory, *, _recover_preparation=False, active=False, exiting=False):
+def _bound_case(directory, *, _recover_preparation=False, active=False, exiting=False, exclusive=False):
     directory = _private_dir(directory)
     m = private_read(directory, 'manifest.json')
     if (not isinstance(m, dict) or m.get('schema') != 1 or
@@ -218,7 +218,7 @@ def _bound_case(directory, *, _recover_preparation=False, active=False, exiting=
     _private_dir(directory.parent)
     _private_dir(directory.parent.parent)
     with _binding(Path(m['cwd']), record_uuid(m['project_id']), m['assignment_id'], starting=False,
-                  active=active, exiting=exiting) as (home, binding, row, _):
+                  active=active, exiting=exiting, exclusive=exclusive) as (home, binding, row, _):
         claim = row['data'].get('team_assignment')
         if home != m['home'] or binding != m['binding']:
             raise TeamInputError('Assignment no longer belongs to the selected installation and project binding.')

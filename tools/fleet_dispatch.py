@@ -562,11 +562,15 @@ class _Fleet:
             return
         directory = self._directory(job, worker)
         if worker['state'] in ('closed', 'abandoned'):
-            receipt = json.loads(team_case.private_bytes(directory.parent, directory.name + '.close.json', 32 * 1024 * 1024))
-            self._verify(job, worker, receipt['manifest'])
-            if receipt.get('phase') != worker['state']:
-                raise TeamInputError('Inspect the original close receipt before releasing capacity.')
-            self._record(job, worker['state'], receipt['manifest'])
+            if os.path.lexists(directory / 'manifest.json'):
+                manifest = team_case.load_case(directory)
+            else:
+                receipt = json.loads(team_case.private_bytes(directory.parent, directory.name + '.close.json', 32 * 1024 * 1024))
+                if receipt.get('phase') != worker['state']:
+                    raise TeamInputError('Inspect the retained legacy disposition before releasing capacity.')
+                manifest = receipt['manifest']
+            self._verify(job, worker, manifest)
+            self._record(job, worker['state'], manifest)
             return
         if result is None and not self._ours(job):
             return  # A successor may observe closure, never release the original worker.
@@ -574,8 +578,7 @@ class _Fleet:
             return  # Do not contend with an in-flight terminal.run.
         native = job['route'] and json.loads(job['route'])['harness'] == 'agy'
         native_start = native and job['state'] == 'awaiting_start'
-        # A permission prompt can hold a worker just after acknowledgment.
-        # Stop and the final idle status may arrive in either order.
+        # A native permission prompt can defer startup until status changes.
         watch_launch = job['launch'] if native and job['state'] == 'hold' else None
         stamp = _stamp(directory, watch_launch=watch_launch)
         if result is None and not native_start and stamp == job['observed']:
@@ -585,10 +588,9 @@ class _Fleet:
         from_spawn = result is not None
         m = team_case.load_case(directory)
         self._verify(job, worker, m)
-        if (job['state'] == 'ready' and m['state'] == 'ready' and m.get('exit_request')
-                and job['launch'] == m.get('launch_id')):
-            # Launch is settled. An exit transition changes the manifest too;
-            # re-running startup against a stopped worker would lose the handback.
+        if (job['state'] == 'ready' and m['state'] == 'ready' and job['launch'] == m.get('launch_id')
+                and m.get('start_acknowledged') is True):
+            # Startup is settled. Close-out independently verifies the live or finished terminal.
             self._record(job, 'ready', m, stamp)
             return
         if result is None and m['state'] in ('launching', 'launched', 'ready'):
@@ -623,14 +625,14 @@ class _Fleet:
             self._record(job, state, m, stamp)
 
     def _native_activity(self, item):
-        """Display evidence only. A finished Herdr turn is not a published report."""
-        from . import fleet_agy, team_work
+        """Explain native startup or input holds without inferring task completion."""
+        from . import fleet_agy
         if item['harness'] != 'agy' or item['state'] not in ('awaiting_start', 'hold', 'ready') or not item['directory']:
             return
         directory = Path(item['directory'])
         try:
             m = team_case.load_case(directory)
-            if m.get('launch_id') != item['launch_id'] or m.get('exit_request'):
+            if m.get('launch_id') != item['launch_id']:
                 return
             try:
                 proof = fleet_agy._receipt(m)
@@ -643,16 +645,14 @@ class _Fleet:
                 row = team_launch._observed(call, m)
             status = (row.get('status') or {}) if row else {}
             if not row or row['state'] != 'live':
-                item['attention'] = 'Antigravity exited. Check the original report and work before closing.'
+                item['attention'] = 'Antigravity exited. Check its conversation and outputs before closing.'
             elif status.get('state') == 'blocked':
                 item['attention'] = ('Review the folder trust prompt in Antigravity.' if status.get('msg') == 'Trust this folder?'
                                      else 'Antigravity needs input. Review the prompt in the worker tab.')
             elif status.get('state') == 'error':
                 item['attention'] = 'Antigravity reported an error. Inspect the worker tab.'
-            elif status.get('state') == 'done' and not (directory / team_work.REPORT_RECEIPT).exists():
-                item['attention'] = ('Turn ended without a report. Check the work before marking it complete.'
-                                     if m.get('start_acknowledged') else
-                                     'Startup stopped before acknowledgment. The worker did not start the assignment.')
+            elif status.get('state') == 'done' and not m.get('start_acknowledged'):
+                item['attention'] = 'Startup stopped before acknowledgment. The worker did not start the assignment.'
             elif item['state'] == 'hold':
                 item['attention'] = 'Startup not confirmed. Check the original worker’s hello and permissions.'
         except UNAVAILABLE:
@@ -686,36 +686,31 @@ class _Fleet:
                 if job['state'] != 'unknown' or stamp != job['observed']:
                     self._record(job, 'unknown', observed=stamp)
 
-    def _closeout(self, job, task):
+    def _closeout(self, job, task, *, send):
         worker = self._worker(job)
         if not worker or worker['state'] in ('resumable', 'closed', 'abandoned'):
             return None
+        if not task or task['data']['state'] != 'completed':
+            return None
         directory = self._directory(job, worker)
         expected = self._expected(job, worker)
-        expected.update(terminal=job['terminal'], terminal_created_at=job['created'], launch_id=job['launch'],
-                        native_identity={'instance': job['instance']})
-        if os.path.lexists(directory.parent / (directory.name + '.close.json')):
-            outcome = team_close.cleanup_reviewed(directory, expected)
-            if outcome['status'] == 'closed':
-                self._observe(job)
-                return None
-            return outcome
-        if not task or task['data']['state'] != 'completed' or 'team_close' in task['data']:
-            return None
-        if worker['state'] == 'incomplete':
-            return dict(status='review_pending', next_action='Review the stopped worker and retained evidence; do not restart or delete it.')
-        if (worker['state'] != 'active' or job['state'] != 'ready' or not job['terminal'] or not job['instance']
-                or task['data'].get('pending_approvals') or task['data'].get('pending_work')):
-            return dict(status='hold', next_action='Resolve pending work, approvals or launch uncertainty before handback.')
-        outcome = team_exit.supervise(directory, expected, digest(task))
+        expected.update(terminal=job['terminal'], terminal_created_at=job['created'], launch_id=job['launch'])
+        if job['instance']:
+            expected['native_identity'] = {'instance': job['instance']}
+        if not job['terminal']:
+            return dict(status='hold', next_action='Verify the original terminal before handback.')
+        if task['data'].get('pending_approvals') or task['data'].get('pending_work'):
+            return dict(status='hold', next_action='Resolve pending work and approvals before handback.')
+        keys = send and worker['state'] == 'active' and job['state'] == 'ready' and bool(job['instance'])
+        outcome = team_exit.supervise(directory, expected, digest(task), send=keys)
         if outcome['status'] == 'finished':
             outcome = team_close.close_finished(directory, expected)
-            if outcome and outcome['status'] == 'closed':
+            if outcome['status'] == 'closed':
                 self._observe(job)
                 return None
         return outcome
 
-    def supervise(self):
+    def supervise(self, *, send=False):
         # Task completion (often after several inline approvals) does not
         # change the launch stamp. Read only this seat's outstanding claims.
         jobs = self.db.execute(f"SELECT {_COLUMNS} FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? "
@@ -741,9 +736,9 @@ class _Fleet:
         notices = []
         for job, task in candidates:
             try:
-                result = self._closeout(job, task)
+                result = self._closeout(job, task, send=send)
             except UNAVAILABLE:
-                result = dict(status='blocked', next_action='Inspect the exact assignment, holds and handback evidence. Do not send input.')
+                result = dict(status='blocked', next_action='Inspect the exact assignment, terminal and holds. Do not send input.')
             if result:
                 item = self._item(job)
                 notices.append({k: item[k] for k in ('assignment_id', 'session_id', 'terminal', 'directory', 'harness')} | result)
@@ -888,8 +883,7 @@ def _stamp(directory, *, watch_launch=None):
     names = ('manifest.json', 'hello.json')
     if watch_launch:
         from .fleet_agy import _record_name
-        from .fleet_agy_history import CHECKPOINT
-        names += (CHECKPOINT, _record_name({'launch_id': watch_launch}))
+        names += (_record_name({'launch_id': watch_launch}),)
     times = []
     for name in names:
         try:
@@ -933,7 +927,7 @@ def _run(args):
         elif args.command == 'recover':
             fleet.service(recover=True)
             if not args.launch_only:
-                notices = fleet.supervise()
+                notices = fleet.supervise(send=args.exit_idle and seat.get('can_exit') is True)
                 return fleet.view('recover') | {'closeouts': notices}
         else:
             return fleet.view('queue', request=args.request, assignment=args.assignment)
@@ -950,7 +944,7 @@ def register(commands):
         ('revise', 'append one fresh owner clarification to a pending brief'),
         ('queue', 'list pending work or inspect an exact local request or assignment'),
         ('recover', 'recover launches, queued work and outstanding supervised handbacks, without replay'),
-        ('supervise', 'stage or inspect file-only exit requests for this leader’s completed assignments; no launch or keys'),
+        ('supervise', 'inspect completed assignments and close stopped workers; no launch or keys'),
         ('configure', 'set the local project and machine worker limit (default 5)'),
     ):
         parser = commands.add_parser(name, help=description, description=description)
@@ -979,7 +973,9 @@ def register(commands):
                 if name == 'select':
                     parser.add_argument('--preset', required=True)
         elif name == 'recover':
-            parser.add_argument('--launch-only', action='store_true', help='Defer handback while an owner turn or approval is pending.')
+            mode = parser.add_mutually_exclusive_group()
+            mode.add_argument('--launch-only', action='store_true', help='Defer handback while an owner turn or approval is pending.')
+            mode.add_argument('--exit-idle', action='store_true', help='Idle native leader may exit verified completed workers.')
         elif name == 'queue':
             selector = parser.add_mutually_exclusive_group()
             selector.add_argument('--request')

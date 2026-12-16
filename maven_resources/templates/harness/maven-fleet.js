@@ -6,8 +6,6 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-/*__MAVEN_FLEET_CLEANUP__*/
-
 const BIN = __MAVEN_FLEET_BIN__;
 const terminal = process.env.HC_TERMINAL_ID;
 const profile = process.env.OMP_PROFILE || process.env.PI_PROFILE || 'default';
@@ -48,19 +46,12 @@ function modelLabel(x) {
 }
 
 // No shell interpolation. A timeout is an unknown outcome, never permission to replay.
-function invoke(instance, args, input = '', stillCurrent) {
+function invoke(instance, args, input = '') {
   return new Promise(resolve => {
     const env = {...process.env, MAVEN_HOME: home,
       PATH: [path.dirname(BIN), path.join(os.homedir(), '.local/bin'), process.env.PATH].filter(Boolean).join(':'),
       MAVEN_FLEET_PID: String(process.pid), MAVEN_FLEET_INSTANCE: instance};
-    const stdio = ['pipe', 'pipe', 'ignore'];
-    const cleanup = stillCurrent && typeof attachCleanup === 'function';
-    if (cleanup) {
-      env.MAVEN_FLEET_CLEANUP_FD = '3';
-      stdio.push('pipe');
-    } else delete env.MAVEN_FLEET_CLEANUP_FD;
-    const proc = spawn(BIN, args, {env, stdio, timeout:30000});
-    if (cleanup) attachCleanup(proc, args, stillCurrent);
+    const proc = spawn(BIN, args, {env, stdio:['pipe', 'pipe', 'ignore'], timeout:30000});
     const unknown = {status:'unknown', next_action:'Inspect the original request in maven-fleet queue. Do not repeat it.'};
     let output = '';
     proc.on('error', () => resolve(unknown));
@@ -114,19 +105,10 @@ function receipt(doc) {
 }
 
 function handback(items) {
-  const lines = items.map(x => {
-    const target = `${x.assignment_id} session ${x.session_id} ${x.terminal} directory ${JSON.stringify(x.directory)}`;
-    const request = x.request_id ? ` request ${x.request_id}` : '';
-    const peer = x.harness !== 'agy' && x.status === 'exit_requested' && x.peer ? ` Verified peer: ${x.peer}.` : '';
-    return `${x.harness || 'omp'} ${target}: ${x.status}${request}.${peer} ${x.next_action}`;
-  });
-  if (items.some(x => x.harness !== 'agy'))
-    lines.push('omp only: for exit_requested, check the original worker route. If not already relayed, use peer_send with exactly "Confirm exit request UUID." substituting the exit request ID. Wait for ready-to-exit --nothing-pending, check holds, focus and dialogs, then run the exit helper yourself; it types /exit through Herdr keys. Only the exact stopped omp session can be cleaned up via the SDK after review.');
-  if (items.some(x => x.harness === 'agy'))
-    lines.push('agy only: for exit_requested, use maven-fleet exit --directory DIR --notify REQUEST once to ask the verified worker for readiness via Herdr. Check exit --status; delivery is not readiness. After fresh readiness, no holds and no dialog, run maven-fleet exit --directory DIR --request-id REQUEST --confirm-no-dialog --confirm-no-hold yourself; it types /exit through Herdr keys. Do not use omp commands. Require independent native readback before confirming agy cleanup.');
-  return `MAVEN Fleet: task completion is not worker closure. Handle these outstanding handbacks one at a time before declaring completion, or report the exact blocker:
+  const lines = items.map(x => `${x.harness || 'omp'} ${x.terminal} directory ${JSON.stringify(x.directory)}: ${x.status}. ${x.next_action}`);
+  return `MAVEN Fleet: completed tasks still have workers to close.
 ${lines.join('\n')}
-Never repeat an uncertain send or replace a request. Wait for worker confirmation and check maven-fleet exit --status before exit; verify finished, then run maven-fleet close once and review only exceptions. Send every keystroke Herdr can deliver yourself; never ask the owner to type it. Stop on pending work, holds or uncertainty.`;
+Recover closes finished workers and can type /exit through Herdr keys when both sessions are safe. For one verified idle worker with no dialog use maven-fleet exit --directory DIR --confirm-no-dialog yourself. After an attempt only verify, never repeat input. Preserve holds, native sessions and outputs.`;
 }
 
 export default function fleet(pi) {
@@ -141,6 +123,7 @@ export default function fleet(pi) {
     if (!file) return null;
     const doc = {pid:process.pid, instance:a.instance, session_id:a.session, session_file:file, terminal,
       profile, cwd:a.ctx.cwd, role:a.role, requests:[...a.requests.keys()], choices:a.choices};
+    if (a.role === 'leader') doc.can_exit = canExit(a);
     if (a.role === 'worker') {
       // Read at challenge time: /model can change both fields after session_start.
       const model = a.ctx.models ? a.ctx.models.current() : a.ctx.model;
@@ -168,12 +151,12 @@ export default function fleet(pi) {
   function deferred(a) {
     return a.requests.size || a.approvals.size || a.ctx.hasPendingMessages?.();
   }
-  function supervision(a, args) {
-    return invoke(a.instance, args, '', () => live(a) && a.role === 'leader' && !deferred(a) && !a.dialog);
+  function canExit(a) {
+    return live(a) && a.role === 'leader' && !deferred(a) && !a.dialog && !a.inputs.length && a.ctx.isIdle?.() === true;
   }
   async function supervise(a) {
     if (deferred(a)) return;
-    const result = await supervision(a, ['supervise', ...a.args]);
+    const result = await invoke(a.instance, ['supervise', ...a.args]);
     if (active !== a || !current(a.ctx) || deferred(a)) return;
     if (!Array.isArray(result.closeouts)) {
       schedule(a, 15000);
@@ -193,10 +176,8 @@ export default function fleet(pi) {
       }
       for (const item of result.closeouts || []) {
         issues.delete(item.assignment_id);
-        if (['hold','blocked','incomplete','cleanup_pending'].includes(item.status) ||
-            (item.harness === 'agy' && ['exit_requested','ready_to_exit'].includes(item.status)))
-          issues.set(item.assignment_id, `${item.terminal || 'Worker'}: ${item.harness === 'agy' && ['exit_requested','ready_to_exit'].includes(item.status)
-            ? 'Review the Antigravity tab before exit.' : 'Handback paused. Check the original review and holds.'}`);
+        if (['hold','blocked','incomplete','unknown'].includes(item.status))
+          issues.set(item.assignment_id, `${item.terminal || 'Worker'}: ${item.next_action || 'Check the original worker and holds.'}`);
       }
     }
     const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -225,8 +206,8 @@ export default function fleet(pi) {
       if (active !== a || !current(a.ctx)) return;
       if (a.recovering) return schedule(a, 1000);
       a.recovering = true;
-      const launchesOnly = deferred(a) || a.ctx.isIdle?.() === false;
-      const result = await supervision(a, ['recover', ...a.args, ...(launchesOnly ? ['--launch-only'] : [])]);
+      const launchesOnly = !canExit(a);
+      const result = await invoke(a.instance, ['recover', ...a.args, launchesOnly ? '--launch-only' : '--exit-idle']);
       a.recovering = false;
       if (active !== a || !current(a.ctx)) return;
       if (!launchesOnly && !deferred(a)) notifyRecovery(a, result);
@@ -405,7 +386,7 @@ export default function fleet(pi) {
 
   function instruction(requests) {
     return {customType:'maven.fleet.intake', display:false,
-      content:`The owner delegated only the /fleet-marked prompts, including questions. In order: ${requests.map(id => `request ${id}`).join(', ')}. Call ${intake} once per request with title and a self-contained, sanitized brief using conversation context. For a continuation supply the original assignment and brief instead. Planning and context reads may precede intake. Never perform delegated work inline, repeat uncertain work, or infer tool approval. Keep IDs private. A worker turn ending is not assignment completion; verify its report and output.`};
+      content:`The owner delegated only the /fleet-marked prompts, including questions. In order: ${requests.map(id => `request ${id}`).join(', ')}. Call ${intake} once per request with title and a self-contained, sanitized brief using conversation context. For a continuation supply the original assignment and brief instead. Planning and context reads may precede intake. Never perform delegated work inline, repeat uncertain work, or infer tool approval. Keep IDs private. Before completing a task, read the worker’s summary and check its actual outputs.`};
   }
   function originalPrompt(a, ticket) {
     // No prompt is duplicated in Fleet's database. Only the original leader

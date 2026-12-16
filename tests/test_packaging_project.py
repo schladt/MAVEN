@@ -20,7 +20,6 @@ class ProjectPackagingTests(unittest.TestCase):
         self.assertTrue(resource_path('templates/environment.example').is_file())
         self.assertTrue(resource_path('templates/harness/startup.md').is_file())
         self.assertTrue(resource_path('templates/harness/maven-fleet.js').is_file())
-        self.assertTrue(resource_path('templates/harness/fleet-cleanup.js').is_file())
         self.assertFalse((resource_path('templates/harness') / 'maven-turn.js').exists())
         skills = resource_path('templates/skills')
         self.assertEqual(list(skills.rglob('SKILL.md')), [skills / 'maven/SKILL.md'])
@@ -63,10 +62,10 @@ sys.path.insert(0, str(Path('installed').resolve()))
 from maven_resources import resource_path
 from tools.harness import _fleet_source, skill_plan, write_skill
 from importlib.metadata import distribution
-from tools import fleet_agy, fleet_agy_runtime_worker, fleet_agy_history
-import json, shlex
+from tools import fleet_agy, fleet_agy_runtime_worker
+import json
 installed = Path('installed').resolve()
-for module in (fleet_agy, fleet_agy_runtime_worker, fleet_agy_history):
+for module in (fleet_agy, fleet_agy_runtime_worker):
     assert Path(module.__file__).resolve().is_relative_to(installed)
 fleet, = distribution('maven-cloud-memory').entry_points.select(group='console_scripts', name='maven-fleet')
 assert fleet.load().__module__ == 'tools.team_cli'
@@ -74,21 +73,18 @@ home = Path("installation with spaces and 'quotes'").resolve()
 launcher = home / 'venv/bin/maven-fleet'
 extension = _fleet_source(resource_path('templates/harness/maven-fleet.js'), launcher)
 assert json.dumps(str(launcher)) in extension
-assert resource_path('templates/harness/fleet-cleanup.js').read_text() in extension
 assert '__MAVEN_FLEET_' not in extension
 bridge = fleet_agy.configuration(home)
 worker = bridge['mcp_config.json']['mcpServers']['maven']
 adapter = [str(home / 'venv/bin/python'), '-I', '-m', 'tools.fleet_agy']
 assert [worker['command'], *worker['args']] == [*adapter, 'mcp']
 assert 'env' not in worker
-hook, = bridge['hooks.json']['maven-fleet']['SessionStart']
-assert shlex.split(hook['command']) == ['exec', *adapter, 'SessionStart']
+assert 'hooks.json' not in bridge
 assert not home.exists()
 packaged = resource_path('templates/skills')
 assert packaged.is_relative_to(Path('installed').resolve())
 assert not (resource_path('templates/harness') / 'maven-turn.js').exists()
 assert resource_path('templates/harness/maven-fleet.js').is_file()
-assert resource_path('templates/harness/fleet-cleanup.js').is_file()
 from importlib.util import find_spec
 assert all(find_spec('tools.' + name) is None for name in ('turn_hook', 'turn_native', 'turn_runtime'))
 root = Path('custom profile/skills').resolve()

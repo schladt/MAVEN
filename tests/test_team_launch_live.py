@@ -3,7 +3,7 @@
 Requires the project's MCP dependencies, hc, herdr-app, omp, sandbox-exec, codesign and
 agent-collective 0.5.4 (MAVEN_TEST_COLLECTIVE_SOURCE may point to its reviewed package directory).
 No installation, real provider, live project, user socket, user registry or credentials.
-Only disposable OMP editors on the private core receive keys, including the confirmed resumed worker's exit.
+Only disposable OMP editors on the private core receive keys.
 """
 import argparse
 import json
@@ -32,13 +32,13 @@ class LiveSmoke(unittest.TestCase):
     def test_genuine_grant_and_role_hello(self):
         self._lifecycle(collective=True)
 
-    def test_publication_without_collective(self):
+    def test_resumed_worker_hands_back_without_collective(self):
         self._lifecycle(collective=False)
 
     def test_native_fleet_dialog_defers_without_a_worker(self):
         self._lifecycle(collective=False, dialog=True)
 
-    def test_first_worker_automatic_report_and_review(self):
+    def test_first_worker_hands_back_with_plain_summary(self):
         self._lifecycle(collective=True, routine=True)
 
     def _lifecycle(self, *, collective, dialog=False, routine=False):
@@ -375,8 +375,6 @@ class LiveSmoke(unittest.TestCase):
                 rendered('Resume preparing the brief')
                 keys('escape')
                 print('Marked intake remained resumable after an incomplete turn; no internal ID or worker launch.')
-                print('Isolated native conditional deletion API (not invoked):',
-                      (home/f'conditional-sdk-{leader}-{address}').read_text())
             return
         with LocalApplication().local(project,project_id=project_id) as store:
             local_write(store,store.orient()['token'],'task',dict(title='Synthetic launch',state='open',added_on='2026-12-11'),
@@ -452,7 +450,7 @@ class LiveSmoke(unittest.TestCase):
               status['observed_name'] if collective else 'not loaded')
         from tools import team_close
         def close(**options):
-            return team_close.close(SimpleNamespace(**({'directory':str(directory),'resumable':False,'review':None,
+            return team_close.close(SimpleNamespace(**({'directory':str(directory),'resumable':False,
                                                         'reason':None,'next_step':None} | options)))
         def stop_session(address):
             # Native extension shutdown at the settled boundary, not keys into a dialog.
@@ -492,68 +490,27 @@ class LiveSmoke(unittest.TestCase):
                 cleanup_labels.update(metadata)
                 self.assertEqual(rpc('terminal.get',terminal=new_terminal)['labels'],cleanup_labels)
             (home/f'finish-{session}-{new_terminal}').touch()
-            hc_run('wait',new_terminal,'--output',f'Offline fixture report finished {new_terminal}.','--timeout','12',check=False)
-        self.assertTrue((directory/'report.json').is_file(),read_screen(new_terminal))
-        # Sole input writer: no user, peers, pending messages or dialogs in this
-        # disposable core. Have the native worker attest from its own environment.
-        def supervised(*args):
-            return invoke('exit', '--directory', str(directory), *args)
-        requested = supervised('--request')
-        self.assertEqual(requested['status'], 'exit_requested', requested)
-        confirmation = home/f'confirm-{session}-{new_terminal}'
-        confirmation.write_text(requested['request_id'])
-        hc_run('wait',new_terminal,'--output','ready_to_exit' if routine else
-               f'Offline fixture confirmation finished {new_terminal}.','--timeout','12',check=False)
-        if routine:
-            hc_run('wait',new_terminal,'--timeout','12',check=False)
-        readiness = (home/f'confirmed-{session}-{new_terminal}').read_text()
-        self.assertIn('"status": "ready_to_exit"', readiness)
+            hc_run('wait',new_terminal,'--output','Synthetic deliverable written and read back.','--timeout','12',check=False)
+        self.assertIn('Synthetic deliverable written and read back.', read_screen(new_terminal))
+        self.assertEqual((project/'fixture-result.txt').read_text(), 'synthetic success\n')
+        with LocalApplication().local(project, project_id=project_id) as store:
+            token = store.inventory()['token']
+            task = store.lookup(assignment, token)['record']['data']
+            completed = dict(task, state='completed', results=['Verified fixture-result.txt'])
+            local_write(store, token, 'task', completed, 'Checked the disposable worker output', record_id=assignment)
         prime_editor(session, new_terminal)
-        outcome = supervised('--request-id', requested['request_id'], '--confirm-no-dialog', '--confirm-no-hold')
-        self.assertIn(outcome['status'], ('incomplete','finished'), outcome)
-        if outcome['status'] == 'incomplete':
+        outcome = invoke('exit','--directory',str(directory),'--confirm-no-dialog')
+        self.assertIn(outcome['status'], ('verify_required','finished'), outcome)
+        if outcome['status'] != 'finished':
             hc_run('wait',new_terminal,'--output','never-emitted-exit-sentinel','--timeout','8',check=False)
-        finished = supervised('--verify')
-        self.assertEqual(finished['status'], 'finished', finished)
-        self.assertEqual(finished['terminal'], new_terminal)
-        review = close()
-        if routine:
-            if review['status'] != 'cleanup_pending':
-                evidence = json.loads(Path(review['evidence_file']).read_bytes()) if 'evidence_file' in review else {}
-                self.fail((review, [(k, v['role'], v.get('name'), str(v.get('text', ''))[:160])
-                                    for k, v in evidence.get('untrusted_evidence', {}).get('transcript', {}).items()]))
-            self.assertEqual(review['session_file'], status['session_file'])
-            self.assertEqual((project/'fixture-result.txt').read_text(), 'synthetic success\n')
-            self.assertTrue(Path(status['session_file']).is_file())
-            print('First native handback reached reviewed cleanup with no manual journal or review.')
-            return
-        self.assertIn('evidence_file',review,review)
-        evidence = json.loads(Path(review['evidence_file']).read_bytes())
-        report = evidence['untrusted_evidence']['worker_testimony']['report']
-        self.assertEqual((report['verdict'],(project/'fixture-result.txt').read_text()),('complete','synthetic success\n'))
-        template = evidence['review_template']
-        # Account for the exact fixture-provider interactions. Never rubber-stamp new tool calls.
-        expected = {f'startup-{t}-{i}' for t in (terminal,new_terminal) for i in (0,1)}
-        expected |= {f'final-{new_terminal}-{i}' for i in range(2)}
-        expected.add(f'confirm-{new_terminal}-0')
-        observed = set()
-        for key,row in evidence['untrusted_evidence']['transcript'].items():
-            disposition = template['entries'][key]
-            disposition['disposition'] = 'nonmaterial'
-            if row['role'] == 'tool':
-                tool = 'write' if row['operation_id'] == f'final-{new_terminal}-0' else 'bash'
-                self.assertEqual((row['name'],row['result']['is_error']),(tool,False))
-                observed.add(row['operation_id'])
-                if row['operation_id'] == f'final-{new_terminal}-0':
-                    disposition.update(disposition='reported',events=report['actions'])
-        self.assertEqual(observed,expected)
-        reviewed = base/'review.json'
-        reviewed.write_text(json.dumps(template))
-        reviewed.chmod(0o600)
-        cleanup = close(review=str(reviewed))
-        self.assertEqual(cleanup['status'],'cleanup_pending',cleanup)
-        self.assertEqual(cleanup['session_file'],status['session_file'])
-        self.assertTrue(Path(cleanup['session_file']).is_file())
-        self.assertEqual((project/'fixture-result.txt').read_text(),'synthetic success\n')
-        self.assertEqual(launch.observe_terminal(m),'finished')
-        print('Native resume, worker handback, typed /exit and exact finished state verified; close review reached native deletion handoff.')
+        finished = invoke('exit','--directory',str(directory),'--verify')
+        self.assertEqual((finished['status'],finished['terminal']), ('finished',new_terminal), finished)
+        closed = close()
+        self.assertEqual(closed['status'],'closed',closed)
+        self.assertTrue(Path(m['session_file']).is_file())
+        self.assertTrue((directory/'manifest.json').is_file())
+        with LocalApplication().local(project, project_id=project_id) as store:
+            self.assertEqual(store.lookup(assignment, store.inventory()['token'])['record']['data'], completed)
+        from tools.address_local import worker_hold
+        self.assertEqual(worker_hold(install, machine, project_id, assignment, session, m['number']), 'closed')
+        print('Plain worker summary and output verified; typed exit closed the original worker without deleting its session.')

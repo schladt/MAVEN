@@ -98,6 +98,7 @@ def endpoint(call, stable, terminal, *, caller=False):
     if caller:
         result['requests'] = native['requests']
         result['choices'] = native.get('choices', [])
+        result['can_exit'] = native.get('can_exit') is True
     return result
 
 
@@ -134,12 +135,12 @@ def leaders(call, stable, terminal=None):
 
 def worker(call, leader, directory, machine, session):
     require(leader is None or leader['role'] == 'leader' and machine == leader['machine_id'])
-    from .team_exit import active_holds
+    from .team_exit import _attempted, active_holds
     with case.case_lock(directory.parent), case.case_lock(directory), case.bound_case(directory, active=True) as m:
         require(not active_holds(directory) and m['state'] == 'ready' and m.get('start_acknowledged') is True
+                and not _attempted(m)
                 and m['machine'] == machine and (not leader or m['project_id'] == leader['project_id'] and m['cwd'] == leader['cwd'])
-                and m['session_id'] == session and not os.path.lexists(directory / 'report.json')
-                and not os.path.lexists(directory / 'close-evidence.json'))
+                and m['session_id'] == session)
         hello = team_work._current_hello(case.private_read(directory, 'hello.json'), m)
         require(hello and hello['session_file'] == m['session_file'])
         if 'revival_scope' in m:

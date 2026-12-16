@@ -7,17 +7,16 @@ import re
 import secrets
 import shlex
 import stat
+import subprocess
 import sys
-import time
 
 from . import fleet_agy_runtime as wire
 from .fleet_agy_runtime import require
 
 
-EVENTS = ('SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop')
+_LEGACY_EVENTS = ('SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop')
 SETTINGS = {'enableTerminalSandbox': True, 'toolPermission': 'proceed-in-sandbox', 'artifactReviewPolicy': 'asks-for-review',
             'allowNonWorkspaceAccess': False, 'useG1Credits': False, 'modelProvider': ''}
-MAX_AGE = 60
 
 
 def _adapter(home):
@@ -28,11 +27,16 @@ def configuration(home):
     """Display shared wiring only. Worker identity comes from the launch, never a global setting."""
     python, *args = _adapter(home)
     mcp = {'command': python, 'args': [*args, 'mcp'], 'tools': {'maven_context': {'eager': True}}}
+    return {'mcp_config.json': {'mcpServers': {'maven': mcp}}}
+
+
+def _legacy_hooks(home):
+    """Recognize the old owned bridge exactly; never accept somebody else's hooks."""
     hooks = {}
-    for event in EVENTS:
-        handler = {'type': 'command', 'command': 'exec ' + shlex.join([python, *args, event]), 'timeout': 15}
+    for event in _LEGACY_EVENTS:
+        handler = {'type': 'command', 'command': 'exec ' + shlex.join([*_adapter(home), event]), 'timeout': 15}
         hooks[event] = [{'matcher': '*', 'hooks': [handler]}] if event.endswith('ToolUse') else [handler]
-    return {'mcp_config.json': {'mcpServers': {'maven': mcp}}, 'hooks.json': {'maven-fleet': hooks}}
+    return {'maven-fleet': hooks}
 
 
 def _directory(m):
@@ -92,10 +96,13 @@ def _wiring(m):
     workspace = Path(m['cwd']) / '.agents'
     require(not os.path.lexists(workspace) or not workspace.is_symlink() and workspace.is_dir(),
             'Preserve the redirected or malformed agy workspace configuration and defer this route.')
-    expected = configuration(m['home'])
-    for filename, data in expected.items():
-        require(_native_json(config / filename, 65536) == data,
-                'The shared agy Fleet bridge does not match. Preserve existing configuration and defer this route.')
+    filename = 'mcp_config.json'
+    require(_native_json(config / filename, 65536) == configuration(m['home'])[filename],
+            'The shared agy Fleet bridge does not match. Preserve existing configuration and defer this route.')
+    hooks = config / 'hooks.json'
+    if os.path.lexists(hooks):
+        require(_native_json(hooks, 65536) in ({}, _legacy_hooks(m['home'])),
+                'Preserve existing agy hooks; only the retired Fleet bridge is recognized.')
     for path in (workspace/'mcp_config.json', workspace/'hooks.json', workspace/'plugins', config/'plugins'):
         require(not os.path.lexists(path) or (path.name == 'plugins' and path.is_dir()
                                               and not path.is_symlink() and not any(path.iterdir())),
@@ -134,7 +141,8 @@ def _prompt(m):
             + json.dumps({'cwd': m['cwd'], 'view': 'receipt'}, ensure_ascii=False)
             + '. Then run maven-fleet hello --wait-ready --directory "$MAVEN_TEAM_DIRECTORY" here. '
               'Only after ready load context and follow "$MAVEN_TEAM_DIRECTORY/brief.md". '
-              'Never replay prior actions; leave reconcile to the leader.')
+              'Never replay prior actions; leave reconcile to the leader. End with a plain-language summary of results, '
+              'output paths, checks and anything pending. Leave this terminal open for the leader.')
 
 
 def _argv(m):
@@ -207,54 +215,65 @@ def _receipt(m):
 
 def native_environment(m):
     """Probe only the original worker HOME, without ambient credentials or leader role."""
-    _receipt(m)
+    _check_history_root(m)
     return {'HOME': m['agy_environment']['HOME'], 'PATH': m['agy_environment']['PATH'],
             'MAVEN_HOME': m['home'], 'MAVEN_ROLE': 'worker', 'LC_ALL': 'C'}
 
 
-def verify_record(m):
-    from .team_case import private_bytes
-    proof = _receipt(m)
-    require(proof.get('closed') is True and not proof.get('invalid'),
-            'No clean stop from the original agy worker. Preserve this assignment for review.')
-    root = proof['conversation_id']
-    path = str(_transcript(m, root))
-    checkpoint = private_bytes(_directory(m), 'agy-history.json', wire.LIMIT)
-    require(proof['identity'] == m.get('native_identity', proof['identity'])
-            and root == m.get('conversation_id', root) == wire.decode(checkpoint)['root']
-            and path == m.get('session_file', path) and proof['history_sha256'] == hashlib.sha256(checkpoint).hexdigest(),
-            'No matching final agy proof and history checkpoint; retain this worker for review.')
-    return {'conversation_id': root, 'session_file': path}
+_CONVERSATION_ROW = re.compile(
+    r'([0-9a-f-]{36})\s+\d+(?:\.\d+)?\s*(?:[KMGT]i?)?B\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}\s+(idle|active)(?:\s+.*)?')
 
 
-def verify_uninvoked(m):
-    """A stopped pre-MCP launch is not a completed session or evidence of a missing transcript."""
-    from .team_case import private_bytes
+def verify_resumable(m):
+    """Read the original profile's native inventory, never a tool-history checkpoint."""
     from .reconcile_records import record_uuid
+    root = record_uuid(m['conversation_id'])
+    recovery = 'Verify the original idle Antigravity conversation in its native profile before resuming.'
+    require(m['session_file'] == str(_transcript(m, root)), recovery)
+    env = native_environment(m)
+    result = subprocess.run([_binary(m), 'conversations', 'list', '--limit', '0'], cwd=m['cwd'], env=env,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False)
+    require(result.returncode == 0 and not result.stderr and len(result.stdout) <= 16 * 1024 * 1024, recovery)
+    lines = [line for line in result.stdout.decode().splitlines() if line.strip()]
+    count = lines and re.fullmatch(r'Saved conversations: (\d+)(?: \(total [^()]+\))?', lines[0])
+    require(count and len(lines) == int(count[1]) + 2
+            and lines[1].split() == ['ID', 'SIZE', 'MODIFIED', 'STATUS', 'TITLE'], recovery)
+    rows = {}
+    for line in lines[2:]:
+        row = _CONVERSATION_ROW.fullmatch(line)
+        require(row and row[1] not in rows, recovery)
+        rows[record_uuid(row[1])] = row[2]
+    require(rows.get(root) == 'idle', recovery)
 
+
+def _transcript_identity(path):
+    from .team_case import _regular
+    require(path.resolve(strict=True) == path, 'Use the original private agy transcript.')
+    st = path.lstat()
+    _regular(st)
+    return [st.st_dev, st.st_ino]
+
+
+def worker_context(path, m, required_id=None):
+    """Only the current native supervisor can attest a worker MCP context lookup."""
+    from .reconcile_records import record_uuid
     proof = _receipt(m)
-    if 'uninvoked' not in proof:
-        return None
-    evidence = proof['uninvoked']
-    root = proof['conversation_id']
-    directory = _directory(m)
-    require(not proof.get('invalid') and not proof.get('closed') and evidence['returncode'] == 0
-            and evidence['mcp'] is False and evidence['invoked'] is False
-            and 0 <= evidence['stopped'] - evidence['observed'] <= MAX_AGE
-            and m['launch_argv'] == _argv(m)
-            and not any(m.get(k) for k in ('ever_ready', 'start_acknowledged', 'prior_launch', 'resume_boundary',
-                                          'native_identity', 'session_file', 'conversation_id'))
-            and not any(os.path.lexists(directory/name) for name in ('hello.json', 'report.json')),
-            'A never-started disposition requires a fresh, uninvoked original worker with no MCP or hello.')
-    if root is None:
-        require(evidence['status'] in ('idle', 'authenticating', 'initializing')
-                and not any(os.path.lexists(directory/name) for name in ('agy-history.json', 'agy-history.jsonl')))
-        return {'conversation_id': None, 'session_file': None}
-    checkpoint = private_bytes(directory, 'agy-history.json', wire.LIMIT)
-    head = wire.decode(checkpoint)
-    require(evidence['status'] == 'idle' and record_uuid(root) == head['root'] and set(head['files']) == {root}
-            and proof['history_sha256'] == hashlib.sha256(checkpoint).hexdigest())
-    return {'conversation_id': root, 'session_file': str(_transcript(m, root))}
+    context = proof.get('context')
+    recovery = ('Call maven_context with the exact project cwd and view="receipt" '
+                'in the assigned Antigravity terminal, then rerun maven-fleet hello.')
+    require(not proof.get('invalid') and isinstance(context, dict), recovery)
+    identity = proof['identity']
+    conversation = context.get('conversation_id')
+    transcript = _transcript(m, conversation)
+    require(identity == m.get('native_identity', identity)
+            and context.get('project_id') == m['project_id']
+            and context.get('root_sha256') == hashlib.sha256(m['cwd'].encode()).hexdigest()
+            and conversation == m.get('conversation_id', conversation)
+            and str(transcript) == str(path) == m.get('session_file', str(transcript))
+            and context.get('file_id') == _transcript_identity(transcript), recovery)
+    call_id = record_uuid(context.get('id'))
+    require(required_id in (None, call_id), recovery)
+    return call_id
 
 
 def _verify_account(m, account, tier):
@@ -272,7 +291,7 @@ def live(m, row, *, caller=False):
             and m['launch_argv'] == _argv(m) and str(_wiring(m)) == m['session_dir'])
     _binary(m)
     proof = _receipt(m)
-    require(not proof.get('closed') and not proof.get('invalid') and 'uninvoked' not in proof)
+    require(not proof.get('invalid'))
     identity = proof['identity']
     require(fg['pid'] in (pid, proof['native']['pid']) and identity['pid'] == pid and identity['start'] == _process_start(pid)
             and m.get('native_identity', identity) == identity)
@@ -285,19 +304,8 @@ def live(m, row, *, caller=False):
     require(current['identity'] == identity and current['terminal'] == m['terminal'] and current['role'] == 'worker'
             and current['route'] == m['route'] and current['cwd'] == m['cwd'] and current['native'] == proof['native']
             and m.get('conversation_id', conversation) == conversation and m.get('session_file', str(transcript)) == str(transcript)
-            and current['session_file'] == str(transcript) and transcript.resolve(strict=True) == transcript)
-    age = time.monotonic() - current['observed']
-    require(age >= 0)
-    if age > MAX_AGE:
-        # Only the leader may observe an already acknowledged, quiet turn.
-        # Startup and worker-originated operations still require fresh status.
-        terminal = row.get('status') or {}
-        require(not caller and m.get('start_acknowledged') is True and current['status'] == 'idle'
-                and current['turn'] > 0 and not current['active_child']
-                and terminal.get('state') in ('idle', 'done') and not terminal.get('kind'))
-    st = transcript.stat()
-    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1 and not st.st_mode & 0o077
-            and [st.st_dev, st.st_ino] == current['file_id'])
+            and current['session_file'] == str(transcript))
+    require(_transcript_identity(transcript) == current['file_id'])
     native = proof['native']
     # Older supervisors stored the resolved launch target directly in worker_agy.
     require(wire.native_process(native['pid'], pid, native.get('executable', m['worker_agy'])) == native['start'])
@@ -309,30 +317,21 @@ def live(m, row, *, caller=False):
                 and os.environ.get('MAVEN_AGY_LAUNCH') == m['launch_id'] and os.environ.get('MAVEN_AGY_TOKEN') == m['agy_token'])
     _verify_account(m, current['account_sha256'], current['plan_tier'])
     return {**identity, 'terminal': m['terminal'], 'session_file': str(transcript), 'observed_name': None,
-            'conversation_id': conversation, 'status': current['status'], 'turn': current['turn'], 'foreground_pid': fg['pid']}
+            'conversation_id': conversation, 'status': current['status'], 'turn': current['turn'],
+            'foreground_pid': fg['pid'], 'native_pid': native['pid'], 'active_child': current['active_child']}
 
 
-def _bridge(op):
-    data = None
-    if op != 'mcp':
-        try:
-            data = wire.decode(sys.stdin.buffer.read(wire.LIMIT + 1))
-        except (ValueError, RecursionError):
-            pass  # Forward an invalid callback, invalidating the whole generation.
+def _bridge(op, data=None):
     require(os.environ.get('MAVEN_ROLE') == 'worker')
     payload = {'payload': data, 'terminal': os.environ['HC_TERMINAL_ID'], 'directory': os.environ['MAVEN_TEAM_DIRECTORY'],
                'role': os.environ['MAVEN_ROLE'], 'home': os.environ['HOME'], 'installation': os.environ['MAVEN_HOME']}
-    deadline = time.monotonic() + 6
-    while True:
-        result = wire.request(int(os.environ['MAVEN_AGY_SUPERVISOR']), os.environ['MAVEN_AGY_LAUNCH'],
-                              os.environ['MAVEN_AGY_TOKEN'], op, payload)
-        if op != 'PreInvocation' or result != {'waiting': True}:
-            return result
-        # The native MCP, hook and status processes can start in any order.
-        if time.monotonic() >= deadline:
-            return {'terminationBehavior': 'terminate', 'injectSteps': [{'errorMessage': {
-                'userMessage': 'Fleet needs current native identity and worker MCP. Inspect this terminal.'}}]}
-        time.sleep(0.2)
+    return wire.request(int(os.environ['MAVEN_AGY_SUPERVISOR']), os.environ['MAVEN_AGY_LAUNCH'],
+                        os.environ['MAVEN_AGY_TOKEN'], op, payload)
+
+
+def observe_context(cwd, receipt):
+    """Submit only the result computed by the bound native MCP server."""
+    _bridge('context', {'cwd': cwd, 'receipt': receipt})
 
 
 def main():
@@ -344,36 +343,40 @@ def main():
     if op == 'run':
         from .fleet_agy_runtime_worker import run
         raise SystemExit(run(sys.argv[2:]))
-    require(op in (*EVENTS, 'status', 'mcp'))
-    # Shared native wiring also runs in personal sessions. Never expose a leader
-    # server there, or let a partially configured worker bypass the proof path.
-    if (op != 'status' and os.environ.get('MAVEN_ROLE') != 'worker'
+    if op in _LEGACY_EVENTS:
+        # Drain old callbacks so the native writer does not see a broken pipe.
+        # The payload is neither decoded nor forwarded.
+        while sys.stdin.buffer.read(65536):
+            pass
+        print('{}')
+        return
+    require(op in ('status', 'mcp'))
+    # Shared wiring must never create a leader server in personal sessions.
+    if (op == 'mcp' and os.environ.get('MAVEN_ROLE') != 'worker'
             and not any(k in os.environ for k in ('MAVEN_AGY_LAUNCH', 'MAVEN_AGY_SUPERVISOR',
                                                   'MAVEN_AGY_TOKEN', 'MAVEN_TEAM_DIRECTORY'))):
-        if op == 'mcp':
-            from mcp.server import MCPServer
-            MCPServer('MAVEN Fleet', log_level='WARNING').run(transport='stdio')
-        else:
-            print('{}')
+        from mcp.server import MCPServer
+        MCPServer('MAVEN Fleet', log_level='WARNING').run(transport='stdio')
         return
     try:
-        result = _bridge(op)
+        data = None
+        if op == 'status':
+            try:
+                data = wire.decode(sys.stdin.buffer.read(wire.LIMIT + 1))
+            except (ValueError, RecursionError):
+                pass  # An invalid status from the native process invalidates its proof.
+        result = _bridge(op, data)
     except (KeyError, ValueError, OSError, TypeError):
-        if op == 'PreToolUse':
-            result = {'decision': 'deny', 'reason': 'Fleet worker evidence unavailable.'}
-        elif op == 'PreInvocation':
-            result = {'terminationBehavior': 'terminate'}
-        elif op == 'mcp':
+        if op == 'mcp':
             raise SystemExit('Unverified Fleet worker connection.') from None
-        else:
-            result = 'Fleet: hold' if op == 'status' else {}
+        result = 'Fleet: hold'
     if op == 'mcp':
         from .mcp.server import main as serve
         os.environ.update(MAVEN_MCP_TEAM_DIRECTORY=os.environ['MAVEN_TEAM_DIRECTORY'],
                           MAVEN_MCP_TERMINAL_ID=os.environ['HC_TERMINAL_ID'])
-        serve([])
+        serve([], context_observer=observe_context)
     else:
-        print(result if op == 'status' else json.dumps(result))
+        print(result)
 
 
 if __name__ == '__main__':

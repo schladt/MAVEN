@@ -79,7 +79,7 @@ def _host(call, observer, stable, route, terminal=None):
 
 def _pin(entry):
     # Request lists and display labels change independently of a seat/launch.
-    return digest({k: v for k, v in entry.items() if k not in ('requests', 'choices', 'label', 'nickname', 'activity')})
+    return digest({k: v for k, v in entry.items() if k not in ('requests', 'choices', 'label', 'nickname', 'activity', 'can_exit')})
 
 
 def _public(entry, machines, slugs):
@@ -238,19 +238,7 @@ def _receipts():
     return case._private_dir(instance_home() / 'runtime' / 'fleet-messages', create=True)
 
 
-def _message_result(receipt):
-    result = receipt['result']
-    if 'agy' in receipt and result['status'] in ('sent', 'unknown'):
-        try:
-            ack = case.private_read(_receipts(), 'received-' + result['request_id'] + '.json')
-        except FileNotFoundError:
-            return result
-        require(ack == receipt['agy'])
-        return {**result, 'status': 'received', 'next_action': 'Native input confirmed. Check the worker report, not just delivery.'}
-    return result
-
-
-def _agy_send(call, sender, target, directory, request, intent, body, *, handback=False):
+def _agy_send(call, sender, target, directory, request, intent, body):
     """One ordinary Herdr message per idle native turn. Never retry a lost reply."""
     root, name = _receipts(), request + '.json'
     activity = target['activity']
@@ -260,9 +248,7 @@ def _agy_send(call, sender, target, directory, request, intent, body, *, handbac
     result = {k: target[k] for k in ('machine_id', 'project_id', 'session_id')}
     result.update(request_id=request, status='unknown', transport='herdr', next_action=_REVIEW)
     receipt = {'intent': intent, 'sender': _pin(sender), 'target': _pin(target), 'terminal': target['terminal'],
-               'directory': str(directory), 'result': result,
-               'agy': {'instance': target['instance'], 'conversation': target['conversation_id'],
-                       'turn': turn, 'prompt': digest(prompt)}}
+               'directory': str(directory), 'result': result}
     try:
         case.private_create(root, name, receipt)
     except FileExistsError:
@@ -271,21 +257,16 @@ def _agy_send(call, sender, target, directory, request, intent, body, *, handbac
     if activity['status'] == 'idle':
         status = _herdr(call, target, target['terminal'], prompt, request=request)
     if status in ('not_idle', 'busy'):
-        del receipt['agy']
-        if handback:
-            result.update(status='blocked', next_action='No prompt sent. Inspect this worker and its existing exit request.')
-        else:
-            receipt['notice'] = body
-            result.update(status='file_only', transport='file', next_action=
-                          f'No input sent. The original worker can use maven-fleet read-followup --request {request}.')
+        receipt['notice'] = body
+        result.update(status='file_only', transport='file', next_action=
+                      f'No input sent. The original worker can use maven-fleet read-followup --request {request}.')
     else:
         result['status'] = status
         if status in ('sent', 'unknown'):
-            result['next_action'] = (f'Check maven-fleet message-status --request {request} for native receipt. '
-                                     'Do not resend or assume completion.')
+            result['next_action'] = 'Herdr delivery is not proof the worker processed the message. Do not resend.'
     try:
         case.private_write(root, name, receipt)
-        return _message_result(receipt)
+        return result
     except UNAVAILABLE:
         return {**result, 'status': 'unknown', 'next_action': _REVIEW}
 
@@ -294,7 +275,7 @@ def _repeat(receipt, intent, sender):
     require(receipt['sender'] == _pin(sender))
     if receipt['intent'] != intent:
         return {'status': 'conflict', 'error': 'request_id_reused', 'next_action': _REVIEW}
-    return {**_message_result(receipt), 'duplicate_request': True}
+    return {**receipt['result'], 'duplicate_request': True}
 
 
 def _send(request, body, *, args=None, directory=None, machine=None, session=None):
@@ -389,7 +370,7 @@ def _delivery(args):
         if args.command == 'message-status':
             receipt = case.private_read(_receipts(), record_uuid(args.request) + '.json')
             require(receipt['result']['request_id'] == args.request and _pin(current_leader()) == receipt['sender'])
-            return _message_result(receipt)
+            return receipt['result']
         if args.command == 'read-followup':
             require(os.environ.get('MAVEN_ROLE') == 'worker')
             request = record_uuid(args.request)

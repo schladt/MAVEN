@@ -287,8 +287,7 @@ class RouteTests(TestCase):
         return dict(directory=directory, machine='local', session_id=m['session_id'], request_id=uid(81),
                     message='Inspect synthetic totals.')
 
-    def test_agy_herdr_delivery_and_exact_native_receipt(self):
-        from tools.fleet_agy_runtime_worker import Worker
+    def test_agy_herdr_delivery_is_idempotent_not_worker_acknowledgment(self):
         delivery = self.native_worker()
         self.claims()
         request = delivery['request_id']
@@ -303,17 +302,9 @@ class RouteTests(TestCase):
         self.assertEqual(self.cli(*status)['status'], 'sent')
         self.assertEqual(fleet_routes.send_followup(**(delivery | dict(request_id=uid(82))))['status'], 'file_only')
         self.assertEqual(fleet_routes.send_followup(**(delivery | dict(message='changed')))['status'], 'conflict')
-        worker = Worker(delivery['directory'], team_case.load_case(delivery['directory']), None,
-                        {'identity': self.activity})
-        worker.turn = 4
-        worker._received(prompt + ' altered')
-        worker.turn = 5
-        worker._received(prompt)
-        self.assertEqual(self.cli(*status)['status'], 'sent')
-        worker.turn = 4
-        worker._received('<hc from="t1">' + prompt + '</hc>')
-        self.assertEqual(self.cli(*status)['status'], 'received')
-        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'received')
+        repeated = fleet_routes.send_followup(**delivery)
+        self.assertEqual(repeated['status'], 'sent')
+        self.assertTrue(repeated['duplicate_request'])
         self.assertEqual(len(self.sent), 1)
         with patch.dict(os.environ, HC_TERMINAL_ID='t2'):
             self.assertEqual(self.cli(*status)['status'], 'blocked')
@@ -388,7 +379,7 @@ class RouteTests(TestCase):
                 self.assertEqual(self.cli('read-followup', '--request', request)['status'], 'blocked')
             self.assertFalse(self.sent)
 
-    def test_followup_only_to_acknowledged_original_worker_and_not_after_report(self):
+    def test_followup_only_to_acknowledged_original_worker_without_an_exit_attempt(self):
         directory, m = self.worker()
         send = dict(directory=directory, machine='local', session_id=m['session_id'], request_id=uid(81), message='Inspect totals.')
         with patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)) as leader:
@@ -397,9 +388,17 @@ class RouteTests(TestCase):
             leader.return_value = (uid(101), 1)
             self.assertEqual(fleet_routes.send_followup(**send)['status'], 'blocked')
             leader.return_value = (uid(101), 0)
+            from tools.team_exit import _attempt_target
+            legacy = {k: m[k] for k in ('assignment_id','session_id','project_id','machine','profile',
+                                        'name','terminal','terminal_created_at','session_file')}
+            legacy.update(launch_id=m.get('launch_id'), pid=m['native_identity']['pid'], start=m['native_identity']['start'])
+            for change in ({'start_acknowledged': False}, {'exit_attempt': _attempt_target(m)},
+                           {'exit_request': {'phase': 'attempted', 'target': legacy}}):
+                with self.subTest(change=change):
+                    team_case.save_case(directory, m | change)
+                    self.assertEqual(fleet_routes.send_followup(**send)['status'], 'blocked')
+            team_case.save_case(directory, m)
             self.assertEqual(fleet_routes.send_followup(**send)['status'], 'sent')
-            team_case.private_create(directory, 'report.json', {})
-            self.assertEqual(fleet_routes.send_followup(**dict(send, request_id=uid(82)))['status'], 'blocked')
         self.assertEqual([s['terminal'] for s in self.sent], ['t5'])
 
     def test_worker_sender_must_have_its_own_live_assignment_and_cannot_dispatch(self):

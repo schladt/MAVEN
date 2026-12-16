@@ -242,9 +242,9 @@ fs.writeFileSync('held','Antigravity needs input. Review the prompt in the worke
 await restart();
 await restart();
 assert.deepEqual(notices,['t4: Antigravity needs input. Review the prompt in the worker tab.']);
-fs.writeFileSync('held','Turn ended without a report.');
+fs.writeFileSync('held','Startup stopped before acknowledgment.');
 await timer();
-assert.equal(notices.at(-1),'t4: Turn ended without a report.');
+assert.equal(notices.at(-1),'t4: Startup stopped before acknowledgment.');
 hooks.session_shutdown({},ctx);
 ''')
             proc = subprocess.Popen([shutil.which('node'), str(script)], cwd=root,
@@ -271,7 +271,7 @@ case "$1" in
   identify) echo "{\\"status\\":\\"enrolled\\",\\"root\\":\\"$PWD\\",\\"role\\":\\"${MAVEN_ROLE:-leader}\\"}";;
   settings) echo '{"status":"settings","version":2,"current":{"id":"fixture"}}';;
   intake) printf '{"status":"awaiting_brief","state":"awaiting_brief","request_id":"%s"}' "$7";;
-  recover) echo '{"status":"ok","pending":false,"items":[],"closeouts":[]}' ;;
+  recover) printf '%s\\n' "$*" > recovery; echo '{"status":"ok","pending":false,"items":[],"closeouts":[]}' ;;
   supervise) if test -f pending; then cat pending; else echo '{"status":"supervised","closeouts":[]}'; fi ;;
   dispatch) printf '%s\\n' "$*" >> requests; cat > payload; echo '{"status":"queued","pending":true}' ;;
   peer-check) cat > notice; echo '{"status":"conflict"}'; exit 2;;
@@ -291,14 +291,15 @@ const hooks = {};
 let tool, session = randomUUID();
 const z = {string:()=>({optional:()=>{}}),enum:()=>{},object:()=>{}};
 let model = {provider:'fixture', id:'one'}, effort = 'high';
-let pending, submitted;
+let pending, submitted, timer, idle = false;
 fleet({zod:z, registerTool(t){tool=t}, registerCommand(){}, on(name,fn){hooks[name]=fn},getThinkingLevel:()=>effort,
   sendUserMessage(text){submitted=text}});
  const ctx = {cwd:process.cwd(),mode:'tui', agent:{kind:'main'},ui:{notify(){}}, model, models:{current:()=>model},
   sessionManager:{getSessionId:()=>session,getSessionFile:()=>`${process.cwd()}/${session}.jsonl`,
    getBranch:()=>[{type:'credential_pin',provider:'fixture',hash:'b'.repeat(64)},
                   {type:'credential_pin',provider:'fixture',hash:'a'.repeat(64)}]},
- setTimeout(fn,delay){return delay ? setTimeout(fn,delay) : pending=fn},clearTimer:clearTimeout};
+ isIdle:()=>idle, hasPendingMessages:()=>false,
+ setTimeout(fn,delay){return delay ? timer=fn : pending=fn},clearTimer(){timer=undefined}};
 const input = async (text,source='interactive') => {
   if (!hooks.input({text,source},ctx)) return;
   await pending();
@@ -307,6 +308,13 @@ const input = async (text,source='interactive') => {
 const submit = r => tool.execute('call',r,null,null,ctx);
 const id = text => /request ([0-9a-f-]{36})/.exec(text)[1];
 await hooks.session_start({},ctx);
+await timer();
+assert.ok(fs.readFileSync('recovery','utf8').includes('--launch-only'));
+idle = true;
+await hooks.session_start({},ctx);
+await timer();
+assert.ok(fs.readFileSync('recovery','utf8').includes('--exit-idle'));
+idle = false;
 for(const msg of ['[agent via Herdr: a] do this', '<hc from="t5">go</hc>', '[collective] foo', '/exit'])
  assert.equal(await input(msg),undefined);
 assert.equal(await input('do work /fleet','rpc'),undefined);
@@ -343,7 +351,7 @@ assert.equal((await submit({...req,request:abortedId})).details.status,'unchange
 const write = () => hooks.tool_result({toolName:'bash',input:{command:'mcp__maven_local_write "$PWD"'}},ctx);
 const stop = () => hooks.session_stop({},ctx);
 const target = {assignment_id:randomUUID(),session_id:randomUUID(),terminal:'t4',directory:'/private/one case',
-  request_id:randomUUID(),peer:'worker-3',status:'exit_requested',next_action:'Ask the exact worker.'};
+  status:'ready_to_exit',next_action:'Check the exact foreground editor.'};
 const publish = item => fs.writeFileSync('pending',JSON.stringify({status:'supervised',closeouts:[item]}));
 hooks.before_agent_start({prompt:'owner answer'},ctx);
 assert.equal(await write(),undefined);
@@ -354,29 +362,25 @@ assert.equal(await write(),undefined);
 assert.equal(await stop(),undefined);
 hooks.tool_approval_resolved({approvalId:'owner1'},ctx);
 const note = (await write()).additionalContext;
-for (const text of [target.assignment_id,target.session_id,target.terminal,target.request_id,target.peer,
-  'peer_send','Confirm exit request UUID.','ready-to-exit','/exit','verify finished','review only exceptions','SDK after review',
-  'never ask the owner to type']) assert.ok(note.includes(text),text);
+for (const text of [target.terminal,target.directory,'/exit','Herdr keys','--confirm-no-dialog','never repeat input'])
+  assert.ok(note.includes(text),text);
 assert.equal(await stop(),undefined);
-publish({...target,status:'ready_to_exit',next_action:'Check holds.'});
-assert.ok((await hooks.tool_result({toolName:'mcp__maven_local_write'},ctx)).additionalContext.includes('ready_to_exit'));
+publish({...target,status:'hold',next_action:'Check holds.'});
+assert.ok((await hooks.tool_result({toolName:'mcp__maven_local_write'},ctx)).additionalContext.includes('Check holds.'));
 assert.equal(await stop(),undefined);
 hooks.before_agent_start({prompt:'[collective] checking back'},ctx);
 const reminder=await stop();
 assert.equal(reminder.continue,true);
-assert.ok(reminder.additionalContext.includes(target.request_id));
+assert.ok(reminder.additionalContext.includes(target.terminal));
 assert.equal(await stop(),undefined);
 await hooks.session_start({},ctx);
 assert.equal(await stop(),undefined);
 hooks.before_agent_start({prompt:'[collective] checking back'},ctx);
-assert.ok((await stop()).additionalContext.includes(target.request_id));
+assert.ok((await stop()).additionalContext.includes(target.terminal));
 assert.equal(await stop(),undefined);
 publish({...target,harness:'agy'});
 const agy = (await stop()).additionalContext;
-assert.ok(agy.includes('--request-id REQUEST') && agy.includes('Herdr keys') && agy.includes(target.terminal));
-assert.ok(agy.includes('--notify') && agy.includes('Herdr') && !agy.includes('ask the owner to relay'));
-assert.ok(agy.includes('independent native readback') && !agy.includes('SDK'));
-assert.ok(!agy.includes('peer_send') && !agy.includes('Verified peer') && !agy.includes('exit helper'));
+assert.ok(agy.includes('agy t4') && agy.includes('Herdr keys') && agy.includes('--confirm-no-dialog'));
 fs.unlinkSync('pending');
 assert.equal(await stop(),undefined);
 const tag = `[agent via Collective: request=${randomUUID()} owner=fixture] notice`;

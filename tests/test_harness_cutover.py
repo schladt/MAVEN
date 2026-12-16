@@ -782,7 +782,8 @@ class LegacyWorkerUpgradeTests(unittest.TestCase):
         save_private(directory / 'manifest.json', manifest)
         original = (directory / 'manifest.json').read_bytes()
         with patch('tools.team_launch.shutil.which', return_value=manifest['worker_omp']), \
-                patch('tools.team_close.subprocess.run') as native:
+                patch('tools.team_launch.observe_terminal', return_value='finished') as terminal, \
+                patch('tools.team_launch.subprocess.run') as native:
             for held, unknown in (([child_id], []), ([], [session])):
                 native.return_value = Mock(returncode=0, stdout=json.dumps(dict(held=held, unknown=unknown)))
                 with self.assertRaisesRegex(ValueError, 'not verified'), legacy_case_review(self.home, [directory]):
@@ -791,6 +792,10 @@ class LegacyWorkerUpgradeTests(unittest.TestCase):
             with legacy_case_review(self.home, [directory]) as review:
                 self.assertIn(str(directory), review[0])
                 self.assertEqual(set(native.call_args.args[0][-2:]), {session, child_id})
+            terminal.return_value = 'live'
+            with self.assertRaisesRegex(ValueError, 'not verified'), legacy_case_review(self.home, [directory]):
+                self.fail('A live terminal must stop replacement')
+            terminal.return_value = 'finished'
             self.assertEqual((directory / 'manifest.json').read_bytes(), original)
             save_private(directory / 'manifest.json', {**manifest, 'project_id': str(uuid4())})
             with self.assertRaisesRegex(ValueError, 'not verified'), legacy_case_review(self.home, [directory]):

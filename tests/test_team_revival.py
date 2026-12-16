@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from tools import team_case as case, team_close, team_launch as launch, team_revival as revival, team_work
+from tools import team_case as case, team_launch as launch, team_revival as revival, team_work
 from tools.address_local import handover, register_leader
 from tools.coordination import CoordinationBusy, project_binding_lock
 from tools.memory.boundary import save_private
@@ -96,7 +96,7 @@ class RevivalTests(unittest.TestCase):
         sessions = self.d / 'sessions'
         sessions.mkdir(mode=0o700)
         native = sessions / ('fixture_' + self.worker + '.jsonl')
-        rows = [{'type': 'session', 'id': self.worker, 'cwd': str(self.root)},
+        rows = [{'type': 'session', 'version': 3, 'id': self.worker, 'cwd': str(self.root)},
                 {'type': 'message', 'message': {'role': 'assistant', 'content': [{'type': 'toolCall', 'id': 'ctx',
                  'name': 'maven_context', 'arguments': {'cwd': str(self.root)}}]}},
                 {'type': 'message', 'message': {'role': 'toolResult', 'toolName': 'maven_context', 'toolCallId': 'ctx', 'isError': False,
@@ -116,7 +116,6 @@ class RevivalTests(unittest.TestCase):
                                         'session_file', 'brief_sha256')}
         case.private_create(self.d, 'hello.json', {**hello, 'role': 'worker', 'context_call_id': 'ctx',
                                                   'resolved_clis': {n:'/fixture/'+n for n in self.m['required_clis']}})
-        case.private_write_bytes(self.d, 'journal.jsonl', b'')
         def reserved(text):
             attempt = self.journal()['attempts'][-1]
             self.assertEqual((attempt['text'], attempt['result']), (text, 'unknown'))
@@ -271,7 +270,6 @@ class RevivalTests(unittest.TestCase):
         self.assertEqual(case.private_read(self.d, revival.FILE)['notice'], 'limit')
         checkin = self.cmd('checkin')['revival']
         self.assertIn('file check-in', checkin['leader_action']); self.assertEqual(checkin['outcomes'], ['sent', 'sent'])
-        self.assertIn(revival.FILE, team_close._files(self.d, self.m, []))
 
     def test_no_fallback_to_legacy_paste_or_input_without_dialog_check(self):
         self.core.methods = {'terminal.get', 'terminal.send'}
@@ -330,7 +328,8 @@ class RevivalTests(unittest.TestCase):
             self.assertEqual(self.send(due=self.clock)['outcome'], 'paused')
             self.assertEqual(self.journal()['last_cue']['due_at'], 10030)
         self.caller = 101
-        case.private_create(self.d, 'report.json', {})
+        from tools.team_exit import _attempt_target
+        case.save_case(self.d, self.m | {'exit_attempt': _attempt_target(self.m)})
         with self.assertRaisesRegex(case.TeamInputError, 'active'):
             self.send()
 

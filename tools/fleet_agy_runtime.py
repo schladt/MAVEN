@@ -144,10 +144,10 @@ def serve_one(server, runtime):
                 runtime.authorize(op, peer)
                 callback = True
                 result = runtime.callback(op, peer, message.get('data'))
-                runtime.check = 'callback reply delivery'
+            callback = False
             send(client, {'nonce': nonce, 'ok': True, 'result': result})
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, BoundaryError, subprocess.SubprocessError):
-            if callback:
+            if callback and op != 'context':
                 runtime.reject(op)
             try:
                 send(client, {'nonce': nonce, 'ok': False})

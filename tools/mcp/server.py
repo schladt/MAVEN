@@ -96,7 +96,7 @@ class Choice(BaseModel):
     data: dict[str, Any] | None = None
 
 
-def create_server(application=None):
+def create_server(application=None, *, context_observer=None):
     app = application or MavenApplication()
     server = MavenMCPServer('MAVEN', instructions=INSTRUCTIONS, log_level='WARNING')
     local_hint = ToolAnnotations(read_only_hint=False, idempotent_hint=True, open_world_hint=False)
@@ -151,9 +151,12 @@ def create_server(application=None):
             active = result['active']
             if active is None:
                 return result  # Preserve the failed consultation and its recovery instruction.
-            return {**{k: result[k] for k in ('status', 'error', 'next_action') if k in result},
-                    'team_role': 'worker' if is_worker() else 'leader', 'project_id': active['project_id'],
-                    'root_sha256': sha256(active['root'].encode()).hexdigest()}
+            receipt = {**{k: result[k] for k in ('status', 'error', 'next_action') if k in result},
+                       'team_role': 'worker' if is_worker() else 'leader', 'project_id': active['project_id'],
+                       'root_sha256': sha256(active['root'].encode()).hexdigest()}
+            if context_observer is not None and receipt['status'] in ('consulted', 'partial'):
+                context_observer(cwd, receipt)
+            return receipt
         result['serving_build'] = SERVING_BUILD
         identity = expected_identity(app.home, cwd, result, session_id)
         if identity is not None:
@@ -316,7 +319,7 @@ def create_server(application=None):
     return server
 
 
-def main(argv=None):
+def main(argv=None, *, context_observer=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', type=Path)
     parser.add_argument('--env', type=Path)
@@ -324,7 +327,7 @@ def main(argv=None):
     from contextlib import closing
     try:
         with closing(MavenApplication(home=args.home, env=args.env)) as app:
-            create_server(app).run(transport='stdio')
+            create_server(app, context_observer=context_observer).run(transport='stdio')
     except Exception:
         # This transport is unavailable: give the harness a remedy on stderr, never stdout.
         raise SystemExit('MAVEN tool connection stopped. Check the harness configuration points to the '
