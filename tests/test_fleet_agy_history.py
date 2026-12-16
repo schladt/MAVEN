@@ -24,7 +24,7 @@ class NativeHistoryTests(unittest.TestCase):
         self.brain = base / 'profile/.gemini/antigravity-cli/brain'
         self.m = {'route': {'harness': 'agy'}, 'cwd': str(base), 'project_id': uid(), 'assignment_id': uid(),
                   'session_id': uid(), 'launch_id': uid(), 'session_dir': str(self.brain), 'conversation_id': self.root,
-                  'session_file': str(self.path(self.root)), 'worker_agy': str(base / 'bin/agy')}
+                  'session_file': str(self.path(self.root))}
         self.case = team_case.assignment_path(base, self.m['assignment_id'], self.m['session_id'])
         self.case.mkdir(mode=0o700, parents=True)
         self.start(self.root)
@@ -315,6 +315,10 @@ class NativeHistoryTests(unittest.TestCase):
             proof = {k: self.m[k] for k in ('conversation_id', 'session_file')}
             self.enterContext(patch('tools.fleet_agy.verify_record', return_value=proof))
         self.enterContext(patch('tools.fleet_agy.native_environment', return_value={'HOME': '/synthetic'}))
+        binary = Path(self.m['cwd']) / 'agy'
+        binary.write_bytes(b'synthetic, never executed')
+        binary.chmod(0o700)
+        self.m['route']['executable'] = str(binary)
         self.run.side_effect = [subprocess.CompletedProcess([], 0, output.encode(), b'') for output in outputs]
 
     def inventory(self, status='idle'):
@@ -338,9 +342,9 @@ class NativeHistoryTests(unittest.TestCase):
         self.assertFalse(history.deleted(self.m, [self.root]))
         self.assertTrue(history.deleted(self.m, [self.root]))
         self.assertEqual([call.args[0] for call in self.run.call_args_list], [
-            [self.m['worker_agy'], 'conversations', 'list', '--limit', '0'],
-            [self.m['worker_agy'], 'conversations', 'clean', '--dry-run', self.root],
-            [self.m['worker_agy'], 'conversations', 'list', '--limit', '0']])
+            [self.m['route']['executable'], 'conversations', 'list', '--limit', '0'],
+            [self.m['route']['executable'], 'conversations', 'clean', '--dry-run', self.root],
+            [self.m['route']['executable'], 'conversations', 'list', '--limit', '0']])
         self.assertTrue(all(call.kwargs['env'] == {'HOME': '/synthetic'} for call in self.run.call_args_list))
 
     def test_main_only_list_requires_complete_matching_idle_tree(self):

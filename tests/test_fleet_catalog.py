@@ -1,4 +1,4 @@
-"""Disposable native CLI captures and private verifier readbacks. Never use a provider."""
+"""Disposable native CLI captures and user preferences. Never use a provider."""
 import argparse
 from copy import deepcopy
 from hashlib import sha256
@@ -23,15 +23,6 @@ def limit(name, fraction=.8, **scope):
                 window=dict(resetsAt=(NOW + 1800) * 1000))
 
 
-def trial(pool):
-    other = 'ultra-partner' if pool == 'ultra-gemini' else 'ultra-gemini'
-    def sample(at, left):
-        return {'at': at, 'credits': 100, 'pilot': {'monthly': {'remaining': .4, 'reset': NOW + 500}},
-                pool: {k: dict(remaining=left, reset=NOW + 100) for k in ('5h', 'weekly')},
-                other: {k: dict(remaining=1) for k in ('5h', 'weekly')}}
-    return dict(before=sample(NOW - 100, .75), after=sample(NOW - 50, .7), api=False, exclusive=True)
-
-
 class CatalogTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -46,19 +37,13 @@ class CatalogTests(unittest.TestCase):
             path = self.home / name
             path.write_text('#!/bin/sh\nexit 1\n')
             path.chmod(0o700)
-        self.preset = dict(id='review', account='personal', receipt=str(self.home / 'readback'))
+        self.preset = dict(harness='omp', model='anthropic/fable', effort='high', preferred=True)
         self.enrollment = dict(scope=self.seat, presets=[self.preset])
         self.limits = [limit('5h'), limit('7d'), limit('7d', .5, tier='fable')]
         self.capture = dict(scope=self.seat, cli=catalog._cli('omp'), harness='omp', observed_at=NOW,
-                            models={'models': [dict(provider='anthropic', id='fable', thinking=['high', 'low']),
-                                               dict(provider='apple', id='local', thinking=None)]},
+                            models={'models': [dict(provider='anthropic', id='fable', thinking=['high', 'low'])]},
                             usage={'reports': [dict(provider='anthropic', metadata=dict(account_sha256=PIN),
                                                     limits=self.limits, fetchedAt=NOW * 1000)]})
-        self.receipt = dict(route=dict(scope=self.seat, cli=self.capture['cli'], harness='omp', version='19.6.0',
-                                       model='anthropic/fable', provider='anthropic', pool='direct', effort='high'),
-                            account_sha256=PIN, plan_tier='Pro', permission='allowed', billing='subscription-only',
-                            expires_at=NOW + 600, lifecycle=dict(session_id=str(uuid4()), evidence_sha256='a' * 64,
-                                                                 review_sha256='b' * 64, verdict='complete'))
 
     def cli(self, action, *args):
         parsed = self.parser.parse_args(['catalog', action, '--cwd', str(self.home), '--session', 'test', *args])
@@ -70,9 +55,8 @@ class CatalogTests(unittest.TestCase):
         return self.cli('refresh', '--harness', self.capture['harness'], '--input-file', str(path))
 
     def enroll(self):
-        save_private(self.preset['receipt'], self.receipt)
         save_private(self.home / 'enroll', self.enrollment)
-        return self.cli('import', '--input-file', str(self.home / 'enroll'))['pins']
+        return self.cli('import', '--input-file', str(self.home / 'enroll'))['preferences']
 
     def choices(self, title='Independent review'):
         return catalog.choices(self.home, self.seat, title, '')
@@ -87,11 +71,10 @@ class CatalogTests(unittest.TestCase):
                                 {'buckets': [dict(id='gemini-' + k, remaining_fraction=.8, reset_time=NOW + 300)
                                              for k in ('5h', 'weekly')]},
                                 {'buckets': [dict(id='3p-' + k, remaining_fraction=1) for k in ('5h', 'weekly')]}]}}})
-        self.receipt['route'].update(harness='agy', cli=self.capture['cli'], version='1.5.31', model='neon',
-                                     provider='google', pool='ultra-gemini')
-        self.receipt.update(plan_tier='Ultra', metering=trial('ultra-gemini'), useG1Credits=False)
+        self.preset.update(harness='agy', model='neon', effort=None)
 
     def test_explicit_cli_refresh_uses_completion_time_and_discards_metadata(self):
+        self.capture['models']['models'].append(dict(provider='apple', id='on-device', thinking=None))
         exe = self.home / 'omp'
         exe.write_text('''#!/bin/sh
 case "$*" in
@@ -108,18 +91,21 @@ esac
         self.clock.side_effect = None
         result = self.cli('show')
         inventory = result['inventory']['omp']
-        self.assertEqual(inventory['models']['apple/local'], [None])
+        self.assertEqual(inventory['models']['apple/on-device'], [None])
         self.assertEqual(inventory['usage']['anthropic'][0]['at'], NOW)
         self.assertNotIn('account_sha256', json.dumps(result))
         saved = next((self.home / 'runtime').rglob('omp.json')).read_text()
         self.assertNotIn('synthetic-unit', saved)
         self.assertIn(sha256(b'anthropic\0opaque-fixture\0\0synthetic-unit\0').hexdigest(), saved)
-        self.assertEqual([o['route']['effort'] for o in result['options'] if o['eligible']], ['high', 'low'])
-        local = next(o for o in result['options'] if o['model'] == 'apple/local')
-        self.assertFalse(local['eligible'])
-        self.assertIn('on-device', local['reason'])
+        self.assertEqual([o['route']['effort'] for o in result['options'] if o['eligible']], ['high', 'low', None])
+        local = next(o['route'] for o in result['options'] if o['model'] == 'apple/on-device')
+        self.assertEqual(local['pool'], 'on-device')
+        catalog.validate(self.home, self.seat, local)
+        catalog.verify_omp_identity(self.home, self.worker(local), None)
+        with self.assertRaises(ValueError):
+            catalog.verify_omp_identity(self.home, self.worker(local), PIN)
 
-    def test_qualified_manual_recheck(self):
+    def test_discovered_manual_recheck(self):
         self.refresh()
         self.enroll()
         offer = self.choices()
@@ -133,15 +119,16 @@ esac
         for key, value in [('effort', 'low'), ('profile', 'other'), ('executable', '/different'), ('pool', 'partner')]:
             with self.assertRaises(ValueError):
                 catalog.validate(self.home, self.seat, {**route, key: value})
-        self.receipt['route']['effort'] = 'max'
-        self.enroll()
-        self.assertFalse(self.choices()['options'][0]['eligible'])
+        self.capture['models']['models'][0]['thinking'] = ['max']
+        self.refresh()
+        self.assertEqual([o['effort'] for o in self.choices()['options']], ['max'])
         with self.assertRaises(ValueError):
             catalog.validate(self.home, self.seat, route)
         catalog.verify_worker(self.home, self.worker(route))
         (self.home / 'omp').write_text('changed binary')
+        catalog.verify_omp_identity(self.home, self.worker(route), PIN)
         with self.assertRaises(ValueError):
-            catalog.verify_worker(self.home, self.worker(route))
+            catalog.verify_omp_identity(self.home, self.worker(route), '0' * 64)
 
     def test_org_or_project_alone_is_not_a_serving_account(self):
         self.enroll()
@@ -152,17 +139,19 @@ esac
 
     def test_legacy_worker_and_imported_preferences_do_not_select_new_work(self):
         self.refresh()
-        self.preset.update(minimum=.1, keywords=['review'])
-        self.enrollment['presets'].insert(0, {**self.preset, 'id': 'other', 'keywords': ['translate']})
-        self.enrollment['auto'] = self.enroll()
+        self.preset.update(minimum=.1, effort='low')
         self.enroll()
         offer = self.choices('translate')
         self.assertEqual(offer, self.choices('review'))
         self.assertFalse({'suggest', 'auto', 'mode'} & offer.keys())
         route = offer['options'][0]['route']
         directory = catalog._directory(self.home, self.seat)
-        legacy = dict(route, proof=catalog.digest(['auto', route['proof']]))
-        save_private(directory / (legacy['proof'] + '.json'), catalog.read_private(directory / (route['proof'] + '.json')))
+        self.assertEqual(route['effort'], 'low')
+        catalog.validate(self.home, self.seat, route)
+        previous = catalog.read_private(directory / (route['proof'] + '.json'))
+        previous['qualification']['lifecycle_sha256'] = 'd' * 64
+        legacy = dict(route, proof=catalog.digest(['auto', catalog.digest(previous)]))
+        save_private(directory / (legacy['proof'] + '.json'), previous)
         with self.assertRaises(ValueError):
             catalog.validate(self.home, self.seat, legacy)
         self.enrollment['presets'] = []
@@ -222,10 +211,6 @@ esac
             self.assertEqual([c.args[2] for c in probe.call_args_list], ['omp'])
             route = offer['options'][0]['route']
             catalog.validate(self.home, self.seat, route)
-            self.receipt['route'].update(harness='agy', model='gemini-4-neon-high', provider='google',
-                                         pool='ultra-gemini', cli=catalog._cli('agy'), version='1.5.31')
-            self.receipt.update(plan_tier='Ultra', metering=trial('ultra-gemini'), useG1Credits=False)
-            self.enroll()
             fresh = catalog.manual_choices(self.home, self.seat)
             self.assertEqual([c.args[2] for c in probe.call_args_list], ['omp', 'agy'])
             self.assertNotIn('private details', json.dumps(fresh))
@@ -280,68 +265,59 @@ esac
         self.clock.return_value = NOW + 90000
         catalog.verify_omp_identity(self.home, self.worker(route), PIN)
 
-    def test_first_manual_route_needs_no_fabricated_lifecycle(self):
+    def test_preferences_never_create_or_duplicate_models_or_weaken_limits(self):
         self.refresh()
-        del self.receipt['lifecycle'], self.receipt['account_sha256']
-        self.preset['minimum'] = .1
+        self.preset.update(minimum=.1)
+        self.enrollment['presets'].extend([
+            dict(harness='omp', model='anthropic/fable', minimum=.6),
+            dict(harness='omp', model='anthropic/absent', preferred=True),
+        ])
         self.enroll()
-        self.assertTrue(self.choices()['options'][0]['eligible'])
-        self.receipt['billing'] = 'unknown'
-        with self.assertRaises(ValueError):
-            self.enroll()
+        options = self.choices()['options']
+        self.assertEqual([(o['model'], o['effort'], o['eligible']) for o in options],
+                         [('anthropic/fable', 'high', False), ('anthropic/fable', 'low', False)])
+        self.enrollment['presets'] = [dict(self.preset, windows=['7d:unreported'])]
+        self.enroll()
+        self.assertEqual([o['effort'] for o in self.choices()['options'] if o['eligible']], ['low'])
+        self.enrollment['presets'] = []
+        self.enroll()
+        self.assertEqual({o['effort'] for o in self.choices()['options'] if o['eligible']}, {'high', 'low'})
 
-    def test_native_trial_can_launch_manually(self):
+    def test_native_subscriptions_use_the_discovered_account_and_label(self):
         self.agy()
-        lifecycle = self.receipt.pop('lifecycle')
-        self.receipt['status_model'] = 'Neon High'
-        self.preset['minimum'] = .1
-        self.refresh()
-        self.enroll()
-        option = self.choices()['options'][0]
-        self.assertTrue(option['eligible'])
-        route = option['route']
-        catalog.validate(self.home, self.seat, route)
-        worker = self.worker(route)
-        self.assertEqual(catalog.agy_status_model(self.home, worker), 'Neon High')
-        catalog.verify_agy_identity(self.home, worker, PIN, 'Ultra')
-        with self.assertRaises(ValueError):
-            catalog.verify_agy_identity(self.home, worker, '0' * 64, 'Ultra')
-        with self.assertRaises(ValueError):
-            catalog.validate(self.home, self.seat, dict(route, proof=catalog.digest(['auto', route['proof']])))
-        self.receipt['lifecycle'] = lifecycle
-        self.enroll()
-        catalog.verify_agy_identity(self.home, worker, PIN, 'Ultra')
-
-    def test_native_siblings_require_matching_variant_label_account_and_proven_pool(self):
-        self.agy()
-        del self.receipt['lifecycle']
-        self.receipt['route']['model'] = 'gemini-4-neon-high'
-        self.receipt['status_model'] = 'Gemini 4 Neon (High)'
         self.capture['models'] = ('gemini-4-neon-high\tGemini 4 Neon (High)\n'
                                   'gemini-4-neon-low\tGemini 4 Neon (Low)\n'
                                   'gemini-4-neon-medium\tGemini 4 Neon (High)\n'
                                   'gemini-4-flash-low\tGemini 4 Flash (Low)\n'
-                                  'claude-high\tClaude (High)\n')
+                                  'claude-high\tClaude (High)\n'
+                                  'gemini-fixed\tFixed\n'
+                                  'duplicate\tFirst\nduplicate\tSecond\n')
         self.refresh()
-        self.assertFalse(any(o['eligible'] for o in self.choices()['options']))
-        self.enroll()
         options = self.choices()['options']
-        self.assertEqual([o['route']['model'] for o in options if o['eligible']],
-                         ['gemini-4-neon-high', 'gemini-4-neon-low'])
-        self.assertIn('label', next(o['reason'] for o in options if o['model'] == 'gemini-4-neon-medium'))
-        route = options[1]['route']
+        routes = {o['model']: o['route'] for o in options if o['eligible']}
+        self.assertEqual(set(routes), {'gemini-4-neon-high', 'gemini-4-neon-low', 'gemini-4-flash-low',
+                                       'claude-high', 'gemini-fixed'})
+        self.assertIsNone(routes['gemini-fixed']['effort'])
+        self.assertEqual(routes['claude-high']['pool'], 'ultra-partner')
+        self.assertNotIn(PIN, json.dumps(options))
+        route = routes['gemini-4-neon-low']
         self.assertEqual((route['pool'], route['effort']), ('ultra-gemini', 'low'))
         catalog.validate(self.home, self.seat, route)
         worker = self.worker(route)
         self.assertEqual(catalog.agy_status_model(self.home, worker), 'Gemini 4 Neon (Low)')
-        self.capture['account_sha256'] = 'c' * 64
-        self.refresh()
-        self.assertFalse(any(o['eligible'] for o in self.choices()['options']))
-        with self.assertRaises(ValueError):
-            catalog.validate(self.home, self.seat, route)
         catalog.verify_agy_identity(self.home, worker, PIN, 'Ultra')
+        for account, tier in [('0' * 64, 'Ultra'), (PIN, 'Pro')]:
+            with self.assertRaises(ValueError):
+                catalog.verify_agy_identity(self.home, worker, account, tier)
+        for account in ('c' * 64, None):
+            self.capture['account_sha256'] = account
+            self.refresh()
+            with self.assertRaises(ValueError):
+                catalog.validate(self.home, self.seat, route)
+        self.assertFalse(any(o['eligible'] for o in self.choices()['options']))
+        catalog.verify_agy_identity(self.home, worker, PIN, 'Google AI Ultra')
 
-    def test_twenty_native_variants_live_offline_and_upgrade(self):
+    def test_twenty_native_variants_survive_executable_replacement(self):
         self.agy()
         families = {'gemini-neon': 'Gemini Neon', 'gemini-flash': 'Gemini Flash', 'claude': 'Claude',
                     'gpt': 'GPT', 'other': 'Other'}
@@ -350,51 +326,66 @@ esac
         self.capture['models'] = 'ID\tDisplay Name\n' + ''.join(
             f'{key}  {value}\r\n' if key.startswith('claude-') else f'{key}\t{value}\n'
             for key, value in models.items())
-        self.assertEqual(self.refresh()['models'], 20)
-        self.assertEqual(len(self.cli('show')['options']), 20)
-        self.receipt['route']['model'] = 'gemini-neon-high'
-        self.receipt['status_model'] = models['gemini-neon-high']
-        self.enroll()
-        rows = self.choices()['options']
-        self.assertEqual({o['model'] for o in rows if o['eligible']},
-                         {model for model in models if model.startswith('gemini-neon-')})
-        for row in rows:
-            if not row['eligible']:
-                self.assertEqual(row['route'], {})
-                self.assertIsNone(row['pool'])
-                self.assertIsNone(row['account'])
-                self.assertIn('trial', row['reason'])
-        partner = self.capture['usage']['command']['data']['groups'][1]['buckets']
-        for bucket in partner:
-            bucket['reset_time'] = NOW + 300
         self.refresh()
-        second = self.home / 'partner-readback'
-        save_private(second, dict(self.receipt, route=dict(self.receipt['route'], model='claude-high',
-                                                          pool='ultra-partner'), status_model=models['claude-high'],
-                                  metering=trial('ultra-partner')))
-        self.enrollment['presets'].append(dict(self.preset, id='partner', receipt=str(second)))
-        self.enroll()
-        offer = catalog.manual_choices(self.home, self.seat, 'agy')
-        self.assertEqual(offer['options'], self.cli('show')['options'])
-        rows = offer['options']
-        self.assertEqual(len({o['id'] for o in rows}), 20)
-        self.assertEqual({o['model'] for o in rows}, models.keys())
+        rows = self.cli('show')['options']
         routes = {o['model']: o['route'] for o in rows if o['eligible']}
-        self.assertEqual(set(routes), {m for m in models if m.startswith(('gemini-neon-', 'claude-'))})
+        self.assertEqual(set(routes), set(models))
+        self.assertEqual(len({r['id'] for r in routes.values()}), 20)
+        self.assertIn('unknown', next(o['reason'] for o in rows if o['model'] == 'other-low'))
+        (self.home / 'agy').unlink()
+        (self.home / 'agy').write_text('updated CLI')
+        (self.home / 'agy').chmod(0o700)
+        self.refresh()
         for model, route in routes.items():
-            self.assertEqual(route['pool'], 'ultra-partner' if model.startswith('claude-') else 'ultra-gemini')
             catalog.validate(self.home, self.seat, route)
             self.assertEqual(catalog.agy_status_model(self.home, self.worker(route)), models[model])
-        (self.home / 'agy').write_text('upgraded CLI')
-        with patch.object(catalog, '_acquire', return_value=(
-                catalog._agy(self.capture['models'], self.capture['usage'], NOW, PIN), NOW)) as probe:
-            upgraded = catalog.manual_choices(self.home, self.seat, 'agy')
-            probe.assert_called_once()
-        self.assertEqual(len(upgraded['options']), 20)
-        self.assertFalse(any(o['eligible'] for o in upgraded['options']))
-        self.assertIn('build', next(o['reason'] for o in upgraded['options'] if o['model'] == 'claude-low'))
+        self.capture['models'] = 'gemini-new\tGemini New\n'
+        self.refresh()
         with self.assertRaises(ValueError):
-            catalog.validate(self.home, self.seat, routes['claude-low'])
+            catalog.validate(self.home, self.seat, routes['gemini-neon-high'])
+        self.assertEqual([o['model'] for o in self.choices()['options'] if o['eligible']], ['gemini-new'])
+
+    def test_old_saved_selection_keeps_account_not_build_or_trial_expiry(self):
+        self.agy()
+        self.refresh()
+        directory = catalog._directory(self.home, self.seat)
+        preset = dict(id='neon-high', harness='agy', model='neon', provider='google', pool='ultra-gemini',
+                      account='personal', effort=None, version='1.5.31')
+        cli = dict(self.capture['cli'], build='previous')
+        q = dict(route=dict(preset, cli=cli, scope=self.seat), account_sha256=PIN, plan_tier='Google AI Ultra',
+                 expires_at=NOW - 1, permission='allowed', billing='subscription-only', lifecycle_sha256=None,
+                 status_model='Neon', metering={}, useG1Credits=False)
+        record = dict(preset, qualification=q)
+        saved = dict(preset, proof=catalog.digest(record), profile='default', executable=cli['executable'])
+        save_private(directory / 'policy.json', dict(scope=self.seat, presets=[record]))
+        save_private(directory / (saved['proof'] + '.json'), record)
+        current = catalog.validate(self.home, self.seat, saved, refresh=True)
+        self.assertEqual(current['model'], saved['model'])
+        self.assertIn(current, [o['route'] for o in self.choices()['options'] if o['eligible']])
+        for selection in (saved, current):
+            catalog.verify_agy_identity(self.home, self.worker(selection), PIN, 'Ultra')
+        self.capture['account_sha256'] = '1' * 64
+        self.refresh()
+        with self.assertRaises(ValueError):
+            catalog.validate(self.home, self.seat, saved)
+
+    def test_old_omp_subscription_rebinds_only_to_the_same_account(self):
+        self.refresh()
+        route = self.choices()['options'][0]['route']
+        saved = dict(route, version='build-previous')
+        preset = {k: v for k, v in saved.items() if k not in ('executable', 'proof', 'profile')}
+        bound = dict(preset, scope=self.seat, cli=dict(self.capture['cli'], build='previous'))
+        record = dict(preset, qualification=dict(route=bound, account_sha256=PIN))
+        saved['proof'] = catalog.digest(record)
+        directory = catalog._directory(self.home, self.seat)
+        save_private(directory / (saved['proof'] + '.json'), record)
+        (self.home / 'omp').write_text('upgraded')
+        self.refresh()
+        self.assertEqual(catalog.validate(self.home, self.seat, saved), route)
+        self.capture['usage']['reports'][0]['metadata']['account_sha256'] = 'c' * 64
+        self.refresh()
+        with self.assertRaises(ValueError):
+            catalog.validate(self.home, self.seat, saved)
 
     def test_failed_live_refresh_keeps_only_disabled_inventory(self):
         self.agy()
@@ -419,7 +410,6 @@ esac
             dict(provider='anthropic', id='unknown', thinking={}),
         ])
         self.refresh()
-        self.preset['id'] = 'omp-' + catalog.digest(['anthropic/fable', 'low'])
         self.enroll()
         rows = self.choices()['options']
         self.assertEqual(len(rows), len({o['id'] for o in rows}))
@@ -429,48 +419,36 @@ esac
         for model in ('duplicate', 'unknown'):
             self.assertIn('thinking', disabled['anthropic/' + model])
 
-    def test_native_trial_refuses_unverified_first_launch_before_replacing_policy(self):
+    def test_native_optional_limits_do_not_enable_overage_or_switch_accounts(self):
         self.agy()
-        del self.receipt['lifecycle']
-        with self.assertRaises(ValueError):
-            self.enroll()
+        self.preset['minimum'] = .1
         self.refresh()
         self.enroll()
-        original = self.receipt
+        route = self.choices()['options'][0]['route']
         for change in (dict(account_sha256=None), dict(account_sha256='0' * 64), dict(permission='unknown'),
-                       dict(billing='payg'), dict(useG1Credits=True), dict(metering=None),
-                       dict(metering={**original['metering'], 'exclusive': False}), dict(expires_at=NOW)):
-            with self.subTest(field=next(iter(change))):
-                self.receipt = {**original, **change}
+                       dict(billing='payg'), dict(plan_tier='API')):
+            with self.subTest(field=next(iter(change))), patch.dict(self.preset, change):
                 with self.assertRaises(ValueError):
                     self.enroll()
-                self.assertTrue(self.choices()['options'][0]['eligible'])
-        self.receipt = original
-        route = self.choices()['options'][0]['route']
         self.clock.return_value = NOW + 301
         with self.assertRaises(ValueError):
-            self.enroll()
+            catalog.validate(self.home, self.seat, route)
+        self.capture.update(account_sha256='0' * 64)
+        self.clock.return_value = NOW
+        self.refresh()
+        self.assertTrue(self.choices()['options'][0]['eligible'])
         with self.assertRaises(ValueError):
             catalog.validate(self.home, self.seat, route)
-        self.capture.update(observed_at=NOW + 301, account_sha256='0' * 64)
-        self.refresh()
-        self.assertFalse(self.choices()['options'][0]['eligible'])
-        with self.assertRaises(ValueError):
-            self.enroll()
 
-    def test_native_bootstrap_needs_both_live_windows_even_without_a_floor(self):
+    def test_native_exhaustion_blocks_only_known_target_not_unknown_usage(self):
         self.agy()
-        del self.receipt['lifecycle']
         windows = self.capture['usage']['command']['data']['groups'][0]['buckets']
-        for value in (0, None):
-            windows[0]['remaining_fraction'] = value
-            self.refresh()
-            with self.assertRaises(ValueError):
-                self.enroll()
+        windows[0]['remaining_fraction'] = 0
+        self.refresh()
+        self.assertEqual([o['model'] for o in self.choices()['options'] if o['eligible']], ['claude'])
         windows.pop(0)
         self.refresh()
-        with self.assertRaises(ValueError):
-            self.enroll()
+        self.assertEqual({o['model'] for o in self.choices()['options'] if o['eligible']}, {'neon', 'claude'})
 
     def test_native_refresh_never_inherits_api_environment(self):
         self.agy()
@@ -498,19 +476,19 @@ esac
     def test_partner_is_separate_from_pilot_and_direct(self):
         self.agy()
         self.capture['usage']['command']['data']['groups'][0]['buckets'][0]['remaining_fraction'] = 0
-        self.receipt['route'].update(model='claude', pool='ultra-partner')
-        self.receipt['metering'] = trial('ultra-partner')
+        self.preset['model'] = 'claude'
         self.refresh()
         self.enroll()
         option = self.choices()['options'][0]
         self.assertTrue(option['eligible'])
         self.assertIn('5h unknown', option['reason'])
-        self.receipt['route']['pool'] = 'pilot'
-        self.enroll()
-        self.assertFalse(self.choices()['options'][0]['eligible'])
+        self.assertEqual(option['pool'], 'ultra-partner')
+        self.preset['pool'] = 'pilot'
+        with self.assertRaises(ValueError):
+            self.enroll()
 
     def test_pilot_monthly_not_native_or_other_account(self):
-        self.receipt['route'].update(provider='google-ai-ultra', model='google-ai-ultra/neon', pool='pilot')
+        self.preset.update(model='google-ai-ultra/neon')
         self.capture['models']['models'].append(dict(provider='google-ai-ultra', id='neon', thinking=['high']))
         self.capture['usage']['reports'].append(dict(provider='google-ai-ultra', metadata=dict(account_sha256=PIN),
                                                     limits=[limit('monthly', .41)]))
@@ -519,56 +497,14 @@ esac
         option = self.choices()['options'][0]
         self.assertIn('monthly 41%', option['reason'])
         self.assertNotIn('5h', option['reason'])
-        self.receipt['route']['pool'] = 'ultra-gemini'
-        self.enroll()
-        self.assertFalse(self.choices()['options'][0]['eligible'])
+        self.assertEqual(option['pool'], 'pilot')
 
-    def test_native_meter_alignment_and_identity(self):
-        self.agy()
-        self.receipt['status_model'] = 'Neon High'
-        self.refresh()
-        self.enroll()
-        route = self.choices()['options'][0]['route']
-        self.assertEqual(catalog.agy_status_model(self.home, self.worker(route)), 'Neon High')
-        self.assertEqual(route['pool'], 'ultra-gemini')
-        catalog.verify_agy_identity(self.home, self.worker(route), PIN, 'Ultra')
-        for pin, tier in [(PIN, 'Pro'), ('a' * 64, 'Ultra')]:
-            with self.assertRaises(ValueError):
-                catalog.verify_agy_identity(self.home, self.worker(route), pin, tier)
-        for bad in ('credits', 'concurrent', 'rounded', 'reset', 'partner', 'pilot', 'wrong-model', 'overage', 'api'):
-            with self.subTest(bad):
-                self.agy()
-                run = self.receipt['metering']
-                after = run['after']
-                if bad == 'credits':
-                    after['credits'] -= 1
-                elif bad == 'concurrent':
-                    run['exclusive'] = False
-                elif bad == 'rounded':
-                    after['ultra-gemini']['5h']['remaining'] = .75
-                elif bad == 'reset':
-                    after['ultra-gemini']['weekly']['reset'] += 10
-                elif bad == 'partner':
-                    after['ultra-partner']['weekly']['remaining'] = .7
-                elif bad == 'pilot':
-                    after['pilot']['monthly']['remaining'] = .2
-                elif bad == 'wrong-model':
-                    self.receipt['route']['model'] = 'claude'
-                elif bad == 'overage':
-                    self.receipt['useG1Credits'] = True
-                else:
-                    run['api'] = True
+    def test_reject_wrong_scope_and_invalid_preferences(self):
+        for change in (dict(receipt='/private/invented'), dict(account='alias'), dict(minimum=2),
+                       dict(minimum=True), dict(windows='5h'), dict(preferred='yes')):
+            with patch.dict(self.preset, change), self.assertRaises(ValueError):
                 self.enroll()
-                self.assertFalse(self.choices()['options'][0]['eligible'])
-
-    def test_reject_wrong_scope_unreviewed_and_ambiguous_alias(self):
-        self.receipt['lifecycle']['verdict'] = 'blocked'
-        with self.assertRaises(ValueError):
-            self.enroll()
-        self.receipt['lifecycle']['verdict'] = 'complete'
-        other = self.home / 'second'
-        save_private(other, dict(self.receipt, account_sha256='c' * 64))
-        self.enrollment['presets'].append(dict(self.preset, id='second', receipt=str(other)))
+        self.enrollment['scope'] = dict(self.seat, machine_id='elsewhere')
         with self.assertRaises(ValueError):
             self.enroll()
         self.capture['scope'] = dict(self.seat, machine_id='elsewhere')

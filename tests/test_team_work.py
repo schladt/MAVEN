@@ -99,6 +99,21 @@ class _WorkerCase(unittest.TestCase):
         self.session_file.write_bytes(b''.join(map(payload, rows)))
         self.session_file.chmod(0o600)
 
+    def finish(self, *paths, summary='Delivered the fixture.'):
+        options = [flag for path in paths for flag in ('--output', path)]
+        return self.cmd('report', None, '--summary', summary, *options)
+
+    def operation(self, ident, name, args, text='Written', *, error=False):
+        return [{'type': 'message', 'id': 'message-' + ident, 'message': {'role': 'assistant', 'content': [
+                    {'type': 'toolCall', 'id': ident, 'name': name, 'arguments': args}]}},
+                {'type': 'message', 'id': 'result-' + ident, 'message': {'role': 'toolResult', 'toolName': name,
+                    'toolCallId': ident, 'isError': error, 'content': [{'type': 'text', 'text': text}]}}]
+
+    def append(self, *rows):
+        with self.session_file.open('ab') as out:
+            for row in rows:
+                out.write(payload(row))
+
     def start(self):
         self.transcript(self.entries() + [
             {'type': 'message', 'id': 'turn-owner', 'message': {'role': 'user', 'content': 'Check the fixture.'}},
@@ -129,7 +144,7 @@ class _WorkerCase(unittest.TestCase):
 
 class AntigravityEvidenceTests(_WorkerCase):
     route = {'id': 'synthetic', 'harness': 'agy', 'provider': 'google', 'account': 'fixture', 'pool': 'synthetic',
-             'model': 'fixture', 'effort': None, 'version': '1.5.22', 'profile': 'fixture',
+             'model': 'fixture', 'effort': None, 'profile': 'fixture',
              'executable': '/synthetic/agy', 'proof': 'c' * 64}
 
     def setUp(self):
@@ -155,6 +170,47 @@ class AntigravityEvidenceTests(_WorkerCase):
             event = common | {'toolCall': call, 'stepIdx': step}
             record(self.directory, self.m, event | {'hookEventName': 'PreToolUse'})
             record(self.directory, self.m, event | {'hookEventName': 'PostToolUse', 'result': output})
+
+    def native_tool(self, step, ident, name, args, *, result='Written', error=''):
+        from tools.fleet_agy_history import record
+        event = {'conversationId': self.m['conversation_id'], 'rootConversationId': self.m['conversation_id'],
+                 'cwd': str(self.root), 'transcriptPath': str(self.session_file), 'stepIdx': step,
+                 'toolCall': {'id': ident, 'name': name, 'args': args}}
+        record(self.directory, self.m, event | {'hookEventName': 'PreToolUse'})
+        if result is not None:
+            record(self.directory, self.m, event | {'hookEventName': 'PostToolUse', 'error': error, 'result': result})
+
+    def test_summary_uses_authenticated_native_tools_not_current_report(self):
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.release()
+        self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'ready')
+        (self.root / 'example').write_bytes(b'private contents')
+        (self.root / 'fix').write_bytes(b'fixed')
+        self.native_tool(3, 'actual-write', 'write_to_file', {'TargetFile': str(self.root / 'example'),
+                         'CodeContent': 'private contents', 'Overwrite': True, 'toolSummary': 'not a journal operation'})
+        self.native_tool(4, 'actual-edit', 'replace_file_content', {'TargetFile': str(self.root / 'fix'),
+                         'ReplacementContent': 'fixed'}, result='Updated')
+        self.native_tool(5, 'report', 'run_command', {'CommandLine':
+                         'maven-fleet report --directory "$MAVEN_TEAM_DIRECTORY" --summary "Delivered the fixture."'}, result=None)
+        self.assertEqual(self.finish(), {'status': 'reported', 'verdict': 'complete'})
+        page = self.cmd('checkin')
+        self.assertEqual([e['operation_id'] for e in page['journal']], ['actual-write', 'actual-edit'])
+        self.assertEqual(page['report']['outputs'], [{'path': path, 'sha256': hashlib.sha256(content).hexdigest()}
+                         for path, content in [('example', b'private contents'), ('fix', b'fixed')]])
+        self.assertNotIn('private contents', json.dumps(page))
+
+    def test_native_failure_never_confirms_an_existing_file(self):
+        self.assertEqual(self.cmd('hello')['status'], 'hello')
+        self.release()
+        self.assertEqual(self.cmd('hello', None, '--wait-ready')['status'], 'ready')
+        (self.root / 'fixture').touch()
+        self.native_tool(3, 'failed-write', 'write_file', {'Path': 'fixture', 'Content': ''}, error='private refusal')
+        result = self.finish('fixture')
+        self.assertEqual(result['status'], 'blocked')
+        self.assertIn('journal-ids', result['next_action'])
+        self.assertNotIn('private refusal', json.dumps(result))
+        self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), b'')
+        self.assertFalse((self.directory / 'report.json').exists())
 
     def test_native_receipt_acknowledgement_and_handback(self):
         with patch.object(work, '_session_stream', side_effect=AssertionError('not OMP')):
@@ -191,6 +247,179 @@ class AntigravityEvidenceTests(_WorkerCase):
 
 
 class WorkerEvidenceTests(_WorkerCase):
+    def test_summary_pins_observed_outputs_and_preserves_manual_testimony_on_retry(self):
+        self.start()
+        manual = self.event()
+        self.assertEqual(self.cmd('journal', manual)['status'], 'journaled')
+        content = 'private-file-contents\n'
+        (self.root / 'a file').write_text(content)
+        (self.root / 'b').write_text('final')
+        (self.root / 'c').write_text('edit')
+        self.append(*self.operation('hello', 'bash', {'command': 'maven-fleet hello --wait-ready --directory '
+                                                     + shlex.quote(str(self.directory))}, 'ready'),
+                    *self.operation('first', 'write', {'path': 'b', 'content': 'initial'}),
+                    *self.operation('second', 'write', {'path': str(self.root / 'a file'), 'content': content}),
+                    *self.operation('edit', 'edit', {'input': '@@:open b\n@@:find\ninitial\n@@:rep\nfinal\n'
+                                                      '@@:open c\n@@:find\nold\n@@:rep\nedit'}, 'Updated files.'),
+                    *self.operation('publication', 'bash', {'command':
+                        'maven-fleet report --directory "$MAVEN_TEAM_DIRECTORY" --summary "Delivered the fixture." --output c'})[:1])
+        expected = {'status': 'reported', 'verdict': 'complete'}
+        self.assertEqual(self.finish('c'), expected)
+        page = self.cmd('checkin')
+        self.assertEqual(page['journal'][0], manual)
+        batch = page['journal'][1:]
+        self.assertEqual([e['operation_id'] for e in batch], ['first', 'second', 'edit'])
+        self.assertTrue(all((e['actor'], e['kind'], e['status']) == ('worker', 'action', 'confirmed') for e in batch))
+        pins = [{'path': p, 'sha256': hashlib.sha256((self.root / p).read_bytes()).hexdigest()} for p in ('a file', 'b', 'c')]
+        self.assertEqual([e['outputs'] for e in batch], [[], pins[:1], pins[1:]])
+        self.assertEqual(page['report']['outputs'], pins)
+        self.assertEqual(page['report']['actions'], [e['event_id'] for e in page['journal']])
+        self.assertNotIn('private-file-contents', str(page))
+        self.assertEqual(self.finish('c'), expected)
+        self.assertEqual(self.finish(summary='Changed.')['status'], 'blocked')
+        self.assertEqual(self.cmd('checkin'), page)
+
+    def test_summary_rejects_unobserved_changed_and_unsafe_outputs_before_append(self):
+        self.start()
+        (self.root / 'file').write_bytes(b'current')
+        (self.root / 'unrelated').write_bytes(b'current')
+        (self.root / 'alias').symlink_to(self.root / 'file')
+        (self.root / 'link').symlink_to(self.root, target_is_directory=True)
+        (self.root / 'directory').mkdir()
+        (self.root / 'escaped').hardlink_to(self.root / 'unrelated')
+        self.append(*self.operation('valid', 'write', {'path': 'file', 'content': 'current'}))
+        for output in ('unrelated', 'fixture-result', str(self.root / 'file'), '../file', '.maven/project.json', 'alias'):
+            with self.subTest(output=output):
+                self.assertEqual(self.finish(output)['status'], 'blocked')
+        self.assertEqual(self.finish('file', 'file')['status'], 'blocked')
+        self.assertEqual(self.cmd('report', None, '--output', 'file')['status'], 'blocked')
+        self.assertEqual(self.cmd('report', None, '--summary', 'ok', '--input-file', 'draft')['status'], 'blocked')
+        self.assertEqual(self.finish(summary='password=private')['status'], 'blocked')
+        prefix = self.session_file.read_bytes()
+        for path in ('alias', 'link/file', 'escaped', 'directory', 'missing', '../other', '.git/config', '.MAVEN/project.json',
+                     str(self.home / 'private'), 'file:1', 'local://private', 'file'):
+            with self.subTest(path=path):
+                self.session_file.write_bytes(prefix)
+                self.append(*self.operation('unsafe', 'write', {'path': path, 'content': 'changed' if path == 'file' else 'current'}))
+                self.assertEqual(self.finish()['status'], 'blocked')
+        self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), b'')
+        self.assertFalse((self.directory / 'report.json').exists())
+
+    def test_summary_rejects_hidden_incomplete_or_ambiguous_evidence_without_appending(self):
+        self.start()
+        (self.root / 'file').write_bytes(b'current')
+        call, result = self.operation('observed', 'write', {'path': 'file', 'content': 'current'})
+        prefix = self.session_file.read_bytes()
+        for rows in ([call], [result], [result, call], [call, call, result], [call, result, result],
+                     [call | {'hidden': True}, result], [call, result | {'visibility': 'private'}],
+                     [call, result | {'message': result['message'] | {'toolName': 'read'}}],
+                     [call, result | {'message': result['message'] | {'isError': True}}],
+                     [call, result | {'message': result['message'] | {'isError': None}}],
+                     [call, result | {'message': result['message'] | {'content': []}}],
+                     [call, result | {'message': result['message'] | {'content': [
+                         {'type': 'text', 'channel': 'analysis', 'text': 'private'}]}}],
+                     [call, result | {'message': result['message'] | {'content': [{'type':'text', 'text':'Failed'}]}}],
+                     [call, result, {'type':'message', 'id':'observed', 'message':{'role':'user', 'content':'private'}}]):
+            with self.subTest(rows=rows):
+                self.session_file.write_bytes(prefix)
+                self.append(*rows)
+                blocked = self.finish('file')
+                self.assertEqual(blocked['status'], 'blocked')
+                self.assertNotIn('private', str(blocked))
+                self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), b'')
+                self.assertFalse((self.directory / 'report.json').exists())
+
+    def test_summary_reuses_manual_write_and_confirms_local_receipt_without_disclosing_arguments(self):
+        self.start()
+        saved = uid()
+        (self.root / 'result').write_text('file contents')
+        self.append(*self.operation('manual-write', 'write', {'path': 'result', 'content': 'file contents'}),
+                    *self.operation('capture', 'mcp__maven_local_write', {'cwd': str(self.root), 'project_id': self.m['project_id'],
+                                    'kind': 'outcome', 'data': {'title': 'private details'}, 'id': saved},
+                                    json.dumps({'status': 'local', 'id': saved, 'token': 'private token'})))
+        manual = self.event(operation_id='manual-write', operation='Saved the fixture.')
+        self.assertEqual(self.cmd('journal', manual)['status'], 'journaled')
+        self.assertEqual(self.finish('result')['status'], 'reported')
+        page = self.cmd('checkin')
+        self.assertEqual(page['journal'][0], manual)
+        self.assertEqual([e['operation_id'] for e in page['journal']], ['manual-write', 'capture'])
+        self.assertIn(saved, page['journal'][1]['operation'])
+        self.assertEqual(page['report']['outputs'], [{'path': 'result', 'sha256': hashlib.sha256(b'file contents').hexdigest()}])
+        self.assertNotIn('private details', str(page))
+        self.assertNotIn('private token', str(page))
+
+    def test_summary_links_only_completed_synchronous_commands_never_their_arbitrary_arguments(self):
+        self.start()
+        (self.root / 'private.txt').write_text('not a deliverable')
+        self.append(*self.operation('command', 'bash', {'command': 'wc -l private.txt'}, '0 private.txt'))
+        self.assertEqual(self.finish('private.txt')['status'], 'blocked')
+        self.assertEqual(self.finish()['status'], 'reported')
+        page = self.cmd('checkin')
+        self.assertEqual([e['operation_id'] for e in page['journal']], ['command'])
+        self.assertEqual(page['report']['outputs'], [])
+        self.assertNotIn('private.txt', str(page))
+
+    def test_summary_does_not_claim_unsupported_or_failed_actions(self):
+        self.start()
+        prefix = self.session_file.read_bytes()
+        for name, args, text in [('bash', {'command': 'test'}, 'failure\n[exit code 1]'),
+                                 ('bash', {'command': 'something', 'async': True}, 'started'),
+                                 ('mcp__maven_local_write', {'project_id': self.m['project_id']}, '{"status":"blocked"}'),
+                                 ('custom_tool', {'path': 'file'}, 'It worked')]:
+            with self.subTest(name=name, args=args):
+                self.session_file.write_bytes(prefix)
+                self.append(*self.operation('work', name, args, text))
+                self.assertEqual(self.finish()['status'], 'blocked')
+                self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), b'')
+                self.assertFalse((self.directory / 'report.json').exists())
+
+    def test_interrupted_summary_batch_is_reused_and_receipt_cannot_be_recreated(self):
+        self.start()
+        (self.root / 'file').write_text('fixed')
+        before = self.session_file.read_bytes()
+        self.append(*self.operation('actual', 'edit', {'path': 'file', 'oldText': 'old', 'newText': 'fixed'}, 'Updated.'))
+        complete = self.session_file.read_bytes()
+        create = team_case.private_create
+        with patch.object(team_case, 'private_create', side_effect=OSError):
+            self.assertEqual(self.finish()['status'], 'blocked')
+        journal = (self.directory / 'journal.jsonl').read_bytes()
+        self.assertEqual(json.loads(journal)['operation_id'], 'actual')
+        self.assertFalse((self.directory / 'report.json').exists())
+        self.session_file.write_bytes(before)
+        self.assertEqual(self.finish()['status'], 'blocked')
+        self.assertFalse((self.directory / 'report.json').exists())
+        self.session_file.write_bytes(complete)
+
+        def interrupt(directory, name, doc):
+            if name == work.REPORT_RECEIPT:
+                raise OSError
+            create(directory, name, doc)
+
+        with patch.object(team_case, 'private_create', side_effect=interrupt):
+            self.assertEqual(self.finish()['status'], 'blocked')
+        self.assertEqual(self.finish()['status'], 'blocked')
+        self.assertEqual((self.directory / 'journal.jsonl').read_bytes(), journal)
+        self.assertEqual(self.cmd('checkin')['report_publication']['reason'], 'receipt_missing')
+
+    def test_summary_never_fills_in_owner_authority(self):
+        self.start()
+        decision = self.event(kind='owner_decision', actor='owner', operation_id='turn-owner')
+        self.assertEqual(self.cmd('journal', decision)['status'], 'journaled')
+        blocked = self.finish()
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertIn('JSON', blocked['next_action'])
+        page = self.cmd('checkin')
+        self.assertEqual(page['journal'], [decision])
+        self.assertIsNone(page['report'])
+
+    def test_read_only_summary_does_not_invent_an_action(self):
+        self.start()
+        self.assertEqual(self.finish(summary='Inspected the fixture.')['status'], 'reported')
+        page = self.cmd('checkin')
+        self.assertEqual(page['journal'], [])
+        self.assertEqual(page['report']['actions'], [])
+        self.assertEqual(page['report']['outputs'], [])
+
     def test_start_wait_preserves_hello_on_timeout_and_observes_only_own_release(self):
         self.transcript(self.entries(receipt=True))
         with patch.object(work, 'time') as clock:

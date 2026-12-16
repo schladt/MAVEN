@@ -116,13 +116,76 @@ def _pin(item):
              'sha256 must contain the exact 64 lowercase hexadecimal digest characters.')
 
 
+def _output_path(value):
+    path = PurePosixPath(_short(value, 384))
+    _require(path.parts and str(path) == value and not path.is_absolute() and
+             not set(path.parts).intersection({'..', '.maven', '.git'}) and
+             '\\' not in value and ':' not in value, 'Output paths must be relative deliverables in the project.')
+    return value
+
+
 def _output(item):
     _fields(item, {'path', 'sha256'})
-    path = PurePosixPath(_short(item['path'], 384))
-    _require(path.parts and str(path) == item['path'] and not path.is_absolute() and
-             not set(path.parts).intersection({'..', '.maven', '.git'}) and
-             '\\' not in str(path) and ':' not in str(path), 'Output paths must be relative deliverables in the project.')
+    _output_path(item['path'])
     _pin(item)
+
+
+def _target(raw, m):
+    """Only a literal project path, never a selector, special tree or shell expansion."""
+    _require(isinstance(raw, str) and not raw.startswith('~') and not set('?#').intersection(raw))
+    path = PurePosixPath(raw)
+    _require(str(path) == raw and not {part.casefold() for part in path.parts} & {'.maven', '.git'})
+    return _output_path(str(path.relative_to(m['cwd'])) if path.is_absolute() else raw)
+
+
+def _completed_text(item):
+    result = item.get('result', {})
+    texts = result.get('text')
+    if (not item.get('attachment') and result.get('is_error') is False and result.get('readback_shape') == 'text'
+            and isinstance(texts, list) and len(texts) == 1 and isinstance(texts[0], str)):
+        return texts[0].strip()
+    return ''
+
+
+def _file_result(item):
+    text = _completed_text(item)
+    return bool(text and not re.search(
+        r'(?i)\b(?:failed|failure|errors?|denied|rejected|cancelled|canceled|aborted|pending|skipped|'
+        r'incomplete|refused|unable|unsuccessful|unknown|unsupported|not (?:written|saved|applied|created|updated|modified))\b',
+        text.partition('\n')[0]))
+
+
+def _file_argument(args, names):
+    keys = args.keys() & names
+    _require(len(keys) == 1)
+    return args[keys.pop()]
+
+
+_AGY_PATHS = {'path', 'Path', 'FilePath', 'TargetFile'}
+_AGY_CONTENT = {'content', 'Content', 'CodeContent'}
+
+
+def direct_write(item, m):
+    """Return the exact requested write pin, not a claim about bytes currently on disk."""
+    name, args = item.get('name'), item.get('arguments')
+    if name not in ('write', 'write_file', 'write_to_file') or not isinstance(args, dict) or not _file_result(item):
+        return None
+    try:
+        if is_agy(m):
+            if name not in ('write_file', 'write_to_file') or args.keys() - _AGY_PATHS - _AGY_CONTENT - {
+                    'Overwrite', 'EmptyFile', 'Description', 'toolSummary'} or args.get('EmptyFile'):
+                return None
+            path = _file_argument(args, _AGY_PATHS)
+            content = _file_argument(args, _AGY_CONTENT)
+        else:
+            if name != 'write' or args.keys() - {'i', 'path', 'content'}:
+                return None
+            path, content = args.get('path'), args.get('content')
+        if isinstance(content, str):
+            return _target(path, m), hashlib.sha256(content.encode()).hexdigest()
+    except ValueError:
+        pass
+    return None
 
 
 def _proposal(item):
@@ -872,8 +935,14 @@ def _save_hello(directory, m, obs, context_call_id, resolved):
     return doc
 
 
-def _worker_command(action, directory, *, input_file=None, before=None, wait_ready=False):
+def _worker_command(action, directory, *, input_file=None, before=None, wait_ready=False, summary=None, outputs=None):
     from tools.team_launch import worker_observation
+    automatic = summary is not None
+    _require(not outputs or automatic, 'Use --output with report --summary, or supply the full report as JSON.')
+    if automatic:
+        _require(action == 'report' and input_file is None, 'Use either report --summary or --input-file, not both.')
+        _short(summary, 512, 'summary')
+        _list(outputs or [], _output_path, '--output')
     deadline = time.monotonic() + 90 if wait_ready else None
     launch = _worker_case(action, directory, startup_deadline=deadline)
     if action == 'hello':
@@ -894,7 +963,7 @@ def _worker_command(action, directory, *, input_file=None, before=None, wait_rea
                 if changed:
                     case.save_case(directory, m)
                 return result
-    elif action != 'journal-ids' and input_file is None:
+    elif action != 'journal-ids' and input_file is None and not automatic:
         # Never hold the case lock (or let a live observation age) waiting on a pipe.
         doc = _submission(action, directory, None)
     # Neither a core call nor a slow native context scan may stall leader release.
@@ -927,10 +996,19 @@ def _worker_command(action, directory, *, input_file=None, before=None, wait_rea
                  'The live native session differs from the verified worker hello. Preserve this case; do not publish.')
         if action == 'journal-ids':
             return _journal_ids(obs['session_file'], m, before)
-        if is_agy(m) and action == 'report':
-            verify_context(m, obs['session_file'], hello['context_call_id'])
-        if input_file is not None:
-            doc = _submission(action, directory, input_file)
+        journal = _optional(directory, 'journal.jsonl', JOURNAL_LIMIT)
+        _require(journal is not None, 'The verified worker journal is missing. Preserve the case for review; do not recreate it.')
+        events = _events(journal, m)
+        additions = []
+        if automatic:
+            from .team_capture import handback
+            doc, additions = handback(m, hello, events, summary, outputs or [])
+            events.extend(additions)
+        else:
+            if is_agy(m) and action == 'report':
+                verify_context(m, obs['session_file'], hello['context_call_id'])
+            if input_file is not None:
+                doc = _submission(action, directory, input_file)
         # Accept explicit worker-authored spellings only here, after the live observation.
         # Stored testimony and authority remain canonical and strictly validated.
         if isinstance(doc, dict):
@@ -938,9 +1016,6 @@ def _worker_command(action, directory, *, input_file=None, before=None, wait_rea
                 doc['actor'] = 'worker'
             elif action == 'report' and doc.get('verdict') == 'completed':
                 doc['verdict'] = 'complete'
-        journal = _optional(directory, 'journal.jsonl', JOURNAL_LIMIT)
-        _require(journal is not None, 'The verified worker journal is missing. Preserve the case for review; do not recreate it.')
-        events = _events(journal, m)
         if action == 'journal':
             _event(doc, m)
         else:
@@ -958,6 +1033,8 @@ def _worker_command(action, directory, *, input_file=None, before=None, wait_rea
             _require(all(validated[k] == p[k] for k in p) and all(validated[k] == m[k] for k in IDS) and
                      (p['proposal_id'] not in decisions or validated['kind'] == 'decision'),
                      'Proposal identity, record kind, or digest differs from the bound typed proposal.')
+            _require(not automatic or validated['kind'] != 'decision',
+                     'For decision proposals use the full JSON report with the exact owner interaction and decision link.')
         if action == 'journal':
             for old in events:
                 if old['event_id'] == doc['event_id']:
@@ -989,14 +1066,23 @@ def _worker_command(action, directory, *, input_file=None, before=None, wait_rea
                         _require(accepted_decision_pin(store, token, d['decision_id']) == d['entry_sha256'],
                                  'Verify the accepted decision in this project and use its exact current inventory digest.')
             try:
+                if additions:
+                    lines = [case._json(event) for event in additions]
+                    _require(len(events) <= MAX_EVENTS and all(len(line) <= DOC_LIMIT for line in lines)
+                             and len(journal) + sum(map(len, lines)) <= JOURNAL_LIMIT,
+                             'Journal capacity reached. Preserve it and request leader close-out.')
+                    # One atomic append of the complete validated batch. An interrupted retry
+                    # recognizes these events by native operation, without replaying the tools.
+                    case.private_write_bytes(directory, 'journal.jsonl', b''.join([journal, *lines]))
                 # Create the receipt last. A crash between files leaves inspectable testimony, not proof.
                 case.private_create(directory, 'report.json', doc)
                 case.private_create(directory, REPORT_RECEIPT, _receipt(m, hashlib.sha256(payload).hexdigest()))
             except OSError:
-                raise EvidenceError('Report publication not confirmed. Have the leader use checkin to inspect the report '
-                                    'and its receipt. Do not copy a draft over report.json or repeat work.') from None
+                raise EvidenceError('Report publication not confirmed. Have the leader use checkin to inspect the journal, '
+                                    'report and its receipt. Do not copy a draft over report.json or repeat work.') from None
         else:
-            _require(previous == payload, 'A different final report already exists. Preserve it for leader close-out; do not replace it.')
+            _require(not additions and previous == payload,
+                     'A different final report already exists. Preserve it for leader close-out; do not replace it.')
             _require(_local_publication(directory, previous, m)['status'] == 'published',
                      'The existing report has no matching publication receipt. Preserve it for explicit leader review; '
                      'do not resubmit it as published.')
@@ -1154,7 +1240,8 @@ def _run(args):
             input_file = getattr(args, 'input_file', None)
             try:
                 return _worker_command(action, directory, input_file=input_file, before=getattr(args, 'before', None),
-                                       wait_ready=getattr(args, 'wait_ready', False))
+                                       wait_ready=getattr(args, 'wait_ready', False), summary=getattr(args, 'summary', None),
+                                       outputs=getattr(args, 'output', None))
             except CoordinationBusy:
                 return {'status': 'blocked', 'error': 'worker_case_busy', 'next_action': _BUSY_RECOVERY}
         _require(1 <= args.offset <= MAX_EVENTS + 1 and 1 <= args.limit <= 64, 'Use a one-based offset and a limit of 1–64.')
@@ -1200,6 +1287,12 @@ def register(subparsers):
                  '(accepted local decision inventory digest) or proposal_id (typed proposal). '
                  'The verdict completed is stored as complete. An unchanged final report is idempotent; a different '
                  'report cannot replace it.'))
+        if name == 'report':
+            parser.description = ('For a routine complete handback use --summary with optional --output paths. '
+                                  'For exceptions supply JSON instead. JSON format: ' + parser.description)
+            parser.add_argument('--summary', help='Publish a complete report from verified native calls and retained outputs.')
+            parser.add_argument('--output', action='append', metavar='RELATIVE',
+                                help='Require this project-relative deliverable among observed outputs (repeatable).')
         if name == 'journal-ids':
             parser.add_argument('--before', metavar='ID', help='List the preceding page ending just before this native ID.')
         if name == 'hello':

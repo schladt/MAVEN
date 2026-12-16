@@ -121,12 +121,12 @@ function handback(items) {
     return `${x.harness || 'omp'} ${target}: ${x.status}${request}.${peer} ${x.next_action}`;
   });
   if (items.some(x => x.harness !== 'agy'))
-    lines.push('omp only: for exit_requested, check the original worker route and if not already relayed, give that worker the exact request ID via peer_send and ask it to confirm ready-to-exit --nothing-pending. Only after fresh readiness and checking holds, focus and dialogs, supervise the single typed /exit with the exit helper. Automatic cleanup is limited to the exact stopped omp session via the SDK after independent close review.');
+    lines.push('omp only: for exit_requested, check the original worker route. If not already relayed, use peer_send with exactly "Confirm exit request UUID." substituting the exit request ID. Wait for ready-to-exit --nothing-pending, check holds, focus and dialogs, then supervise the single typed /exit with the exit helper. Only the exact stopped omp session can be cleaned up via the SDK after review.');
   if (items.some(x => x.harness === 'agy'))
     lines.push('agy only: for exit_requested, use maven-fleet exit --directory DIR --notify REQUEST once to ask the verified worker for readiness via Herdr. Check exit --status; delivery is not readiness. After fresh readiness, no holds and no dialog, only the owner may supervise a manual /exit in that terminal. Do not use omp commands. Require independent native readback before confirming agy cleanup.');
   return `MAVEN Fleet: task completion is not worker closure. Handle these outstanding handbacks one at a time before declaring completion, or report the exact blocker:
 ${lines.join('\n')}
-Never repeat an uncertain send or replace a request. Wait for worker confirmation and check maven-fleet exit --status before exit; verify finished, then independently review close. Never automate keys or pickers. Stop on pending work, holds or uncertainty.`;
+Never repeat an uncertain send or replace a request. Wait for worker confirmation and check maven-fleet exit --status before exit; verify finished, then run maven-fleet close once and review only exceptions. Never automate keys or pickers. Stop on pending work, holds or uncertainty.`;
 }
 
 export default function fleet(pi) {
@@ -360,7 +360,8 @@ export default function fleet(pi) {
       models.get(key).push(x);
     }
     const groups = [...models.values()];
-    const first = xs => xs.some(x => x.id === current?.id) ? -1 : 0;
+    const first = xs => xs.some(x => x.id === current?.id || current && x.harness === current.harness &&
+      x.provider === current.provider && x.model === current.model && x.effort === current.effort) ? -1 : 0;
     groups.sort((a,b) => first(a) - first(b));
     const labels = groups.map(([x]) => modelLabel(x) + (x.account && !['personal','signed-in'].includes(x.account) ? ` · ${x.account}` : ''));
     const disambiguate = (labels, rows) => {

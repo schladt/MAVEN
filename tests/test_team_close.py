@@ -279,10 +279,17 @@ class CloseCase(unittest.TestCase):
         with closing(sqlite3.connect(self.home/'runtime'/'addressing.sqlite3')) as db:
             return db.execute('select state from workers where session=?',(self.s,)).fetchone()[0]
 
-    def routine(self):
+    def routine(self, *, shortcut=False, read_only=False, bootstrap=False):
         self.child_file.unlink()
         work = close.team_work
-        self.m.update(fleet_launch=True, start_acknowledged=True,
+        if read_only:
+            self.report.update(outputs=[], actions=[], summary='Inspected the deliverable.')
+            case.private_write(self.d, 'report.json', self.report)
+            lines(self.d/'journal.jsonl', [])
+        if bootstrap:
+            self.m['worker_omp'] = '/fixture/bin/omp'
+            close.team_launch._launch_intent(self.d, self.m, ['--session-id', self.s])
+        self.m.update(state='ready', fleet_launch=True, start_acknowledged=True,
                       native_identity={'pid': 123, 'start': 'generation', 'instance': uid()})
         hello = case.private_read(self.d, 'hello.json')
         hello['resolved_clis'] = {v: '/bin/' + v for v in work.required_clis(self.m)}
@@ -297,39 +304,53 @@ class CloseCase(unittest.TestCase):
                        nothing_pending=True, settled_turn=3)
         self.m.update(exit_request=request)
         case.save_case(self.d, self.m)
-        suffix = ' --directory ' + shlex.quote(str(self.d))
+        suffix = ' --directory ' + ('"$MAVEN_TEAM_DIRECTORY"' if bootstrap else shlex.quote(str(self.d)))
         self.rows = self.rows[:4]
+        if bootstrap:
+            proof = {'status': 'consulted', 'team_role': 'worker', 'project_id': self.p,
+                     'root_sha256': hashlib.sha256(str(self.root).encode()).hexdigest()}
+            self.rows[2:] = [message('callsign', 'user', self.m['launch_argv'][-2]),
+                             message('bootstrap', 'user', "<system-reminder>\nToday: 2026-12-16; current working directory: '"
+                                     + str(self.root) + "'. Do not repeat this information in your reply.\n</system-reminder>\n"
+                                     + self.m['launch_argv'][-1]),
+                             {'type':'credential_pin', 'provider':'offline-fixture', 'hash':'e' * 64},
+                             call('context', 'bash', command='mcp__maven_context ' + shlex.quote(str(self.root)) + ' --view receipt'),
+                             {'type':'custom', 'customType':'tool_execution_start',
+                              'data':{'toolCallId':'context', 'toolName':'bash'}},
+                             result('context', 'bash', json.dumps(proof))]
         def command(key, args, reply):
             self.rows.extend([call(key, 'bash', command='maven-fleet ' + args), result(key, 'bash', json.dumps(reply))])
         command('hello', 'hello --wait-ready' + suffix, {'status': 'ready', **{k: hello[k] for k in (*work.IDS, 'resolved_clis')}})
-        self.rows += [call('produce', 'write', path='deliverable', content='delivered'), self.child_rows[-1]]
-        command('journal', 'journal' + suffix + " <<'JSON'\n" + json.dumps(self.event) + '\nJSON',
-                {'status': 'journaled', 'event_id': self.event['event_id']})
-        command('report', 'report' + suffix + " <<'JSON'\n" + json.dumps(self.report) + '\nJSON',
-                {'status': 'reported', 'verdict': 'complete'})
+        if bootstrap:
+            self.rows[-1]['message']['content'][0]['text'] += '\n\n[took 4.52s]'
+            self.rows += [call('brief', 'read', path=str(self.d/'brief.md')), result('brief', 'read', 'Synthetic brief')]
+        if read_only:
+            self.rows += [call('inspect', 'read', path='deliverable'), result('inspect', 'read', 'delivered')]
+        else:
+            self.rows += [call('produce', 'write', path='deliverable', content='delivered'), self.child_rows[-1]]
+        if shortcut:
+            submission = ' --summary ' + shlex.quote(self.report['summary']) + ('' if read_only else ' --output deliverable')
+        else:
+            if not read_only:
+                command('journal', 'journal' + suffix + " <<'JSON'\n" + json.dumps(self.event) + '\nJSON',
+                        {'status': 'journaled', 'event_id': self.event['event_id']})
+            submission = " <<'JSON'\n" + json.dumps(self.report) + '\nJSON'
+        command('report', 'report' + suffix + submission, {'status': 'reported', 'verdict': 'complete'})
+        if bootstrap:
+            self.rows += [message('reported', 'assistant', self.report['summary'] + f'\n\nMAVEN · {self.p}: no local change.'),
+                          message('request', 'user', f'[collective] message from peer `demo-mac-leader` to you (`{self.m["name"]}`):\n\n'
+                                  f'Confirm exit request {request["id"]}.\n\nReply with the `peer_send` tool addressed to '
+                                  '`demo-mac-leader` if a response is useful. 3 relay hops remain in this chain.')]
         command('settled', 'ready-to-exit' + suffix + ' --request-id ' + request['id'] + ' --nothing-pending',
                 {'status': 'ready_to_exit', 'terminal': self.m['terminal'], 'request_id': request['id'], 'report_sha256': sha})
+        if bootstrap:
+            self.rows.append(message('idle', 'assistant', 'Ready to exit.'))
         lines(self.session, self.rows)
 
-    def reviewed_routine(self, *, disagree=False):
-        self.routine()
-        shadow = self.invoke('--shadow')
-        self.assertEqual(shadow['status'], 'shadow', shadow)
-        self.assertEqual(shadow['exceptions'], [])
-        review = read_private(Path(shadow['evidence_file']))['recommended_review']
-        if disagree:
-            readback = self.scratch / 'status'
-            readback.write_bytes(b'Independent review of local effects')
-            readback.chmod(0o600)
-            review['entries'][self.s + ':call:context'].update(disposition='recovered', receipt_id='inspection', outcome='confirmed')
-            review['receipts']['inspection'] = {'path': str(readback), 'sha256': hashlib.sha256(readback.read_bytes()).hexdigest()}
-        write_json(self.review, review)
-        result = self.invoke('--review', str(self.review))
-        self.assertEqual(result['status'], 'cleanup_pending', result)
-        self.artifacts.rmdir()
-        self.session.unlink()
-        self.assertEqual(self.invoke()['status'], 'closed')
-        self.assertEqual(self.invoke()['status'], 'closed')
+    def dispatch(self, **changes):
+        expected = {k: self.m[k] for k in ('assignment_id', 'session_id', 'terminal', 'terminal_created_at', 'binding')}
+        expected.update(launch_id=self.m.get('launch_id'), native_identity={'instance': self.m['native_identity']['instance']})
+        return close.close_finished(self.d, expected | changes)
 
     def test_shadow_before_exit_is_provisional_and_does_not_change_worker_state(self):
         self.terminal = 'live'
@@ -341,11 +362,8 @@ class CloseCase(unittest.TestCase):
         self.assertFalse(shadow['automatic_eligible'])
         self.assertTrue({'unpublished_report', 'changed_or_missing_output', 'owner_or_agent_interaction',
                          'child_session', 'exit_readiness'} <= set(shadow['exceptions']))
-        review = read_private(Path(shadow['evidence_file']))['recommended_review']
-        self.assertEqual(review['entries'][self.child + ':call:produce']['events'], [self.event['event_id']])
-        self.assertEqual(review['entries'][self.s + ':message:owner']['disposition'], '')
-        self.assertEqual(review['report_disposition'], '')
-        self.assertEqual(review['output_disposition']['deliverable']['disposition'], '')
+        self.assertNotIn('evidence_file', shadow)
+        self.assertFalse((self.d/'close-evidence.json').exists())
         self.assertNotIn('Synthetic work', json.dumps(shadow))
         self.assertEqual((self.d / 'manifest.json').read_bytes(), before)
         self.assertEqual(self.held(), 'active')
@@ -356,6 +374,15 @@ class CloseCase(unittest.TestCase):
         self.leases.side_effect = close.Incomplete('Lease held')
         self.assertEqual(self.invoke('--shadow')['status'], 'incomplete')
         self.assertEqual(self.held(), 'active')
+        self.assertFalse((self.d/'close-evidence.json').exists())
+        self.leases.side_effect = None
+        stopped = self.invoke('--shadow')
+        self.assertEqual(stopped['phase'], 'after_exit')
+        review = read_private(Path(stopped['evidence_file']))['review_template']
+        self.assertEqual(review['entries'][self.child + ':call:produce']['events'], [self.event['event_id']])
+        self.assertEqual(review['entries'][self.s + ':message:owner']['disposition'], '')
+        self.assertEqual(review['report_disposition'], '')
+        self.assertEqual(review['output_disposition']['deliverable']['disposition'], '')
 
     def test_live_shadow_does_not_trust_readiness_from_a_previous_turn(self):
         self.routine()
@@ -373,40 +400,35 @@ class CloseCase(unittest.TestCase):
             self.assertIn('exit_readiness', self.invoke('--shadow')['exceptions'])
         self.assertEqual(case.load_case(self.d)['exit_request'], self.m['exit_request'])
         self.assertFalse(self.receipt.exists())
+        self.assertFalse((self.d/'close-evidence.json').exists())
 
-    def test_two_distinct_matching_adjudications_qualify_only_equivalent_routine_work(self):
-        self.reviewed_routine()
-        self.new_assignment(self.m['binding'])
-        self.routine()
-        for _ in range(2):
-            preview = self.invoke('--shadow')
-            self.assertEqual((preview['parity'], preview['matched_reviews']), ('insufficient', 1), preview)
-        review = read_private(Path(preview['evidence_file']))['recommended_review']
-        write_json(self.review, review)
-        self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
-        self.assertEqual(self.invoke('--shadow')['status'], 'incomplete')
-        self.artifacts.rmdir()
-        self.session.unlink()
-        self.assertEqual(self.invoke()['status'], 'closed')
+    def test_orphan_tool_start_cannot_pass_as_session_metadata(self):
+        self.routine(shortcut=True, bootstrap=True)
+        lines(self.session, self.rows + [
+            {'type':'custom', 'customType':'tool_execution_start',
+             'data':{'toolCallId':'unobserved', 'toolName':'write'}},
+            {'type':'custom', 'customType':'session_exit'}])
+        review = self.invoke()
+        self.assertIn('opaque_history', review['exceptions'])
+        self.assertFalse(self.receipt.exists())
 
-        self.new_assignment(self.m['binding'])
-        self.routine()
+    def test_first_routine_close_generates_review_without_history(self):
+        self.routine(shortcut=True, bootstrap=True)
         preview = self.invoke('--shadow')
         self.assertTrue(preview['automatic_eligible'], preview)
         self.assertFalse(self.receipt.exists())
         with patch.dict(os.environ, MAVEN_ROLE='worker'):
             self.assertFalse(self.invoke('--shadow')['automatic_eligible'])
-        for extra in ([message('late', 'user', 'Please do one more thing.')],
-                      [call('external', 'bash', command='unclassified'), result('external', 'bash', 'Success')],
-                      [call('uncertain', 'read', path='deliverable')]):
-            lines(self.session, self.rows + extra)
-            check = self.invoke('--shadow')
-            self.assertFalse(check['automatic_eligible'], check)
-            self.assertIn('activity_after_report', check['exceptions'])
-        lines(self.session, self.rows)
+            self.assertEqual(self.invoke()['status'], 'incomplete')
         pending = self.invoke()
         self.assertEqual(pending['status'], 'cleanup_pending', pending)
         self.assertEqual(pending['reviewer'], 'automatic')
+        snapshot = read_private(Path(preview['evidence_file']))
+        self.assertNotIn('offline-fixture', json.dumps(snapshot))
+        review = snapshot['review_template']
+        self.assertEqual(review['entries'][self.s + ':call:produce'],
+                         {'disposition':'reported', 'events':[self.event['event_id']], 'decisions':[]})
+        self.assertEqual(read_private(self.receipt)['review_sha256'], digest(review))
         self.assertTrue(self.session.exists())
         self.assertEqual(self.task_data()['state'], 'in_progress')
         self.assertNotEqual(self.held(), 'closed')
@@ -414,22 +436,114 @@ class CloseCase(unittest.TestCase):
         self.session.unlink()
         self.assertEqual(self.invoke()['status'], 'closed')
         self.assertEqual(self.held(), 'closed')
-        self.new_assignment(self.m['binding'])
+        self.assertEqual(self.task_data()['team_close']['reviewer'], 'automatic')
+
+    def test_explicit_review_remains_available_for_routine_json_publication(self):
         self.routine()
-        self.assertEqual(self.invoke('--shadow')['matched_reviews'], 2)
+        preview = self.invoke('--shadow')
+        self.assertTrue(preview['automatic_eligible'], preview)
+        doc = read_private(Path(preview['evidence_file']))['review_template']
+        write_json(self.review, doc)
+        result = self.invoke('--review', str(self.review))
+        self.assertEqual((result['status'], result['reviewer']), ('cleanup_pending', 'leader'))
+        self.assertEqual(self.invoke('--shadow')['status'], 'incomplete')
+
+    def test_close_finished_requires_exact_stopped_dispatch(self):
+        self.routine(shortcut=True, read_only=True, bootstrap=True)
+        before = (self.d/'manifest.json').read_bytes()
+        self.terminal = 'live'
+        self.assertIsNone(self.dispatch())
+        self.terminal = 'absent'
+        self.assertEqual(self.dispatch()['status'], 'incomplete')
+        self.terminal = 'finished'
+        for change in ({'native_identity': {'instance': uid()}}, {'terminal_created_at': 8}, {'binding': {}},
+                       {'session_id': uid()}, {'launch_id': uid()}, {'terminal': 't2'}):
+            self.assertEqual(self.dispatch(**change)['status'], 'incomplete')
+        with patch.object(team_exit, 'active_holds', return_value=('issuer',)):
+            self.assertIn('on hold', self.dispatch()['next_action'])
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse((self.d/'close-evidence.json').exists())
+        self.assertEqual((self.d/'manifest.json').read_bytes(), before)
+        self.assertEqual(self.held(), 'active')
+        self.leases.assert_not_called()
+        result = self.dispatch()
+        self.assertEqual(result['status'], 'cleanup_pending', result)
+        self.assertEqual(result['reviewer'], 'automatic')
+        self.assertEqual(read_private(self.receipt)['resolutions'], {})
+        with patch.object(close, '_finish', side_effect=AssertionError('Cannot retry cleanup via first close')):
+            self.assertIsNone(self.dispatch())
+        self.removed.assert_not_called()
+
+    def test_exception_review_prefills_only_corroborated_rows_and_rechecks_outputs(self):
+        self.routine(shortcut=True)
+        for extra in ([message('late', 'user', 'Please do one more thing.')],
+                      [call('external', 'bash', command='unclassified'), result('external', 'bash', 'Success')],
+                      [call('uncertain', 'read', path='deliverable')],
+                      [call('other', 'read', path='deliverable'), result('other', 'read', 'delivered')]):
+            lines(self.session, self.rows + extra)
+            check = self.invoke('--shadow')
+            self.assertFalse(check['automatic_eligible'], check)
+            self.assertIn('activity_after_report', check['exceptions'])
+        lines(self.session, self.rows + [message('late', 'user', 'I approve.')])
         self.output.write_bytes(b'unreviewed replacement')
-        self.assertEqual(self.invoke()['status'], 'incomplete')
+        response = self.dispatch()
+        self.assertEqual(response['status'], 'incomplete', response)
+        self.assertIn('interaction_after_report', response['exceptions'])
+        self.assertIn('changed_or_missing_output', response['exceptions'])
+        self.assertIn('--review FILE', response['next_action'])
+        evidence = read_private(Path(response['evidence_file']))
+        doc = evidence['review_template']
+        self.assertEqual(doc['entries'][self.s + ':message:late']['disposition'], '')
+        self.assertEqual(doc['entries'][self.s + ':call:hello']['disposition'], 'nonmaterial')
+        self.assertEqual(doc['output_disposition']['deliverable']['disposition'], '')
+        self.assertEqual(self.held(), 'incomplete')
+        self.assertFalse(self.receipt.exists())
+        self.removed.assert_not_called()
+
+    def test_report_shortcut_requires_literal_bound_submission_and_exact_written_bytes(self):
+        self.routine(shortcut=True)
+        command = self.rows[8]['message']['content'][0]['arguments']['command']
+        for altered in (command.replace('Deliverable produced.', 'Not this summary.'),
+                        command.replace('--output deliverable', '--output another'), command + '; true',
+                        command.replace('--summary ', '--summary "$(other)" '),
+                        command.replace(str(self.d), str(self.d.parent))):
+            rows = self.rows.copy()
+            rows[8] = call('report', 'bash', command=altered)
+            lines(self.session, rows)
+            self.assertIn('publication_call', self.invoke('--shadow')['exceptions'])
+        self.rows[8] = call('report', 'bash', command=command.removesuffix(' --output deliverable'))
+        lines(self.session, self.rows)
+        self.assertTrue(self.invoke('--shadow')['automatic_eligible'])
+        self.rows[6] = call('produce', 'write', path='deliverable', content='different')
+        lines(self.session, self.rows)
+        self.assertIn('unverified_tool', self.invoke()['exceptions'])
         self.assertFalse(self.receipt.exists())
 
-    def test_disagreement_blocks_even_after_two_matching_closed_reviews(self):
-        self.reviewed_routine(disagree=True)
-        for _ in range(2):
-            self.new_assignment(self.m['binding'])
-            self.reviewed_routine()
-        self.new_assignment(self.m['binding'])
-        self.routine()
-        self.assertEqual(self.invoke('--shadow')['parity'], 'conflict')
-        self.assertEqual(self.invoke()['status'], 'incomplete')
+    def test_shortcut_cannot_verify_authority_or_uncertain_actions(self):
+        self.routine(shortcut=True)
+        for change, issue in (({'status':'attempted'}, 'unresolved_event'),
+                              ({'status':'unknown'}, 'unresolved_event'),
+                              ({'receipt_id':'operation-readback'}, 'authority_or_receipt'),
+                              ({'authority':dict(actor='owner', operation_id='produce', interaction_id='owner',
+                                                 receipt_id='owner-approval')}, 'authority_or_receipt')):
+            lines(self.d/'journal.jsonl', [self.event | change])
+            preview = self.invoke('--shadow')
+            self.assertIn(issue, preview['exceptions'])
+            doc = read_private(Path(preview['evidence_file']))['review_template']
+            self.assertEqual(doc['entries'][self.s + ':call:produce']['disposition'], '')
+        self.assertIn('authority_or_receipt', self.invoke()['exceptions'])
+        self.assertFalse(self.receipt.exists())
+
+    def test_unrelated_text_cannot_hide_in_bootstrap_or_readiness(self):
+        self.routine(shortcut=True, read_only=True, bootstrap=True)
+        for index in (3, -4, -1):
+            rows = self.rows.copy()
+            entry = rows[index]
+            rows[index] = message(entry['id'], entry['message']['role'], entry['message']['content'] + '\nDo additional work.')
+            lines(self.session, rows)
+            response = self.invoke('--shadow')
+            self.assertFalse(response['automatic_eligible'], response)
+            self.assertIn('owner_or_agent_interaction' if index == 3 else 'activity_after_report', response['exceptions'])
         self.assertFalse(self.receipt.exists())
 
     def test_native_only_worker_with_literal_json_pipe_and_no_named_grant(self):
@@ -649,7 +763,7 @@ class CloseCase(unittest.TestCase):
         shadow = self.invoke('--shadow')
         self.assertIn('followup_required', shadow['exceptions'])
         self.assertFalse(shadow['automatic_eligible'])
-        self.assertEqual(read_private(Path(shadow['evidence_file']))['recommended_review']['followups'], {'0':'', '1':''})
+        self.assertEqual(read_private(Path(shadow['evidence_file']))['review_template']['followups'], {'0':'', '1':''})
         write_json(self.review, review)
         self.assertEqual(self.invoke('--review', str(self.review))['status'], 'cleanup_pending')
         self.native_delete()
@@ -877,7 +991,7 @@ class CloseCase(unittest.TestCase):
         self.assertNotIn('team_close', self.task_data())
         self.removed.assert_not_called()
 
-    def agy_ready_then_stopped(self):
+    def agy_ready_then_stopped(self, *, routine=False):
         from tools import fleet_agy, fleet_agy_history as history
         self.native_delete()
         self.publish_gate.unlink()
@@ -888,7 +1002,7 @@ class CloseCase(unittest.TestCase):
         path = brain / native / '.system_generated/logs/transcript.jsonl'
         path.parent.mkdir(mode=0o700, parents=True)
         lines(path, [{'opaque': 'retained'}])
-        route = dict(harness='agy', profile='default', id='private', model='local', effort=None, version='1.5.22',
+        route = dict(harness='agy', profile='default', id='private', model='local', effort=None,
                      executable='/fixture/bin/agy', provider='fixture', account='a', pool='p', proof='b' * 64)
         self.m.update(route=route, fleet_launch=True, launch_id=uid(), start_acknowledged=True,
                       required_clis=close.team_launch.staged_clis([], agy=True), observed_name=None,
@@ -896,7 +1010,8 @@ class CloseCase(unittest.TestCase):
                       session_dir=str(brain), session_file=str(path), agy_token='synthetic',
                       agy_environment={'HOME':str(self.scratch)})
         case.save_case(self.d, self.m)
-        self.write_record('task', self.a, {**self.task_data(), 'team_assignment': case._task_identity(self.d, self.m)})
+        self.write_record('task', self.a, {**self.task_data(), 'team_assignment': case._task_identity(self.d, self.m),
+                                           'state': 'completed' if routine else 'in_progress'})
         hello = case.private_read(self.d, 'hello.json')
         hello.update(conversation_id=native, session_file=str(path), observed_name=None,
                      resolved_clis={k:'/fixture/bin/' + k for k in self.m['required_clis']})
@@ -904,29 +1019,51 @@ class CloseCase(unittest.TestCase):
         def emit(kind, **fields):
             history.record(self.d, self.m, dict(cwd=str(self.root), conversationId=native, rootConversationId=native,
                            transcriptPath=str(path), hookEventName=kind, **fields))
-        emit('SessionStart')
-        for i, (ident, name, args, reply) in enumerate([
-                ('context', 'mcp_maven_maven_context', {'cwd': str(self.root)},
-                 json.dumps({'status': 'consulted', 'team_role': 'worker', 'active': {'project_id': self.p, 'root': str(self.root)}})),
-                ('produce', 'write_file', {'path': 'deliverable'}, 'Written')]):
-            tool = dict(id=ident, name=name, args=args)
-            emit('PreToolUse', toolCall=tool, stepIdx=i)
-            emit('PostToolUse', toolCall=tool, stepIdx=i, result=reply)
-        emit('Stop', fullyIdle=True)
-        case.private_create(self.d, fleet_agy._record_name(self.m),
-                            dict(launch_id=self.m['launch_id'], session_id=self.s, terminal=self.m['terminal'],
-                                 terminal_created_at=self.m['terminal_created_at'],
-                                 token_sha256=hashlib.sha256(b'synthetic').hexdigest(), closed=True,
-                                 identity=self.m['native_identity'], native={}, conversation_id=native,
-                                 history_sha256=hashlib.sha256((self.d/history.CHECKPOINT).read_bytes()).hexdigest()))
         work = close.team_work
         sha = hashlib.sha256((self.d / 'report.json').read_bytes()).hexdigest()
         case.private_create(self.d, work.REPORT_RECEIPT, work._receipt(self.m, sha))
         target = {key: self.m[key] for key in (*work.IDS, 'terminal', 'terminal_created_at', 'name', 'machine',
                                                'profile', 'session_file', 'launch_id', 'conversation_id')}
         target.update(report_sha256=sha, context_call_id='context', pid=45, start='private')
-        self.m['exit_request'] = dict(id=uid(), phase='ready', settled_turn=1, nothing_pending=True, target=target)
+        with case.exit_case(self.d) as (_, pin, _):
+            request = dict(id=uid(), phase='ready', settled_turn=2, nothing_pending=True, target=target,
+                           hold_revision=0, task_sha256=pin)
+        self.m['exit_request'] = request
         case.save_case(self.d, self.m)
+        emit('SessionStart')
+        def tool(step, ident, name, args, reply):
+            spec = dict(id=ident, name=name, args=args)
+            emit('PreToolUse', toolCall=spec, stepIdx=step)
+            emit('PostToolUse', toolCall=spec, stepIdx=step, result=reply)
+
+        def command(step, ident, verb, flags, reply):
+            args = {'CommandLine': f'maven-fleet {verb} --directory "$MAVEN_TEAM_DIRECTORY"' + flags,
+                    'IsDaemon': False, 'toolSummary': 'Worker handback'}
+            tool(step, ident, 'run_command', args, 'Command exited with code 0.\n\nCommand output:\n' + json.dumps(reply))
+
+        tool(0, 'context', 'mcp_maven_maven_context', {'cwd': str(self.root), 'toolSummary': 'Load context'},
+             json.dumps({'status': 'consulted', 'team_role': 'worker', 'active': {'project_id': self.p, 'root': str(self.root)}}))
+        proof = {}
+        if routine:
+            command(1, 'hello', 'hello --wait-ready', '', {'status': 'ready', **{k: hello[k] for k in (*work.IDS, 'resolved_clis')}})
+            tool(2, 'brief', 'read_file', {'Path': str(self.d/'brief.md')}, 'Synthetic brief')
+            tool(3, 'produce', 'write_file', {'Path': 'deliverable', 'Content': 'delivered'}, 'Written')
+            command(4, 'report', 'report', " --summary 'Deliverable produced.' --output deliverable",
+                    {'status': 'reported', 'verdict': 'complete'})
+            emit('Stop', fullyIdle=True)
+            command(5, 'settled', 'ready-to-exit', ' --request-id ' + request['id'] + ' --nothing-pending',
+                    {'status':'ready_to_exit', 'request_id': request['id'], 'terminal': self.m['terminal'], 'report_sha256':sha})
+            proof['routine_handback'] = {'request_id': request['id'], 'settled_turn': 2,
+                                         'intent': digest(['handback', str(self.d), target])}
+        else:
+            tool(1, 'produce', 'write_file', {'path':'deliverable'}, 'Written')
+        emit('Stop', fullyIdle=True)
+        case.private_create(self.d, fleet_agy._record_name(self.m),
+                            dict(launch_id=self.m['launch_id'], session_id=self.s, terminal=self.m['terminal'],
+                                 terminal_created_at=self.m['terminal_created_at'],
+                                 token_sha256=hashlib.sha256(b'synthetic').hexdigest(), closed=True,
+                                 identity=self.m['native_identity'], native={}, conversation_id=native,
+                                 history_sha256=hashlib.sha256((self.d/history.CHECKPOINT).read_bytes()).hexdigest(), **proof))
         return native, path
 
     def test_agy_manual_ready_retirement_never_requires_or_creates_omp_key_attempt(self):
@@ -945,11 +1082,33 @@ class CloseCase(unittest.TestCase):
         self.assertNotIn('team_close', self.task_data())
         self.removed.assert_not_called()
 
-    def test_agy_requires_independent_review_and_retains_external_native_transcripts(self):
+    def test_agy_routine_handback_keeps_native_deletion_separate(self):
+        from tools import fleet_agy, fleet_agy_history as history
+        native, path = self.agy_ready_then_stopped(routine=True)
+        name = fleet_agy._record_name(self.m)
+        proof = case.private_read(self.d, name)
+        with (patch.object(history, '_inventory', return_value={native:'idle'}), patch.object(history, '_tree'),
+              patch.object(close.fleet_cleanup, 'remove', side_effect=AssertionError('OMP cleanup is inapplicable'))):
+            for change in ({'request_id':uid()}, {'intent':'f'*64}, {'settled_turn':3}):
+                case.private_write(self.d, name, {**proof, 'routine_handback': proof['routine_handback'] | change})
+                self.assertIn('opaque_history', self.invoke('--shadow')['exceptions'])
+            case.private_write(self.d, name, proof)
+            result = self.dispatch()
+            self.assertEqual(result['status'], 'cleanup_pending', result)
+            self.assertEqual(result['reviewer'], 'automatic')
+            self.assertIn('separate owner approval', result['next_action'])
+            self.assertIn('--dry-run ' + native, result['next_action'])
+            self.assertTrue(path.is_file())
+            self.assertTrue(self.d.exists())
+            self.assertEqual(read_private(self.receipt)['resolutions'][native + ':call:produce']['events'],
+                             [self.event['event_id']])
+            self.removed.assert_not_called()
+
+    def test_agy_incomplete_input_evidence_needs_review_and_retains_external_native_transcripts(self):
         from tools import fleet_agy_history as history
         native, path = self.agy_ready_then_stopped()
         with (patch.object(history, '_inventory', return_value={native:'idle'}) as inventory,
-              patch.object(history, '_tree'), patch.object(close.team_close_shadow, 'parity', return_value=('matched', 10)),
+              patch.object(history, '_tree'),
               patch.object(close.fleet_cleanup, 'remove', side_effect=AssertionError('OMP cleanup is inapplicable'))):
             shadow = self.invoke('--shadow')
             self.assertEqual(shadow['status'], 'shadow', shadow)
@@ -1474,20 +1633,20 @@ class CloseCase(unittest.TestCase):
         binary.write_bytes(b'disposable, never executed')
         binary.chmod(0o700)
         route = dict(harness='agy', provider='synthetic', account='fake', executable=str(binary), profile='default',
-                     pool='test', id='route', version='1.5.22', model='example', effort=None, proof='1'*64)
+                     pool='ultra-gemini', id='route', model='example', effort=None, proof='1'*64)
         m = self.m
         m.update(launch_id=uid(), start_acknowledged=False, fleet_launch=True, agy_token='1'*64,
                  route=route, session_dir=str(profile / '.gemini/antigravity-cli/brain'),
                  agy_environment=dict(HOME=str(profile), PATH=str(binary.parent)))
-        m['worker_agy'], m['agy_binary'] = agy._binary(m)
+        m['worker_agy'] = route['executable']
         m['launch_argv'] = agy._argv(m)
         case.save_case(self.d, m)
         self.write_record('task', self.a, {**self.task_data(), 'team_assignment':case._task_identity(self.d, m)})
         proof = {k:m[k] for k in ('session_id', 'launch_id', 'terminal', 'terminal_created_at')}
         proof.update(identity=dict(pid=46, start='synthetic', instance=uid()), native=dict(pid=47, start='native'),
-                     token_sha256=hashlib.sha256(m['agy_token'].encode()).hexdigest(), binary_sha256=agy._digest(binary))
+                     token_sha256=hashlib.sha256(m['agy_token'].encode()).hexdigest())
         worker = Worker(self.d, m, SimpleNamespace(returncode=0), proof)
-        worker._status(dict(product='antigravity', version=route['version'], cwd=m['cwd'],
+        worker._status(dict(product='antigravity', cwd=m['cwd'],
                             workspace=dict(project_dir=m['cwd'], current_dir=m['cwd']),
                             agent_state='idle', session_id='', conversation_id='', transcript_path='', sandbox={'enabled':False}))
         worker.finish()

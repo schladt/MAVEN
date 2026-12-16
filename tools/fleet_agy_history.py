@@ -413,9 +413,9 @@ def native(directory, m, *, pre_hello=False, live_preview=False, gaps=None):
 
 
 def _probe(m, *args):
-    from .fleet_agy import native_environment
+    from .fleet_agy import _binary, native_environment
     env = native_environment(m)
-    proc = subprocess.run([m['worker_agy'], 'conversations', *args], cwd=m['cwd'], env=env,
+    proc = subprocess.run([_binary(m), 'conversations', *args], cwd=m['cwd'], env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False)
     _require(proc.returncode == 0 and not proc.stderr and len(proc.stdout) <= _LIMIT, _LEASE)
     return [line for line in proc.stdout.decode('utf-8').splitlines() if line.strip()]

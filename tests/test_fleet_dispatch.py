@@ -49,11 +49,16 @@ class FleetDispatchTests(TestCase):
         self.waiting = None
         self.configured = True
         self.route = dict(id='code', harness='omp', provider='openai-codex', account='test', pool='weekly',
-                          model='openai-codex/fixture', effort='high', profile='example', version='1',
+                          model='openai-codex/fixture', effort='high', profile='example',
                           proof='a'*64, executable='/fixture/omp')
         self.enterContext(patch.object(fleet.fleet_catalog, 'choices', side_effect=self.offer))
         self.enterContext(patch.object(fleet.fleet_catalog, 'manual_choices', side_effect=self.offer))
-        self.validator = self.enterContext(patch.object(fleet.fleet_catalog, 'validate'))
+        self.validator = self.enterContext(patch.object(fleet.fleet_catalog, 'validate', side_effect=self.validate))
+
+    def validate(self, home, seat, route, *, refresh=False):
+        if route != self.route:
+            raise team_case.TeamInputError('Selection unavailable')
+        return route
 
     def offer(self, home, seat, harness=None):
         return dict(options=[
@@ -172,7 +177,7 @@ class FleetDispatchTests(TestCase):
     def test_picker_surfaces_unqualified_models_but_never_saves_them(self):
         catalog = self.offer(None,None)
         catalog['options'] += [dict(id=str(i), model=f'other-{i}', harness='agy', eligible=False,
-                                   label='Unknown pool', reason='No matching trial', route={}) for i in range(20)]
+                                   label='Exhausted quota', reason='Weekly quota empty', route={}) for i in range(20)]
         with patch.object(fleet.fleet_catalog,'manual_choices',return_value=catalog):
             settings = self.call('settings','--harness','agy')
             self.assertEqual(settings['options'], [])
@@ -190,7 +195,7 @@ class FleetDispatchTests(TestCase):
             empty = self.dispatch(request)
         self.assertEqual(empty['state'], 'awaiting_selection')
         self.route.update(harness='agy', provider='google', pool='ultra-gemini', model='neon',
-                          version='1.5.31', executable='/fixture/agy')
+                          executable='/fixture/agy')
         self.assertTrue(self.pick(empty)['stale'])
         offer = self.call('queue', '--request', request)
         self.assertEqual(offer['assignment_id'], empty['assignment_id'])
@@ -203,7 +208,7 @@ class FleetDispatchTests(TestCase):
     def test_saved_native_worker_reports_stopped_turn_not_completion(self):
         from tools import fleet_agy
         self.route.update(harness='agy', provider='google', pool='ultra-gemini', model='gemini-4-neon-high',
-                          version='1.5.31', executable='/fixture/agy')
+                          executable='/fixture/agy')
         item = self.dispatch()
         self.assertEqual(item['route']['effort'], 'high')
         with patch.object(fleet_agy, '_receipt', return_value={}), patch.object(team_launch, '_core'), \
@@ -221,7 +226,7 @@ class FleetDispatchTests(TestCase):
     def test_native_permission_hold_recovers_after_ack_without_relaunch(self):
         from tools import fleet_agy, fleet_agy_history
         self.route.update(harness='agy', provider='google', pool='ultra-gemini', model='gemini-4-neon-high',
-                          version='1.5.31', executable='/fixture/agy')
+                          executable='/fixture/agy')
         item = self.dispatch()
         directory = Path(item['directory'])
         m = team_case.load_case(directory)
@@ -348,10 +353,6 @@ class FleetDispatchTests(TestCase):
         self.pick(second)
         other = self.pick(self.dispatch(scope='other'))
         self.close_worker(running)
-        def validate(home, seat, route):
-            if route != self.route:
-                raise ValueError('expired')
-        self.validator.side_effect = validate
         self.call('recover')
         held = self.call('queue', '--request', first['request_id'])
         self.assertTrue(held['stale'])
@@ -400,7 +401,7 @@ class FleetDispatchTests(TestCase):
         self.assertTrue(self.call('recover')['items'][0]['stale'])
         self.call('recover')
         self.spawn.assert_called_once()
-        self.validator.side_effect = None
+        self.validator.side_effect = self.validate
         self.call('recover')
         self.assertEqual(self.starts, [first['assignment_id'], second['assignment_id']])
         self.assertEqual(self.spawn.call_args.args[0].route, self.route)
@@ -640,7 +641,9 @@ class CompletedDispatchTests(TestCase):
         self.assertEqual(w.execute(request)['status'], 'incomplete')
         self.assertEqual(self.run_cli('recover')['closeouts'][0]['status'], 'verify_required')
         w.core.row['state'] = 'finished'
-        self.assertEqual(self.run_cli('supervise')['closeouts'][0]['status'], 'finished')
+        notice, = self.run_cli('supervise')['closeouts']
+        self.assertEqual(notice['status'], 'incomplete', notice)
+        self.assertTrue(notice['next_action'])
         self.assertEqual(len(w.core.keys), 1)
         self.assertTrue((w.d / 'report.json').is_file())
         self.assertFalse((w.d.parent / (w.d.name + '.close.json')).exists())

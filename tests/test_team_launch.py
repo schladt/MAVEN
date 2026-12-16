@@ -247,7 +247,7 @@ class LaunchTests(TestCase):
         (profile/'.gemini/antigravity-cli').mkdir(mode=0o700)
         for filename, value in fleet_agy.configuration(home).items():
             case.private_create(config, filename, value)
-        self.args.route = dict(id='native', harness='agy', profile='sample', version='1.5.22', model='neon',
+        self.args.route = dict(id='native', harness='agy', profile='sample', model='neon',
                                effort='high', executable=str(self.owner_bin/'agy'))
         item = launch.spawn(self.args)
         self.assertEqual(item.get('waiting_for'), 'hello', item)

@@ -308,11 +308,7 @@ class _Fleet:
             if requested is not None and (not saved or version != requested):
                 raise TeamInputError('Fleet configuration changed. No new worker started.')
             if saved:
-                if requested is not None:
-                    offer = fleet_catalog.manual_choices(self.app.home, self.seat, saved['harness'])
-                    if not any(x['eligible'] and x['route'] == saved for x in offer['options']):
-                        raise TeamInputError('Saved worker unavailable. Check sign-in or choose another with /fleet.')
-                fleet_catalog.validate(self.app.home, self.seat, saved)
+                saved = fleet_catalog.validate(self.app.home, self.seat, saved, refresh=requested is not None)
         if 'assignment' in data and not self.db.execute(
             "SELECT 1 FROM fleet_jobs WHERE machine=? AND project=? AND assignment=? AND state!='cancelled' "
             "UNION ALL SELECT 1 FROM fleet_requests WHERE machine=? AND project=? AND request=?",
@@ -711,7 +707,13 @@ class _Fleet:
         if (worker['state'] != 'active' or job['state'] != 'ready' or not job['terminal'] or not job['instance']
                 or task['data'].get('pending_approvals') or task['data'].get('pending_work')):
             return dict(status='hold', next_action='Resolve pending work, approvals or launch uncertainty before handback.')
-        return team_exit.supervise(directory, expected, digest(task))
+        outcome = team_exit.supervise(directory, expected, digest(task))
+        if outcome['status'] == 'finished':
+            outcome = team_close.close_finished(directory, expected)
+            if outcome and outcome['status'] == 'closed':
+                self._observe(job)
+                return None
+        return outcome
 
     def supervise(self):
         # Task completion (often after several inline approvals) does not
@@ -810,7 +812,7 @@ class _Fleet:
             result['options'] = _display(offer)
             result['next_action'] = ('Choose a worker with /fleet-pending.'
                                      if any(item['eligible'] for item in result['options']) else
-                                     'No qualified worker preset. Check catalog show and refresh local route evidence.')
+                                     'No available worker. Check sign-in and quota with /fleet.')
             if state == 'route_hold':
                 result.update(status='awaiting_selection', state='awaiting_selection', stale=True,
                               next_action='This worker is unavailable. Open /fleet-pending to choose again.')

@@ -67,8 +67,10 @@ if cmd == 'recover':
 saved = Path('saved')
 current = json.loads(saved.read_text()) if saved.exists() else dict(current=None, version=0)
 if cmd == 'settings':
-    options = [dict(id=level, harness='agy', provider='google', account='personal', pool='ultra-gemini',
-                    model='gemini-4-neon-'+level, effort=level) for level in ('low','high')]
+    options = [dict(id=model+'-'+level, harness='agy', provider='google', account='personal', pool=pool,
+                    model=model+'-'+level, effort=level)
+               for model, pool in (('gemini-4-neon', 'ultra-gemini'), ('claude-opus', 'ultra-partner'))
+               for level in ('low','high')]
     if flag('harness') == 'omp':
         options = [dict(id='fixed', harness='omp', provider='anthropic', account='signed-in', pool='direct',
                         model='anthropic/claude', effort=None)]
@@ -77,7 +79,7 @@ if cmd == 'settings':
         assert not seat['requests']
         current = dict(current=next(x for x in options if x['id']==flag('preset')),version=current['version']+1)
         saved.write_text(json.dumps(current))
-    unavailable = [dict(model='other-'+str(i), reason='No trial for this pool') for i in range(18)] if flag('harness')=='agy' else []
+    unavailable = [dict(model='other-'+str(i), reason='Quota constraint not met: 5h 0% left') for i in range(18)] if flag('harness')=='agy' else []
     reply(status='settings', revision=42, options=options, unavailable=unavailable, **current)
 if cmd == 'intake':
     assert request in seat['requests']
@@ -176,18 +178,20 @@ await restart();
 command('Review the changes',ctx);
 await pending();
 assert.equal(sent.length,1);
-assert.equal((await submit(sent.pop(),'Review')).route.effort,'high');
-answers.push(agy,'Unavailable · other-17 — No trial for this pool',undefined);
+const review = (await submit(sent.pop(),'Review')).route;
+assert.deepEqual([review.model,review.pool,review.effort],['gemini-4-neon-high','ultra-gemini','high']);
+answers.push(agy,'Unavailable · other-17 — Quota constraint not met: 5h 0% left',undefined);
 await input('/fleet');
-assert.ok(notices.pop().includes('No trial for this pool'));
+assert.ok(notices.pop().includes('Quota constraint not met: 5h 0% left'));
 assert.equal(JSON.parse(fs.readFileSync('saved')).version,1);
 const q = await input('  What changed?  /fleet  ');
 assert.equal((await submit(q.text,'Lost dispatch')).route.effort,'high');
 assert.equal(start(q.text),undefined);
-answers.push(agy,model,'Low');
+answers.push(agy,'Ultra partner · Claude Opus','Low');
 const change = await input('Use both lines\nhere /fleet config');
 assert.ok(change.text.includes('Use both lines\nhere'));
-assert.equal((await submit(change.text,'Both lines')).route.effort,'low');
+const partner = (await submit(change.text,'Both lines')).route;
+assert.deepEqual([partner.model,partner.pool,partner.effort],['claude-opus-low','ultra-partner','low']);
 answers.push('OMP',undefined);
 assert.deepEqual(await input('Cancelled /fleet config'),{handled:true});
 assert.equal((await submit((await input('/fleet Next')).text,'Next')).route.effort,'low');
@@ -351,7 +355,7 @@ assert.equal(await stop(),undefined);
 hooks.tool_approval_resolved({approvalId:'owner1'},ctx);
 const note = (await write()).additionalContext;
 for (const text of [target.assignment_id,target.session_id,target.terminal,target.request_id,target.peer,
-  'peer_send','ready-to-exit','/exit','verify finished','independently review','SDK after independent close review',
+  'peer_send','Confirm exit request UUID.','ready-to-exit','/exit','verify finished','review only exceptions','SDK after review',
   'Never automate keys or pickers']) assert.ok(note.includes(text),text);
 assert.equal(await stop(),undefined);
 publish({...target,status:'ready_to_exit',next_action:'Check holds.'});

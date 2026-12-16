@@ -114,18 +114,14 @@ def _wiring(m):
 
 
 def _binary(m):
+    """Resolve the selected installation afresh; never use a previous launch's target for a new command."""
     path = Path(m['route']['executable'])
-    require(path.is_absolute() and os.access(path, os.X_OK))
+    require(path.is_absolute())
     path = path.resolve(strict=True)
     st = path.stat()
-    require(stat.S_ISREG(st.st_mode) and st.st_uid in (0, os.getuid()) and not st.st_mode & 0o6022,
-            'Restore an owner-controlled native agy executable.')
-    return str(path), [st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns]
-
-
-def _digest(path):
-    with Path(path).open('rb') as source:
-        return hashlib.file_digest(source, 'sha256').hexdigest()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid in (0, os.getuid()) and not st.st_mode & 0o6022
+            and os.access(path, os.X_OK), 'Restore an owner-controlled native agy executable.')
+    return str(path)
 
 
 def _transcript(m, conversation):
@@ -159,8 +155,6 @@ def prepare(directory, m, path, *, resume=False):
     from .team_case import save_case
     route = m['route']
     require(directory == _directory(m) and record_uuid(m['launch_id']) and bool(m.get('prior_launch')) == resume)
-    version = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', route['version'])
-    require(version and tuple(map(int, version.groups())) >= (1, 5, 22), 'Fleet requires agy 1.5.22 or newer.')
     require(route['model'] and not route['model'].startswith('-') and route['model'].isprintable()
             and route['effort'] in (None, 'low', 'medium', 'high', 'xhigh', 'max'))
     require(os.access(_adapter(m['home'])[0], os.X_OK), 'Install the Fleet adapter in this MAVEN environment.')
@@ -168,15 +162,16 @@ def prepare(directory, m, path, *, resume=False):
         brain = _wiring(m)
     except FileNotFoundError:
         raise ValueError('Check the existing signed-in agy HOME and shared Fleet bridge before dispatch.') from None
-    binary, pin = _binary(m)
+    _binary(m)
     if resume:
-        require(m['prior_launch']['launch_id'] != m['launch_id'] and m['worker_agy'] == binary and m['agy_binary'] == pin
-                and m['session_dir'] == str(brain) and m['session_file'] == str(_transcript(m, m['conversation_id'])),
-                'The retained native agy conversation or binary changed; do not resume.')
+        require(m['prior_launch']['launch_id'] != m['launch_id'] and m['session_dir'] == str(brain)
+                and m['session_file'] == str(_transcript(m, m['conversation_id'])),
+                'The retained native agy conversation changed; do not resume.')
+        m.pop('agy_binary', None)
     else:
         require(not m.get('conversation_id') and not m.get('session_file'))
     herdr = {key: os.environ[key] for key in ('HC_SESSION', 'HC_SOCKET', 'XDG_RUNTIME_DIR') if os.environ.get(key)}
-    m.update(worker_agy=binary, agy_binary=pin, session_dir=str(brain), agy_token=secrets.token_hex(32),
+    m.update(worker_agy=route['executable'], session_dir=str(brain), agy_token=secrets.token_hex(32),
              agy_environment={'HOME': str(_profile(m)), 'PATH': path}, agy_herdr=herdr,
              fleet_launch=True, state='launching', start_acknowledged=False)
     m.pop('native_identity', None)
@@ -211,9 +206,8 @@ def _receipt(m):
 
 
 def native_environment(m):
-    """Probe only the original HOME and build, without ambient credentials or leader role."""
-    require(_binary(m) == (m['worker_agy'], m['agy_binary'])
-            and _digest(m['worker_agy']) == _receipt(m)['binary_sha256'])
+    """Probe only the original worker HOME, without ambient credentials or leader role."""
+    _receipt(m)
     return {'HOME': m['agy_environment']['HOME'], 'PATH': m['agy_environment']['PATH'],
             'MAVEN_HOME': m['home'], 'MAVEN_ROLE': 'worker', 'LC_ALL': 'C'}
 
@@ -275,8 +269,8 @@ def live(m, row, *, caller=False):
     pid = row['pid']
     fg = row.get('foreground') or {}
     require(type(pid) is int and pid > 1 and type(fg.get('pid')) is int and same_cwd(fg.get('cwd'), m['cwd'])
-            and m['launch_argv'] == _argv(m) and str(_wiring(m)) == m['session_dir']
-            and _binary(m) == (m['worker_agy'], m['agy_binary']))
+            and m['launch_argv'] == _argv(m) and str(_wiring(m)) == m['session_dir'])
+    _binary(m)
     proof = _receipt(m)
     require(not proof.get('closed') and not proof.get('invalid') and 'uninvoked' not in proof)
     identity = proof['identity']
@@ -305,7 +299,8 @@ def live(m, row, *, caller=False):
     require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1 and not st.st_mode & 0o077
             and [st.st_dev, st.st_ino] == current['file_id'])
     native = proof['native']
-    require(wire.native_process(native['pid'], pid, m['worker_agy']) == native['start'])
+    # Older supervisors stored the resolved launch target directly in worker_agy.
+    require(wire.native_process(native['pid'], pid, native.get('executable', m['worker_agy'])) == native['start'])
     if caller:
         require(not current['active_child'] and _caller_pid(native['pid']) and os.environ.get('HC_TERMINAL_ID') == m['terminal']
                 and os.environ.get('MAVEN_ROLE') == 'worker' and os.environ.get('HOME') == m['agy_environment']['HOME']

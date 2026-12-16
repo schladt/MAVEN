@@ -2,7 +2,6 @@
 import { AssistantMessageEventStream } from '@oh-my-pi/pi-ai';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
 
 export default function fixture(pi) {
   const t = process.env.HC_TERMINAL_ID;
@@ -42,7 +41,7 @@ export default function fixture(pi) {
       } else if (fs.existsSync(marker('confirm'))) {
         const request = fs.readFileSync(marker('confirm'), 'utf8');
         fs.unlinkSync(marker('confirm'));
-        pi.sendUserMessage(`Confirm synthetic exit request ${request}.`);
+        pi.sendUserMessage(`Confirm exit request ${request}.`);
       } else if (fs.existsSync(marker('exit'))) {
         ctx.shutdown();
       }
@@ -57,11 +56,13 @@ export default function fixture(pi) {
       const lastUser = context.messages.findLastIndex(m => m.role === 'user');
       const results = context.messages.slice(lastUser + 1).filter(m => m.role === 'toolResult');
       const prompt = JSON.stringify(context.messages[lastUser]) ?? '';
-      const finishing = prompt.includes('Finalize the synthetic fixture');
-      const confirming = /Confirm synthetic exit request ([0-9a-f-]{36})\./.exec(prompt);
       const dir = process.env.MAVEN_TEAM_DIRECTORY;
+      const automatic = dir && fs.existsSync(path.join(process.env.HOME, 'routine'));
+      const finishing = prompt.includes('Finalize the synthetic fixture') || automatic && results.length >= 2;
+      const confirming = /Confirm exit request ([0-9a-f-]{36})\./.exec(prompt);
+      const summary = 'Synthetic deliverable written and read back.';
       const shellQuote = s => /^[a-zA-Z0-9_./-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
-      let command;
+      let command, write;
       let id = `startup-${t}-${results.length}`;
       if (!dir) {
         // This marker is NOT a name receipt: the test checks the actual claim too.
@@ -78,25 +79,17 @@ export default function fixture(pi) {
             .filter(block => block.type === 'text').map(block => block.text).join('\n'));
         }
       } else if (finishing) {
-        const m = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json')));
-        const common = {schema:1,project_id:m.project_id,assignment_id:m.assignment_id,session_id:m.session_id};
-        const file = 'fixture-result.txt';
-        id = `final-${t}-${results.length}`;
-        if (!results.length) {
-          command = `printf '%s\\n' 'synthetic success' > ${file}`;
-        } else {
-          const output = {path:file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')};
-          const submit = (verb, doc) => `printf '%s' ${shellQuote(JSON.stringify(doc))} | maven-fleet ${verb} --directory ${shellQuote(dir)}`;
-          if (results.length === 1) command = submit('journal',{...common,event_id:randomUUID(),scope:m.assignment_id,
-            kind:'action',actor:'worker',operation:'Create the synthetic deliverable',operation_id:results[0].toolCallId,
-            status:'confirmed',outputs:[output],proposals:[]});
-          if (results.length === 2) {
-            const event = JSON.parse(fs.readFileSync(path.join(dir,'journal.jsonl'),'utf8').trim());
-            command = submit('report',{...common,verdict:'complete',summary:'Synthetic deliverable written and read back.',
-              sources:[],observations:['Read back the output hash.'],inferences:[],open_questions:[],outputs:[output],
-              proposals:[],actions:[event.event_id],decisions:[],owner_workflows:[]});
-          }
+        const step = results.length - (automatic ? 2 : 0);
+        if (automatic && !step) {
+          if (results[1].isError || !results[1].content.some(b => /"status"\s*:\s*"ready"/.test(b.text)))
+            throw new Error('No verified release');
+          fs.writeFileSync(path.join(process.env.HOME, `released-${t}`), 'worker observed leader release');
         }
+        id = `final-${t}-${step}`;
+        if (!step)
+          write = {i:'Writing synthetic deliverable',path:'fixture-result.txt',content:'synthetic success\n'};
+        else if (step === 1 && !results.at(-1).isError)
+          command = `maven-fleet report --directory ${shellQuote(dir)} --summary '${summary}' --output fixture-result.txt`;
       } else if (!results.length) {
         // Without Collective, /callsign may reach the model as a separate message.
         // Only the actual startup prompt should trigger the worker handshake.
@@ -108,13 +101,15 @@ export default function fixture(pi) {
         block.type === 'text' && /"status"\s*:\s*"ready"/.test(block.text))) {
         fs.writeFileSync(path.join(process.env.HOME, `released-${t}`), 'worker observed leader release');
       }
-      const content = command ? [{type:'toolCall',id,name:'bash',arguments:{i:'Checking synthetic assignment',command}}]
-        : [{type:'text',text:`Offline fixture ${confirming ? 'confirmation' : finishing ? 'report' : 'turn'} finished ${t}.`}];
+      const content = write ? [{type:'toolCall',id,name:'write',arguments:write}]
+        : command ? [{type:'toolCall',id,name:'bash',arguments:{i:'Checking synthetic assignment',command}}]
+        : [{type:'text',text:automatic && (confirming || finishing) ? (confirming ? 'Ready to exit.' : summary)
+          : `Offline fixture ${confirming ? 'confirmation' : finishing ? 'report' : 'turn'} finished ${t}.`}];
       const message = {role:'assistant',api:model.api,provider:model.provider,model:model.id,content,
-        stopReason:command ? 'toolUse':'stop', timestamp:Date.now(), usage:{input:1,output:1,totalTokens:2,
+        stopReason:command || write ? 'toolUse':'stop', timestamp:Date.now(), usage:{input:1,output:1,totalTokens:2,
         cacheRead:0,cacheWrite:0,cost:{input:0,output:0,total:0,cacheRead:0,cacheWrite:0}}};
       stream.push({type:'start',partial:message});
-      if (command) {
+      if (command || write) {
         stream.push({type:'toolcall_start',contentIndex:0,partial:message});
         stream.push({type:'toolcall_delta',contentIndex:0,delta:JSON.stringify(content[0].arguments),partial:message});
         stream.push({type:'toolcall_end',contentIndex:0,toolCall:content[0],partial:message});

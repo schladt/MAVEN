@@ -44,7 +44,7 @@ class NativeAgyTests(TestCase):
             case.private_create(self.config, name, value)
         self.path = str(binary.parent)
         self.route = dict(harness='agy', executable=str(binary), profile='test', model='test-model', effort='high',
-                          provider='google', account='synthetic', version='1.5.22', pool='normal', id='fixture', proof='a'*64)
+                          provider='google', account='synthetic', pool='ultra-gemini', id='fixture', proof='a'*64)
         self.m = m = dict(home=str(self.home), cwd=str(self.cwd), profile='test', machine='fake', route=self.route,
                           assignment_id=uid(), session_id=uid(), project_id=uid(), launch_id=uid(), name='tester', state='prepared')
         self.directory = case.assignment_path(self.cwd, m['assignment_id'], m['session_id'])
@@ -59,17 +59,16 @@ class NativeAgyTests(TestCase):
         self.row = dict(state='live', address='t2', created_ms=1234, name='tester', cwd=m['cwd'], argv=m['launch_argv'],
                         labels=launch._labels(m), pid=os.getpid(), foreground={'pid': os.getpid(), 'cwd': m['cwd']})
         self.identity = {'pid': os.getpid(), 'start': 'fixture', 'instance': uid()}
-        proof = dict(identity=self.identity, native=dict(pid=12345, start='child'), launch_id=m['launch_id'],
-                     terminal_created_at=m['terminal_created_at'],
-                     terminal='t2', session_id=m['session_id'], token_sha256=hashlib.sha256(m['agy_token'].encode()).hexdigest(),
-                     binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+        proof = dict(identity=self.identity, native=dict(pid=12345, start='child', executable=str(binary)),
+                     launch_id=m['launch_id'], terminal_created_at=m['terminal_created_at'],
+                     terminal='t2', session_id=m['session_id'], token_sha256=hashlib.sha256(m['agy_token'].encode()).hexdigest())
         self.child = SimpleNamespace(pid=12345, poll=lambda: None, returncode=0)
         self.enterContext(patch('tools.fleet_catalog.agy_status_model', return_value='test-model'))
         self.worker = Worker(self.directory, m, self.child, proof)
         case.private_create(self.directory, agy._record_name(m), proof)
         self.env = dict(agy.environment(self.directory, m, self.path), HC_TERMINAL_ID='t2')
         self.payload = dict(cwd=m['cwd'], conversation_id=self.root, session_id=self.root, transcript_path=str(self.file),
-                            product='antigravity', version='v1.5.22', workspace={'current_dir': m['cwd'], 'project_dir': m['cwd']},
+                            product='antigravity', workspace={'current_dir': m['cwd'], 'project_dir': m['cwd']},
                             model={'id': 'test-model', 'display_name': 'Test model', 'effort': 'high'}, agent_state='working',
                             email='SYNTHETIC@example.invalid', plan_tier='Ultra', sandbox={'enabled': False})
         self.hook = dict(cwd=m['cwd'], workspacePaths=[m['cwd']], conversationId=self.root, rootConversationId=self.root,
@@ -121,7 +120,6 @@ class NativeAgyTests(TestCase):
             self.callback('status', self.payload)
 
     def test_native_full_hook_log_and_early_invocation_bind_only_the_public_transcript(self):
-        self.route['version'] = self.payload['version'] = '1.5.31'
         full = self.file.with_name('transcript_full.jsonl')
         self.hook['transcriptPath'] = str(full)
         self.payload['transcript_path'] = str(self.profile/'.gemini/antigravity/brain'/self.file.relative_to(self.cli/'brain'))
@@ -215,10 +213,15 @@ class NativeAgyTests(TestCase):
             run(args)
         spawn.assert_not_called()
         self.row['pid'] = os.getpid()
+        lookup = Path(self.route['executable'])
+        updated = lookup.rename(self.profile/'updated-agy')
+        lookup.symlink_to(updated)
         # Native CLI success, even with a Herdr completion, isn't Fleet success.
         spawn.return_value = SimpleNamespace(pid=12345, poll=lambda: 0, returncode=0)
         self.assertEqual(run(args), 1)
         self.assertEqual(spawn.call_args.args[0], args[1:])
+        self.assertEqual(spawn.call_args.kwargs['executable'], str(updated))
+        self.native.assert_called_once_with(12345, os.getpid(), str(updated))
         child = spawn.call_args.kwargs['env']
         self.assertNotIn('MAVEN_AGY_HERDR_HOME', child)
         self.assertEqual(child['HOME'], str(self.profile))
@@ -450,14 +453,27 @@ class NativeAgyTests(TestCase):
                 with self.assertRaises(ValueError):
                     self.native_process(112, 111, '/native/agy')
 
-    def test_only_one_pinned_native_bridge_can_parent_hooks_and_mcp(self):
+    def test_linux_deleted_marker_does_not_authorize_a_lookalike_executable(self):
+        with patch.object(wire.sys, 'platform', 'linux'), patch.object(os, 'readlink', return_value='/native/agy (deleted)'), \
+                patch.object(os, 'stat') as info:
+            info.return_value.st_nlink = 0
+            self.assertEqual(wire.executable(112), '/native/agy')
+            info.return_value.st_nlink = 1
+            self.assertEqual(wire.executable(112), '/native/agy (deleted)')
+
+    def test_only_one_native_bridge_can_parent_hooks_and_mcp(self):
         self.parent.side_effect = {12346: 789, 789: self.child.pid}.__getitem__
         with patch.object(wire, 'executable', return_value='/some/other/language_server') as exe:
             with self.assertRaises(ValueError):
                 self.callback('mcp')
             exe.return_value = self.m['worker_agy']
             self.callback('mcp')
+            lookup = Path(self.route['executable'])
+            updated = lookup.rename(self.profile/'updated-agy')
+            lookup.symlink_to(updated)
             self.event('SessionStart')
+            with patch.object(wire, 'executable', return_value=str(updated)), self.assertRaises(ValueError):
+                self.worker.authorize('mcp', 12346)
             with self.assertRaises(ValueError):
                 self.callback('status', self.payload)  # never via a bridge
             with patch.object(launch, '_process_start', return_value='replacement'):
@@ -673,14 +689,14 @@ class NativeAgyTests(TestCase):
         self.start()
         for change in ({'email': 'other@example.invalid'}, {'plan_tier': 'Pro'}, {'cycle_mode': 'auto'},
                        {'model': {'id': 'test-model', 'effort': 'low'}}, {'model': {'id': 'other', 'effort': 'high'}},
-                       {'session_id': uid()}, {'version': '1.5.21'}, {'sandbox': {'enabled': True}},
+                       {'session_id': uid()}, {'product': 'other'}, {'sandbox': {'enabled': True}},
                        {'cwd': str(self.profile)}, {'transcript_path': str(self.profile)}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.callback('status', self.payload | change)
         with self.assertRaises(ValueError):
             self.event('PreInvocation', rootConversationId=uid())
 
-    def test_only_exact_next_root_invocation_acknowledges_a_herdr_message(self):
+    def relay(self, intent='intent'):
         from tools import fleet_routes
         (self.home / 'runtime').mkdir(mode=0o700)
         self.start()
@@ -698,9 +714,29 @@ class NativeAgyTests(TestCase):
             self.event('PreInvocation', lastUserInput=params['text'])
             raise TimeoutError('lost Herdr reply after native input')
         with patch.dict(os.environ, MAVEN_HOME=str(self.home)):
-            result = fleet_routes._agy_send(rpc, sender, target, self.directory, request, 'intent', 'Check the result.')
+            result = fleet_routes._agy_send(rpc, sender, target, self.directory, request, intent, 'Check the result.')
         self.assertEqual(result['status'], 'received')
+        return request
+
+    def test_only_exact_next_root_invocation_acknowledges_a_herdr_message(self):
+        self.relay()
         self.assertEqual(self.worker.observe()['status'], 'working')
+
+    def test_stopped_launch_correlates_only_one_received_followup_without_storing_prompt(self):
+        request = self.relay('a' * 64)
+        self.stop()
+        proof = case.private_read(self.directory, agy._record_name(self.m))
+        self.assertEqual(proof['routine_handback'], {'request_id':request, 'intent':'a' * 64, 'settled_turn':2})
+        self.assertNotIn('Check the result.', json.dumps(proof))
+
+    def test_intervening_or_missing_native_input_prevents_routine_handback(self):
+        self.relay('a' * 64)
+        self.event('PreInvocation', lastUserInput='Additional owner request')
+        self.event('PreInvocation', lastUserInput=None)
+        self.stop()
+        proof = case.private_read(self.directory, agy._record_name(self.m))
+        self.assertNotIn('routine_handback', proof)
+        self.assertNotIn('Additional owner request', json.dumps(proof))
 
     def test_ready_turn_settles_only_after_stop_and_native_idle(self):
         self.start()
@@ -715,7 +751,60 @@ class NativeAgyTests(TestCase):
         self.callback('status', dict(self.payload, agent_state='idle', pending_input_count=1))
         self.assertEqual(self.worker.observe()['status'], 'working')
 
-    def test_stopped_proof_rejects_checkpoint_rollback_and_binary_replacement(self):
+    def test_upgrade_keeps_original_peer_for_followup_and_uses_current_target_for_history_and_resume(self):
+        from tools import fleet_agy_history as history
+        lookup = Path(self.route['executable'])
+        original = lookup.rename(self.profile/'previous-agy')
+        lookup.symlink_to(original)
+        self.worker.proof['native']['executable'] = str(original)
+        case.private_write(self.directory, agy._record_name(self.m), self.worker.proof)
+        self.start()
+        self.event('Stop', fullyIdle=True)
+        updated = self.profile/'updated-agy'
+        updated.write_bytes(b'new installation')
+        updated.chmod(0o700)
+        lookup.unlink()
+        lookup.symlink_to(updated)
+        original.unlink()
+        self.callback('status', dict(self.payload, version='new-release', agent_state='idle'))
+        with patch.object(wire, 'request', return_value=self.worker.observe()):
+            self.assertEqual(agy.live(self.m, self.row)['conversation_id'], self.root)
+        self.native.assert_called_with(self.child.pid, os.getpid(), str(original))
+        self.assertEqual(self.event('PreInvocation', lastUserInput='Follow up.'), {})
+        self.native.assert_called_with(self.child.pid, os.getpid(), str(original))
+        self.stop()
+        retained = agy.verify_record(self.m)
+        # A retained pre-upgrade manifest may name a resolved target which no longer exists.
+        m = dict(self.m, **retained, worker_agy=str(original), prior_launch={'launch_id': self.m['launch_id']}, launch_id=uid())
+        result = subprocess.CompletedProcess([], 0, b'Saved conversations: 0\n', b'')
+        with patch.object(subprocess, 'run', return_value=result) as probe:
+            self.assertEqual(history._inventory(dict(self.m, worker_agy=str(original))), {})
+            self.assertEqual(probe.call_args.args[0][0], str(updated))
+            self.assertEqual(probe.call_args.kwargs['env']['HOME'], str(self.profile))
+        agy.prepare(self.directory, m, self.path, resume=True)
+        argv = m['launch_argv']
+        self.assertEqual(argv[argv.index('run') + 2], str(lookup))
+        self.assertEqual(argv[argv.index('--conversation') + 1], self.root)
+
+    def test_replacement_must_still_be_an_owner_controlled_executable(self):
+        from tools import fleet_agy_history as history
+        self.start()
+        lookup = Path(self.route['executable'])
+        replacement = self.profile/'replacement'
+        replacement.write_bytes(b'atomic upgrade')
+        replacement.chmod(0o700)
+        replacement.replace(lookup)
+        self.assertEqual(self.event('PreInvocation'), {})
+        for mode in (0o600, 0o722, 0o4700):
+            lookup.chmod(mode)
+            with self.subTest(mode=mode), patch.object(subprocess, 'run') as probe:
+                with self.assertRaises(ValueError):
+                    history._inventory(self.m)
+                probe.assert_not_called()
+                with self.assertRaises(ValueError):
+                    self.event('PreInvocation')
+
+    def test_stopped_proof_rejects_checkpoint_rollback(self):
         self.start()
         earlier = case.private_read(self.directory, 'agy-history.json')
         self.stop()
@@ -725,6 +814,3 @@ class NativeAgyTests(TestCase):
         case.private_write(self.directory, 'agy-history.json', earlier)
         with self.assertRaisesRegex(ValueError, 'checkpoint'):
             agy.verify_record(self.m)
-        Path(self.m['worker_agy']).write_text('changed')
-        with self.assertRaises(ValueError):
-            agy.native_environment(self.m)

@@ -38,7 +38,10 @@ class LiveSmoke(unittest.TestCase):
     def test_native_fleet_dialog_defers_without_a_worker(self):
         self._lifecycle(collective=False, dialog=True)
 
-    def _lifecycle(self, *, collective, dialog=False):
+    def test_first_worker_automatic_report_and_review(self):
+        self._lifecycle(collective=True, routine=True)
+
+    def _lifecycle(self, *, collective, dialog=False, routine=False):
         hc, app, omp, sandbox = (shutil.which(x) for x in ('hc','herdr-app','omp','sandbox-exec'))
         if sys.platform != 'darwin' or not all((hc, app, omp, sandbox)):
             self.skipTest('isolated lifecycle smoke requires macOS with sandbox-exec, hc, herdr-app and omp on PATH')
@@ -305,31 +308,60 @@ class LiveSmoke(unittest.TestCase):
                 agy.write_text('#!/bin/sh\nexit 1\n')
                 agy.chmod(0o700)
                 capture = base/'model-list.json'
-                save_capture(capture, dict(scope=fleet_catalog._scope(seat), cli=fleet_catalog._cli('agy'),
-                             harness='agy', account_sha256='a'*64, observed_at=int(time.time()),
-                             models=''.join(f'discovered-{i}\tSynthetic {i}\n' for i in range(20)), usage={}))
-                fleet_catalog._refresh(install, seat, 'agy', capture)
+                def discover(models, remaining):
+                    now = int(time.time())
+                    buckets = [dict(id=f'{pool}-{window}', remaining_fraction=remaining, reset_time=now + 600)
+                               for pool in ('gemini', '3p') for window in ('5h', 'weekly')]
+                    save_capture(capture, dict(scope=fleet_catalog._scope(seat), cli=dict(executable=str(agy)),
+                                 harness='agy', account_sha256='a'*64, observed_at=now, models=models,
+                                 usage=dict(command=dict(data=dict(groups=[dict(buckets=buckets)])))))
+                    fleet_catalog._refresh(install, seat, 'agy', capture)
+                discover(''.join(f'gemini-synthetic-{i}\tGemini Synthetic {i}\n' for i in range(20)), 0)
                 keys(*editor_keys('/fleet'))
                 rendered('1/3 · Harness')
                 keys('down', 'enter')
-                model_menu = rendered('discovered-0')
-                self.assertIn('No matching verified Ultra trial', model_menu)
+                model_menu = rendered('gemini-synthetic-0')
+                self.assertIn('Quota', model_menu)
                 self.assertIn('1/20', model_menu)
                 self.assertNotIn(request, model_menu)
                 keys('escape')
                 hc_run('wait',address,'--timeout','4',check=False)
                 self.assertEqual(queue._settings(), (None, 0))
-                print('Native agy picker showed discovered models with a billing-evidence reason; no selection.')
+                print('Native agy picker showed exhausted models without saving a selection.')
+                discover('gemini-4-neon-low\tGemini 4 Neon (Low)\n'
+                         'gemini-4-neon-high\tGemini 4 Neon (High)\n'
+                         'claude-opus-low\tClaude Opus (Low)\n'
+                         'claude-opus-high\tClaude Opus (High)\n', .8)
+                keys(*editor_keys('/fleet'))
+                rendered('1/3 · Harness')
+                keys('down', 'enter')
+                model_menu = rendered('Ultra · Gemini 4 Neon')
+                partner = 'Ultra partner · Claude Opus'
+                self.assertEqual(model_menu.count(partner), 1)
+                self.assertEqual(model_menu.count('Ultra · Gemini 4 Neon'), 1)
+                if model_menu.index(partner) > model_menu.index('Ultra · Gemini 4 Neon'):
+                    keys('down')
+                keys('enter')
+                levels = rendered('3/3 · Thinking level')
+                self.assertIn('High', levels)
+                self.assertIn('Low', levels)
+                if levels.index('High') > levels.index('Low'):
+                    keys('down')
+                keys('enter')
+                rendered('Saved · Claude Opus · High')
+                route, revision = queue._settings()
+                self.assertEqual(revision, 1)
+                self.assertEqual((route['harness'], route['model'], route['pool'], route['effort'], route['executable']),
+                                 ('agy', 'claude-opus-high', 'ultra-partner', 'high', str(agy)))
+                self.assertNotIn('version', route)
+                self.assertNotIn('build', route)
+                print('Native agy picker saved the discovered partner model and selected effort.')
                 keys(*editor_keys('synthetic routing question'))
                 rendered(f'Offline fixture turn finished {address}.')
                 self.assertEqual([i['request_id'] for i in queue.view('queue')['items']], [request])
                 print('Native settings: Esc cancelled both dialogs; unmarked question stayed local.')
                 # The offline leader never emits a tool call. A marked turn
                 # ending before a brief must keep its own recoverable ticket.
-                route = dict(id='fixture',harness='omp',provider='fixture',model='fixture/local',effort=None,
-                             pool='fixture',account='fixture')
-                with queue.write():
-                    db.execute('INSERT INTO fleet_settings VALUES (?,?,1)',(queue.settings_key,json.dumps(route)))
                 keys(*editor_keys('unsubmitted fixture /fleet'))
                 paused = rendered('Delegation paused before submission')
                 items = queue.view('queue')['items']
@@ -401,10 +433,13 @@ class LiveSmoke(unittest.TestCase):
             self.assertEqual((recorddir/f"{row['pid']}.json").is_file(),collective)
             released = home/f'released-{address}'
             if not released.is_file():
-                hc_run('wait',address,'--output',f'Offline fixture turn finished {address}.','--timeout','12',check=False)
+                hc_run('wait',address,'--output','Synthetic deliverable written and read back.' if routine else
+                       f'Offline fixture turn finished {address}.','--timeout','12',check=False)
                 if not released.is_file():
                     self.fail(read_screen(address))
             return proof['instance']
+        if routine:
+            (home/'routine').touch()
         status = invoke('spawn','--cwd',str(project),'--project',project_id,'--assignment',assignment,
                         '--machine',machine,'--nickname','box','--profile','default','--brief-file',str(brief))
         terminal = status['terminal']
@@ -425,35 +460,39 @@ class LiveSmoke(unittest.TestCase):
             hc_run('wait',address,'--output','never-emitted-exit-sentinel','--timeout','8',check=False)
             with launch._core(machine) as rpc:
                 self.assertEqual(rpc('terminal.get',terminal=address)['state'],'finished')
-        old_hello = json.loads((directory/'hello.json').read_bytes())
-        stop_session(terminal)
-        retained = close(resumable=True,reason='Paused synthetic assignment',next_step='Produce fixture deliverable')
-        self.assertEqual(retained['status'],'resumable',retained)
-        resumed = invoke('resume','--directory',str(directory))
-        new_terminal = resumed['terminal']
-        self.assertTrue(new_terminal and new_terminal != terminal,resumed)
-        m = launch.load_case(directory)
-        cleanup_labels = launch._labels(m)
-        self.addCleanup(end_owned,new_terminal,cleanup_labels)
-        self.assertNotEqual(verify_ready(resumed,m),instance)
-        self.assertEqual((resumed['session_id'],resumed['session_file'],resumed['observed_name']),
-                         (session,status['session_file'],status['observed_name']))
-        self.assertEqual(m['placement_receipt']['tab'],m['prior_launch']['placement_receipt']['tab'])
-        self.assertEqual(m['prior_launch']['hello'],old_hello)
-        self.assertNotEqual(json.loads((directory/'hello.json').read_bytes())['context_call_id'],old_hello['context_call_id'])
-        self.assertTrue(m['prior_launch']['retired'])
-        self.assertEqual(launch.observe_terminal(launch._predecessor(m)),'absent')
-        # Install the same mutable metadata as a visible/located worker, after ready.
-        # Only this identified disposable terminal is changed; neither a GUI nor terminal input is needed.
-        pane = m['placement_receipt']
-        metadata = {'herdr.space':pane['space'], 'herdr.tab':pane['tab'], 'herdr.seen':'1', 'where':'project'}
-        with launch._core(machine) as rpc:
-            launch._match(rpc('terminal.get',terminal=new_terminal),m)
-            rpc('terminal.label',terminal=new_terminal,labels=metadata)
-            cleanup_labels.update(metadata)
-            self.assertEqual(rpc('terminal.get',terminal=new_terminal)['labels'],cleanup_labels)
-        (home/f'finish-{session}-{new_terminal}').touch()
-        hc_run('wait',new_terminal,'--output',f'Offline fixture report finished {new_terminal}.','--timeout','12',check=False)
+        if routine:
+            new_terminal = terminal
+            m = launch.load_case(directory)
+            hc_run('wait',terminal,'--timeout','12',check=False)
+        else:
+            old_hello = json.loads((directory/'hello.json').read_bytes())
+            stop_session(terminal)
+            retained = close(resumable=True,reason='Paused synthetic assignment',next_step='Produce fixture deliverable')
+            self.assertEqual(retained['status'],'resumable',retained)
+            resumed = invoke('resume','--directory',str(directory))
+            new_terminal = resumed['terminal']
+            self.assertTrue(new_terminal and new_terminal != terminal,resumed)
+            m = launch.load_case(directory)
+            cleanup_labels = launch._labels(m)
+            self.addCleanup(end_owned,new_terminal,cleanup_labels)
+            self.assertNotEqual(verify_ready(resumed,m),instance)
+            self.assertEqual((resumed['session_id'],resumed['session_file'],resumed['observed_name']),
+                             (session,status['session_file'],status['observed_name']))
+            self.assertEqual(m['placement_receipt']['tab'],m['prior_launch']['placement_receipt']['tab'])
+            self.assertEqual(m['prior_launch']['hello'],old_hello)
+            self.assertNotEqual(json.loads((directory/'hello.json').read_bytes())['context_call_id'],old_hello['context_call_id'])
+            self.assertTrue(m['prior_launch']['retired'])
+            self.assertEqual(launch.observe_terminal(launch._predecessor(m)),'absent')
+            # Only the disposable worker receives visible-layout metadata.
+            pane = m['placement_receipt']
+            metadata = {'herdr.space':pane['space'], 'herdr.tab':pane['tab'], 'herdr.seen':'1', 'where':'project'}
+            with launch._core(machine) as rpc:
+                launch._match(rpc('terminal.get',terminal=new_terminal),m)
+                rpc('terminal.label',terminal=new_terminal,labels=metadata)
+                cleanup_labels.update(metadata)
+                self.assertEqual(rpc('terminal.get',terminal=new_terminal)['labels'],cleanup_labels)
+            (home/f'finish-{session}-{new_terminal}').touch()
+            hc_run('wait',new_terminal,'--output',f'Offline fixture report finished {new_terminal}.','--timeout','12',check=False)
         self.assertTrue((directory/'report.json').is_file(),read_screen(new_terminal))
         # Sole input writer: no user, peers, pending messages or dialogs in this
         # disposable core. Have the native worker attest from its own environment.
@@ -463,7 +502,10 @@ class LiveSmoke(unittest.TestCase):
         self.assertEqual(requested['status'], 'exit_requested', requested)
         confirmation = home/f'confirm-{session}-{new_terminal}'
         confirmation.write_text(requested['request_id'])
-        hc_run('wait',new_terminal,'--output',f'Offline fixture confirmation finished {new_terminal}.','--timeout','12',check=False)
+        hc_run('wait',new_terminal,'--output','ready_to_exit' if routine else
+               f'Offline fixture confirmation finished {new_terminal}.','--timeout','12',check=False)
+        if routine:
+            hc_run('wait',new_terminal,'--timeout','12',check=False)
         readiness = (home/f'confirmed-{session}-{new_terminal}').read_text()
         self.assertIn('"status": "ready_to_exit"', readiness)
         prime_editor(session, new_terminal)
@@ -475,6 +517,16 @@ class LiveSmoke(unittest.TestCase):
         self.assertEqual(finished['status'], 'finished', finished)
         self.assertEqual(finished['terminal'], new_terminal)
         review = close()
+        if routine:
+            if review['status'] != 'cleanup_pending':
+                evidence = json.loads(Path(review['evidence_file']).read_bytes()) if 'evidence_file' in review else {}
+                self.fail((review, [(k, v['role'], v.get('name'), str(v.get('text', ''))[:160])
+                                    for k, v in evidence.get('untrusted_evidence', {}).get('transcript', {}).items()]))
+            self.assertEqual(review['session_file'], status['session_file'])
+            self.assertEqual((project/'fixture-result.txt').read_text(), 'synthetic success\n')
+            self.assertTrue(Path(status['session_file']).is_file())
+            print('First native handback reached reviewed cleanup with no manual journal or review.')
+            return
         self.assertIn('evidence_file',review,review)
         evidence = json.loads(Path(review['evidence_file']).read_bytes())
         report = evidence['untrusted_evidence']['worker_testimony']['report']
@@ -482,14 +534,15 @@ class LiveSmoke(unittest.TestCase):
         template = evidence['review_template']
         # Account for the exact fixture-provider interactions. Never rubber-stamp new tool calls.
         expected = {f'startup-{t}-{i}' for t in (terminal,new_terminal) for i in (0,1)}
-        expected |= {f'final-{new_terminal}-{i}' for i in range(3)}
+        expected |= {f'final-{new_terminal}-{i}' for i in range(2)}
         expected.add(f'confirm-{new_terminal}-0')
         observed = set()
         for key,row in evidence['untrusted_evidence']['transcript'].items():
             disposition = template['entries'][key]
             disposition['disposition'] = 'nonmaterial'
             if row['role'] == 'tool':
-                self.assertEqual((row['name'],row['result']['is_error']),('bash',False))
+                tool = 'write' if row['operation_id'] == f'final-{new_terminal}-0' else 'bash'
+                self.assertEqual((row['name'],row['result']['is_error']),(tool,False))
                 observed.add(row['operation_id'])
                 if row['operation_id'] == f'final-{new_terminal}-0':
                     disposition.update(disposition='reported',events=report['actions'])

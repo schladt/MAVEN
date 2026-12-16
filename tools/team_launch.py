@@ -441,11 +441,12 @@ def _prepare(directory, m, path):
         from . import fleet_agy
         m['launch_id'] = str(uuid4())
         return fleet_agy.prepare(directory, m, path)
-    omp = shutil.which('omp', path=path)
     if m.get('route'):
         omp = m['route']['executable']
         if not os.access(omp, os.X_OK):
-            raise TeamInputError('Restore the exact qualified omp executable before launching.')
+            raise TeamInputError('Restore the selected omp executable before launching.')
+    else:
+        omp = shutil.which('omp', path=path)
     if not omp or not Path(omp).is_absolute():
         raise ValueError('No absolute OMP executable on PATH')
     sessions = directory / 'sessions'
@@ -474,9 +475,13 @@ def _launch_intent(directory, m, selector):
               'Use normal MAVEN tools within your scope, including direct local memory capture. '
               'Owner approvals, grants and evidence checks still apply. Leave all database reconcile operations, '
               'including inspect and verify, to the leader. '
-              f'Your staged brief is {directory / "brief.md"}. For journal/report use the team skill JSON examples: '
-              'actor="worker", kind="action" for an executed action, verdict="complete" for completed work; '
-              'list actual journal event IDs in report.actions. Do not use terminal input to rename yourself.')
+              f'Your staged brief is {directory / "brief.md"}. For routine completed work run '
+              f'maven-fleet report --directory {shlex.quote(str(directory))} --summary "what you verified" '
+              'with --output relative/path to check a deliverable. Use the team skill for exceptions. '
+              'After publication reply with your summary. On "Confirm exit request UUID." only if nothing is pending, run '
+              f'maven-fleet ready-to-exit --directory {shlex.quote(str(directory))} --request-id UUID --nothing-pending '
+              'with that ID and reply "Ready to exit." Leave the terminal open. '
+              'Do not use terminal input to rename yourself.')
     if m.get('prior_launch'):
         prompt += ' This is a resumed session: obtain a new worker context result; do not replay earlier actions.'
     # OMP submits positionals in order after interactive startup; these must be separate messages.

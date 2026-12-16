@@ -46,6 +46,8 @@ class Worker:
         self.observed = self.turn = 0
         self.started = self.invoked = self.active_child = False
         self.idle_pin = None
+        self.input_pin = self.handback = None
+        self.routine_inputs = True
         self.status_conversation = None
         self.empty_status = self.bridge = None
         self.hook_parents = {}
@@ -84,7 +86,7 @@ class Worker:
         if reported == str(path):
             return reported
         if hook:
-            # Native 1.5.31 hooks identify the private full log, which can be
+            # Native hooks may identify the private full log, which can be
             # created after SessionStart. It is not the status-line alias.
             full = path.with_name('transcript_full.jsonl')
             if reported == str(full):
@@ -104,8 +106,6 @@ class Worker:
         m, route = self.m, self.m['route']
         self.check = 'product'
         require(data['product'] == 'antigravity')
-        self.check = 'CLI version'
-        require(data['version'].removeprefix('v') == route['version'].removeprefix('v'))
         self.check = 'working directory'
         require(launch.same_cwd(data['cwd'], m['cwd']))
         self.check = 'workspace'
@@ -149,17 +149,17 @@ class Worker:
             return self._waiting('model')
         if self.status_model is None:
             from .fleet_catalog import agy_status_model
-            self.check = 'qualified route'
+            self.check = 'selected route'
             self.status_model = agy_status_model(Path(m['home']), m)
-        self.check = 'qualified model'
+        self.check = 'selected model'
         require(model['id'] == self.status_model)
-        self.check = 'qualified effort'
+        self.check = 'selected effort'
         require(model.get('effort') == route['effort'])
         if data.get('email') in (None, '') or data.get('plan_tier') in (None, ''):
             return self._waiting('native account and plan')
         self.check = 'account and plan format'
         account = _account(data)
-        self.check = 'qualified account and plan'
+        self.check = 'selected account and plan'
         require(not self.account or self.account == account)
         if not self.account:
             agy._verify_account(m, *account)
@@ -179,12 +179,11 @@ class Worker:
                 and 0 <= time.monotonic() - self.observed <= agy.MAX_AGE)
 
     def authorize(self, op, peer):
-        """Only the TUI can report status. A hook/MCP bridge must itself be the pinned native build."""
+        """Only the TUI reports status. Its one hook/MCP bridge must run the same native executable."""
         parent = wire.parent(peer)
         if parent != self.child.pid:
             require(op in (*agy.EVENTS, 'mcp') and wire.parent(parent) == self.child.pid
-                    and wire.executable(parent) == self.m['worker_agy']
-                    and agy._binary(self.m) == (self.m['worker_agy'], self.m['agy_binary']))
+                    and wire.executable(parent) == self.proof['native']['executable'])
             start = launch._process_start(parent)
             require(start and (self.bridge is None or self.bridge == (parent, start)))
             self.bridge = parent, start
@@ -214,6 +213,8 @@ class Worker:
             if (receipt.get('agy') == proof and receipt.get('directory') == str(self.directory)
                     and receipt['result']['status'] in ('sent', 'unknown')):
                 case.private_create(root, 'received-' + name, proof)
+                if re.fullmatch('[0-9a-f]{64}', receipt['intent']):
+                    return {'request_id': match[1], 'intent': receipt['intent']}
         except (OSError, ValueError, KeyError, TypeError):
             # Missing or duplicate evidence must never acknowledge a different
             # request or invalidate an otherwise healthy native conversation.
@@ -250,15 +251,24 @@ class Worker:
             self.check = 'shared bridge configuration'
             require(str(agy._wiring(m)) == m['session_dir'])
             self.check = 'native executable'
-            require(agy._binary(m) == (m['worker_agy'], m['agy_binary']))
+            agy._binary(m)
             self.check = 'foreground process'
-            require(wire.native_process(self.child.pid, self.proof['identity']['pid'], m['worker_agy'])
-                    == self.proof['native']['start'])
+            native = self.proof['native']
+            require(wire.native_process(self.child.pid, self.proof['identity']['pid'], native['executable']) == native['start'])
+            text = data.get('lastUserInput')
             if not self.invoked:
                 self.check = 'root bootstrap prompt'
-                require(root and data.get('lastUserInput') == agy._prompt(m))
-            if root and self.idle_pin:
-                self._received(data.get('lastUserInput'))
+                require(root and text == agy._prompt(m))
+            # PreInvocation can repeat for one prompt. An unobserved change or
+            # another turn is never evidence of routine work or owner authority.
+            if root:
+                pin = digest(text) if isinstance(text, str) else None
+                if self.idle_pin:
+                    self.handback = self._received(text)
+                    self.routine_inputs &= self.turn == 1 and self.handback is not None
+                elif self.invoked and (not pin or pin != self.input_pin):
+                    self.routine_inputs = False
+                self.input_pin = pin
             self.idle_pin = None
             self.invoked = True
             return {}
@@ -367,6 +377,8 @@ class Worker:
             return
         history = case.private_bytes(self.directory, 'agy-history.json', wire.LIMIT)
         self.proof.update(closed=True, conversation_id=self.conversation, history_sha256=hashlib.sha256(history).hexdigest())
+        if self.routine_inputs and self.handback and self.turn == 2 and not self.denied and not self.incomplete_stop:
+            self.proof['routine_handback'] = {**self.handback, 'settled_turn': self.turn}
         case.private_write(self.directory, agy._record_name(self.m), self.proof)
 
 
@@ -384,7 +396,7 @@ def _intent(args):
         require(row['state'] == 'live' and row['address'] == terminal and row['pid'] == os.getpid())
     m.update(terminal=terminal, terminal_created_at=row['created_ms'])
     verify_worker(Path(m['home']), m)
-    require(str(agy._wiring(m)) == m['session_dir'] and agy._binary(m) == (m['worker_agy'], m['agy_binary']))
+    require(str(agy._wiring(m)) == m['session_dir'] and m['worker_agy'] == m['route']['executable'])
     return directory, m
 
 
@@ -396,7 +408,7 @@ def run(args):
     require(identity['start'])
     proof = {'identity': identity, 'session_id': m['session_id'], 'launch_id': m['launch_id'], 'terminal': m['terminal'],
              'terminal_created_at': m['terminal_created_at'],
-             'token_sha256': hashlib.sha256(m['agy_token'].encode()).hexdigest(), 'binary_sha256': agy._digest(m['worker_agy'])}
+             'token_sha256': hashlib.sha256(m['agy_token'].encode()).hexdigest()}
     case.private_create(directory, agy._record_name(m), proof)
     env = agy.environment(directory, m, os.environ['PATH'])
     env.update(MAVEN_AGY_SUPERVISOR=str(pid))
@@ -405,13 +417,15 @@ def run(args):
         if key in os.environ:
             env[key] = os.environ[key]
     with wire.listener(m['launch_id']) as server:
-        require(agy._binary(m) == (m['worker_agy'], m['agy_binary']))
-        child = subprocess.Popen(args[1:], env=env)
+        # The lookup path can move on upgrade. Bind the actual TUI and its
+        # bridge to this launch's resolved target, not the next installation.
+        binary = agy._binary(m)
+        child = subprocess.Popen(args[1:], executable=binary, env=env)
         # Keep the native TUI in this foreground group. Ctrl+C belongs to the TUI.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         worker = Worker(directory, m, child, proof)
         try:
-            proof['native'] = {'pid': child.pid, 'start': wire.native_process(child.pid, pid, m['worker_agy'])}
+            proof['native'] = {'pid': child.pid, 'executable': binary, 'start': wire.native_process(child.pid, pid, binary)}
             case.private_write(directory, agy._record_name(m), proof)
             while child.poll() is None:
                 wire.serve_one(server, worker)

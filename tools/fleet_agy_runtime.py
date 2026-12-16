@@ -44,7 +44,13 @@ def executable(pid):
         require(ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidpath(pid, path, len(path)) > 0)
         return os.fsdecode(path.value)
     if sys.platform.startswith('linux'):
-        return os.readlink(f'/proc/{pid}/exe')
+        link = f'/proc/{pid}/exe'
+        path = os.readlink(link)
+        # An atomic replacement unlinks the running image. Linux annotates
+        # that path; don't strip a lookalike suffix from an actual filename.
+        if path.endswith(' (deleted)') and os.stat(link).st_nlink == 0:
+            return path.removesuffix(' (deleted)')
+        return path
     raise ValueError('agy process proof requires macOS or Linux.')
 
 

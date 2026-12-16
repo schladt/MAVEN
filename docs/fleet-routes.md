@@ -2,7 +2,7 @@
 
 Use `/fleet` to configure the worker. Choose the harness, provider and model, then the thinking level. A fixed model has no thinking-level choice. Fleet saves the exact selection. Only a request explicitly marked for Fleet uses it. Task wording never chooses a model or changes an account. If the selection is unavailable, check the reason and choose again; Fleet will not switch subscriptions for you. Selecting a worker grants no tool permissions.
 
-Discovery and eligibility are different. The picker and `catalog show` include unavailable models and explain why they cannot be selected. A model can have several thinking levels or several imported routes. A disabled entry has no launch route; a missing pool or account means Fleet has not established one. Check the individual reason before refreshing or importing evidence.
+The picker and `catalog show` use the native model list, including new models and thinking levels. Unavailable entries explain what is missing. No preset file is required. If omp advertises `apple/on-device`, it can run locally without a subscription. The worker must match that selector and have no serving account.
 
 ## Signed-in omp subscriptions
 
@@ -19,7 +19,7 @@ maven-fleet catalog refresh --cwd "$ROOT" --session "$SESSION" --harness omp
 maven-fleet catalog show --cwd "$ROOT" --session "$SESSION"
 ```
 
-`refresh` queries native model and usage commands. `show` and queue recovery are offline. `show` lists selectors, thinking levels (`null` means fixed in omp), CLI installation identity, usage and scope, not the account digest. A changed account, profile, executable, build, model or effort invalidates the saved route. Changes to the catalog do not rewrite a running worker's identity.
+`refresh` queries native model and usage commands. `show` and queue recovery are offline. `show` lists selectors, thinking levels (`null` means fixed), executable path, usage and scope, not the account digest. Updating the CLI at the same path needs no new setup. Fleet keeps your selected model and effort, not a software version. If the selector disappears or the account or profile changes, Fleet will not silently choose a replacement. Catalog updates do not rewrite a running worker's identity.
 
 Discovery expires after a day. Usage older than five minutes, missing resets and elapsed windows are unknown. A known empty window blocks. Direct Claude checks 5h and 7d, plus `7d:fable` for Fable; Codex checks 7d; pilot checks monthly. Other observed shared windows also apply. Each window is separate; a monthly percentage is not a weekly allowance.
 
@@ -27,32 +27,25 @@ Discovery expires after a day. Usage older than five minutes, missing resets and
 
 Use `--harness agy` with the worker machine's existing signed-in personal HOME. The Fleet seat profile does not select a separate agy login. Discovery uses `agy login --status`, `agy models` and [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage) without starting a conversation. Check the [shared Fleet bridge](fleet-agy.md#one-time-shared-bridge) before launch. Discovery does not install it or prove it works. Preserve existing personal settings and servers.
 
-Native choices require `agy` 1.5.22 or later, provider `google`, the verified personal Ultra account and a controlled billing trial for the selected pool (`ultra-gemini` or `ultra-partner`). A listing alone cannot prove which pool pays. Fleet can offer sibling efforts of the same verified model when the native selector and display name both agree, for example `gemini-4-neon-high` / `Gemini 4 Neon (High)` and `gemini-4-neon-low` / `Gemini 4 Neon (Low)`. It does not infer a different model family or pool. The live status model, effort, version, account and plan must still match at startup. The bridge, context, hello and release checks still apply.
+Choose a discovered model and effort directly. No test conversation, billing trial or imported preset is needed. Workers start with session-only [`useG1Credits: false`](https://antigravity.google/docs/cli/credits), without ambient API credentials. Fleet checks the live model, effort, account and Ultra plan before releasing work. If the provider refuses the request, do not retry it on a different account or paid route.
 
-For example, 20 discovered selectors with one verified model and four matching effort variants give four selectable choices and 16 unavailable entries. To add another model, include its own trial in the same enrollment, **keeping the existing presets**. A second verified model can have its own matching efforts. A different selector stem, an ambiguous label, or simply appearing alongside a verified model does not establish a sibling. A changed CLI build requires a new matching readback; refreshing the listing alone does not transfer qualification. If a live refresh fails, previously discovered names can remain visible but cannot be used until a successful refresh.
+The Gemini and partner quota displays are estimates of which allowance applies, not billing guarantees. Fleet checks Gemini and Neon against native Gemini usage and Claude and GPT against partner usage. New model families with no known mapping show unknown usage. The separate omp Gemini pilot is not a fallback.
 
-### Record a native trial
+## Optional favorites and limits
 
-Use only a separately authorized, exclusive, disposable interactive trial. Require session-only [`useG1Credits: false`](https://antigravity.google/docs/cli/credits), no API route and normal permission controls. Retain the native conversation and review evidence. Fleet does not run a trial or clean up a worker during discovery.
+Use `catalog import` only to put favorites near the top of the picker or set quota limits. It replaces the preferences for this machine, project root and profile. It cannot add a model, change the account or pick a worker for you. Keep the JSON file local and owner-only (`0600`).
 
-1. In the private readback described below, record the trial's exact selector, effort, `account_sha256` (SHA-256 of the stripped, case-folded email), observed Ultra tier and `status_model` if the native status string differs from the selector. Include `useG1Credits: false` and `metering`. Omit `lifecycle` for a first launch: a billing trial is not a completed assignment.
-2. `metering` contains `exclusive: true`, `api: false` and two samples, `before` and `after`. Each contains `at` (Unix seconds), `credits`, `ultra-gemini` and `ultra-partner` (each with `5h` and `weekly`), and `pilot` (`monthly`). Each window has `remaining` (fraction) and `reset` (Unix seconds). Both target readings must visibly decrease. Paid credits, non-target readings and reset times must not change. Only an untouched, completely full non-target meter may omit the reset on both sides. A reset, concurrent use or indistinguishable readings do not establish attribution.
-3. Refresh `agy` and import within five minutes on the same account. Both target windows must be fresh and nonempty for first launch and sibling efforts. Never copy credentials or change accounts to force a match.
-
-## Import private evidence or additional limits
-
-This is for native trials, separately verified routes or optional quota limits. Keep files local, regular, single-link and owner-only (`0600`), outside synced directories. Do not include an email, raw account ID, credential, raw provider report or transcript.
-
-- The private JSON readback contains `route`, `plan_tier`, `permission` (`allowed` only when verified), `billing` (`subscription-only`) and `expires_at` (Unix seconds). `route` contains `scope` and the applicable `inventory` entry's `cli` from `show`, plus `harness`, `version` (CLI version string), `provider`, `pool`, `model` (full `provider/id` for omp, exact variant ID for agy) and `effort` (string or JSON null). Use the observed facts, not invented evidence. For an omp subscription, omitting `account_sha256` and `lifecycle` binds the dedicated account from a refresh within five minutes.
-- The enrollment JSON contains `scope` from `show` and a `presets` list. Each entry has `id`, `account` (a non-secret alias) and `receipt` (absolute path to the private readback). Optional `minimum` is a fraction remaining in **each** applicable window; a positive floor requires fresh readings for all of them. `windows` adds required meter keys. Example: `{"id":"review","account":"work","receipt":"/private/fleet/review.json","minimum":0.15}`.
-- For independently reviewed workers, include the actual `account_sha256` and `lifecycle` with `session_id`, `evidence_sha256`, `review_sha256` and `verdict` (`complete`). On-device execution requires a verified `apple` route with `billing` set to `on-device`; a model listing alone is insufficient.
-
-```sh
-maven-fleet catalog import --cwd "$ROOT" --session "$SESSION" --input-file "$ENROLLMENT"
-maven-fleet catalog show --cwd "$ROOT" --session "$SESSION"
+```json
+{"presets":[{"harness":"omp","model":"anthropic/example","effort":"high","preferred":true,"minimum":0.15}]}
 ```
 
-Import replaces the local list for this host, project, root and profile. It returns a pin for each imported route. Keep the original enrollment for edits. An imported route takes precedence over discovery for the same omp model and effort or the same agy selector, even when that route is unavailable.
+Use the exact `model` from `catalog show`. Omit `effort` to match all levels of that selector. A positive `minimum` requires that fraction remaining in every applicable window. `windows` adds required readings, for example `["5h"]`. Overlapping limits use the highest floor and all requested windows. Missing or stale readings block a choice with explicit limits, not an ordinary favorite. Earlier saved choices and limits still apply to matching native models; old enrollment receipts no longer control availability.
+
+```sh
+maven-fleet catalog import --cwd "$ROOT" --session "$SESSION" --input-file "$PREFERENCES"
+```
+
+Import `{"presets":[]}` to clear favorites and limits without changing the saved selection.
 
 ## Offline refresh
 

@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 
 from tools import fleet_cleanup, team_case, team_close_shadow, team_launch, team_proposals, team_readback, team_work
 from tools.address_local import worker_hold, worker_state
@@ -171,7 +172,23 @@ def _transcript(path, m, root, *, gaps=None):
                 # Never reveal system prompts, summaries, injected extension context or private payloads.
                 require(not (row.get('type') == 'custom_message' and row.get('attribution') == 'user'),
                         'Inspect the custom owner interaction; this transcript format is not supported for close-out.')
-                if row.get('type') not in ('model_change', 'thinking_level_change', 'session_info'):
+                # Native model selection can record an account digest beside
+                # model_change. It is metadata, never a message or authority.
+                account_pin = (row.get('type') == 'credential_pin' and _sha(row.get('hash'))
+                               and isinstance(row.get('provider'), str) and row['provider']
+                               and row.keys() <= {'type', 'provider', 'hash', 'id', 'parentId', 'timestamp', 'runtime'})
+                # OMP records session and prompt-cache metadata between public
+                # messages. A tool-start marker must refer to a pending call;
+                # it is not itself a result or evidence of completion.
+                if row.get('type') == 'custom':
+                    if row.get('customType') in ('session_activation', 'session_exit', 'date-cwd-reminder', 'committed-head'):
+                        continue
+                    data = row.get('data')
+                    if row.get('customType') == 'tool_execution_start' and isinstance(data, dict):
+                        cid = data.get('toolCallId')
+                        if isinstance(cid, str) and cid in pending and calls[cid]['name'] == data.get('toolName'):
+                            continue
+                if not account_pin and row.get('type') not in ('model_change', 'thinking_level_change', 'session_info', 'model_usage'):
                     gaps.add('opaque_history')
                 continue
             if not _visible(row):
@@ -598,14 +615,17 @@ def _worker_identity(m, hello):
             and record_uuid(proof.get('instance')) == proof['instance'])
 
 
-def _review(directory, m, app, review_path, *, shadow=False, legacy=None):
-    terminal = team_launch.observe_terminal(m)
+def _review(directory, m, app, review_path, *, shadow=False, legacy=None, terminal=None):
+    if terminal is None:
+        terminal = team_launch.observe_terminal(m)
     live = shadow and terminal == 'live'
     require(live or terminal == 'finished', 'Hand back owner work and exit the exact worker normally; keep its finished terminal for inspection.')
     if not live:
         _lease(m, [m['session_id']])
     gaps = set()
     transcript, native, ids = _native(directory, m, live_preview=live, gaps=gaps)
+    if len(ids) > 1:
+        gaps.add('child_session')
     work = team_work.read_evidence(directory, m)
     try:
         report = team_work.require_handback(work)
@@ -678,37 +698,25 @@ def _review(directory, m, app, review_path, *, shadow=False, legacy=None):
     if reviewable:
         template['journal_disposition'] = {eid: {'disposition': '', 'reason': '', 'entries': []} for eid in sorted(reviewable)}
 
-    def observed_decision(ident):
-        try:
-            return _decision(app, m, ident)
-        except Incomplete:
-            return None
-
-    if _agy(m):
-        # OMP's routine tool patterns, launch messages and comparison history
-        # never classify a different harness or confer approval on its work.
-        recommended, issues, signature = template, {gap: [] for gap in gaps | {'independent_agy_review'}}, None
-    else:
-        recommended, issues, signature = team_close_shadow.recommend(
-            directory, m, evidence, template, live=live, gaps=gaps, decision_pin=observed_decision)
-    parity, matches = 'not_eligible', 0
-    if signature:
-        try:
-            parity, matches = team_close_shadow.parity(app, m, signature)
-        except _FAILURES:
-            # Unavailable comparison history cannot authorize automation or block normal leader review.
-            parity = 'unavailable'
+    issues = team_close_shadow.recommend(directory, m, evidence, template, live=live, gaps=gaps)
     leader = not is_worker() and os.environ.get('HC_TERMINAL_ID') != m['terminal']
-    automatic = (not live and parity == 'matched' and m['state'] == 'ready' and leader and review_path is None)
+    automatic = not issues and not live and leader and review_path is None
     if automatic:
         require(worker_hold(m['home'], m['machine'], m['project_id'], m['assignment_id'], m['session_id'], m['number']) == 'active',
                 'Inspect the current worker number hold before automated review.')
     assessment = {'phase': 'before_exit' if live else 'after_exit', 'exceptions': sorted(issues),
-                  'parity': parity, 'matched_reviews': matches, 'automatic_eligible': automatic}
-    # Private projection only. Never use a previously saved recommendation as approval.
+                  'automatic_eligible': automatic}
+    if live:
+        # The exit supervisor treats a saved review as a closing barrier.
+        # A live preview must not place one or persist a moving snapshot.
+        return {'status': 'shadow', **assessment,
+                'next_action': ('Provisional assessment only. Resolve exceptions and supervise exit; '
+                                'inspect the finished worker with ' + _command(directory) + ' --shadow.')}
+    # A projection is not approval. Regenerate from original evidence on every
+    # close and use the same validator for a routine or leader-edited review.
     if legacy is None:
         save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template,
-                     'recommended_review': recommended, 'exceptions': issues, 'assessment': assessment})
+                     'exceptions': issues, 'assessment': assessment})
     else:
         require(pin == legacy['evidence_sha256'] and files == legacy['transient'],
                 'Legacy evidence changed. Preserve the original review and inspect this case independently.')
@@ -721,8 +729,11 @@ def _review(directory, m, app, review_path, *, shadow=False, legacy=None):
         raise ReviewNeeded(pin, 'Only non-authority worker testimony can be corroborated this way; forwarded proposals need file pins. '
                                 'Keep the private evidence for protected review; do not infer authority or change the journal.', assessment)
     if review_path is None and not automatic:
-        action = ('Compare the private close-evidence.json with the journal, report, outputs and receipts. '
-                  'Fill its review_template in an owner-private file outside the case; rerun close with --review FILE.')
+        action = ('Inspect the exceptions in private close-evidence.json. Check the evidence, complete the unresolved '
+                  'fields in its prefilled review_template and save that object outside the case in an owner-private file. '
+                  'Rerun ' + _command(directory) + ' --review FILE.')
+        if issues.keys() & {'unknown_effect', 'unresolved_event', 'authority_or_receipt'}:
+            action += ' Verify effects and authority against protected readbacks; never replay work or infer approval.'
         if not verified:
             action += ' This report has no publication receipt; use report_disposition=accept_as_testimony only if independently supported.'
         if publication_times:
@@ -735,7 +746,7 @@ def _review(directory, m, app, review_path, *, shadow=False, legacy=None):
         raise ReviewNeeded(pin, action, assessment)
     require(not m.get('fleet_launch') or m.get('start_acknowledged') is True,
             'Recover the exact acknowledged worker launch; a report cannot replace its start acknowledgement.')
-    doc = recommended if automatic else read_private(_retained_path(directory, m, review_path))
+    doc = template if automatic else read_private(_retained_path(directory, m, review_path))
     if not (doc.get('evidence_sha256') == pin and set(doc) == set(template) and set(doc['entries']) == set(transcript)):
         raise ReviewNeeded(pin, 'Review the current evidence digest and every public interaction; the supplied review is stale or incomplete.', assessment)
     if not verified:
@@ -871,11 +882,8 @@ def _review(directory, m, app, review_path, *, shadow=False, legacy=None):
     # Carry forward the pins the leader actually adjudicated. Only our own
     # generated review file changed in this snapshot.
     files['close-evidence.json'] = _pin(directory / 'close-evidence.json')
-    comparison = {}
-    if signature and leader:
-        comparison['shadow'] = {'policy': team_close_shadow.POLICY, 'class_sha256': signature,
-                                'reviewer': 'automatic' if automatic else 'leader', 'recommended_sha256': digest(recommended)}
-    receipt = {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc), **comparison,
+    receipt = {'schema': 1, 'phase': 'cleanup', 'manifest': m, 'evidence_sha256': pin, 'review_sha256': digest(doc),
+            **({'reviewer': 'automatic'} if automatic else {}),
             'report_publication': {**publication, 'disposition': 'published' if verified else doc['report_disposition']},
             'verdict': report['verdict'], 'reason': report['summary'],
             **({'output_addendum': work['output_addendum'], 'output_addendum_sha256': digest(work['output_addendum'])}
@@ -891,6 +899,9 @@ def _review(directory, m, app, review_path, *, shadow=False, legacy=None):
             'resolutions': {k: row for k, row in doc['entries'].items() if row['events'] or row['decisions'] or row.get('receipt_id')},
             'decisions': decision_pins, 'proposals': proposals, 'followups': followups}
     if legacy is not None:
+        # Preserve the original reviewed marker byte-for-byte on upgrade.
+        if 'shadow' in legacy:
+            receipt['shadow'] = legacy['shadow']
         prior = {k: v for k, v in legacy.items() if k != 'next_action'}
         require(digest(prior) == digest({**receipt, 'native': legacy['native']}),
                 'Original review or disposition differs. Retain the prior receipt; do not approve replacement evidence.')
@@ -1001,6 +1012,8 @@ def _finish(directory, receipt, app, receipt_name):
         marker['verdict'] = receipt['verdict']
     if 'shadow' in receipt:
         marker['shadow'] = receipt['shadow']
+    if 'reviewer' in receipt:
+        marker['reviewer'] = receipt['reviewer']
     closed = {'status': 'closed', 'assignment_id': m['assignment_id'], 'receipt': marker['receipt'],
               'verdict': receipt.get('verdict', 'complete')}
     if receipt['phase'] == 'closed':
@@ -1059,7 +1072,7 @@ def _finish(directory, receipt, app, receipt_name):
             action = _native_cleanup(directory, receipt, terminal)
             if action:
                 return {'status': 'cleanup_pending', 'receipt': marker['receipt'],
-                        'reviewer': receipt.get('shadow', {}).get('reviewer', 'leader'),
+                        'reviewer': receipt.get('reviewer', receipt.get('shadow', {}).get('reviewer', 'leader')),
                         'session_id': m['session_id'], 'session_file': m['session_file'],
                         'review_sha256': receipt['review_sha256'], 'evidence_sha256': receipt['evidence_sha256'],
                         'next_action': action}
@@ -1321,6 +1334,19 @@ def _abandon(args):
                 'reconciled': False, 'task_state_changed': False, 'number_released': True}
 
 
+def _dispatch_matches(m, expected):
+    from .team_exit import _matches
+    pins = {'assignment_id', 'session_id', 'terminal', 'terminal_created_at', 'binding', 'launch_id', 'native_identity'}
+    return (isinstance(expected, dict) and pins <= expected.keys() and expected['native_identity'].get('instance')
+            and m.get('fleet_launch') is True and m.get('start_acknowledged') is True
+            and all(_matches(m, key, value) for key, value in expected.items()))
+
+
+def close_finished(directory, expected):
+    """Supervise a first close only. An existing receipt belongs to cleanup_reviewed."""
+    return close(SimpleNamespace(directory=directory, review=None, resumable=False), expected=expected or {})
+
+
 def cleanup_reviewed(directory, expected):
     """Recover an already approved exact dispatch. Never create or revise a review."""
     from . import team_exit
@@ -1335,9 +1361,7 @@ def cleanup_reviewed(directory, expected):
                     'No durable review exists. Review the exact stopped worker independently with maven-fleet close.')
             receipt = read_private(directory.parent / name)
             m = receipt['manifest']
-            require(expected and all(team_exit._matches(m, key, value) for key, value in expected.items())
-                    and m.get('fleet_launch') is True and m.get('start_acknowledged') is True
-                    and m.get('native_identity', {}).get('instance') and receipt.get('approval_sha256')
+            require(_dispatch_matches(m, expected) and receipt.get('approval_sha256')
                     and receipt.get('phase') in ('cleanup', 'purging', 'closed') and not receipt.get('disposition'),
                     'Preserve the evidence. Inspect the original dispatch, acknowledged launch and approved close receipt.')
             return _finish(directory, receipt, app, name)
@@ -1348,7 +1372,7 @@ def cleanup_reviewed(directory, expected):
         app.close()
 
 
-def close(args):
+def close(args, *, expected=None):
     upgrade = getattr(args, 'upgrade_review', None)
     shadow = getattr(args, 'shadow', False)
     never_started = getattr(args, 'never_started', False)
@@ -1364,6 +1388,8 @@ def close(args):
         record_uuid(directory.parent.name)
         with team_case.case_lock(directory.parent):
             from .team_exit import active_holds
+            if expected is not None and os.path.lexists(directory.parent / receipt_name):
+                return None
             require(not active_holds(directory), 'Exit/close is on hold. Preserve this assignment until each issuing leader releases its hold.')
             if upgrade is not None:
                 require(upgrade and not (shadow or never_started or attestation or args.resumable or args.review
@@ -1454,12 +1480,22 @@ def close(args):
                     require(not is_worker() and os.environ.get('HC_TERMINAL_ID') != m.get('terminal'),
                             'Use an independent leader to review this worker.')
                     require(m['state'] in ('ready', 'incomplete'), 'Preserve a held or resumable worker; do not review it for cleanup.')
+                    if expected is not None:
+                        require(_dispatch_matches(m, expected) and m['state'] == 'ready'
+                                and worker_hold(m['home'], m['machine'], m['project_id'], m['assignment_id'],
+                                                m['session_id'], m['number']) == 'active',
+                                'Inspect the original dispatch, acknowledged launch and exact active worker. Do not close a replacement.')
+                    # An uncertain terminal or a stale dispatch must never change
+                    # the worker's publishing state, even on a supervisor retry.
+                    terminal = team_launch.observe_terminal(m)
+                    if terminal == 'live':
+                        if expected is not None:
+                            return None
+                        return {'status': 'incomplete', 'next_action': 'Hand back owner work, write the final journal/report and exit normally before close-out.'}
+                    require(terminal == 'finished', 'Keep the exact finished worker terminal available for verified close-out.')
                     _task(app, m, closing=True)
                     try:
-                        # A premature close must not change the live worker's publishing state.
-                        if team_launch.observe_terminal(m) == 'live':
-                            return {'status': 'incomplete', 'next_action': 'Hand back owner work, write the final journal/report and exit normally before close-out.'}
-                        receipt = _review(directory, m, app, args.review)
+                        receipt = _review(directory, m, app, args.review, terminal=terminal)
                     except _FAILURES as exc:
                         action = str(exc) if isinstance(exc, (Incomplete, team_work.EvidenceError)) else 'Inspect missing, malformed or unavailable local evidence and exact lease/terminal identity; recover it before retrying.'
                         if m['state'] == 'ready':
@@ -1500,10 +1536,10 @@ def register(subparsers):
     parser.add_argument('--directory', required=True)
     parser.add_argument('--reason', required=True)
     parser.set_defaults(run=_abandon)
-    parser = subparsers.add_parser('close', help='Reconcile and close one local assignment, or retain it for resume.')
+    parser = subparsers.add_parser('close', help='Generate the close review for one local assignment, or retain it for resume.')
     parser.add_argument('--directory', required=True)
-    parser.add_argument('--shadow', action='store_true', help='Preview recommendations and exceptions before or after exit; never advance close-out.')
-    parser.add_argument('--review', help='Private leader adjudication, based on the current close-evidence.json review_template.')
+    parser.add_argument('--shadow', action='store_true', help='Preview exceptions without closing. Only a finished worker gets a private review template.')
+    parser.add_argument('--review', help='Private leader review resolving exceptions in the current close-evidence.json review_template.')
     parser.add_argument('--upgrade-review', metavar='FILE', help='Revalidate the exact original legacy omp review without deleting anything.')
     parser.add_argument('--never-started', action='store_true', help='Retain and hand back an exact stopped, never-ready assignment.')
     parser.add_argument('--attest-unaccepted', metavar='SHA256', help='Leader reviewed this pinned launch: no successful hello/ready or assignment work accepted.')
