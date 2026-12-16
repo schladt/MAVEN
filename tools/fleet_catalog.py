@@ -115,7 +115,8 @@ def _omp(models, usage, observed):
         levels = row.get('thinking', [])
         if levels is None:
             levels = [None]
-        _require(isinstance(levels, list) and all(x is None or _token(x) for x in levels), 'Check omp thinking levels.')
+        if not isinstance(levels, list) or not all(x is None or _token(x) for x in levels):
+            levels = []
         catalog[model] = levels if model not in catalog else []
     for row in usage.get('reports', []):
         provider = row['provider']
@@ -145,11 +146,14 @@ def _omp(models, usage, observed):
 def _agy(models, usage, observed, identity):
     catalog = {}
     for line in models.splitlines():
-        variant, tab, display = line.partition('\t')
-        variant, display = variant.strip(), display.strip()
-        if tab and _token(variant):
-            # An ambiguous or unrecognized label cannot establish a sibling's status model.
-            catalog[variant] = display if variant not in catalog and re.fullmatch(r'[\w .()+-]{1,240}', display) else ''
+        fields = re.split(r'\t+| {2,}', line.strip(' \r'), maxsplit=1)
+        if len(fields) != 2:
+            continue
+        variant, display = (field.strip() for field in fields)
+        if _token(variant) and not (variant.lower() in ('id', 'model') and display.lower() in ('name', 'display name')):
+            # Never resolve duplicates by order or infer a status model from an ambiguous label.
+            catalog[variant] = display if (variant not in catalog and display.isprintable()
+                                           and len(display) <= 240) else ''
     pools = {pool: {} for pool in _AGY_GROUPS.values()}
     for group in usage.get('command', {}).get('data', {}).get('groups', []):
         for bucket in group['buckets']:
@@ -184,7 +188,7 @@ def _acquire(home, seat, harness, cli):
         return _omp(models, usage, observed), observed
     # Never start a login. An unavailable or ambiguous account stays unattributed.
     def current():
-        emails = set(re.findall(r'[\w.+-]+@[\w.-]+\.[A-Za-z]+', run('login', '--status')))
+        emails = set(re.findall(r'(?<![\w.*+-])[\w.+-]+@[\w.-]+\.[A-Za-z]+(?![\w.*-])', run('login', '--status')))
         return _identity({'email': emails.pop()}) if len(emails) == 1 else None
 
     identity = current()
@@ -217,7 +221,8 @@ def _refresh(home, seat, harness, source):
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError, validation.MemoryError):
         if not source:
             # A failed live probe may mean the profile changed. Do not keep offering its old routes.
-            save_private(dest, {})
+            previous = read_private(dest) if dest.exists() else {}
+            save_private(dest, {**previous, 'at': 0, 'accounts': {}} if previous.get('models') else {})
         raise TeamInputError('Refresh failed. Check the selected CLI, profile and capture format; no raw output saved.') from None
     return {'status': 'refreshed', 'harness': harness, 'models': len(models), 'observed_at': at}
 
@@ -400,6 +405,8 @@ def _assess(p, seat, snapshot, cli, now):
     identity = {k: p[k] for k in _ROUTE}
     if not _fresh(snapshot, cli, now, _DISCOVERY_AGE):
         return 'Refresh native discovery on this host and profile.'
+    if q['route']['cli'] != cli:
+        return 'CLI installation changed. Import qualification for the current build.'
     levels = snapshot['models'].get(model)
     if levels is None or (not agy and (not model.startswith(p['provider'] + '/') or p['effort'] not in levels)):
         return 'Exact model or effort unavailable.'
@@ -409,18 +416,28 @@ def _assess(p, seat, snapshot, cli, now):
         return 'Permission or no-overage billing unverified.'
     if agy:
         family = model.casefold()
-        if (('claude' in family or 'gpt' in family) and p['pool'] != 'ultra-partner'
-                or ('gemini' in family or 'neon' in family) and p['pool'] != 'ultra-gemini'
-                or p['effort'] is not None and p['effort'] not in _EFFORTS
-                or not re.fullmatch(r'v?[0-9]+[.][0-9]+[.][0-9]+', p['version'])
+        if not isinstance(levels, str) or not levels:
+            return 'Missing or ambiguous native model label. Refresh agy discovery.'
+        suffix = model.rpartition('-')[2]
+        if suffix in _EFFORTS and suffix != p['effort']:
+            return 'Native selector and qualified effort disagree. Check the trial.'
+        if p['effort'] is not None and p['effort'] not in _EFFORTS:
+            return 'Unsupported native effort. Check the exact agy selector and trial.'
+        if (not re.fullmatch(r'v?[0-9]+[.][0-9]+[.][0-9]+', p['version'])
                 or tuple(map(int, p['version'].lstrip('v').split('.'))) < (1, 5, 22)):
-            return 'Unsupported native CLI, effort or model group.'
-    if agy and (p['provider'] != 'google' or p['pool'] not in _AGY_GROUPS.values()
-                or q['billing'] != 'subscription-only' or q['plan_tier'].casefold() not in ('ultra', 'google ai ultra')
-                or not _controlled(q, p['pool'])):
-        return 'Native Ultra isolation or controlled metering unverified.'
-    if not agy and (p['pool'] in _AGY_GROUPS.values() or (p['provider'] == 'google-ai-ultra') != (p['pool'] == 'pilot')):
-        return 'Native and pilot subscription pools cannot be interchanged.'
+            return 'Native workers require agy 1.5.22 or newer.'
+        if (p['provider'] != 'google' or p['pool'] not in _AGY_GROUPS.values()
+                or ('claude' in family or 'gpt' in family) and p['pool'] != 'ultra-partner'
+                or ('gemini' in family or 'neon' in family) and p['pool'] != 'ultra-gemini'):
+            return 'Native provider or pool does not match this model. Check the trial.'
+        if q['billing'] != 'subscription-only' or q['plan_tier'].casefold() not in ('ultra', 'google ai ultra'):
+            return 'Verify the personal Ultra plan and subscription-only billing.'
+        if not _controlled(q, p['pool']):
+            return 'Verify exclusive target-pool metering with API and paid credits disabled.'
+    if not agy and (p['pool'] in _AGY_GROUPS.values() or
+                    p['provider'] in _POOLS and p['pool'] != _POOLS[p['provider']] or
+                    p['provider'] not in _POOLS and p['pool'] in _POOLS.values()):
+        return 'Use the verified subscription pool for this provider.'
     accounts = snapshot['accounts'].get(p['pool'] if agy else p['provider'], [])
     if q['billing'] == 'on-device':
         if p['provider'] != 'apple' or accounts:
@@ -434,23 +451,37 @@ def _assess(p, seat, snapshot, cli, now):
     return _offer(p, seat, cli, account, now, require_quota=agy and q['lifecycle_sha256'] is None)
 
 
-def _subscriptions(seat, snapshot, cli, now, reserved, selected):
+def _generated_id(harness, key, imported_ids):
+    value = harness + '-' + digest(key)
+    while value in imported_ids:
+        value = harness + '-' + digest(value)
+    return value
+
+
+def _subscriptions(seat, snapshot, cli, now, reserved, selected, imported_ids):
     """A native subscription pin is identity evidence, not a permission, plan or lifecycle receipt."""
     for model, levels in snapshot.get('models', {}).items():
         provider = model.partition('/')[0]
-        if provider not in _POOLS or selected and selected.get('model') != model:
+        if selected and selected.get('model') != model:
             continue
         accounts = snapshot['accounts'].get(provider, [])
-        if not accounts:
-            continue
-        for effort in dict.fromkeys(levels):
+        for effort in dict.fromkeys(levels) if levels else (None,):
             if (model, effort) in reserved or selected and selected.get('effort') != effort:
                 continue
-            route = dict(id='omp-' + digest([model, effort]), harness='omp', provider=provider,
-                         model=model, effort=effort, account='signed-in', pool=_POOLS[provider],
+            route = dict(id=_generated_id('omp', [model, effort], imported_ids), harness='omp', provider=provider,
+                         model=model, effort=effort, account='signed-in' if len(accounts) == 1 else None,
+                         pool=_POOLS.get(provider),
                          version='build-' + snapshot['cli']['build'])
             if not _fresh(snapshot, cli, now, _DISCOVERY_AGE):
                 yield route, 'Refresh native discovery on this host and profile.'
+            elif not levels:
+                yield route, 'Missing or ambiguous thinking levels. Refresh omp discovery.'
+            elif provider == 'apple':
+                yield route, 'Import a verified on-device lifecycle for this model.'
+            elif provider not in _POOLS:
+                yield route, 'No automatic subscription support for this provider. Import a verified lifecycle.'
+            elif not accounts:
+                yield route, 'Sign in to one subscription account for this provider and refresh omp discovery.'
             elif len(accounts) != 1 or not _pin(accounts[0]['account_sha256']):
                 yield route, 'Account missing, changed or ambiguous; use a dedicated profile.'
             else:
@@ -459,7 +490,7 @@ def _subscriptions(seat, snapshot, cli, now, reserved, selected):
                 yield p, _offer(p, seat, cli, accounts[0], now)
 
 
-def _siblings(p, snapshot, reserved):
+def _siblings(p, snapshot, reserved, imported_ids):
     """Only extend a verified variant when both native IDs and display names agree on the effort."""
     models = snapshot['models']
     stem, _, level = p['model'].rpartition('-')
@@ -473,30 +504,54 @@ def _siblings(p, snapshot, reserved):
     for effort in _EFFORTS:
         model = f'{stem}-{effort}'
         display = models.get(model)
-        if (not isinstance(display, str) or (model, effort) in reserved
+        if (not isinstance(display, str) or model in reserved
                 or not display.startswith(name) or display[len(name):].casefold() != f' ({effort})'):
             continue
         route = {k: p[k] for k in _ROUTE}
-        route.update(id='agy-' + digest([p['id'], model]), model=model, effort=effort)
+        route.update(id=_generated_id('agy', [p['id'], model], imported_ids), model=model, effort=effort)
         # Bind the actual trial, not a copy claiming that the sibling itself was tested.
         proof = dict(route={**q['route'], **route}, account_sha256=q['account_sha256'], plan_tier=q['plan_tier'],
                      status_model=display, source=digest(p))
         yield {**p, **route, 'qualification': proof}
 
 
-def _candidates(seat, harness, presets, snapshot, cli, now, selected):
-    reserved = {(p['model'], p['effort']) for p in presets}
+def _candidates(seat, harness, presets, snapshot, cli, now, selected, imported_ids):
+    # A native selector already encodes its variant. Never bypass its explicit policy via another effort.
+    reserved = {p['model'] if harness == 'agy' else (p['model'], p['effort']) for p in presets}
+    blocked = {}
     for p in presets:
         if selected and harness == 'omp' and selected['id'] != p['id']:
             continue
         assessed = _assess(p, seat, snapshot, cli, now)
         yield p, assessed
-        if harness == 'agy' and not isinstance(assessed, str):
-            for sibling in _siblings(p, snapshot, reserved):
-                reserved.add((sibling['model'], sibling['effort']))
+        if harness == 'agy' and p['model'] in snapshot.get('models', {}):
+            for sibling in _siblings(p, snapshot, reserved, imported_ids):
+                if isinstance(assessed, str):
+                    blocked[sibling['model']] = 'Source trial unavailable: ' + assessed
+                    continue
+                reserved.add(sibling['model'])
                 yield sibling, _offer(sibling, seat, cli, snapshot['accounts'][p['pool']][0], now, require_quota=True)
     if harness == 'omp':
-        yield from _subscriptions(seat, snapshot, cli, now, reserved, selected)
+        yield from _subscriptions(seat, snapshot, cli, now, reserved, selected, imported_ids)
+    elif not selected:
+        for model, display in snapshot.get('models', {}).items():
+            if model in reserved:
+                continue
+            effort = model.rpartition('-')[2]
+            if effort not in _EFFORTS:
+                effort = None
+            if not _fresh(snapshot, cli, now, _DISCOVERY_AGE):
+                reason = 'Refresh native discovery on this host and profile.'
+            elif not isinstance(display, str) or not display:
+                reason = 'Missing or ambiguous native model label. Refresh agy discovery.'
+            elif model in blocked:
+                reason = blocked[model]
+            elif effort and not display.casefold().endswith(f' ({effort})'):
+                reason = 'Selector and label do not establish the same effort. Import an exact native trial.'
+            else:
+                reason = 'No matching verified Ultra trial. Import a trial for this model, account and pool.'
+            yield dict(id=_generated_id('agy', model, imported_ids), harness='agy', provider='google',
+                       model=model, account=None, pool=None, effort=effort), reason
 
 
 def _freeze(directory, proof, p):
@@ -510,6 +565,7 @@ def _resolve(home, seat, *, refresh=(), selected=None):
     policy = directory / 'policy.json'
     presets = _policy(read_private(policy), seat)['presets'] if policy.exists() else []
     options, unavailable = [], {}
+    imported_ids = {p['id'] for p in presets}
     for harness in ('omp', 'agy'):
         if selected and selected.get('harness') != harness:
             continue
@@ -518,7 +574,10 @@ def _resolve(home, seat, *, refresh=(), selected=None):
             cli = _cli(harness)
             snapshot = read_private(path) if path.exists() else {}
             if cli and harness in refresh and not _fresh(snapshot, cli, time.time(), _METER_AGE):
-                _refresh(home, seat, harness, None)
+                try:
+                    _refresh(home, seat, harness, None)
+                except TeamInputError:
+                    unavailable[harness] = 'Discovery failed. Check the native CLI, profile and sign-in.'
                 snapshot, cli = read_private(path), _cli(harness)
         except (OSError, ValueError):
             # Keep imported rows unavailable just as the invalidated offline cache does.
@@ -529,7 +588,7 @@ def _resolve(home, seat, *, refresh=(), selected=None):
         stale = not _fresh(snapshot, cli, now, _METER_AGE)
         imported = [p for p in presets if p['harness'] == harness]
         start = len(options)
-        for p, assessed in _candidates(seat, harness, imported, snapshot, cli, now, selected):
+        for p, assessed in _candidates(seat, harness, imported, snapshot, cli, now, selected, imported_ids):
             eligible = not isinstance(assessed, str)
             route, reason = assessed if eligible else ({}, assessed)
             if selected:
@@ -537,20 +596,22 @@ def _resolve(home, seat, *, refresh=(), selected=None):
                     _freeze(directory, route['proof'], p)
                     return
                 continue
-            label = ' / '.join([harness, p['provider'], p['account'], p['pool'], p['model'], p['effort'] or 'fixed'])
-            option = dict(id=p['id'], label=label, eligible=eligible, reason=reason, route=route, harness=harness)
+            label = ' / '.join(x for x in (harness, p['provider'], p['account'], p['pool'], p['model'],
+                                           p['effort'] or ('fixed' if eligible else None)) if x)
+            option = {k: p[k] for k in ('id', 'model', 'provider', 'harness', 'pool', 'account', 'effort')}
+            option.update(label=label, eligible=eligible, reason=reason, route=route)
             if stale or reason.startswith('Refresh native'):
                 option['refresh'] = True
             options.append(option)
         if not cli:
             unavailable.setdefault(harness, 'Native CLI unavailable on the worker PATH.')
         elif not snapshot:
-            unavailable[harness] = 'Refresh native discovery on this host and profile.'
+            unavailable.setdefault(harness, 'Refresh native discovery on this host and profile.')
         elif len(options) == start:
             unavailable[harness] = ('Sign in to one supported subscription account.' if harness == 'omp'
                                     else 'Import a verified native Ultra trial for this account and pool.')
         elif not any(options[i]['eligible'] for i in range(start, len(options))):
-            unavailable[harness] = options[start]['reason']
+            unavailable.setdefault(harness, options[start]['reason'])
     if selected:
         raise TeamInputError('The original route, account, CLI or quota changed. Hold this assignment.')
     return {'options': options, 'pin': digest(options), 'unavailable': unavailable}

@@ -198,13 +198,15 @@ def _prompt(transport, sender, request, body):
 
 def _herdr(call, target, address, prompt, *, request=None):
     row = call('terminal.get', terminal=address)
-    pid, _ = presence.process(row, address)
+    pid, where = presence.process(row, address)
     status = row.get('status') or {}
     activity = target.get('activity')
     require(row['created_ms'] == target['created_ms'] and row.get('foreground')
             and pid == (activity['foreground_pid'] if activity else target['pid']))
+    # Never resolve a remote project path on the observer's filesystem.
+    require(where == target.get('foreground_cwd', target['cwd']) if '/' in address else launch.same_cwd(where, target['cwd']))
     if activity:
-        require(row['pid'] == target['pid'] and launch.same_cwd(row['foreground']['cwd'], target['cwd']))
+        require(row['pid'] == target['pid'])
     if status.get('state') not in ('idle', 'done') or status.get('kind'):
         return 'not_idle' if activity else 'blocked'
     if '/' in address:
@@ -264,7 +266,7 @@ def _agy_send(call, sender, target, directory, request, intent, body, *, handbac
     try:
         case.private_create(root, name, receipt)
     except FileExistsError:
-        return _repeat(case.private_read(root, name), intent)
+        return _repeat(case.private_read(root, name), intent, sender)
     status = 'not_idle'
     if activity['status'] == 'idle':
         status = _herdr(call, target, target['terminal'], prompt, request=request)
@@ -288,7 +290,8 @@ def _agy_send(call, sender, target, directory, request, intent, body, *, handbac
         return {**result, 'status': 'unknown', 'next_action': _REVIEW}
 
 
-def _repeat(receipt, intent):
+def _repeat(receipt, intent, sender):
+    require(receipt['sender'] == _pin(sender))
     if receipt['intent'] != intent:
         return {'status': 'conflict', 'error': 'request_id_reused', 'next_action': _REVIEW}
     return {**_message_result(receipt), 'duplicate_request': True}
@@ -301,12 +304,12 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
         args.project, args.label, args.machine, args.session, args.profile, args.pin]
     intent = digest([selection, body])
     root, name = _receipts(), request + '.json'
-    if os.path.lexists(root / name):
-        return _repeat(case.private_read(root, name), intent)
     with launch._core() as call:
         observer = presence.core_id(call)
         machines, slugs = presence.registry()
         sender = presence.sender(call, observer, machines, leader_only=directory is not None)
+        if os.path.lexists(root / name):
+            return _repeat(case.private_read(root, name), intent, sender)
         if directory:
             target, route = presence.worker(call, sender, directory, machine, session), 'self'
         else:
@@ -328,7 +331,7 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
         try:
             case.private_create(root, name, receipt)
         except FileExistsError:
-            return _repeat(case.private_read(root, name), intent)
+            return _repeat(case.private_read(root, name), intent, sender)
         try:
             transport, address = _fresh(call, sender, target, route, directory)
             prompt = _prompt(transport, sender, request, body)

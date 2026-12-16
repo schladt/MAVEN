@@ -77,8 +77,24 @@ if cmd == 'settings':
         assert not seat['requests']
         current = dict(current=next(x for x in options if x['id']==flag('preset')),version=current['version']+1)
         saved.write_text(json.dumps(current))
-    reply(status='settings', revision=42, options=options, **current)
+    unavailable = [dict(model='other-'+str(i), reason='No trial for this pool') for i in range(18)] if flag('harness')=='agy' else []
+    reply(status='settings', revision=42, options=options, unavailable=unavailable, **current)
+if cmd == 'intake':
+    assert request in seat['requests']
+    if flag('assignment'):
+        Path('ticket-'+request).unlink()
+        reply(status='ready', assignment_id=flag('assignment'), state='ready', directory=os.getcwd(), machine='mac', session_id=str(uuid4()))
+    assert int(flag('configured'))==current['version'] and len(flag('prompt-digest'))==64
+    ticket = dict(status='awaiting_brief',state='awaiting_brief',request_id=request,revision=11,created=1,
+                  configured=current['version'],prompt_digest=flag('prompt-digest'))
+    Path('ticket-'+request).write_text(json.dumps(ticket))
+    reply(**ticket)
+if cmd == 'cancel':
+    assert seat['choices'] == [dict(request=request,revision=11,preset=None)]
+    Path('ticket-'+request).unlink()
+    reply(status='cancelled',state='cancelled',request_id=request)
 if cmd == 'dispatch':
+    Path('ticket-'+request).unlink()
     assert seat['requests'] == [request] and int(flag('configured')) == current['version']
     item = dict(request_id=request, assignment_id=str(uuid4()), status='queued', state='queued', route=current['current'])
     Path('job-'+request).write_text(json.dumps(item))
@@ -86,8 +102,10 @@ if cmd == 'dispatch':
         sys.exit(1)
     reply(**item)
 if cmd == 'queue':
-    if flag('assignment'):
-        reply(status='ready', assignment_id=flag('assignment'), state='ready', directory=os.getcwd(), machine='mac', session_id=str(uuid4()))
+    if not request:
+        reply(status='queue', items=[json.loads(p.read_text()) for p in Path('.').glob('ticket-*')])
+    if Path('ticket-'+request).exists():
+        reply(**json.loads(Path('ticket-'+request).read_text()))
     reply(**json.loads(Path('job-'+request).read_text()))
 ''')
             launch.chmod(0o700)
@@ -99,12 +117,14 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import fs from 'node:fs';
 const session = randomUUID(), hooks = {}, notices = [], answers = [], sent = [], menus = [];
-let intake, command, timer, pending;
+let intake, command, resume, timer, pending, resumed;
+const history = [];
 const z = {string:()=>({optional:()=>{}}),object:()=>{}};
 fleet({zod:z,on(name,fn){hooks[name]=fn},registerTool(t){intake=t},
-  sendUserMessage(text){sent.push(text)}, registerCommand(name,c){if(name==='fleet')command=c.handler}});
+  sendUserMessage(text){sent.push(text);history.push({message:{role:'user',content:[{type:'text',text}]}})},
+  sendMessage(msg){resumed=msg}, registerCommand(name,c){if(name==='fleet')command=c.handler;else resume=c.handler}});
 const ctx = {cwd:process.cwd(),mode:'tui',agent:{kind:'main'},
-  sessionManager:{getSessionId:()=>session,getSessionFile:()=>`${process.cwd()}/${session}.jsonl`},
+  sessionManager:{getSessionId:()=>session,getSessionFile:()=>`${process.cwd()}/${session}.jsonl`,getBranch:()=>history},
   setTimeout(fn,delay){return delay ? timer=fn : pending=fn},clearTimer(){timer=undefined},
   ui:{notify(text){notices.push(text)},async select(title,options){
     menus.push(title);
@@ -157,6 +177,10 @@ command('Review the changes',ctx);
 await pending();
 assert.equal(sent.length,1);
 assert.equal((await submit(sent.pop(),'Review')).route.effort,'high');
+answers.push(agy,'Unavailable · other-17 — No trial for this pool',undefined);
+await input('/fleet');
+assert.ok(notices.pop().includes('No trial for this pool'));
+assert.equal(JSON.parse(fs.readFileSync('saved')).version,1);
 const q = await input('  What changed?  /fleet  ');
 assert.equal((await submit(q.text,'Lost dispatch')).route.effort,'high');
 assert.equal(start(q.text),undefined);
@@ -174,6 +198,41 @@ assert.equal((await submit((await input('Continue /fleet')).text,'Existing',rand
 assert.deepEqual(events().filter(e=>e.cmd==='dispatch').map(e=>e.payload.title),
   ['Review','Lost dispatch','Both lines','Next','Task']);
 assert.ok(!answers.length && notices.every(x=>!x.includes('00000000-')));
+const interrupted = (await input('Interrupted review /fleet')).text;
+const interruptedId = /request ([0-9a-f-]{36})/.exec(start(interrupted).message.content)[1];
+assert.equal(start('unmarked clarification'),undefined);
+assert.equal(await hooks.tool_call({toolName:'write'},ctx),undefined);
+hooks.agent_end({messages:[{role:'assistant',stopReason:'aborted'}]},ctx);
+assert.ok(notices.at(-1).includes('/fleet-pending'));
+assert.ok(!notices.some(x => x.includes(interruptedId)));
+await restart();
+assert.equal(await input('normal local question'),undefined);
+assert.equal(start('normal local question'),undefined);
+answers.push('Resume preparing the brief');
+await resume('',ctx);
+assert.equal(resumed.display,false);
+assert.ok(resumed.content.includes(interruptedId) && resumed.content.includes(interrupted));
+assert.ok(!resumed.content.includes('unmarked clarification'));
+const recovered={request:interruptedId,title:'Recovered',brief:'Original only'};
+assert.equal((await intake.execute('stop',recovered,{aborted:true},null,ctx)).details.status,'unchanged');
+assert.equal(events().filter(e=>e.cmd==='dispatch' && e.request===interruptedId).length,0);
+const [first,second] = await Promise.all([1,2].map(i=>intake.execute(`recover${i}`,recovered,null,null,ctx)));
+assert.equal(first.details.status,'queued');
+assert.ok(!JSON.stringify(first).includes(interruptedId));
+assert.equal(second.details.status,'unchanged');
+assert.equal(events().filter(e=>e.cmd==='dispatch' && e.request===interruptedId).length,1);
+await resume('',ctx);
+assert.equal(notices.at(-1),'No deferred assignments.');
+// An interrupted queue before branch insertion may be cancelled, never guessed.
+const dropped = await input('Queue dropped /fleet');
+history.pop();
+ctx.isIdle=()=>true;
+ctx.hasPendingMessages=()=>false;
+answers.push('Cancel delegation');
+await resume('',ctx);
+assert.equal(notices.at(-1),'Assignment cancelled.');
+assert.equal(start(dropped.text),undefined);
+assert.equal(events().filter(e=>e.cmd==='cancel').length,1);
 notices.length=0;
 fs.writeFileSync('held','Antigravity needs input. Review the prompt in the worker tab.');
 await restart();
@@ -207,6 +266,7 @@ hooks.session_shutdown({},ctx);
 case "$1" in
   identify) echo "{\\"status\\":\\"enrolled\\",\\"root\\":\\"$PWD\\",\\"role\\":\\"${MAVEN_ROLE:-leader}\\"}";;
   settings) echo '{"status":"settings","version":2,"current":{"id":"fixture"}}';;
+  intake) printf '{"status":"awaiting_brief","state":"awaiting_brief","request_id":"%s"}' "$7";;
   recover) echo '{"status":"ok","pending":false,"items":[],"closeouts":[]}' ;;
   supervise) if test -f pending; then cat pending; else echo '{"status":"supervised","closeouts":[]}'; fi ;;
   dispatch) printf '%s\\n' "$*" >> requests; cat > payload; echo '{"status":"queued","pending":true}' ;;
@@ -253,22 +313,29 @@ const prep = () => hooks.before_agent_start({prompt:a.text},ctx);
 assert.equal(hooks.before_agent_start({prompt:'repair the fixture'},ctx),undefined);
 assert.equal(hooks.before_agent_start({prompt:a.text,reason:'revive'},ctx),undefined);
 const request = id(prep().message.content);
-assert.equal(prep(),undefined);
-assert.ok((await hooks.tool_call({toolName:'write'},ctx)).block);
+assert.equal(id(prep().message.content),request);
+for (const toolName of ['todo','read','glob','grep','maven_context','mcp__maven_local_read'])
+  assert.equal(await hooks.tool_call({toolName},ctx),undefined);
+const denied = await hooks.tool_call({toolName:'write'},ctx);
+assert.ok(denied.block && !denied.reason.includes(request));
+assert.equal(hooks.before_agent_start({prompt:'What about the original question?'},ctx),undefined);
+assert.equal(await hooks.tool_call({toolName:'read'},ctx),undefined);
 console.log(JSON.stringify([session,request]));
 const reader = createInterface({input:process.stdin})[Symbol.asyncIterator]();
 await reader.next();
 const req = {request,title:'Fixture',brief:'Scoped work'};
 assert.equal((await submit(req)).details.status,'queued');
-assert.equal((await submit(req)).details.status,'blocked');
+assert.equal((await submit(req)).details.status,'unchanged');
 assert.equal(prep(),undefined);
 assert.equal(await hooks.session_stop({},ctx),undefined);
 const abandoned=(await input('aborted request /fleet')).text;
 const abortedId=id(hooks.before_agent_start({prompt:abandoned},ctx).message.content);
-assert.equal((await hooks.session_stop({},ctx)).decision,'block');
+const reminderBeforeAbort=await hooks.session_stop({},ctx);
+assert.ok(reminderBeforeAbort.continue && !reminderBeforeAbort.additionalContext.includes(abortedId));
+assert.equal(await hooks.session_stop({},ctx),undefined);
 hooks.agent_end({messages:[{role:'assistant',stopReason:'aborted'}]},ctx);
 assert.equal(await hooks.session_stop({},ctx),undefined);
-assert.equal((await submit({...req,request:abortedId})).details.status,'blocked');
+assert.equal((await submit({...req,request:abortedId})).details.status,'unchanged');
 const write = () => hooks.tool_result({toolName:'bash',input:{command:'mcp__maven_local_write "$PWD"'}},ctx);
 const stop = () => hooks.session_stop({},ctx);
 const target = {assignment_id:randomUUID(),session_id:randomUUID(),terminal:'t4',directory:'/private/one case',

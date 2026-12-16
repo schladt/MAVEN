@@ -2,6 +2,8 @@
 
 Use `/fleet` to configure the worker. Choose the harness, provider and model, then the thinking level. A fixed model has no thinking-level choice. Fleet saves the exact selection. Only a request explicitly marked for Fleet uses it. Task wording never chooses a model or changes an account. If the selection is unavailable, check the reason and choose again; Fleet will not switch subscriptions for you. Selecting a worker grants no tool permissions.
 
+Discovery and eligibility are different. The picker and `catalog show` include unavailable models and explain why they cannot be selected. A model can have several thinking levels or several imported routes. A disabled entry has no launch route; a missing pool or account means Fleet has not established one. Check the individual reason before refreshing or importing evidence.
+
 ## Signed-in omp subscriptions
 
 Use a profile with **one signed-in account per provider**. Fleet offers the models and thinking levels advertised by omp for OpenAI Codex (`openai-codex`), direct Claude (`anthropic`) and the Gemini monthly **pilot** (`google-ai-ultra`). The pilot is not native Ultra. You do not need a preset, enrollment file or previous Fleet assignment for these choices.
@@ -27,6 +29,8 @@ Use `--harness agy` with the worker machine's existing signed-in personal HOME. 
 
 Native choices require `agy` 1.5.22 or later, provider `google`, the verified personal Ultra account and a controlled billing trial for the selected pool (`ultra-gemini` or `ultra-partner`). A listing alone cannot prove which pool pays. Fleet can offer sibling efforts of the same verified model when the native selector and display name both agree, for example `gemini-4-neon-high` / `Gemini 4 Neon (High)` and `gemini-4-neon-low` / `Gemini 4 Neon (Low)`. It does not infer a different model family or pool. The live status model, effort, version, account and plan must still match at startup. The bridge, context, hello and release checks still apply.
 
+For example, 20 discovered selectors with one verified model and four matching effort variants give four selectable choices and 16 unavailable entries. To add another model, include its own trial in the same enrollment, **keeping the existing presets**. A second verified model can have its own matching efforts. A different selector stem, an ambiguous label, or simply appearing alongside a verified model does not establish a sibling. A changed CLI build requires a new matching readback; refreshing the listing alone does not transfer qualification. If a live refresh fails, previously discovered names can remain visible but cannot be used until a successful refresh.
+
 ### Record a native trial
 
 Use only a separately authorized, exclusive, disposable interactive trial. Require session-only [`useG1Credits: false`](https://antigravity.google/docs/cli/credits), no API route and normal permission controls. Retain the native conversation and review evidence. Fleet does not run a trial or clean up a worker during discovery.
@@ -48,7 +52,7 @@ maven-fleet catalog import --cwd "$ROOT" --session "$SESSION" --input-file "$ENR
 maven-fleet catalog show --cwd "$ROOT" --session "$SESSION"
 ```
 
-Import replaces the local list for this host, project, root and profile. It returns a pin for each imported route. Keep the original enrollment for edits. An imported route takes precedence over discovery for the same model and effort.
+Import replaces the local list for this host, project, root and profile. It returns a pin for each imported route. Keep the original enrollment for edits. An imported route takes precedence over discovery for the same omp model and effort or the same agy selector, even when that route is unavailable.
 
 ## Offline refresh
 

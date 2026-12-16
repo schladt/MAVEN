@@ -173,6 +173,27 @@ class RouteTests(TestCase):
         self.assertEqual(self.cli('send', '--project', uid(2), '--request', uid(53))['status'], 'blocked')
         self.assertFalse(self.sent)
 
+    def test_remote_alias_is_verified_on_target_not_on_observer(self):
+        self.remote.update(cwd='/private/tmp/remote-project', foreground_cwd='/tmp/remote-project')
+        self.rows['BOX/t3']['foreground']['cwd'] = '/tmp/remote-project'
+        result = self.cli('send', '--project', uid(2), '--machine', 'other', '--request', uid(57))
+        self.assertEqual(result['status'], 'sent')
+        self.assertEqual(self.sent[0]['terminal'], 'BOX/t3')
+
+    def test_foreground_project_change_before_delivery_never_sends(self):
+        self.rows['BOX/t3']['foreground']['cwd'] = '/work/other'
+        result = self.cli('send', '--project', uid(2), '--machine', 'other', '--request', uid(55))
+        self.assertEqual(result['status'], 'blocked')
+        self.assertFalse(self.sent)
+
+    def test_new_seat_cannot_read_old_delivery_by_reusing_request(self):
+        args = ('send', '--project', uid(2), '--machine', 'other', '--request', uid(56))
+        self.assertEqual(self.cli(*args)['status'], 'sent')
+        address_local.handover(self.home, 'local', uid(1), uid(101), uid(104))
+        address_local.handover(self.home, 'local', uid(1), uid(104), uid(101))
+        self.assertEqual(self.cli(*args)['status'], 'blocked')
+        self.assertEqual(len(self.sent), 1)
+
     def test_no_replay_after_timeout_or_refusal(self):
         for n, exc, status in [(1, TimeoutError(), 'unknown'), (2, team_launch.CoreError('blocked'), 'blocked')]:
             self.on_send = exc
@@ -330,6 +351,14 @@ class RouteTests(TestCase):
         with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(delivery['directory'])):
             self.assertEqual(self.cli('read-followup', '--request', delivery['request_id'])['status'], 'blocked')
         self.assertEqual(len(self.sent), 1)
+
+    def test_file_only_notice_cannot_cross_a_leader_handover(self):
+        delivery = self.native_worker()
+        self.activity['status'] = 'working'
+        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'file_only')
+        address_local.handover(self.home, 'local', uid(1), uid(101), uid(104))
+        with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(delivery['directory'])):
+            self.assertEqual(self.cli('read-followup', '--request', delivery['request_id'])['status'], 'blocked')
 
     def test_agy_worker_reports_to_omp_over_herdr_without_a_collective_profile(self):
         delivery = self.native_worker()

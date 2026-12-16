@@ -25,7 +25,10 @@ def require(ok, message='Cannot verify the original agy worker; inspect its term
 
 def _fields(pid, names):
     require(type(pid) is int and pid > 1)
-    result = subprocess.run(['ps', '-p', str(pid), '-o', names], capture_output=True, text=True,
+    # POSIX permits a comma inside a custom heading. GNU and BSD ps can
+    # therefore parse one comma-separated -o differently; give each its own.
+    fields = [part for name in names.split(',') for part in ('-o', name)]
+    result = subprocess.run(['ps', '-p', str(pid), *fields], capture_output=True, text=True,
                             env={'PATH': os.defpath, 'LC_ALL': 'C'}, timeout=2)
     require(not result.returncode and result.stdout.strip())
     return result.stdout.strip()

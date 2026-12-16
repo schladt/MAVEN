@@ -7,9 +7,8 @@ import sqlite3
 import subprocess
 import time
 
-from . import team_case as case, team_launch as launch, team_work as work
+from . import address_local, fleet_identity, team_case as case, team_launch as launch, team_work as work
 from .coordination import CoordinationBusy
-from .mcp.context import _enrollment
 from .memory.boundary import BoundaryError
 from .reconcile_records import record_uuid
 
@@ -49,46 +48,64 @@ def _caller_pid(pid):
     return False
 
 
-def _endpoint(call, terminal, home, profile, *, caller=False, cwd=None, session=None):
+def _endpoint(call, terminal, home, profile, *, caller=False, cwd=None, session=None, native=False):
     row = call('terminal.get', terminal=_terminal(terminal))
-    pid = row.get('pid')
+    foreground = row.get('foreground') or row
+    pid = foreground.get('pid')
     require(row.get('address') == terminal and row.get('state') == 'live' and type(row.get('created_ms')) is int
             and type(pid) is int and pid > 1 and (not caller or _caller_pid(pid)),
             'Cannot bind the exact live terminal process to this invocation.')
-    scope = launch._safe_dir(Path(home) / '.agent-collective' / launch._profile(profile))
-    if session is None:
+    where = foreground.get('cwd') or (row.get('cwd') if pid == row.get('pid') else None)
+    require(isinstance(where, str) and Path(where).is_absolute(), 'Verify the foreground project directory.')
+    cwd = cwd or str(Path(where).resolve(strict=True))
+    require(launch.same_cwd(where, cwd), 'The recorded terminal project no longer matches.')
+    # Only the registered leader can stage without Collective. Pin its live
+    # extension incarnation instead; partners still need their exact grants.
+    proof = fleet_identity.observe(pid, home=home) if native or session is None else None
+    if proof:
+        require(proof['role'] == 'leader' and proof['terminal'] == terminal and proof['profile'] == profile
+                and launch.same_cwd(proof['cwd'], cwd) and session in (None, proof['session_id']),
+                'The registered leader no longer matches this terminal.')
+        session = proof['session_id']
+    elif native:
+        raise case.TeamInputError('Restore the original live leader session before sending input.')
+    elif session is None:
+        scope = launch._safe_dir(Path(home) / '.agent-collective' / launch._profile(profile))
         session = record_uuid(launch._record(scope / f'{pid}.json')['sessionId'])
-    cwd = cwd or str(Path(row['cwd']).resolve(strict=True))
-    require(launch.same_cwd(row.get('cwd'), cwd), 'The recorded terminal project no longer matches.')
-    name = launch._peer({'omp_environment': {'HOME': home}, 'profile': profile, 'cwd': cwd,
-                         'session_id': session, 'terminal': terminal}, pid)
-    require(name, 'The staged leader or partner needs its current verified collective identity.')
+    try:
+        name = launch._peer({'omp_environment': {'HOME': home}, 'profile': profile, 'cwd': cwd,
+                             'session_id': session, 'terminal': terminal}, pid)
+    except launch.CollectiveError as exc:
+        if not proof or exc.code not in ('collective_presence_missing', 'collective_claim_inactive'):
+            raise
+        name = None
     start = launch._process_start(pid)
     require(start, 'Cannot bind the exact live process generation.')
     return {'session_id': session, 'terminal': terminal, 'created_ms': row['created_ms'], 'pid': pid,
-            'start': start, 'profile': profile, 'cwd': cwd, 'name': name}, row
+            'start': start, 'profile': profile, 'cwd': cwd, 'name': name,
+            **({'instance': proof['instance']} if proof else {})}, row
 
 
 def _leader(m, endpoint):
-    identity = _enrollment(Path(m['home']), m['project_id'], endpoint['session_id'], 'leader')
-    require(identity and identity['machine_id'] == m['machine'], 'No matching current leader seat for this assignment.')
+    from .fleet_presence import registered_seat
+    require(registered_seat(m['home'], m['machine'], m['project_id']) ==
+            (endpoint['session_id'], endpoint.get('generation', 0)),
+            'The leader seat changed. Use file check-in, not terminal input.')
 
 
-def brief_metadata(brief):
+def brief_metadata(brief, *, agy=False):
     first = brief.split('\n', 1)[0]
     selected = first.startswith(HEADER)
     meta = work._decode(first[len(HEADER):].encode()) if selected else {}
     require(isinstance(meta, dict) and meta.keys() <= {'partners', 'recurring', 'required_clis'},
             'Invalid first-line MAVEN-Team brief metadata.')
-    commands = launch.staged_clis(meta.get('required_clis', []))
+    commands = launch.staged_clis(meta.get('required_clis', []), agy=agy)
     return meta, commands, selected and meta.keys() != {'required_clis'}
 
 
 def stage(call, m, brief):
     """Called once while preparing the case, BEFORE the task claim. No name search."""
-    meta, m['required_clis'], selected = brief_metadata(brief)
-    if launch.is_agy(m):
-        m['required_clis'] = launch.staged_clis(meta.get('required_clis', []), agy=True)
+    meta, m['required_clis'], selected = brief_metadata(brief, agy=launch.is_agy(m))
     if call is None:
         require(not selected, 'Stage revival scope from the verified registered leader terminal on this core.')
         return None
@@ -105,10 +122,13 @@ def stage(call, m, brief):
         leader, _ = _endpoint(call, os.environ.get('HC_TERMINAL_ID'), home,
                               os.environ.get('OMP_PROFILE') or os.environ.get('PI_PROFILE') or 'default',
                               caller=True, cwd=m['cwd'])
-        _leader(m, leader)
+        leader['generation'] = address_local.leader_generation(m['home'], m['machine'], m['project_id'], leader['session_id'])
     except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.SubprocessError):
-        # Ordinary file-based assignments need not have a Herdr-hosted leader.
-        require(not selected, 'Stage MAVEN-Team metadata from the verified registered leader terminal on this core.')
+        # An unclaimed manual project may have no Herdr-hosted leader. Do
+        # not silently drop a registered leader's generation on a failed probe.
+        from .fleet_presence import registered_seat
+        require(not selected and not registered_seat(m['home'], m['machine'], m['project_id']),
+                'Stage from the verified registered leader terminal on this core.')
         return None
     if launch.is_agy(m):
         m['leader_home'] = home
@@ -166,6 +186,16 @@ def next_cue_at(m, view):
     return due if now < loop['stop_at'] and due < loop['stop_at'] else None
 
 
+def _staged_endpoint(call, m, expected, *, caller=False):
+    home = m['leader_home'] if launch.is_agy(m) else m['omp_environment']['HOME']
+    actual, row = _endpoint(call, expected['terminal'], home, expected['profile'], caller=caller,
+                            cwd=expected['cwd'], session=expected['session_id'], native='instance' in expected)
+    if 'generation' in expected:
+        actual['generation'] = address_local.leader_generation(m['home'], m['machine'], m['project_id'], actual['session_id'])
+    require(actual == expected, 'Endpoint generation or session changed. Use files, not terminal input.')
+    return actual, row
+
+
 def _observed(call, directory, m, session, *, caller=False):
     scope = m['revival_scope']
     if session == m['session_id']:
@@ -180,11 +210,7 @@ def _observed(call, directory, m, session, *, caller=False):
                 'start': live['start'], 'profile': m['profile'], 'hello': hello}, row
     expected = next((e for e in [scope['leader'], *scope['partners']] if e['session_id'] == session), None)
     require(expected, 'The selected session is not in the staged assignment.')
-    home = m['leader_home'] if launch.is_agy(m) else m['omp_environment']['HOME']
-    actual, row = _endpoint(call, expected['terminal'], home, expected['profile'], caller=caller,
-                            cwd=expected['cwd'], session=session)
-    require(actual == expected, 'Endpoint generation or session changed. Use files, not terminal input.')
-    return actual, row
+    return _staged_endpoint(call, m, expected, caller=caller)
 
 
 def _sender(call, directory, m):
@@ -207,8 +233,9 @@ def editor_keys(text):
 
 def _preflight(call, m, target, row, *, no_dialog, expires):
     status, foreground = row.get('status'), row.get('foreground')
+    pid = target.get('pid', row['pid'])
     if (not isinstance(status, dict) or status.get('state') not in ('idle', 'working', 'blocked', 'done', 'error')
-            or not isinstance(foreground, dict) or foreground.get('pid') != row['pid']):
+            or not isinstance(foreground, dict) or foreground.get('pid') != pid):
         return 'input_unknown'
     if status['state'] not in ('idle', 'done') or status.get('kind'):
         return 'not_idle'
@@ -227,13 +254,10 @@ def _preflight(call, m, target, row, *, no_dialog, expires):
         if live['start'] != target['start'] or live['session_file'] != m['session_file']:
             return 'endpoint_unavailable'
     else:
-        latest, current = _endpoint(call, target['terminal'], m['omp_environment']['HOME'], target['profile'],
-                                    cwd=target['cwd'], session=target['session_id'])
-        if latest != target:
-            return 'endpoint_unavailable'
+        _, current = _staged_endpoint(call, m, target)
     if type(current.get('turn')) is not int or any(current.get(k) != row.get(k) for k in
             ('address', 'created_ms', 'pid', 'argv', 'cwd', 'state', 'turn')) or (
-            (current.get('foreground') or {}).get('pid') != row['pid'] or
+            (current.get('foreground') or {}).get('pid') != pid or
             {k:v for k,v in (current.get('labels') or {}).items() if k.startswith('maven_')} !=
             {k:v for k,v in (row.get('labels') or {}).items() if k.startswith('maven_')}):
         return 'endpoint_unavailable'

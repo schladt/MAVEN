@@ -74,7 +74,7 @@ def _leader(args):
             or str(team_case._canonical(args.cwd)) != seat['cwd']
             or not seat['instance']):
         raise TeamInputError('Use the current live leader session and its exact bound project root.')
-    if (args.command == 'revise' or args.command == 'dispatch' and args.origin == 'owner') and args.request not in seat['requests']:
+    if (args.command in ('intake', 'revise') or args.command == 'dispatch' and args.origin == 'owner') and args.request not in seat['requests']:
         raise TeamInputError('Use the request ID of the current owner input in this leader.')
     if args.command in ('select', 'cancel') or args.command == 'settings' and args.preset is not None:
         choice = dict(request=_SETTINGS_REQUEST if args.command == 'settings' else args.request,
@@ -115,6 +115,12 @@ def assignment_leader(machine, project, assignment):
 # One assignment owns one FIFO position. Multiple request IDs can point to
 # that position, never submit another brief into an already running worker.
 _SCHEMA = (
+    '''CREATE TABLE IF NOT EXISTS fleet_intakes (
+        machine TEXT, project TEXT, request TEXT, seat TEXT NOT NULL, configured INTEGER NOT NULL,
+        prompt_digest TEXT NOT NULL, created INTEGER NOT NULL, disposition TEXT,
+        PRIMARY KEY(machine, project, request))''',
+    '''CREATE INDEX IF NOT EXISTS fleet_unsubmitted ON fleet_intakes(machine,project,seat,prompt_digest)
+       WHERE disposition IS NULL''',
     '''CREATE TABLE IF NOT EXISTS fleet_cancellations (
         machine TEXT, project TEXT, request TEXT, original TEXT, binding TEXT, choice TEXT,
         PRIMARY KEY(machine, project, request))''',
@@ -147,7 +153,8 @@ class _Fleet:
         self.binding = digest([str(app.home), seat['binding']])
         self.actor = seat['session_id'], seat['generation'], seat['profile'], seat['nickname']
         self.settings_key = digest([self.key, self.binding, seat['profile']])
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_settings'").fetchone():
+        self.intake_seat = digest([self.settings_key, self.actor])
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_intakes'").fetchone():
             with self.write():
                 for statement in _SCHEMA:
                     db.execute(statement)
@@ -196,7 +203,9 @@ class _Fleet:
         routes = [x['route'] for x in options]
         revision = int(digest([self.settings_key, self.actor, version, args.harness, routes])[:13], 16) + 1
         if args.preset is None:
-            return result | dict(revision=revision, options=[_summary(r) for r in routes],
+            unavailable = [{k: x[k] for k in ('label', 'model', 'effort', 'pool', 'reason') if k in x}
+                           for x in catalog['options'] if x['harness'] == args.harness and not x['eligible']]
+            return result | dict(revision=revision, options=[_summary(r) for r in routes], unavailable=unavailable,
                                  reason=catalog.get('unavailable', {}).get(args.harness))
         chosen = [r for r in routes if r['id'] == args.preset]
         if args.revision != revision or len(chosen) != 1:
@@ -209,6 +218,59 @@ class _Fleet:
             self.db.execute('INSERT OR REPLACE INTO fleet_settings VALUES (?,?,?)',
                             (self.settings_key, json.dumps(route), version + 1))
         return dict(status='settings', version=version + 1, current=_summary(route))
+
+    def _ticket(self, request):
+        row = self.db.execute('SELECT * FROM fleet_intakes WHERE machine=? AND project=? AND request=?',
+                              (*self.key, record_uuid(request))).fetchone()
+        if row and row['seat'] != self.intake_seat:
+            raise TeamInputError('Return to the original leader session, machine, project and profile.')
+        return row
+
+    @staticmethod
+    def _intake_item(row):
+        state = row['disposition'] or 'awaiting_brief'
+        revision = int(digest([row['seat'], row['request'], row['configured'], row['prompt_digest']])[:13], 16) + 1
+        return dict(status=state, state=state, request_id=row['request'], configured=row['configured'],
+                    created=row['created'], prompt_digest=row['prompt_digest'], revision=revision,
+                    next_action='Use /fleet-pending in the original leader to resume or cancel.' if not row['disposition']
+                    else 'Inspect the original disposition. Do not submit another assignment.')
+
+    def intake(self, args):
+        """Reserve an owner gesture before agent delivery. No prompt, task, launch or quota probe."""
+        request = record_uuid(args.request)
+        with self.write():
+            row = self._ticket(request)
+            if args.assignment:
+                # A continuation consumes this ticket before sending. Even a lost
+                # reply cannot subsequently create a second, independent worker.
+                if not row or row['disposition']:
+                    raise TeamInputError('Check the original follow-up receipt. Do not resend.')
+                job = self.db.execute(f'SELECT {_COLUMNS} FROM {_QUEUE} WHERE machine=? AND project=? AND assignment=?',
+                                      (*self.key, record_uuid(args.assignment))).fetchone()
+                if not job or job['state'] != 'ready' or not self._ours(job) or job['binding'] != self.binding:
+                    raise TeamInputError('Check the original worker in this project. Do not start a replacement.')
+                self.db.execute("UPDATE fleet_intakes SET disposition='followup' WHERE machine=? AND project=? AND request=?",
+                                (*self.key, request))
+                return self._item(job)
+            if (not args.prompt_digest or len(args.prompt_digest) != 64
+                    or any(c not in '0123456789abcdef' for c in args.prompt_digest)
+                    or not args.configured or args.configured != self._settings()[1]):
+                raise TeamInputError('Worker settings changed. Review /fleet before delegating.')
+            if row:
+                if row['configured'] != args.configured or row['prompt_digest'] != args.prompt_digest:
+                    raise TeamInputError('This delegation already has different inputs. Check /fleet-pending.')
+            else:
+                if self.db.execute('SELECT 1 FROM fleet_requests WHERE machine=? AND project=? AND request=?',
+                                   (*self.key, request)).fetchone():
+                    raise TeamInputError('This request already has a queue entry. Inspect that assignment.')
+                if self.db.execute('SELECT 1 FROM fleet_intakes WHERE machine=? AND project=? AND seat=? '
+                                   'AND prompt_digest=? AND disposition IS NULL',
+                                   (*self.key, self.intake_seat, args.prompt_digest)).fetchone():
+                    raise TeamInputError('This delegation is already pending. Resume or cancel it with /fleet-pending.')
+                self.db.execute('INSERT INTO fleet_intakes VALUES (?,?,?,?,?,?,?,NULL)',
+                                (*self.key, request, self.intake_seat, args.configured, args.prompt_digest, int(time.time())))
+                row = self._ticket(request)
+            return self._intake_item(row)
 
     def _retired(self, request):
         return self.db.execute('SELECT original,binding,choice FROM fleet_cancellations '
@@ -238,6 +300,9 @@ class _Fleet:
         scope = digest(data['scope'].strip().casefold()) if 'scope' in data else None
         saved, version = self._settings()
         requested = getattr(args, 'configured', None)
+        ticket = self._ticket(request)
+        if ticket and (ticket['disposition'] or args.origin != 'owner' or requested != ticket['configured']):
+            raise TeamInputError('Use the original pending delegation in this leader. Do not start another worker.')
         if not self.db.execute('SELECT 1 FROM fleet_requests WHERE machine=? AND project=? AND request=?',
                                (*self.key, request)).fetchone():
             if requested is not None and (not saved or version != requested):
@@ -265,6 +330,12 @@ class _Fleet:
                 return True
             if self._settings()[1] != version:
                 raise TeamInputError('Fleet configuration changed. No new worker started.')
+            if self._ticket(request) != ticket:
+                raise TeamInputError('This delegation changed. Inspect its original disposition.')
+            if ticket:
+                if not self.db.execute('DELETE FROM fleet_intakes WHERE machine=? AND project=? AND request=? '
+                                       'AND seat=? AND disposition IS NULL', (*self.key, request, self.intake_seat)).rowcount:
+                    raise TeamInputError('This delegation was already handled. Inspect its original disposition.')
             self._release_cancelled(assignment)
             self.db.execute('INSERT INTO fleet_requests VALUES (?,?,?,?,?,?,?,?)',
                             (*self.key, request, assignment, fingerprint, args.origin, self.seat['session_id'],
@@ -297,6 +368,13 @@ class _Fleet:
         return job
 
     def choose(self, request, *, revision=None, preset=None):
+        if ticket := self._ticket(request):
+            if (preset is not None or ticket['disposition'] not in (None, 'cancelled')
+                    or revision != self._intake_item(ticket)['revision']):
+                raise TeamInputError('Review the current delegation in /fleet-pending.')
+            with self.write():
+                return bool(self.db.execute("UPDATE fleet_intakes SET disposition='cancelled' WHERE machine=? AND project=? "
+                                            "AND request=? AND disposition IS NULL", (*self.key, request)).rowcount)
         if retired := self._retired(request):
             if preset is None and request == retired['original'] and json.loads(retired['choice']) == [revision, None]:
                 return False
@@ -340,6 +418,8 @@ class _Fleet:
         request, assignment = record_uuid(args.request), record_uuid(args.assignment)
         fingerprint = digest(['clarification', assignment, clarification])
         with self.write():
+            if self._ticket(request):
+                raise TeamInputError('Use the original delegation in /fleet-pending, not a clarification.')
             row = self.db.execute(f'SELECT {_COLUMNS},payload FROM {_QUEUE} WHERE machine=? AND project=? AND assignment=?',
                                   (*self.key, assignment)).fetchone()
             if not row or row['binding'] != self.binding or not self._ours(row):
@@ -751,9 +831,15 @@ class _Fleet:
             if command == 'recover':
                 for item in items:
                     self._native_activity(item)
+            if command == 'queue':
+                items.extend(self._intake_item(row) for row in self.db.execute(
+                    'SELECT * FROM fleet_intakes WHERE machine=? AND project=? AND seat=? AND disposition IS NULL ORDER BY rowid',
+                    (*self.key, self.intake_seat)))
             status = {'queue': 'queue', 'recover': 'recovered', 'configure': 'configured'}[command]
             return dict(status=status, items=items, limit=self.limit(), pending=bool(items))
         if request is not None:
+            if ticket := self._ticket(request):
+                return self._intake_item(ticket)
             link = self.db.execute('SELECT assignment,origin FROM fleet_requests WHERE machine=? AND project=? AND request=?',
                                    (*self.key, record_uuid(request))).fetchone()
             if not link:
@@ -817,6 +903,8 @@ def _run(args):
     seat = _leader(args)
     with closing(LocalApplication()) as app, closing(_open(app.home)) as db:
         fleet = _Fleet(db, app, seat)
+        if args.command == 'intake':
+            return fleet.intake(args)
         if args.command == 'dispatch':
             repeated = fleet.submit(args, data)
             if not repeated and db.execute("SELECT 1 FROM fleet_jobs WHERE machine=? AND project=? AND request=? "
@@ -852,6 +940,7 @@ def _run(args):
 
 def register(commands):
     for name, description in (
+        ('intake', 'reserve a marked request for the native leader, without storing the prompt or launching'),
         ('dispatch', 'dispatch sanitized JSON {title,brief,assignment?,scope?} from this live leader'),
         ('settings', 'inspect or save the worker selected in the native /fleet dialog'),
         ('select', 'commit one choice from the active native Fleet picker'),
@@ -865,7 +954,13 @@ def register(commands):
         parser = commands.add_parser(name, help=description, description=description)
         parser.add_argument('--cwd', required=True)
         parser.add_argument('--session', required=True, help='current registered leader session UUID')
-        if name == 'dispatch':
+        if name == 'intake':
+            parser.add_argument('--request', required=True)
+            parser.add_argument('--configured', type=int)
+            source = parser.add_mutually_exclusive_group(required=True)
+            source.add_argument('--prompt-digest')
+            source.add_argument('--assignment')
+        elif name == 'dispatch':
             parser.add_argument('--request', required=True, help='stable UUID for this request')
             parser.add_argument('--origin', choices=('explicit', 'owner'), default='explicit')
             parser.add_argument('--configured', type=int, help='require this exact saved worker revision')

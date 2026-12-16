@@ -26,13 +26,25 @@ For each stopped legacy worker the installer lists, supply `--legacy-case ABSOLU
 
 ### Installation and update boundaries
 
-The normal local installation includes the official Python MCP SDK on Python 3.11+. The installer tracks its MCP entries, guidance blocks and all five files in the `maven` skill bundle for safe removal. Stage/review conflicts
+The normal local installation includes the official Python MCP SDK on Python 3.11+. The installer tracks its MCP entries, guidance blocks, the standard OMP Fleet extension and the complete `maven` skill bundle for safe removal. Stage/review conflicts
 instead of replacing unrelated configuration. Approve exact writes and acknowledge
 running-harness configuration risk separately from any required writer quiescence.
 
 Use `--stage-harnesses PATH` to inspect a staged home layout without changing live
-configuration. Custom profiles use paired `--harness-config NAME=ABSOLUTE_FILE` and
+configuration. Any explicit `--skill-dir` must also be inside that staging home.
+Custom profiles use paired `--harness-config NAME=ABSOLUTE_FILE` and
 `--harness-context NAME=ABSOLUTE_FILE` and `--skill-dir PATH`. In a headless `--local-only` run the installer prints the review; repeat the same selection with `--approve-harness-review SHA256` only for the exact reviewed changes.
+
+The standard OMP profile includes `~/.omp/agent/extensions/maven-fleet.js`. The installer
+does not guess an extension directory for a custom profile. The OMP server uses the
+selected installation's executable and expands the role, assignment directory and Herdr
+terminal for each launch, so a worker does not borrow a leader's MCP connection. Keep
+the generated arguments intact. The [agy worker bridge](fleet-agy.md) ships in the same
+installation but requires separate owner configuration; selecting Gemini CLI does not
+configure agy. Fleet requires `hc`, `herdr-app` and `omp` on the appropriate host;
+an agy worker uses `agy` instead of `omp` there. Ordinary memory needs none of these.
+To change corporate trust for a recorded integration, supply `--ca-bundle` during the
+reviewed update. An AWS-only override is not a general harness trust setting.
 
 Codex integration uses an existing nonempty `AGENTS.override.md` when present,
 otherwise `AGENTS.md`. If Gemini's custom `context.fileName` excludes `GEMINI.md`,

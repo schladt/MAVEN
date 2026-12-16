@@ -59,6 +59,7 @@ class ExitTests(unittest.TestCase):
         w = self.w = evidence_tests.WorkerEvidenceTests()
         self.addCleanup(w.doCleanups)
         w.setUp()
+        os.environ.pop('MAVEN_FLEET_INSTANCE', None)
         w.m.update(terminal_created_at=23, launch_argv=['omp-fixture'], omp_environment={'HOME': str(w.home.parent)})
         case.save_case(w.directory, w.m)
         w.start()
@@ -142,20 +143,24 @@ class ExitTests(unittest.TestCase):
             data = store.lookup(m['assignment_id'], token)['record']['data']
             local_write(store, token, 'task', {**data, **fields}, 'Synthetic task update', record_id=m['assignment_id'])
 
-    def dispatch(self):
+    def register_leader(self):
         m = self.w.m
+        self.source = 'demo-wrk-leader'
         self.sender = dict(session_id=evidence_tests.uid(), terminal='t1', cwd=m['cwd'], instance=evidence_tests.uid(),
                            role='leader', pid=54321, profile=m['profile'], requests=[])
         self.core.leader = dict(address='t1', created_ms=37, state='live', pid=54321, cwd=m['cwd'])
         self.seat = (m['machine'], m['project_id'], self.sender['session_id'])
         address_local.register_leader(self.w.home, *self.seat)
-        self.enterContext(patch.object(fleet_dispatch, 'assignment_leader', return_value=(self.seat[2], 0)))
         self.enterContext(patch.object(fleet_presence, '_caller_pid', return_value=True))
         self.enterContext(patch.dict(os.environ, OMP_PROFILE=m['profile'], MAVEN_FLEET_PID='54321',
                                      MAVEN_FLEET_INSTANCE=self.sender['instance']))
         self.enterContext(patch('tools.fleet_identity.observe', lambda pid, **kw: self.sender if pid == 54321 else self.identity))
         self.expected = {k: m[k] for k in (*team_exit.work.IDS, 'terminal', 'terminal_created_at', 'machine')}
         self.expected.update(launch_id=m.get('launch_id'), native_identity={'instance': self.identity['instance']})
+
+    def dispatch(self):
+        self.register_leader()
+        self.enterContext(patch.object(fleet_dispatch, 'assignment_leader', return_value=(self.seat[2], 0)))
 
     def task_pin(self):
         with case.exit_case(self.d) as (_, pin, _):
@@ -269,10 +274,9 @@ class ExitTests(unittest.TestCase):
         self.assertEqual(self.supervise(pin)['request_id'], req)
         self.assertEqual(self.attest(req)['status'], 'ready_to_exit')
         saved = case.load_case(self.d)['exit_request']
-        source = team_exit.SOURCES[0]
-        self.leader('--hold', source)
+        self.assertEqual(self.leader('--hold')['holds'], [self.source])
         self.assertEqual(self.supervise(pin)['status'], 'hold')
-        self.leader('--release-hold', source)
+        self.assertEqual(self.leader('--release-hold', self.source)['status'], 'released')
         stale = self.supervise(pin)
         self.assertEqual((stale['status'], stale['request_id']), ('blocked', req))
         self.assertEqual(case.load_case(self.d)['exit_request'], saved)
@@ -359,8 +363,9 @@ class ExitTests(unittest.TestCase):
         self.assertEqual(len(self.core.keys), 1)
 
     def test_last_observation_cannot_overwrite_concurrent_hold_or_release(self):
+        self.register_leader()
         req = self.ready()
-        source = team_exit.SOURCES[0]
+        source = self.source
         def intervene():
             self.assertEqual(self.leader('--hold', source)['status'], 'hold')
             self.assertEqual(self.leader('--release-hold', source)['status'], 'released')
@@ -370,8 +375,9 @@ class ExitTests(unittest.TestCase):
         self.assertFalse(self.core.keys)
 
     def test_hold_during_reserved_keys_stops_close_without_replaying(self):
+        self.register_leader()
         req = self.ready()
-        source = team_exit.SOURCES[1]
+        source = self.source
         def intervene(method):
             if method == 'terminal.keys':
                 self.assertEqual(self.leader('--hold', source)['status'], 'hold')
@@ -556,18 +562,117 @@ class ExitTests(unittest.TestCase):
         self.assertEqual(self.execute(req)['status'], 'blocked')
         self.assertEqual(len(self.core.keys), 1)
 
-    def test_holds_survive_release_of_another_issuer_and_never_revive_readiness(self):
+    def test_legacy_holds_survive_new_issuer_and_never_revive_readiness(self):
+        self.register_leader()
         req = self.ready()
-        for source in team_exit.SOURCES:
-            self.assertEqual(self.leader('--hold', source)['status'], 'hold')
-        self.assertEqual(self.leader('--release-hold', team_exit.SOURCES[0])['status'], 'hold')
+        legacy = ['alpha-old-leader', 'beta-old-leader']
+        path = self.d.name + '.exit-holds.json'
+        case.private_create(self.d.parent, path, dict(assignment_id=self.d.parent.name, session_id=self.d.name,
+                                                       sources=legacy, revision=4))
+        self.assertEqual(self.leader('--status')['holds'], legacy)
+        self.assertEqual(self.leader('--hold', self.source)['holds'], [*legacy, self.source])
+        self.assertEqual(self.leader('--hold')['holds'], [*legacy, self.source])
+        self.assertEqual(case.private_read(self.d.parent, path)['revision'], 5)
+        self.assertEqual(self.invoke('exit', '--release-hold', legacy[0])['status'], 'blocked')
+        self.assertEqual(self.leader('--release-hold', 'missing-old-leader')['status'], 'blocked')
+        self.assertEqual(self.leader('--release-hold', legacy[0])['holds'], [legacy[1], self.source])
+        self.assertEqual(self.leader('--release-hold', self.source)['issuers'], {legacy[1]: None})
         self.assertEqual(self.leader('--request')['status'], 'hold')
         self.assertEqual(self.leader('--verify')['status'], 'hold')
         self.assertEqual(self.execute(req)['status'], 'hold')
-        self.assertEqual(self.leader('--release-hold', team_exit.SOURCES[1])['status'], 'released')
+        self.assertEqual(self.leader('--release-hold', legacy[1])['status'], 'released')
+        self.assertEqual(case.private_read(self.d.parent, path)['revision'], 8)
         self.assertEqual(self.execute(req)['status'], 'blocked')
         self.assertNotEqual(req, self.request())
         self.assertFalse(self.core.keys)
+
+    def test_registered_manual_project_rejects_other_leaders_and_workers(self):
+        self.publish()
+        self.assertEqual(self.leader('--hold')['status'], 'blocked')
+        self.register_leader()
+        self.assertEqual(self.leader('--hold', 'other-wrk-leader')['status'], 'blocked')
+        self.assertEqual(self.leader('--hold', 'demo-xyz-leader')['status'], 'blocked')
+        for identity in (dict(role='worker'), dict(session_id=evidence_tests.uid())):
+            with patch.dict(self.sender, identity):
+                self.assertEqual(self.leader('--request')['status'], 'blocked')
+                self.assertEqual(self.leader('--hold')['status'], 'blocked')
+        self.assertNotIn('exit_request', case.load_case(self.d))
+        result = self.leader('--hold')
+        self.assertEqual(result['issuers'][self.source], dict(project_id=self.seat[1], machine=self.seat[0],
+                                                               session_id=self.seat[2], generation=0))
+        with patch.dict(os.environ, HC_TERMINAL_ID='t1'):
+            self.assertEqual(self.invoke('exit', '--release-hold', self.source)['status'], 'blocked')
+        other = dict(role='leader', machine_id=self.seat[0], project_id=self.seat[1], session_id=self.seat[2],
+                     generation=0, cwd=self.w.m['cwd'], profile=self.w.m['profile'])
+        for changed in (dict(machine_id='other-node'), dict(project_id=evidence_tests.uid()),
+                        dict(cwd=self.w.m['cwd'] + '/other'), dict(generation=1)):
+            with patch.object(fleet_presence, 'endpoint', return_value=other | changed):
+                self.assertEqual(self.leader('--release-hold', self.source)['status'], 'blocked')
+        self.assertEqual(team_exit.active_holds(self.d), (self.source,))
+        self.assertFalse(self.core.keys)
+
+    def test_hold_requires_original_session_after_explicit_return_and_preserves_dispatch_pin(self):
+        self.dispatch()
+        self.publish()
+        original = self.leader('--hold')['issuers'][self.source]
+        successor = evidence_tests.uid()
+        address_local.handover(self.w.home, *self.seat, successor)
+        with patch.dict(self.sender, session_id=successor):
+            self.assertEqual(self.leader('--release-hold', self.source, '--issued-generation', '0')['status'], 'blocked')
+        address_local.handover(self.w.home, *self.seat[:2], successor, self.seat[2])
+        self.assertEqual(self.leader('--release-hold', self.source)['status'], 'blocked')
+        self.assertEqual(self.leader('--release-hold', self.source, '--issued-generation', '1')['status'], 'blocked')
+        self.assertEqual(self.leader('--status')['issuers'][self.source], original)
+        self.assertEqual(self.leader('--release-hold', self.source, '--issued-generation', '0')['status'], 'released')
+        audit, = case.private_read(self.d.parent, self.d.name + '.exit-holds.json')['returned_releases']
+        self.assertEqual(audit['issued'], original)
+        self.assertEqual(audit['released_by'], dict(original, generation=2))
+        self.assertEqual(self.leader('--request')['status'], 'blocked')
+        self.assertFalse(self.core.keys)
+
+    def test_handover_during_hold_release_or_after_manual_readiness_cannot_adopt_either(self):
+        self.register_leader()
+        self.publish()
+        request = self.request()
+        successor = evidence_tests.uid()
+        address_local.handover(self.w.home, *self.seat, successor)
+        self.assertEqual(self.attest(request)['status'], 'blocked')
+        with patch.dict(self.sender, session_id=successor):
+            self.assertEqual(self.leader('--status')['status'], 'blocked')
+            fresh = self.request()
+            self.assertEqual(self.attest(fresh)['status'], 'ready_to_exit')
+        address_local.handover(self.w.home, *self.seat[:2], successor, self.seat[2])
+        self.assertEqual(self.execute(fresh)['status'], 'blocked')
+        self.assertEqual(self.leader('--hold')['status'], 'hold')
+        endpoint = fleet_presence.endpoint
+        def transfer(*args, **kwargs):
+            result = endpoint(*args, **kwargs)
+            address_local.handover(self.w.home, *self.seat, successor)
+            return result
+        with patch.object(fleet_presence, 'endpoint', side_effect=transfer):
+            self.assertEqual(self.leader('--release-hold', self.source)['status'], 'blocked')
+        with patch.dict(self.sender, session_id=successor):
+            self.assertEqual(self.leader('--release-hold', self.source, '--issued-generation', '2')['status'], 'blocked')
+        self.assertEqual(team_exit.active_holds(self.d), (self.source,))
+        self.assertFalse(self.core.keys)
+
+    def test_unclaimed_manual_readiness_cannot_cross_new_registration(self):
+        request = self.ready()
+        self.change_at_final_get(self.register_leader)
+        self.assertEqual(self.execute(request)['status'], 'blocked')
+        self.assertEqual(self.execute(request)['status'], 'blocked')
+        self.assertFalse(self.core.keys)
+
+    def test_pre_upgrade_dispatch_request_uses_original_seat_not_new_readiness(self):
+        self.dispatch()
+        request = self.ready()
+        m = case.load_case(self.d)
+        del m['exit_request']['leader']
+        case.save_case(self.d, m)
+        self.assertEqual(self.leader('--status')['request_id'], request)
+        self.assertEqual(self.execute(request)['status'], 'incomplete')
+        self.assertEqual(self.execute(request)['status'], 'blocked')
+        self.assertEqual(len(self.core.keys), 1)
 
     def test_replaced_generation_or_changed_publication_does_not_authorize_keys(self):
         req = self.ready()

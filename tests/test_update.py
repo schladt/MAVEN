@@ -23,10 +23,9 @@ class LocalUpdateTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()
-        environment = patch.dict(os.environ, {'HOME': str(self.base)})
-        environment.start()
-        self.addCleanup(environment.stop)
         self.home = self.base / 'home'
+        self.enterContext(patch.dict(os.environ, HOME=str(self.base), MAVEN_HOME=str(self.home)))
+        self.enterContext(patch.object(update, '_git', return_value={'repository': False}))
         self.home.mkdir(mode=0o700)
         self.checkout = self.base / 'checkout'
         for relative, text in {'install.py': '', 'tools/__init__.py': '', 'tools/kept.py': 'same\n',
@@ -66,6 +65,21 @@ class LocalUpdateTests(unittest.TestCase):
                                      f'../../../bin/maven-mcp,{_record_hash(launcher.read_bytes())},11\n'
                                      'tools/__pycache__/x.pyc,,\n')
         update.record_package_inputs(self.home, self.checkout)
+
+    def test_fleet_launcher_inventory_resolves_real_lib64_but_not_duplicate_distributions(self):
+        from fleet_install_fixture import install_fleet_launcher
+        venv = self.home / 'venv'
+        launcher = install_fleet_launcher(self.home)
+        lib, lib64 = venv / 'lib', venv / 'lib64'
+        lib.rename(lib64)
+        lib.symlink_to(lib64, target_is_directory=True)
+        update.verify_fleet_launcher(self.home)
+        lib.unlink()
+        self.dist.mkdir(parents=True)
+        (self.dist / 'RECORD').touch()
+        with self.assertRaisesRegex(ValueError, 'unique installed'):
+            update.verify_fleet_launcher(self.home)
+        self.assertTrue(launcher.exists())
 
     def test_report_lists_changed_added_and_removed_software(self):
         report = update.local_report(self.home, self.checkout)

@@ -2,7 +2,6 @@
 import argparse
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,26 +47,43 @@ class ProjectPackagingTests(unittest.TestCase):
         checkout = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / 'source'
-            source.mkdir()
-            for name in ('pyproject.toml', 'README.md'):
-                shutil.copy2(checkout / name, source / name)
-            for name in ('maven_resources', 'tools'):
-                shutil.copytree(checkout / name, source / name,
-                                ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            from install import _package_source
+            from tools.update import _checkout_files, _packaging_inputs
             pip = [sys.executable, '-m', 'pip', '--disable-pip-version-check']
-            subprocess.run([*pip, 'wheel', '--no-deps', '--no-index', '--no-build-isolation',
-                            '--wheel-dir', str(root), str(source)], cwd=root, check=True)
+            with _package_source(checkout, _checkout_files(checkout) | _packaging_inputs(checkout)) as source:
+                subprocess.run([*pip, 'wheel', '--no-deps', '--no-index', '--no-build-isolation',
+                                '--wheel-dir', str(root), str(source)], cwd=root, check=True)
             wheel, = root.glob('*.whl')
             subprocess.run([*pip, 'install', '--no-index', '--no-deps', '--target', 'installed',
                             str(wheel)], cwd=root, check=True)
-            shutil.rmtree(source)
             subprocess.run([sys.executable, '-I', '-c', '''
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path('installed').resolve()))
 from maven_resources import resource_path
-from tools.harness import skill_plan, write_skill
+from tools.harness import _fleet_source, skill_plan, write_skill
+from importlib.metadata import distribution
+from tools import fleet_agy, fleet_agy_runtime_worker, fleet_agy_history
+import json, shlex
+installed = Path('installed').resolve()
+for module in (fleet_agy, fleet_agy_runtime_worker, fleet_agy_history):
+    assert Path(module.__file__).resolve().is_relative_to(installed)
+fleet, = distribution('maven-cloud-memory').entry_points.select(group='console_scripts', name='maven-fleet')
+assert fleet.load().__module__ == 'tools.team_cli'
+home = Path("installation with spaces and 'quotes'").resolve()
+launcher = home / 'venv/bin/maven-fleet'
+extension = _fleet_source(resource_path('templates/harness/maven-fleet.js'), launcher)
+assert json.dumps(str(launcher)) in extension
+assert resource_path('templates/harness/fleet-cleanup.js').read_text() in extension
+assert '__MAVEN_FLEET_' not in extension
+bridge = fleet_agy.configuration(home)
+worker = bridge['mcp_config.json']['mcpServers']['maven']
+adapter = [str(home / 'venv/bin/python'), '-I', '-m', 'tools.fleet_agy']
+assert [worker['command'], *worker['args']] == [*adapter, 'mcp']
+assert 'env' not in worker
+hook, = bridge['hooks.json']['maven-fleet']['SessionStart']
+assert shlex.split(hook['command']) == ['exec', *adapter, 'SessionStart']
+assert not home.exists()
 packaged = resource_path('templates/skills')
 assert packaged.is_relative_to(Path('installed').resolve())
 assert not (resource_path('templates/harness') / 'maven-turn.js').exists()

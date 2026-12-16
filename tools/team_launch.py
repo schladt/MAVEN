@@ -10,6 +10,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from uuid import uuid4
 
@@ -64,8 +65,10 @@ def required_clis(m, *, fleet=False):
 
 def worker_path():
     """Keep explicit login choices, then fill customary install locations without running a login shell."""
-    usual = (str(instance_home() / 'venv/bin'), str(Path.home() / '.local/bin'), '/opt/homebrew/bin',
-             '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin')
+    home = Path.home()
+    brew = '/opt/homebrew/bin' if sys.platform == 'darwin' else '/home/linuxbrew/.linuxbrew/bin'
+    usual = (str(instance_home() / 'venv/bin'), str(home / '.local/bin'), str(home / '.bun/bin'),
+             str(home / '.cargo/bin'), brew, '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin')
     dirs = {}
     for entry in (*os.environ.get('PATH', '').split(os.pathsep), *usual):
         if not os.path.isabs(entry) or os.pathsep in entry or '..' in Path(entry).parts:
@@ -75,9 +78,6 @@ def worker_path():
             continue
         try:
             info = os.stat(entry)
-        except FileNotFoundError:
-            if entry not in usual:
-                continue
         except OSError:
             continue
         else:
@@ -137,8 +137,11 @@ def _directory(m):
 
 def same_cwd(observed, expected):
     # OMP reports /tmp/... for the canonical /private/tmp/... on macOS.
-    return (isinstance(observed, str) and Path(observed).is_absolute()
-            and Path(observed).resolve(strict=True) == Path(expected))
+    try:
+        return (isinstance(observed, str) and Path(observed).is_absolute()
+                and Path(observed).resolve(strict=True) == Path(expected))
+    except (OSError, RuntimeError):
+        return False
 
 
 def _labels(m):
@@ -151,7 +154,7 @@ def _labels(m):
 def _match(row, m):
     if (not isinstance(row, dict) or not re.fullmatch(r't[0-9a-z]+', row.get('address', ''))
             or type(row.get('created_ms')) is not int or row.get('state') not in ('live', 'finished')
-            or row.get('cwd') != m['cwd'] or row.get('name') != m['name']
+            or (row.get('cwd') != m['cwd'] and not same_cwd(row.get('cwd'), m['cwd'])) or row.get('name') != m['name']
             or row.get('argv') != m['launch_argv'] or not isinstance(row.get('labels'), dict)
             # Herdr views and other tools write display metadata (herdr.*, where).
             # All and only MAVEN's own identity claims must match this generation.
@@ -501,7 +504,8 @@ def _run_worker(call, directory, m, path):
         from . import fleet_agy
         env = fleet_agy.environment(directory, m, path)
     else:
-        env = {**m['omp_environment'], 'PATH': path, 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
+        herdr = {key: os.environ[key] for key in ('HC_SOCKET', 'HC_SESSION') if os.environ.get(key)}
+        env = {**m['omp_environment'], **herdr, 'PATH': path, 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
                'MAVEN_TEAM_DIRECTORY': str(directory), 'MAVEN_PROPOSAL_DIR': str(directory)}
     row = call('terminal.run', argv=m['launch_argv'], name=m['name'], cwd=m['cwd'],
                labels=_labels(m), env=env, outlive_parent=True, no_notify=True)
@@ -532,6 +536,33 @@ def _hold(directory, m, reason):
         reason.diagnostic(directory, m) if isinstance(reason, CollectiveError) else {})
 
 
+def _launch_leader(call, m, *, spawning=False, managed=False):
+    """A selected worker stays with its original seat, including across a leader restart."""
+    from .fleet_dispatch import assignment_leader
+    from .fleet_presence import endpoint, registered_seat
+
+    machine, project = m['machine'], m['project_id']
+    seat = registered_seat(m['home'], machine, project)
+    staged = m.get('revival_scope', {}).get('leader')
+    original = (assignment_leader(machine, project, m['assignment_id'])
+                if seat or os.path.lexists(Path(m['home']) / 'runtime/addressing.sqlite3') else None)
+    if spawning and not managed and original is not None:
+        raise TeamInputError('This task belongs to the Fleet queue. Use the original picker or recover, not spawn.')
+    if not seat and not (managed or original or m.get('route') or staged or os.environ.get('MAVEN_FLEET_INSTANCE')):
+        return None  # A manual, unclaimed project does not acquire a leader seat.
+    if (is_worker() or os.environ.get('MAVEN_TEAM_DIRECTORY') or os.environ.get('MAVEN_MCP_TEAM_DIRECTORY')
+            or not seat or (managed or m.get('route')) and not original
+            or original and original != seat
+            or staged and (staged['session_id'], staged.get('generation', 0)) != seat):
+        raise TeamInputError('Use the original registered leader and seat generation. Do not start a replacement worker.')
+    leader = endpoint(call, machine, os.environ.get('HC_TERMINAL_ID'), caller=True)
+    if (not leader or (leader['session_id'], leader['generation']) != seat or leader['project_id'] != project
+            or leader['cwd'] != m['cwd'] or original and leader['profile'] != m['profile']
+            or not original and staged and leader['profile'] != staged['profile']):
+        raise TeamInputError('Use the registered leader in the exact project root and original profile.')
+    return leader
+
+
 def _status(directory, m, call):
     """One observed transition. Never hold the worker's publication lock over a core call."""
     from .team_work import path_blocked, validate_hello, verify_context
@@ -550,6 +581,7 @@ def _status(directory, m, call):
     terminal_status = (row.get('status') or {}).get('state')
     if m.get('placement') and not m.get('placement_receipt'):
         try:
+            _launch_leader(call, m)
             receipt = team_placement.place(call, m)
         except (ValueError, OSError) as exc:
             return _hold(directory, m, f'Herdr pane placement: {exc}') | {
@@ -602,19 +634,7 @@ def _status(directory, m, call):
         if m['state'] == 'launched':
             if is_worker() or os.environ.get('HC_TERMINAL_ID') == m['terminal']:
                 raise TeamInputError('Only the leader can release this worker.')
-            if 'route' in m or m.get('revival_scope') or 'MAVEN_FLEET_INSTANCE' in os.environ:
-                from .fleet_presence import endpoint
-                leader = endpoint(call, m['machine'], os.environ.get('HC_TERMINAL_ID'), caller=True)
-                expected = m.get('revival_scope', {}).get('leader')
-                if 'route' in m:
-                    from .fleet_dispatch import assignment_leader
-                    if (not leader or leader['profile'] != m['profile'] or
-                            assignment_leader(m['machine'], m['project_id'], m['assignment_id']) !=
-                            (leader['session_id'], leader['generation'])):
-                        raise TeamInputError('Only the original dispatch seat can release this selected worker.')
-                if (not leader or leader['project_id'] != m['project_id'] or leader['cwd'] != m['cwd']
-                        or expected and expected['session_id'] != leader['session_id']):
-                    raise TeamInputError('Have the registered leader recover the exact assignment; do not relaunch.')
+            _launch_leader(call, m)
             if prior and not prior['retired']:
                 _remove_finished(call, _predecessor(m))
             with case_lock(directory), bound_case(directory, active=True) as current:
@@ -688,19 +708,20 @@ def status(args):
 def spawn(args):
     deadline = _deadline(args, 90)
     _profile(args.profile)
-    if not getattr(args, 'managed', False) and (instance_home()/'runtime/addressing.sqlite3').is_file():
-        from .fleet_dispatch import assignment_leader
-        if assignment_leader(args.machine, args.project, args.assignment) is not None:
-            raise TeamInputError('This task belongs to the Fleet queue. Use the original picker or recover, not spawn.')
+    managed = getattr(args, 'managed', False)
+    intent = dict(machine=args.machine, project_id=args.project, assignment_id=args.assignment, profile=args.profile,
+                  home=instance_home(), cwd=str(Path(args.cwd)), route=getattr(args, 'route', None))
     with Path(args.brief_file).open('rb') as f:
         brief = f.read(65537).decode('utf-8')
     with _core(args.machine) as call:
+        _launch_leader(call, intent, spawning=True, managed=managed)
         directory, m = init_case(Path(args.cwd), args.project, args.assignment, args.machine, args.nickname,
                                  args.profile, brief=brief, core=call, asserted_slug=getattr(args, 'slug', None),
                                  route=getattr(args, 'route', None))
         if m['state'] == 'prepared':
             try:
                 target = team_placement.plan(call, m, getattr(args, 'placement', 'tab'))
+                _launch_leader(call, m, spawning=True, managed=managed)
                 path = worker_path()
                 with case_lock(directory), bound_case(directory, active=True) as current:
                     launch = current['state'] == 'prepared'
@@ -739,14 +760,9 @@ def resume(args):
             old = _observed(call, m)
             if not old or old['state'] != 'finished':
                 raise ValueError('Resume requires the exact previous finished Herdr terminal.')
+            leader = _launch_leader(call, m)
             if 'route' in m:
-                from . import fleet_catalog, fleet_dispatch, fleet_presence
-                leader = fleet_presence.endpoint(call, m['machine'], os.environ.get('HC_TERMINAL_ID'), caller=True)
-                if (not leader or is_worker() or leader['project_id'] != m['project_id'] or leader['cwd'] != m['cwd']
-                        or leader['profile'] != m['profile']
-                        or fleet_dispatch.assignment_leader(m['machine'], m['project_id'], m['assignment_id']) !=
-                        (leader['session_id'], leader['generation'])):
-                    raise TeamInputError('Resume from the original registered leader and approved profile.')
+                from . import fleet_catalog
                 fleet_catalog.validate(Path(m['home']), leader, m['route'])
                 fleet_catalog.verify_worker(Path(m['home']), m)
             if not is_agy(m) and m['omp_environment'] != _environment(m):
@@ -776,6 +792,7 @@ def resume(args):
             old = _observed(call, m)
             if not old or old['state'] != 'finished':
                 raise ValueError('The retained terminal changed during verification; do not resume.')
+            _launch_leader(call, m)
             with case_lock(directory.parent), case_lock(directory), bound_case(directory, active=True) as current:
                 live = evidence_path.lstat()
                 if (current != m or os.path.lexists(directory/'close-evidence.json')

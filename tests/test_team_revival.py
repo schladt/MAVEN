@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from tools import team_case as case, team_close, team_exit, team_launch as launch, team_revival as revival, team_work
+from tools import team_case as case, team_close, team_launch as launch, team_revival as revival, team_work
 from tools.address_local import handover, register_leader
 from tools.coordination import CoordinationBusy, project_binding_lock
 from tools.memory.boundary import save_private
@@ -109,7 +109,7 @@ class RevivalTests(unittest.TestCase):
                       fleet_launch=True, start_acknowledged=True, native_identity=identity)
         self.proof = {**identity, 'terminal': 't2', 'profile': 'fixture', 'session_id': self.worker,
                       'session_file': str(native), 'role': 'worker', 'cwd': str(self.root)}
-        self.enterContext(patch('tools.fleet_identity.observe', return_value=self.proof))
+        self.enterContext(patch('tools.fleet_identity.observe', side_effect=lambda pid, **kw: self.proof if pid == 102 else None))
         self.core.rows['t2'].update(name=self.m['name'], argv=['fixture'], labels=launch._labels(self.m))
         case.save_case(self.d, self.m)
         hello = {k: self.m[k] for k in ('schema', *team_work.IDS, 'machine', 'profile', 'cwd', 'terminal', 'observed_name',
@@ -212,10 +212,10 @@ class RevivalTests(unittest.TestCase):
         def intervene(method, terminal):
             if terminal == 't2':
                 self.core.on_call = None
-                source = team_exit.SOURCES[0]
                 with case.case_lock(self.d.parent):
-                    team_exit._set_hold(self.d, source, False)
-                    team_exit._set_hold(self.d, source, True)
+                    # A complete hold/release intervened before the final observation.
+                    case.private_create(self.d.parent, self.d.name + '.exit-holds.json',
+                                        dict(assignment_id=self.task, session_id=self.d.name, revision=2, sources=[]))
         self.core.on_call = intervene
         with self.assertRaisesRegex(case.TeamInputError, 'holds'):
             self.send()
@@ -384,6 +384,24 @@ class RevivalTests(unittest.TestCase):
         with self.assertRaisesRegex(case.TeamInputError, 'not in progress'):
             self.send()
         self.assertEqual(self.core.submissions, 0)
+
+    def test_handover_back_to_same_uuid_never_restores_input_authority(self):
+        successor = uid()
+        handover(self.home, 'machine', self.project, self.leader, successor)
+        handover(self.home, 'machine', self.project, successor, self.leader)
+        with self.assertRaisesRegex(case.TeamInputError, 'leader seat'):
+            self.send()
+        self.assertFalse(self.core.sent)
+        self.assertEqual(self.journal()['attempts'], [])
+
+    def test_shell_root_is_not_the_foreground_leader(self):
+        self.core.rows['t1'].update(pid=900, cwd=str(self.base), foreground={'pid': 101, 'cwd': str(self.root)})
+        self.caller = 102
+        with patch.dict(os.environ, HC_TERMINAL_ID='t2', MAVEN_ROLE='worker'):
+            self.assertEqual(self.send(self.leader)['status'], 'sent')
+            self.core.rows['t1']['foreground']['pid'] = 900
+            self.assertEqual(self.send(self.leader)['outcome'], 'endpoint_unavailable')
+        self.assertEqual([item['terminal'] for item in self.core.sent], ['t1'])
 
     def test_replaced_endpoint_and_leader_handover_do_not_inherit_membership(self):
         self.core.rows['t3']['created_ms'] += 1

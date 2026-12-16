@@ -16,7 +16,7 @@ from uuid import uuid4
 from team_home_fixture import configure_addresses
 from tools import team_launch as launch
 from tools import team_case as case
-from tools import fleet_identity, team_work
+from tools import address_local, fleet_identity, team_work
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.turn_memory import LocalApplication
@@ -31,7 +31,7 @@ class LaunchTests(TestCase):
         home = self.base / 'install'
         home.mkdir(mode=0o700)
         self.enterContext(patch.dict(os.environ, {'HOME': str(self.base), 'MAVEN_HOME': str(home),
-                                                 'MAVEN_ROLE': 'leader'}))
+                                                 'MAVEN_ROLE': 'leader'}, clear=True))
         save_private(self.cwd, '.maven/project.json', dict(root=str(self.cwd), project_id=self.project,
                      schema=2, instance_id=str(uuid4()), recovery_epoch=str(uuid4())))
         configure_addresses(home, self.cwd, 'test')
@@ -42,7 +42,6 @@ class LaunchTests(TestCase):
         brief.write_text('Review synthetic shape')
         self.args = SimpleNamespace(cwd=str(self.cwd), project=self.project, assignment=self.task, machine='fake-core',
                                     nickname='mac', slug=None, profile='sample', brief_file=str(brief), wait_seconds=0)
-        os.environ.pop('HC_TERMINAL_ID', None)  # Host shell must never identify a synthetic leader.
         self.layout = {'spaces': [{'id':'sp1', 'folder':str(self.cwd), 'tabs':[
             {'id':'tab1', 'name':'leader', 'root':{'id':'tab1', 'type':'row', 'children':[
                 {'id':'p1', 'type':'block', 'content':{'terminal':'t0'}}]}}]}]}
@@ -107,7 +106,7 @@ class LaunchTests(TestCase):
         entries = path.split(os.pathsep)
         self.assertTrue(all(os.path.isabs(entry) for entry in entries))
         self.assertEqual(len(entries), len(set(entries)))
-        self.assertTrue({'/opt/homebrew/bin', '/usr/bin', '/bin'} <= set(entries))
+        self.assertTrue({'/usr/bin', '/bin'} <= set(entries))
         for name in launch.REQUIRED_CLIS:
             expected = (self.maven_bin if name in ('omp', 'maven-fleet') else self.owner_bin) / name
             self.assertEqual(shutil.which(name, path=path), str(expected))
@@ -116,7 +115,84 @@ class LaunchTests(TestCase):
                                      '--session-dir', str(directory / 'sessions'), selector, target, '--no-title'])
         return entries
 
+    def registered(self, *, managed=False):
+        self.args.managed = managed
+        leader = dict(cwd=str(self.cwd), session_id=str(uuid4()), profile=self.args.profile, role='leader',
+                      instance=str(uuid4()), terminal='t0', pid=51, requests=[])
+        address_local.register_leader(self.base/'install', self.args.machine, self.project, leader['session_id'])
+        self.prior_rows['t0'] = dict(address='t0', pid=50, created_ms=5, cwd=str(self.base), state='live',
+                                     foreground=dict(pid=51, cwd=str(self.cwd)), labels={})
+        self.enterContext(patch.dict(os.environ, HC_TERMINAL_ID='t0', OMP_PROFILE=self.args.profile))
+        self.enterContext(patch('tools.fleet_presence._caller_pid', side_effect=lambda pid: pid == 51))
+        self.enterContext(patch('tools.team_revival._caller_pid', side_effect=lambda pid: pid in (50, 51)))
+        self.enterContext(patch.object(launch, '_process_start', return_value='now'))
+        self.enterContext(patch.object(fleet_identity, 'observe', side_effect=lambda pid, **kw: leader if pid == 51 else None))
+        if managed:
+            self.enterContext(patch('tools.fleet_dispatch.assignment_leader', return_value=(leader['session_id'], 0)))
+        return leader
+
+    def test_registered_foreground_leader_without_collective_can_release_its_project_worker(self):
+        self.args.machine, self.args.nickname = 'Compute-42', 'lab42'
+        leader = self.registered()
+        home = self.base/'install'
+        # Same session registered elsewhere must neither block this core nor confer its authority here.
+        address_local.register_leader(home, 'other-core', self.project, leader['session_id'])
+        successor = str(uuid4())
+        address_local.handover(home, self.args.machine, self.project, leader['session_id'], successor)
+        address_local.handover(home, self.args.machine, self.project, successor, leader['session_id'])
+        directory = Path(launch.spawn(self.args)['directory'])
+        m = case.load_case(directory)
+        self.assertEqual(m['revival_scope']['leader']['generation'], 2)
+        self.assertEqual(m['machine'], 'Compute-42')
+        proof = self.proof(m, self.native_session(m))
+        with patch.object(fleet_identity, 'observe', side_effect=lambda pid, **kw: {51: leader, 101: proof}[pid]):
+            self.assertEqual(self.worker_hello(directory)['status'], 'hello')
+            self.assertEqual(launch.status(SimpleNamespace(directory=directory))['waiting_for'], 'start_acknowledgement')
+            self.assertEqual(self.worker_hello(directory, wait=True)['status'], 'ready')
+        self.assertEqual(self.launched, 1)
+
+    def test_unrelated_seats_do_not_claim_a_manual_project(self):
+        home = self.base/'install'
+        address_local.register_leader(home, self.args.machine, str(uuid4()), str(uuid4()))
+        address_local.register_leader(home, 'other-core', self.project, str(uuid4()))
+        self.assertEqual(launch.spawn(self.args)['terminal'], 't1')
+        self.assertEqual(self.launched, 1)
+
+    def test_registered_seat_blocks_unrelated_manual_claim_before_staging(self):
+        address_local.register_leader(self.base/'install', self.args.machine, self.project, str(uuid4()))
+        with self.assertRaises(case.TeamInputError):
+            launch.spawn(self.args)
+        self.assertFalse((self.cwd/'.maven/team').exists())
+        self.assertEqual(self.launched, 0)
+
+    def test_managed_handover_during_placement_never_runs_or_places_a_worker(self):
+        leader = self.registered(managed=True)
+        plan = launch.team_placement.plan
+        def transfer(*a):
+            result = plan(*a)
+            original, successor = leader['session_id'], str(uuid4())
+            for before, after in [(original, successor), (successor, original)]:
+                address_local.handover(self.base/'install', self.args.machine, self.project, before, after)
+            return result
+        with patch.object(launch.team_placement, 'plan', side_effect=transfer):
+            held = launch.spawn(self.args)
+        self.assertEqual((held['state'], self.launched, self.version), ('prepared', 0, 1))
+        self.assertIn('seat generation', held['reason'])
+
+    def test_linux_user_tool_paths_and_herdr_endpoint_survive_a_minimal_environment(self):
+        for folder in ('.bun/bin', '.cargo/bin'):
+            (self.base/folder).mkdir(parents=True)
+        with patch.object(launch.sys, 'platform', 'linux'), patch.dict(os.environ, HC_SESSION='alternate', HC_SOCKET='/tmp/core.sock'):
+            launch.spawn(self.args)
+        env = next(c.kwargs['env'] for c in self.calls.call_args_list if c.args == ('terminal.run',))
+        paths = env['PATH'].split(os.pathsep)
+        self.assertNotIn('/opt/homebrew/bin', paths)
+        for folder in ('.bun/bin', '.cargo/bin'):
+            self.assertIn(str(self.base/folder), paths)
+        self.assertEqual((env['HC_SESSION'], env['HC_SOCKET']), ('alternate', '/tmp/core.sock'))
+
     def test_selected_omp_pins_model_effort_and_refuses_changed_live_identity(self):
+        self.registered(managed=True)
         self.args.route = dict(id='fixture', harness='omp', provider='example', model='example/alpha',
                                effort='high', profile='sample', executable=str(self.maven_bin/'omp'))
         directory = Path(launch.spawn(self.args)['directory'])
@@ -159,6 +235,7 @@ class LaunchTests(TestCase):
                 launch._live_identity(m, {'state':'live'})
 
     def test_interactive_agy_lost_launch_reply_pinned_hello_permission_hold_and_ack(self):
+        self.registered(managed=True)
         from tools import fleet_agy, fleet_agy_history
         home = self.maven_bin.parent.parent
         for path in (self.maven_bin/'python', self.owner_bin/'agy'):
@@ -191,9 +268,7 @@ class LaunchTests(TestCase):
         fleet_agy_history.record(directory, m, {**hook, 'hookEventName':'PostToolUse', 'result': json.dumps(context)})
         evidence = dict(pid=101, start='now', instance=str(uuid4()), conversation_id=conversation, session_file=str(path),
                         observed_name=None, terminal=m['terminal'], status='working', turn=0)
-        leader = dict(cwd=m['cwd'], project_id=m['project_id'], session_id=str(uuid4()), profile='sample', generation=1)
-        with patch.object(fleet_agy, 'live', return_value=evidence), patch('tools.fleet_presence.endpoint', return_value=leader), \
-                patch('tools.fleet_dispatch.assignment_leader', return_value=(leader['session_id'], 1)):
+        with patch.object(fleet_agy, 'live', return_value=evidence):
             self.assertEqual(self.worker_hello(directory)['status'], 'hello')
             self.assertEqual(case.private_read(directory, 'hello.json')['conversation_id'], conversation)
             with patch.dict(evidence, status='blocked'):

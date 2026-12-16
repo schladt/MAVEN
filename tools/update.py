@@ -24,13 +24,25 @@ _STATEFUL = frozenset(('AWS::RDS::DBCluster', 'AWS::RDS::DBInstance', 'AWS::Secr
 
 
 def _record_path(prefix: Path) -> Path | None:
-    matches = sorted(Path(prefix).glob('lib/python*/site-packages/maven_cloud_memory-*.dist-info/RECORD'))
+    # Some Linux builds use lib64; on others it is just a symlink to lib.
+    matches = [record for name in ('lib', 'lib64') if not (Path(prefix) / name).is_symlink()
+               for record in (Path(prefix) / name).glob('python*/site-packages/maven_cloud_memory-*.dist-info/RECORD')]
     return matches[0] if len(matches) == 1 else None
 
 
 def verify_fleet_launcher(home: Path) -> None:
     """Bind generated JavaScript to the selected wheel's exact console script, never PATH."""
-    from tools.harness import FLEET_BIN, _active_manifest, _launcher, _launcher_entry, _same_skill_receipt
+    from tools.harness import FLEET_BIN, _active_manifest, _same_skill_receipt
+
+    actual = _verify_wheel_launcher(home)
+    previous = _active_manifest(home).get('owned', {}).get(str(home / 'venv'), {}).get('bin/maven-fleet')
+    if previous and not _same_skill_receipt({'': actual}, {'': previous}):
+        raise ValueError(f'Modified fleet launcher preserved: {home / FLEET_BIN}. Inspect its installer receipt before updating.')
+
+
+def _verify_wheel_launcher(home: Path) -> dict:
+    """Check the new wheel before recording ownership, independently of the previous install."""
+    from tools.harness import FLEET_BIN, _launcher, _launcher_entry
     from tools.uninstall.common import checked_path
 
     venv = home / 'venv'
@@ -40,9 +52,6 @@ def verify_fleet_launcher(home: Path) -> None:
         raise ValueError(f'No unique installed MAVEN distribution for {target}; run the reviewed local update.')
     with _launcher(home, FLEET_BIN) as descriptor:
         actual = _launcher_entry(descriptor)
-    previous = _active_manifest(home).get('owned', {}).get(str(venv), {}).get('bin/maven-fleet')
-    if previous and not _same_skill_receipt({'': actual}, {'': previous}):
-        raise ValueError(f'Modified fleet launcher preserved: {target}. Inspect its installer receipt before updating.')
     scripts = configparser.ConfigParser(interpolation=None)
     try:
         scripts.read_string(checked_path(record.with_name('entry_points.txt')).read_text(encoding='utf-8'))
@@ -55,6 +64,7 @@ def verify_fleet_launcher(home: Path) -> None:
     if (scripts.get('console_scripts', 'maven-fleet', fallback=None) != 'tools.team_cli:main'
             or matches != [[relative, 'sha256=' + encoded, str(actual['size'])]]):
         raise ValueError(f'Fleet launcher does not match its installed wheel: {target}. Inspect the selected runtime.')
+    return actual
 
 
 def _record_digest(prefix: Path) -> str | None:
@@ -225,7 +235,8 @@ def local_report(home: Path, checkout: Path) -> dict:
                      if change.receipt.get('conflict'))
     metadata_current = _package_inputs_current(home, checkout)
     integrity_failures = _installed_integrity(home / 'venv')
-    if metadata_current and not integrity_failures and any(c.receipt['key'] == 'maven-fleet' for c in integrations):
+    if metadata_current and not integrity_failures and (
+            'tools/team_cli.py' in source or any(c.receipt['key'] == 'maven-fleet' for c in integrations)):
         try:
             verify_fleet_launcher(home)
         except (OSError, ValueError):

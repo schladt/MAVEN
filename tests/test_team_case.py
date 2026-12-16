@@ -73,6 +73,15 @@ class TeamCaseTests(unittest.TestCase):
         with self.assertRaisesRegex(case.TeamInputError, 'no longer claims'):
             case.load_case(directory)
 
+    def test_interrupted_agy_claim_preserves_native_defaults_and_session(self):
+        inputs = dict(brief='MAVEN-Team: {"required_clis":["jq"]}\nInspect inputs.', route={'harness': 'agy'})
+        with patch.object(case, '_claim_task', side_effect=OSError('interrupted')), self.assertRaises(OSError):
+            self.start(**inputs)
+        pending = next((self.root / '.maven/team' / self.task).iterdir())
+        directory, m = self.start(**inputs)
+        self.assertEqual(directory, pending)
+        self.assertEqual(case.load_case(directory)['required_clis'], ['hc', 'herdr-app', 'agy', 'maven-fleet', 'jq'])
+
     def test_interrupted_claim_cannot_drop_tools_from_pinned_brief(self):
         brief = 'MAVEN-Team: {"required_clis":["jq"]}\nReview synthetic data.'
         with patch.object(case, '_claim_task', side_effect=OSError('interrupted')), self.assertRaises(OSError):

@@ -205,8 +205,10 @@ class SDKCleanupTests(unittest.TestCase):
         for change in ({'native_identity': {'instance': fixture.uid()}}, {'terminal_created_at': 8},
                        {'launch_id': fixture.uid()}, {'assignment_id': fixture.uid()}):
             self.assertEqual(self.recover(**change)['status'], 'incomplete')
-        with patch.object(team_exit, 'active_holds', return_value=('nexus-mac-leader',)):
-            self.assertIn('hold', self.recover()['next_action'])
+        hold = dict(assignment_id=c.a, session_id=c.s, revision=1, sources=['audit-box-leader'])
+        team_case.private_create(c.d.parent, c.s + '.exit-holds.json', hold)
+        self.assertIn('hold', self.recover()['next_action'])
+        team_case.private_write(c.d.parent, c.s + '.exit-holds.json', dict(hold, revision=2, sources=[]))
         c.terminal = 'absent'
         self.assertEqual(self.recover()['status'], 'incomplete')
         c.terminal = 'finished'
@@ -214,6 +216,20 @@ class SDKCleanupTests(unittest.TestCase):
         self.assertIn('approvals', self.recover()['next_action'])
         c.removed.assert_not_called()
         self.assertTrue(c.session.is_file())
+
+    def test_returned_seat_cannot_commit_deletion_on_original_review(self):
+        c = self.c
+        c.prepare()
+        receipt = c.receipt.read_bytes()
+        successor = fixture.uid()
+        address_local.handover(c.home, c.m['machine'], c.p, self.leader, successor)
+        address_local.handover(c.home, c.m['machine'], c.p, successor, self.leader)
+        self.assertEqual(self.run_host('ok')['status'], 'incomplete')
+        self.assertEqual(json.loads((self.base / 'leases').read_text()), [])
+        self.assertEqual(c.receipt.read_bytes(), receipt)
+        self.assertFalse(self.calls.exists())
+        self.assertTrue(c.session.exists())
+        c.removed.assert_not_called()
 
     def test_incompatible_sdk_busy_child_unknown_and_nonshared_leases_preserve_everything(self):
         c = self.c

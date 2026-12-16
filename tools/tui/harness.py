@@ -142,7 +142,8 @@ def configure_harnesses(ui, home, *, ca_bundle=None, context=''):
                     available.append(name)
                 except ValueError as exc:
                     conflicts.append({'target': name, 'status': 'conflict', 'reason': str(exc)})
-            if available and set(destinations).issubset(available):
+            if available and not recorded['unresolved'] and all(
+                    name in available for name, _, _ in recorded['profiles']):
                 roots = list(recorded['skill_roots'])
             else:
                 # A custom skill directory in older receipts has no harness tag.
@@ -165,8 +166,11 @@ def configure_harnesses(ui, home, *, ca_bundle=None, context=''):
             launcher_repair = launcher_permission_plan(home, recorded=recorded_launcher)
             if launcher_repair is not None:
                 _launcher_owned(home, prior, launcher_repair)
-            if ca_bundle is None and os.environ.get('AWS_CA_BUNDLE'):
-                ca_bundle = Path(os.environ['AWS_CA_BUNDLE']).expanduser().absolute()
+            # The installer/activation snippet exports a matching trust bundle
+            # for all three clients. Do not promote an AWS-only override to MCP.
+            if ca_bundle is None and (ca := os.environ.get('AWS_CA_BUNDLE')) and all(
+                    os.environ.get(key) == ca for key in ('REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE')):
+                ca_bundle = Path(ca).expanduser().absolute()
             profile_options = dict(ca_bundle=ca_bundle, statusline=statusline and 'claude' in available, verify_launcher=True,
                                    paths={name: destinations[name] for name in available if name in destinations})
             changes = integration_plan(home, available, **profile_options)

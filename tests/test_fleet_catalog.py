@@ -114,7 +114,10 @@ esac
         saved = next((self.home / 'runtime').rglob('omp.json')).read_text()
         self.assertNotIn('synthetic-unit', saved)
         self.assertIn(sha256(b'anthropic\0opaque-fixture\0\0synthetic-unit\0').hexdigest(), saved)
-        self.assertEqual([o['route']['effort'] for o in result['options']], ['high', 'low'])
+        self.assertEqual([o['route']['effort'] for o in result['options'] if o['eligible']], ['high', 'low'])
+        local = next(o for o in result['options'] if o['model'] == 'apple/local')
+        self.assertFalse(local['eligible'])
+        self.assertIn('on-device', local['reason'])
 
     def test_qualified_manual_recheck(self):
         self.refresh()
@@ -182,7 +185,11 @@ esac
         directory = catalog._directory(self.home, self.seat)
         offer = catalog.manual_choices(self.home, self.seat, 'omp')
         self.assertEqual(offer, catalog.choices(self.home, self.seat))
-        routes = [o['route'] for o in offer['options']]
+        routes = [o['route'] for o in offer['options'] if o['eligible']]
+        other = next(o for o in offer['options'] if o['provider'] == 'other')
+        self.assertFalse(other['eligible'])
+        self.assertIsNone(other['pool'])
+        self.assertIn('provider', other['reason'])
         self.assertEqual({(r['model'], r['effort']) for r in routes}, {
             ('anthropic/fable', 'low'), ('anthropic/fable', 'high'), ('google-ai-ultra/pilot', 'high'),
             ('openai-codex/first', 'low'), ('openai-codex/first', 'high'), ('openai-codex/first', 'xhigh'),
@@ -223,7 +230,7 @@ esac
             self.assertEqual([c.args[2] for c in probe.call_args_list], ['omp', 'agy'])
             self.assertNotIn('private details', json.dumps(fresh))
             self.assertIn('agy', fresh['unavailable'])
-            self.assertEqual(offer['options'], [o for o in fresh['options'] if o['eligible']])
+            self.assertEqual(offer['options'], [o for o in fresh['options'] if o['harness'] == 'omp'])
             self.assertEqual(fresh['pin'], self.choices()['pin'])
             self.clock.return_value = NOW + 90000
             stale = self.choices()['options'][0]
@@ -316,10 +323,12 @@ esac
                                   'gemini-4-flash-low\tGemini 4 Flash (Low)\n'
                                   'claude-high\tClaude (High)\n')
         self.refresh()
-        self.assertEqual(self.choices()['options'], [])
+        self.assertFalse(any(o['eligible'] for o in self.choices()['options']))
         self.enroll()
         options = self.choices()['options']
-        self.assertEqual([o['route']['model'] for o in options], ['gemini-4-neon-high', 'gemini-4-neon-low'])
+        self.assertEqual([o['route']['model'] for o in options if o['eligible']],
+                         ['gemini-4-neon-high', 'gemini-4-neon-low'])
+        self.assertIn('label', next(o['reason'] for o in options if o['model'] == 'gemini-4-neon-medium'))
         route = options[1]['route']
         self.assertEqual((route['pool'], route['effort']), ('ultra-gemini', 'low'))
         catalog.validate(self.home, self.seat, route)
@@ -331,6 +340,94 @@ esac
         with self.assertRaises(ValueError):
             catalog.validate(self.home, self.seat, route)
         catalog.verify_agy_identity(self.home, worker, PIN, 'Ultra')
+
+    def test_twenty_native_variants_live_offline_and_upgrade(self):
+        self.agy()
+        families = {'gemini-neon': 'Gemini Neon', 'gemini-flash': 'Gemini Flash', 'claude': 'Claude',
+                    'gpt': 'GPT', 'other': 'Other'}
+        models = {f'{stem}-{effort}': f'{label} ({effort.title()})'
+                  for stem, label in families.items() for effort in ('low', 'medium', 'high', 'max')}
+        self.capture['models'] = 'ID\tDisplay Name\n' + ''.join(
+            f'{key}  {value}\r\n' if key.startswith('claude-') else f'{key}\t{value}\n'
+            for key, value in models.items())
+        self.assertEqual(self.refresh()['models'], 20)
+        self.assertEqual(len(self.cli('show')['options']), 20)
+        self.receipt['route']['model'] = 'gemini-neon-high'
+        self.receipt['status_model'] = models['gemini-neon-high']
+        self.enroll()
+        rows = self.choices()['options']
+        self.assertEqual({o['model'] for o in rows if o['eligible']},
+                         {model for model in models if model.startswith('gemini-neon-')})
+        for row in rows:
+            if not row['eligible']:
+                self.assertEqual(row['route'], {})
+                self.assertIsNone(row['pool'])
+                self.assertIsNone(row['account'])
+                self.assertIn('trial', row['reason'])
+        partner = self.capture['usage']['command']['data']['groups'][1]['buckets']
+        for bucket in partner:
+            bucket['reset_time'] = NOW + 300
+        self.refresh()
+        second = self.home / 'partner-readback'
+        save_private(second, dict(self.receipt, route=dict(self.receipt['route'], model='claude-high',
+                                                          pool='ultra-partner'), status_model=models['claude-high'],
+                                  metering=trial('ultra-partner')))
+        self.enrollment['presets'].append(dict(self.preset, id='partner', receipt=str(second)))
+        self.enroll()
+        offer = catalog.manual_choices(self.home, self.seat, 'agy')
+        self.assertEqual(offer['options'], self.cli('show')['options'])
+        rows = offer['options']
+        self.assertEqual(len({o['id'] for o in rows}), 20)
+        self.assertEqual({o['model'] for o in rows}, models.keys())
+        routes = {o['model']: o['route'] for o in rows if o['eligible']}
+        self.assertEqual(set(routes), {m for m in models if m.startswith(('gemini-neon-', 'claude-'))})
+        for model, route in routes.items():
+            self.assertEqual(route['pool'], 'ultra-partner' if model.startswith('claude-') else 'ultra-gemini')
+            catalog.validate(self.home, self.seat, route)
+            self.assertEqual(catalog.agy_status_model(self.home, self.worker(route)), models[model])
+        (self.home / 'agy').write_text('upgraded CLI')
+        with patch.object(catalog, '_acquire', return_value=(
+                catalog._agy(self.capture['models'], self.capture['usage'], NOW, PIN), NOW)) as probe:
+            upgraded = catalog.manual_choices(self.home, self.seat, 'agy')
+            probe.assert_called_once()
+        self.assertEqual(len(upgraded['options']), 20)
+        self.assertFalse(any(o['eligible'] for o in upgraded['options']))
+        self.assertIn('build', next(o['reason'] for o in upgraded['options'] if o['model'] == 'claude-low'))
+        with self.assertRaises(ValueError):
+            catalog.validate(self.home, self.seat, routes['claude-low'])
+
+    def test_failed_live_refresh_keeps_only_disabled_inventory(self):
+        self.agy()
+        self.refresh()
+        self.enroll()
+        route = self.choices()['options'][0]['route']
+        self.clock.return_value = NOW + 301
+        with patch.object(catalog, '_acquire', side_effect=ValueError('private failure')):
+            result = catalog.manual_choices(self.home, self.seat, 'agy')
+        self.assertEqual(result['options'], self.choices()['options'])
+        self.assertEqual({o['model'] for o in result['options']}, {'neon', 'claude'})
+        self.assertTrue(all(not o['eligible'] and o['refresh'] for o in result['options']))
+        self.assertNotIn('private failure', json.dumps(result))
+        with self.assertRaises(ValueError):
+            catalog.validate(self.home, self.seat, route)
+
+    def test_unsupported_and_ambiguous_omp_rows_do_not_hide_available_models(self):
+        self.capture['models']['models'].extend([
+            dict(provider='anthropic', id='duplicate', thinking=['low']),
+            dict(provider='anthropic', id='duplicate', thinking=['high']),
+            dict(provider='openai-codex', id='unsigned', thinking=None),
+            dict(provider='anthropic', id='unknown', thinking={}),
+        ])
+        self.refresh()
+        self.preset['id'] = 'omp-' + catalog.digest(['anthropic/fable', 'low'])
+        self.enroll()
+        rows = self.choices()['options']
+        self.assertEqual(len(rows), len({o['id'] for o in rows}))
+        self.assertEqual({o['effort'] for o in rows if o['eligible']}, {'low', 'high'})
+        disabled = {o['model']: o['reason'] for o in rows if not o['eligible']}
+        self.assertIn('Sign in', disabled['openai-codex/unsigned'])
+        for model in ('duplicate', 'unknown'):
+            self.assertIn('thinking', disabled['anthropic/' + model])
 
     def test_native_trial_refuses_unverified_first_launch_before_replacing_policy(self):
         self.agy()

@@ -26,7 +26,8 @@ def uid():
 class NativeAgyTests(TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
-        self.enterContext(patch.dict(os.environ, HOME=str(root), HC_SESSION='fixture', HC_SOCKET=str(root/'hc.sock')))
+        self.enterContext(patch.dict(os.environ, HOME=str(root), HC_SESSION='fixture', HC_SOCKET=str(root/'hc.sock'),
+                                     XDG_RUNTIME_DIR=str(root/'runtime')))
         self.cwd, self.home = root/'synthetic project', root/"Fleet's install"
         binary = root/'bin/agy'
         for p in [binary, self.home/'venv/bin/python']:
@@ -222,6 +223,7 @@ class NativeAgyTests(TestCase):
         self.assertNotIn('MAVEN_AGY_HERDR_HOME', child)
         self.assertEqual(child['HOME'], str(self.profile))
         self.assertEqual(child['HC_SESSION'], 'fixture')
+        self.assertEqual(child['XDG_RUNTIME_DIR'], str(self.profile/'runtime'))
         self.assertNotIn('GEMINI_API_KEY', child)
         self.assertTrue(case.private_read(self.directory, agy._record_name(m))['invalid'])
 
@@ -352,6 +354,14 @@ class NativeAgyTests(TestCase):
         with self.assertRaises(ValueError):
             agy.live(m, self.row)
 
+    def test_redirected_workspace_bridge_is_never_used_or_modified(self):
+        target = self.profile/'unrelated'
+        target.mkdir()
+        (self.cwd/'.agents').symlink_to(target)
+        with self.assertRaisesRegex(ValueError, 'workspace'):
+            agy.prepare(self.directory, self.m, self.path)
+        self.assertEqual(list(target.iterdir()), [])
+
     def test_conflicting_workspace_mcp_and_billing_override_prevent_launch(self):
         agents = self.cwd/'.agents'
         agents.mkdir()
@@ -410,6 +420,25 @@ class NativeAgyTests(TestCase):
             self.native.return_value = 'replacement'
             with self.assertRaises(ValueError):
                 agy.live(self.m, self.row)
+
+    def test_linux_pts_and_darwin_tty_share_the_same_foreground_proof(self):
+        for tty in ('pts/5', 'ttys004'):
+            with self.subTest(tty=tty), patch.object(wire, 'executable', return_value='/native/agy'), \
+                    patch.object(subprocess, 'run') as ps:
+                ps.side_effect = [SimpleNamespace(returncode=0, stdout=f'111 {tty} 111 111 Tue Dec 15 10:00:00 2026'),
+                                  SimpleNamespace(returncode=0, stdout=f'{tty} 111 111')]
+                self.assertEqual(self.native_process(112, 111, '/native/agy'), 'Tue Dec 15 10:00:00 2026')
+
+    def test_native_hook_accepts_only_a_verified_alias_of_the_assigned_root(self):
+        alias = self.profile/'project-alias'
+        alias.symlink_to(self.cwd)
+        self.hook.update(cwd=str(alias), workspacePaths=[str(alias)])
+        self.start()
+        self.assertEqual(self.worker.observe()['cwd'], str(self.cwd))
+        alias.unlink()
+        alias.symlink_to(self.profile)
+        with self.assertRaises(ValueError):
+            self.event('Stop', fullyIdle=True)
 
     def test_native_process_must_be_in_original_foreground_group_and_tty(self):
         child = '111 ttys004 111 111 stamp'
@@ -691,6 +720,8 @@ class NativeAgyTests(TestCase):
         earlier = case.private_read(self.directory, 'agy-history.json')
         self.stop()
         self.assertEqual(agy.verify_record(self.m)['session_file'], str(self.file))
+        with self.assertRaises(ValueError):
+            agy.verify_record(dict(self.m, terminal_created_at=9999))
         case.private_write(self.directory, 'agy-history.json', earlier)
         with self.assertRaisesRegex(ValueError, 'checkpoint'):
             agy.verify_record(self.m)

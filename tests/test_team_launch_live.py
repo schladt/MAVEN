@@ -156,7 +156,7 @@ class LiveSmoke(unittest.TestCase):
         self.assertEqual((listing['terminals'],listing.get('machines',[])),([],[]))
         machine = started['core']['id']
         def read_screen(address):
-            return hc_run('read','--lines','0',address,check=False).stdout[-4000:]
+            return hc_run('read','--lines','0',address,check=False).stdout
         def end_owned(address, labels):
             with launch._core(machine) as rpc:
                 try:
@@ -285,8 +285,11 @@ class LiveSmoke(unittest.TestCase):
                     with launch._core(machine) as rpc:
                         rpc('terminal.keys', terminal=address, keys=list(sequence))
                 def rendered(text):
-                    hc_run('wait',address,'--output',text,'--timeout','6',check=False)
+                    deadline = time.monotonic() + 8
                     screen = read_screen(address)
+                    while text not in screen and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                        screen = read_screen(address)
                     self.assertIn(text, screen, screen)
                     return screen
                 for text in ('/fleet', 'synthetic routing question /fleet config'):
@@ -296,10 +299,50 @@ class LiveSmoke(unittest.TestCase):
                     self.assertIn('OMP', menu)
                     keys('escape')
                     hc_run('wait', address, '--timeout', '4', check=False)
+                from tools import fleet_catalog
+                from tools.uninstall.common import save_private as save_capture
+                agy = bindir/'agy'
+                agy.write_text('#!/bin/sh\nexit 1\n')
+                agy.chmod(0o700)
+                capture = base/'model-list.json'
+                save_capture(capture, dict(scope=fleet_catalog._scope(seat), cli=fleet_catalog._cli('agy'),
+                             harness='agy', account_sha256='a'*64, observed_at=int(time.time()),
+                             models=''.join(f'discovered-{i}\tSynthetic {i}\n' for i in range(20)), usage={}))
+                fleet_catalog._refresh(install, seat, 'agy', capture)
+                keys(*editor_keys('/fleet'))
+                rendered('1/3 · Harness')
+                keys('down', 'enter')
+                model_menu = rendered('discovered-0')
+                self.assertIn('No matching verified Ultra trial', model_menu)
+                self.assertIn('1/20', model_menu)
+                self.assertNotIn(request, model_menu)
+                keys('escape')
+                hc_run('wait',address,'--timeout','4',check=False)
+                self.assertEqual(queue._settings(), (None, 0))
+                print('Native agy picker showed discovered models with a billing-evidence reason; no selection.')
                 keys(*editor_keys('synthetic routing question'))
                 rendered(f'Offline fixture turn finished {address}.')
                 self.assertEqual([i['request_id'] for i in queue.view('queue')['items']], [request])
                 print('Native settings: Esc cancelled both dialogs; unmarked question stayed local.')
+                # The offline leader never emits a tool call. A marked turn
+                # ending before a brief must keep its own recoverable ticket.
+                route = dict(id='fixture',harness='omp',provider='fixture',model='fixture/local',effort=None,
+                             pool='fixture',account='fixture')
+                with queue.write():
+                    db.execute('INSERT INTO fleet_settings VALUES (?,?,1)',(queue.settings_key,json.dumps(route)))
+                keys(*editor_keys('unsubmitted fixture /fleet'))
+                paused = rendered('Delegation paused before submission')
+                items = queue.view('queue')['items']
+                ticket, = [i for i in items if i['state'] == 'awaiting_brief']
+                self.assertNotIn(ticket['request_id'], paused)
+                self.assertNotIn('First use maven_fleet_intake', paused)
+                self.assertEqual(len(json.loads(hc_run('ls','--all').stdout)['terminals']), 1)
+                keys(*editor_keys('/fleet-pending'))
+                rendered('Deferred assignments')
+                keys('down', 'enter')
+                rendered('Resume preparing the brief')
+                keys('escape')
+                print('Marked intake remained resumable after an incomplete turn; no internal ID or worker launch.')
                 print('Isolated native conditional deletion API (not invoked):',
                       (home/f'conditional-sdk-{leader}-{address}').read_text())
             return

@@ -10,10 +10,10 @@ from uuid import uuid4
 
 from . import address_local, fleet_presence, team_policy
 from . import team_case as case, team_launch as launch, team_revival as revival, team_work as work
+from .address_names import canonical_name, machine_id
 from .coordination import CoordinationBusy
 from .reconcile_records import digest, record_uuid
 
-SOURCES = ('nexus-mac-leader', 'mcode-mac-leader')
 _RESERVED = object()
 _FAILURES = (*fleet_presence.UNAVAILABLE, AttributeError, CoordinationBusy)
 _RECOVERY = ('Keep the worker and evidence. Inspect the exact core, terminal, foreground OMP session and holds. '
@@ -25,16 +25,40 @@ def require(ok, message):
         raise case.TeamInputError(message)
 
 
+def _source(name):
+    if not isinstance(name, str):
+        return False
+    parts = name.rsplit('-', 2)
+    return len(parts) == 3 and name == canonical_name(parts[0], parts[1])
+
+
+def _issuer(m, seat):
+    return {'project_id': m['project_id'], 'machine': m['machine'], 'session_id': seat[0], 'generation': seat[1]}
+
+
+def _valid_issuer(value):
+    return (isinstance(value, dict) and record_uuid(value['project_id']) and machine_id(value['machine'])
+            and record_uuid(value['session_id']) and type(value['generation']) is int and value['generation'] >= 0)
+
+
 def _holds(directory):
     name = record_uuid(directory.name) + '.exit-holds.json'
     try:
         doc = case.private_read(directory.parent, name)
     except FileNotFoundError:
-        return {'assignment_id': record_uuid(directory.parent.name), 'session_id': directory.name, 'revision': 0, 'sources': []}
+        return {'assignment_id': record_uuid(directory.parent.name), 'session_id': directory.name,
+                'revision': 0, 'sources': [], 'issuers': {}}
     require(isinstance(doc, dict) and doc.get('assignment_id') == directory.parent.name and doc.get('session_id') == directory.name
             and type(doc.get('revision')) is int and doc['revision'] > 0 and isinstance(doc.get('sources'), list)
-            and all(s in SOURCES for s in doc['sources']) and doc['sources'] == sorted(set(doc['sources'])),
+            and all(_source(s) for s in doc['sources']) and doc['sources'] == sorted(set(doc['sources'])),
             'Inspect the original private hold record. Do not exit or clean up with unknown hold state.')
+    # Legacy stops carry only a name. Never infer a session from that label or
+    # silently convert an existing stop into one owned by the current caller.
+    if 'issuers' not in doc:
+        doc['issuers'] = dict.fromkeys(doc['sources'])
+    require(isinstance(doc['issuers'], dict) and doc['issuers'].keys() == set(doc['sources'])
+            and all(v is None or _valid_issuer(v) for v in doc['issuers'].values()),
+            'Inspect the original issuer receipts. Do not act on ambiguous holds.')
     return doc
 
 
@@ -43,69 +67,136 @@ def active_holds(directory):
     return tuple(_holds(directory)['sources'])
 
 
-def _set_hold(directory, source, release):
-    # Retain holds beside the close receipt. A late hold/release must not change
-    # files already pinned for purge or depend on the continued existence of those files.
-    if os.path.lexists(directory / 'manifest.json'):
-        with case.case_lock(directory):
-            case.load_case(directory)
-    else:
-        from . import team_close
-        from .turn_memory import LocalApplication
-        receipt = json.loads(case.private_bytes(directory.parent, directory.name + '.close.json', 32 * 1024 * 1024))
-        app = LocalApplication()
-        try:
-            team_close._binding(directory, app, receipt)
-        finally:
-            app.close()
-    doc = _holds(directory)
-    sources = set(doc['sources'])
-    if (source in sources) == release:
-        if release:
-            sources.remove(source)
+@contextmanager
+def _hold_case(directory):
+    # Holds live beside the receipt, not inside the tree pinned for purge.
+    with case.case_lock(directory.parent):
+        if os.path.lexists(directory / 'manifest.json'):
+            with case.case_lock(directory), case.bound_case(directory) as m:
+                yield m
         else:
-            sources.add(source)
-        doc.update(revision=doc['revision'] + 1, sources=sorted(sources))
+            from . import team_close
+            from .turn_memory import LocalApplication
+            receipt = json.loads(case.private_bytes(directory.parent, directory.name + '.close.json', 32 * 1024 * 1024))
+            with closing(LocalApplication()) as app:
+                yield team_close._binding(directory, app, receipt)
+
+
+def _set_hold(directory, args):
+    release = args.release_hold is not None
+    with _hold_case(directory) as m:
+        name = canonical_name(m['slug'], m['nickname'])
+        if release:
+            prior_holds = _holds(directory)
+    # Never challenge a live process under project, assignment or seat locks.
+    with launch._core(m['machine']) as call:
+        seat = _leader(call, directory, m, automatic=False, release=release)
+    require(seat, 'Record or release a hold from the registered leader for this project and machine.')
+    actor = _issuer(m, seat)
+    with _hold_case(directory) as current, _reservation(m, seat, False):
+        require(current == m, 'The assignment changed. Inspect the original worker and holds.')
+        doc = _holds(directory)
+        issuers = doc['issuers']
+        if release:
+            require(doc == prior_holds, 'The hold receipt changed. Inspect it and obtain the exact issuer’s release.')
+            source = args.release_hold
+            require(source in issuers, 'Select an exact outstanding issuer. Never infer a release.')
+            prior = issuers[source]
+            if prior is not None and prior != actor:
+                require(prior == dict(actor, generation=args.issued_generation)
+                        and prior['generation'] < actor['generation'],
+                        'Only the original issuing session can release this hold. After explicit handover back, '
+                        'verify the original instruction and supply --issued-generation from the hold receipt.')
+                doc.setdefault('returned_releases', []).append(
+                    dict(source=source, issued=prior, released_by=actor, revision=doc['revision'] + 1))
+            else:
+                require(args.issued_generation is None, 'Use --issued-generation only for a returned issuer.')
+            del issuers[source]
+        else:
+            require(args.hold is True or args.hold == name, 'Use --hold for your own registered project and machine only.')
+            if name in issuers:
+                return _held(doc)
+            issuers[name] = actor
+        doc.update(revision=doc['revision'] + 1, sources=sorted(issuers))
         case.private_write(directory.parent, directory.name + '.exit-holds.json', doc)
-    return {'status': 'hold' if sources else 'released', 'holds': sorted(sources), 'next_action':
-            'Stop. Wait for explicit release from every listed issuer.' if sources else
-            'Reassess the exact case. For a live worker obtain a new exit request and readiness; never replay attempted input.'}
+        if issuers:
+            return _held(doc)
+        return {'status': 'released', 'holds': [], 'next_action':
+                'Reassess the exact case. For a live worker obtain a new exit request and readiness; never replay attempted input.'}
 
 
-def _leader(call, directory, m, automatic):
+def _dispatch(m):
     from .fleet_dispatch import assignment_leader
+    if m.get('fleet_launch'):
+        return assignment_leader(m['machine'], m['project_id'], m['assignment_id'])
+
+
+def _staged(m):
+    if m.get('revival_scope'):
+        leader = m['revival_scope']['leader']
+        return leader['session_id'], leader.get('generation', 0)
+
+
+def _leader(call, directory, m, automatic, *, release=False):
     terminal = os.environ.get('HC_TERMINAL_ID')
     require(terminal != m.get('terminal'), 'Do not issue leader exit commands from the target worker terminal.')
-    original = assignment_leader(m['machine'], m['project_id'], m['assignment_id']) if m.get('fleet_launch') else None
-    if original is not None:
-        # The dispatcher pins the seat across a restart, unlike a staged revival
-        # endpoint, which deliberately pins the process that prepared the brief.
-        require(not team_policy.is_worker() and not os.environ.get('MAVEN_TEAM_DIRECTORY')
-                and not os.environ.get('MAVEN_MCP_TEAM_DIRECTORY'), 'Supervise this dispatch from its original leader.')
-        seat = fleet_presence.endpoint(call, m['machine'], terminal, caller=True)
-        require(seat and (seat['session_id'], seat['generation']) == original
-                and seat['project_id'] == m['project_id'] and seat['cwd'] == m['cwd'] and seat['profile'] == m['profile']
-                and (not m.get('revival_scope') or m['revival_scope']['leader']['session_id'] == original[0]),
-                'Use the original registered Fleet leader and seat generation for this assignment.')
-        return original
-    require(not automatic, 'Only an original Fleet dispatch can start automatic exit supervision.')
-    if m.get('revival_scope'):
+    original = _dispatch(m)
+    require(original or not automatic, 'Only an original Fleet dispatch can start automatic exit supervision.')
+    expected = original or _staged(m)
+    if not expected or release:
+        seat = fleet_presence.registered_seat(Path(m['home']), m['machine'], m['project_id'])
+        if not expected and not seat:
+            require(not m.get('route') and not os.environ.get('MAVEN_FLEET_INSTANCE'),
+                    'Use the registered leader for the exact project and machine, not a different Fleet session.')
+            return None  # An unclaimed, manually supervised assignment.
+        require(seat and (not expected or seat[0] == expected[0] and seat[1] >= expected[1]),
+                'Use the original registered leader of this assignment.')
+    else:
+        seat = expected
+    require(not team_policy.is_worker() and not os.environ.get('MAVEN_TEAM_DIRECTORY')
+            and not os.environ.get('MAVEN_MCP_TEAM_DIRECTORY'), 'Supervise this assignment from its registered leader.')
+    if not original and expected == seat:
         sender = revival._sender(call, directory, m)
         require(sender == m['revival_scope']['leader'], 'Use the original registered leader; never exit a worker from a partner terminal.')
+    else:
+        # Dispatch pins the seat across a restart; an unstaged manual worker
+        # may have a different profile but cannot belong to another project.
+        sender = fleet_presence.endpoint(call, m['machine'], terminal, caller=True)
+        require(sender and sender['role'] == 'leader' and sender['machine_id'] == m['machine']
+                and (sender['session_id'], sender['generation']) == seat and sender['session_id'] != m['session_id']
+                and sender['project_id'] == m['project_id'] and sender['cwd'] == m['cwd']
+                and (not original or sender['profile'] == m['profile'])
+                and (not m.get('revival_scope') or _staged(m) == expected),
+                'Use the original registered Fleet leader and seat generation for this assignment.')
+    return seat
+
+
+def _request_seat(m, request):
+    if 'leader' not in request:
+        # Old requests have a verifiable owner only when the assignment itself
+        # pins one. Never let a newly registered seat adopt manual readiness.
+        return _dispatch(m) or _staged(m)
+    leader = request['leader']
+    if leader is not None:
+        require(_valid_issuer(leader) and leader['project_id'] == m['project_id'] and leader['machine'] == m['machine'],
+                'Inspect the original exit request and registered leader.')
+        return leader['session_id'], leader['generation']
 
 
 @contextmanager
 def _reservation(m, seat, automatic):
-    if seat is None:
-        yield
-        return
     from .fleet_dispatch import _open
     # Exclude handover, including handover away and back, through the local
     # request/attempt fsync. Never hold the seat across a Herdr call.
     with closing(_open(Path(m['home']))) as db:
         db.execute('BEGIN IMMEDIATE')
-        require(address_local.seat_generation(db, m['machine'], m['project_id'], seat[0]) == seat[1],
-                'The Fleet leader seat changed. Preserve the worker and inspect the original assignment.')
+        if seat is None:
+            require(not db.execute('SELECT 1 FROM leaders WHERE machine=? AND project=?',
+                                   (m['machine'], m['project_id'])).fetchone(),
+                    'A registered leader must request fresh readiness for this project and machine.')
+        else:
+            require(address_local.seat_generation(db, m['machine'], m['project_id'], seat[0]) == seat[1],
+                    'The Fleet leader seat changed. Preserve the worker and inspect the original assignment.')
         if automatic:
             require(db.execute("SELECT 1 FROM workers WHERE machine=? AND project=? AND assignment=? AND session=? "
                                "AND number=? AND state='active'",
@@ -187,7 +278,7 @@ def _requested(m, request):
     return {'status': 'exit_requested', 'request_id': request['id'], 'terminal': m['terminal'], 'next_action': action}
 
 
-def _advance(args, directory, m, row, revision, task_pin, target, addendum):
+def _advance(args, directory, m, row, revision, task_pin, target, addendum, seat):
     """Local state transition only. No other result permits terminal input."""
     ready = args.command == 'ready-to-exit'
     checking = not ready and args.status
@@ -201,7 +292,8 @@ def _advance(args, directory, m, row, revision, task_pin, target, addendum):
             if not os.path.lexists(directory / work.OUTPUT_ADDENDUM):
                 case.private_create(directory, work.OUTPUT_ADDENDUM, addendum)
             m['reviewed_outputs_sha256'] = target['output_addendum_sha256']
-        request = {'id': str(uuid4()), 'target': target, 'task_sha256': task_pin, 'hold_revision': revision, 'phase': 'requested'}
+        request = {'id': str(uuid4()), 'target': target, 'task_sha256': task_pin, 'hold_revision': revision,
+                   'leader': _issuer(m, seat) if seat else None, 'phase': 'requested'}
         m['exit_request'] = request
         case.save_case(directory, m)
         return _requested(m, request)
@@ -231,7 +323,7 @@ def _advance(args, directory, m, row, revision, task_pin, target, addendum):
             'Wait for the exact worker’s ready-to-exit confirmation before attempting input.')
     if not checking:
         require(args.confirm_no_dialog and args.confirm_no_hold,
-                'Check both hold sources and confirm the regular OMP editor has focus with no dialog. Prompt text is not owner input.')
+                'Check all holds and confirm the regular OMP editor has focus with no dialog. Prompt text is not owner input.')
     require(state in ('idle', 'done') and turn == request['settled_turn']
             and _in_foreground(m, row, target),
             'The worker changed turns, is busy, or lost foreground. Do not type. Reassess and obtain fresh worker readiness.')
@@ -242,14 +334,15 @@ def _advance(args, directory, m, row, revision, task_pin, target, addendum):
                 'Verify no holds or dialogs. Supervise the exact native Antigravity exit in person, then use exit --verify. No keys sent.'}
     if checking:
         return {'status': 'ready_to_exit', 'request_id': request['id'], 'terminal': m['terminal'],
-                'report_sha256': target['report_sha256'], 'next_action': 'Check for both named holds and a dialog before issuing exit. No input was sent.'}
+                'report_sha256': target['report_sha256'], 'next_action': 'Check for holds and a dialog before issuing exit. No input was sent.'}
     request['phase'] = 'attempted'  # fsync BEFORE any terminal input, including a lost response.
     case.save_case(directory, m)
     return _RESERVED
 
 
 def _held(holds):
-    return {'status': 'hold', 'holds': holds['sources'], 'next_action': 'Stop the entire sequence. Wait for explicit release by every listed issuer.'}
+    return {'status': 'hold', 'holds': holds['sources'], 'issuers': holds['issuers'],
+            'next_action': 'Stop the entire sequence. Wait for explicit release by every listed issuer.'}
 
 
 def _sequence(args, directory, m, call, revision, task_pin, task_state):
@@ -264,6 +357,12 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
         args.status = True
     seat = None if ready else _leader(call, directory, m, automatic)
     observing = not ready and (args.verify or args.status and request and request['phase'] == 'attempted')
+    if request and not observing and (ready or not args.request and not args.review_output_pins):
+        issuer = _request_seat(m, request)
+        if ready:
+            seat = issuer
+        else:
+            require(issuer == seat, 'The supervising seat changed. Obtain a fresh leader request and readiness.')
     if observing and request:
         require(all(request['target'][k] == m.get(k) for k in (*work.IDS, 'terminal', 'terminal_created_at', 'machine', 'launch_id')),
                 'The requested launch generation changed. Reassess the original case; do not close a replacement.')
@@ -337,11 +436,9 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
             with case.exit_case(directory, observe=not ready and args.verify) as (current, pin, _), _reservation(m, seat, automatic):
                 require(current == m and pin == task_pin,
                         'The assignment, launch or request changed. Check exit --status; never replay attempted input.')
-                if not ready and not seat and m.get('revival_scope'):
-                    revival._leader(m, m['revival_scope']['leader'])
                 if observing:
                     return result
-                result = _advance(args, directory, m, row, revision, task_pin, target, addendum)
+                result = _advance(args, directory, m, row, revision, task_pin, target, addendum, seat)
                 if automatic and result['status'] == 'exit_requested':
                     result['peer'] = latest.get('observed_name')
                 if not notifying or result['status'] != 'exit_requested':
@@ -427,9 +524,11 @@ def _run(args):
         if not ready:
             require(args.accept_output_pins is None or args.request, 'Use --accept-output-pins only with --request.')
         _select(directory)
+        if not ready:
+            require(args.issued_generation is None or args.release_hold, 'Use --issued-generation only with --release-hold.')
+            if args.hold is not None or args.release_hold is not None:
+                return _set_hold(directory, args)
         with case.case_lock(directory.parent):
-            if not ready and (args.hold or args.release_hold):
-                return _set_hold(directory, args.hold or args.release_hold, bool(args.release_hold))
             holds = _holds(directory)
             if holds['sources']:
                 return _held(holds)
@@ -475,10 +574,11 @@ def register(subparsers):
     mode.add_argument('--review-output-pins', action='store_true', help='Preview the missing journal output pins for a published partial report; no exit or write.')
     leader.add_argument('--accept-output-pins', metavar='REVIEW_SHA256', help='With --request, accept only the exact reviewed legacy output addendum.')
     mode.add_argument('--verify', action='store_true', help='Read-only: only finished permits normal close.')
-    mode.add_argument('--hold', choices=SOURCES, help='Record a received stop from this source; do not infer release.')
-    mode.add_argument('--release-hold', choices=SOURCES, help='Relay an explicit release from this exact issuer; requires fresh readiness.')
+    mode.add_argument('--hold', nargs='?', const=True, metavar='ISSUER', help='Stop as this assignment’s registered leader. Optional exact canonical leader name.')
+    mode.add_argument('--release-hold', metavar='ISSUER', help='Explicitly release your own hold, or relay an exact legacy issuer’s release.')
+    leader.add_argument('--issued-generation', type=int, help='After handover back to the original session, confirm the original hold generation.')
     leader.add_argument('--confirm-no-dialog', action='store_true', help=revival.NO_DIALOG)
-    leader.add_argument('--confirm-no-hold', action='store_true', help='I checked for current Nexus and maven-code holds; neither has stopped this sequence.')
+    leader.add_argument('--confirm-no-hold', action='store_true', help='I checked all current holds and no issuer has stopped this sequence.')
     worker = subparsers.add_parser('ready-to-exit', help='Confirm one final published handback from inside the exact worker.')
     worker.add_argument('--directory', required=True)
     worker.add_argument('--request-id', required=True)

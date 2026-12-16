@@ -25,7 +25,8 @@ class HarnessIntegrationTests(unittest.TestCase):
         self.home = self.user / "instance with spaces ' and ; characters"
         self.home.mkdir(mode=0o700)
         self.fleet = install_fleet_launcher(self.home)
-        self.enterContext(patch.dict(os.environ, {'MAVEN_HOME': str(self.home)}))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.user), MAVEN_HOME=str(self.home),
+                                     PATH=str(self.user)))
         self.source = Path(__file__).resolve().parents[1]
         self.home_patch = patch.object(Path, 'home', return_value=self.user)
         self.home_patch.start()
@@ -128,6 +129,29 @@ class HarnessIntegrationTests(unittest.TestCase):
         self.assertEqual(current['value'], migrated)
         remove_integration(change.receipt)
         self.assertEqual(json.loads(config.read_text()), other)
+
+    def test_trust_change_refreshes_only_exact_owned_servers_and_keeps_worker_selectors(self):
+        import tomllib
+        first, second = self.user / 'old-ca.pem', self.user / 'new-ca.pem'
+        with patch.dict(os.environ, MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY='/fixture/assignment',
+                        HC_TERMINAL_ID='t123'):
+            self.apply(HARNESS_PATHS, ca_bundle=first)
+        codex = self.user / HARNESS_PATHS['codex'][0]
+        codex.write_text(codex.read_text() + 'startup_timeout_sec = 40\n')
+        before = codex.read_bytes()
+        changes = self.apply(HARNESS_PATHS, ca_bundle=second)
+        self.assertEqual([c.path for c in changes if c.receipt.get('conflict')], [codex])
+        self.assertEqual(codex.read_bytes(), before)
+        self.assertEqual(tomllib.loads(codex.read_text())['mcp_servers']['maven']['env']['AWS_CA_BUNDLE'], str(first))
+        for name in ('omp', 'claude', 'gemini', 'copilot'):
+            server = json.loads((self.user / HARNESS_PATHS[name][0]).read_text())['mcpServers']['maven']
+            self.assertEqual(server['env']['AWS_CA_BUNDLE'], str(second))
+            if name == 'omp':
+                self.assertEqual(server['args'][:-1], [
+                    'MAVEN_ROLE=${MAVEN_ROLE:-leader}', 'MAVEN_MCP_TEAM_DIRECTORY=${MAVEN_TEAM_DIRECTORY:-}',
+                    'MAVEN_MCP_TERMINAL_ID=${HC_TERMINAL_ID:-}'])
+                self.assertNotIn('/fixture/assignment', json.dumps(server))
+                self.assertNotIn('t123', json.dumps(server))
 
     def test_staged_install_and_machine_removal_for_all_five_clients(self):
         from tools.uninstall import local
@@ -536,6 +560,26 @@ class HarnessIntegrationTests(unittest.TestCase):
             self.assertIn('new guidance', (custom / profile / 'guidance.md').read_text())
             self.assertFalse((custom / profile / 'hooks.json').exists())
         self.assertFalse((self.user / '.codex').exists())
+
+    def test_tui_does_not_refresh_skills_of_unselected_multiple_profiles_or_inherit_aws_only_trust(self):
+        from tools.tui.harness import configure_harnesses
+        launcher = self.home / 'venv/bin/maven-mcp'
+        launcher.touch(mode=0o755)
+        skills = self.user / 'custom-skills'
+        record_installation(self.home, self.source, [], [], skill_roots=[skills])
+        for name in ('first', 'second'):
+            profile = self.user / name
+            self.apply(['omp'], paths={'omp': (profile / 'mcp.json', profile / 'AGENTS.md')})
+        ui = Mock()
+        ui.form.return_value = {name: name == 'claude' for name in HARNESS_PATHS}
+        ui.review.return_value = True
+        with patch.dict(os.environ, {'AWS_CA_BUNDLE': '/fixture/aws-only.pem'}, clear=True):
+            result = configure_harnesses(ui, self.home)
+        self.assertEqual(result['status'], 'written', result)
+        self.assertFalse(skills.exists())
+        self.assertTrue((self.user / HARNESS_PATHS['claude'][2] / 'maven/SKILL.md').is_file())
+        config = json.loads((self.user / HARNESS_PATHS['claude'][0]).read_text())
+        self.assertNotIn('AWS_CA_BUNDLE', config['mcpServers']['maven']['env'])
 
     def test_custom_profile_requires_explicit_configuration(self):
         for harness, variable in (('omp', 'OMP_PROFILE'), ('claude', 'CLAUDE_CONFIG_DIR'),

@@ -13,8 +13,8 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from tools import team_case as case, team_close as close, team_proposals
-from tools.address_local import worker_number
+from tools import fleet_presence, team_case as case, team_close as close, team_exit, team_proposals
+from tools.address_local import register_leader, worker_number
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
 from tools.reconcile_records import digest
@@ -242,7 +242,7 @@ class CloseCase(unittest.TestCase):
         self.artifacts.mkdir()
         refused()
         self.artifacts.rmdir()
-        with patch('tools.team_exit.active_holds', return_value=('nexus',)):
+        with patch('tools.team_exit.active_holds', return_value=('issuer',)):
             refused()
         file = self.d / 'close-evidence.json'
         snapshot = read_private(file)
@@ -915,6 +915,7 @@ class CloseCase(unittest.TestCase):
         emit('Stop', fullyIdle=True)
         case.private_create(self.d, fleet_agy._record_name(self.m),
                             dict(launch_id=self.m['launch_id'], session_id=self.s, terminal=self.m['terminal'],
+                                 terminal_created_at=self.m['terminal_created_at'],
                                  token_sha256=hashlib.sha256(b'synthetic').hexdigest(), closed=True,
                                  identity=self.m['native_identity'], native={}, conversation_id=native,
                                  history_sha256=hashlib.sha256((self.d/history.CHECKPOINT).read_bytes()).hexdigest()))
@@ -974,13 +975,38 @@ class CloseCase(unittest.TestCase):
         self.assertFalse(self.d.exists())
         self.assertEqual(self.output.read_bytes(), b'delivered')
 
-    def test_hold_after_review_stops_cleanup(self):
+    def test_hold_after_review_stops_cleanup_and_survives_purge_without_rewriting_receipt(self):
         self.prepare()
-        with patch('tools.team_exit.active_holds', return_value=('nexus-mac-leader',)):
+        parser = argparse.ArgumentParser()
+        team_exit.register(parser.add_subparsers(dest='command'))
+        def exit_command(*flags):
+            args = parser.parse_args(['exit', '--directory', str(self.d), *flags])
+            return args.run(args)
+        leader = uid()
+        register_leader(self.home, self.m['machine'], self.p, leader)
+        actor = dict(session_id=leader, role='leader', machine_id=self.m['machine'], project_id=self.p,
+                     generation=0, cwd=str(self.root), profile=self.m['profile'])
+        with (patch.object(close.team_launch, '_core'), patch.object(fleet_presence, 'endpoint', return_value=actor),
+              patch.dict(os.environ, MAVEN_TEAM_DIRECTORY='', MAVEN_MCP_TEAM_DIRECTORY='')):
+            receipt = self.receipt.read_bytes()
+            issuer, = exit_command('--hold')['holds']
             self.assertIn('on hold', self.invoke()['next_action'])
             self.assertTrue(self.d.exists())
             self.removed.assert_not_called()
-        self.assertEqual(self.invoke()['status'], 'cleanup_pending')
+            self.assertEqual(exit_command('--release-hold', issuer)['status'], 'released')
+            self.assertEqual(self.receipt.read_bytes(), receipt)
+            self.assertEqual(self.invoke()['status'], 'cleanup_pending')
+            self.native_delete()
+            self.assertEqual(self.invoke()['status'], 'closed')
+            self.assertFalse(self.d.exists())
+            closed = self.receipt.read_bytes()
+            self.assertEqual(exit_command('--hold')['holds'], [issuer])
+            with patch.dict(actor, project_id=uid()):
+                self.assertEqual(exit_command('--release-hold', issuer)['status'], 'blocked')
+            self.assertIn('on hold', self.invoke()['next_action'])
+            self.assertEqual(exit_command('--release-hold', issuer)['status'], 'released')
+            self.assertEqual(self.receipt.read_bytes(), closed)
+            self.assertEqual(self.invoke()['status'], 'closed')
 
     @patch.dict(os.environ, MAVEN_ROLE='worker')
     def test_resumable_holds_number_without_task_or_transcript_cleanup(self):

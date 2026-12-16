@@ -27,22 +27,24 @@ def setUpModule():
     # targets must have no symlink ancestors, even in a throwaway user profile.
     unittest.enterModuleContext(patch.object(tempfile, 'tempdir', str(Path(tempfile.gettempdir()).resolve())))
     test_home = unittest.enterModuleContext(tempfile.TemporaryDirectory())
-    unittest.enterModuleContext(patch.dict(os.environ, {'HOME': test_home, 'MAVEN_HOME': str(Path(test_home) / 'unused')}))
+    unittest.enterModuleContext(patch.dict(os.environ, HOME=test_home, MAVEN_HOME=str(Path(test_home) / 'unused'),
+                                           PATH=test_home))
 
 
 class InstallerTests(unittest.TestCase):
     def test_team_diagnostics_check_only_executables_on_path(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'PATH': directory}):
-            for present in ((), ('hc',), ('omp',), ('hc', 'omp')):
+            required = ('hc', 'omp', 'herdr-app')
+            for present in ((), ('hc',), ('omp',), ('hc', 'omp'), required):
                 with self.subTest(present=present):
-                    for cli in ('hc', 'omp'):
+                    for cli in required:
                         path = Path(directory) / cli
                         path.write_text('#!/bin/sh\n[ "$1" = --version ] && echo "tool v1.2.3"\n')
                         path.chmod(0o700 if cli in present else 0o600)
                     notice = install._team_cli_notice()
-                    missing = [cli for cli in ('hc', 'omp') if cli not in present]
+                    missing = [cli for cli in required if cli not in present]
                     for cli in present:
-                        self.assertIn(f'{cli}: v1.2.3', notice)
+                        self.assertIn(f'{cli}: found' if cli == 'herdr-app' else f'{cli}: v1.2.3', notice)
                     if missing:
                         self.assertIn('missing from PATH: ' + ', '.join(missing) + '.', notice)
                         self.assertIn('Ordinary MAVEN installation, updates and memory', notice)
@@ -52,7 +54,7 @@ class InstallerTests(unittest.TestCase):
                         self.assertIn('No machines or servers checked', notice)
 
     def test_unavailable_cli_version_does_not_block_or_expose_tool_output(self):
-        with patch.object(install.shutil, 'which', side_effect=['/test/hc', '/test/omp']), \
+        with patch.object(install.shutil, 'which', side_effect=['/test/hc', '/test/omp', None]), \
                 patch.object(install.subprocess, 'run', side_effect=[
                     subprocess.TimeoutExpired(['hc', '--version'], 2),
                     subprocess.CompletedProcess([], 1, stdout=b'private diagnostic')]):
@@ -60,13 +62,30 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('hc: version unknown, omp: version unknown', notice)
         self.assertNotIn('private diagnostic', notice)
 
+    def test_software_only_prerequisites_do_not_run_aws(self):
+        with patch.object(install.shutil, 'which', return_value='/fixture/tool'), \
+                patch.object(install.subprocess, 'run') as run, redirect_stdout(io.StringIO()):
+            install._prerequisites(require_aws=False)
+        run.assert_not_called()
+
+    def test_empty_or_relative_installation_environment_never_selects_the_working_directory(self):
+        with patch.dict(os.environ, MAVEN_HOME=''):
+            self.assertEqual(install._installation_home(None), Path.home() / '.maven')
+        with patch.dict(os.environ, MAVEN_HOME='relative'):
+            with self.assertRaisesRegex(ValueError, 'absolute'):
+                install._installation_home(None)
+            explicit = Path.home() / 'separate home'
+            self.assertEqual(install._installation_home(explicit), explicit)
+
     def test_installed_handoff_ignores_checkout_cwd_and_pythonpath(self):
         import venv
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             home, checkout = root / 'home', root / 'checkout'
             venv.EnvBuilder(with_pip=False).create(home / 'venv')
-            site = home / f'venv/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages'
+            site = Path(subprocess.check_output(
+                [home / 'venv/bin/python', '-I', '-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'],
+                text=True, timeout=15).strip())
             package = site / 'tools'
             package.mkdir()
             (package / '__init__.py').write_text('')
@@ -137,6 +156,31 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'exact guided reconciliation'):
                 install._runtime_intent(home, source, False)
 
+    def test_resume_accepts_only_the_journaled_wheel_replacement_before_final_ownership(self):
+        from tools.uninstall.local import record_installation
+        from tools.update import verify_fleet_launcher
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            checkout = home / 'source'
+            checkout.mkdir()
+            (checkout / 'pyproject.toml').write_text('[project]\nname="fixture"\n')
+            launcher = install_fleet_launcher(home)
+            (home / 'venv/pyvenv.cfg').touch()
+            record_installation(home, checkout, [home / 'venv'], [])
+            intent = install._runtime_intent(home, checkout, True)
+            with install._runtime_effect(intent, home, 'package installation'):
+                # Even an identical pip reinstall publishes a different inode.
+                replacement = launcher.with_suffix('.new')
+                replacement.write_bytes(launcher.read_bytes())
+                replacement.chmod(0o755)
+                replacement.replace(launcher)
+            with self.assertRaisesRegex(ValueError, 'Modified fleet launcher'):
+                verify_fleet_launcher(home)
+            self.assertEqual(install._runtime_intent(home, checkout, True)[0], intent[0])
+            launcher.write_text('unreviewed replacement')
+            with self.assertRaisesRegex(ValueError, 'exact guided reconciliation'):
+                install._runtime_intent(home, checkout, True)
+
     def test_uncertain_runtime_requires_review_and_continues_same_intent(self):
         from tools.uninstall.common import read_private
         with tempfile.TemporaryDirectory() as directory:
@@ -181,10 +225,13 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn(str(home / 'activate'), read_private(home / local.MANIFEST)['owned'])
 
     def test_package_source_excludes_stale_build_outputs_and_preserves_checkout(self):
+        from tools.update import _checkout_files, _packaging_inputs
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
-            for name in ('pyproject.toml', 'README.md', 'LICENSE'):
+            for name in ('README.md', 'LICENSE'):
                 (source / name).write_text('fixture')
+            (source / 'pyproject.toml').write_text(
+                '[tool.setuptools.package-data]\nmaven_resources = ["templates/skills/current/SKILL.md"]\n')
             for package in ('tools', 'maven_resources'):
                 (source / package).mkdir()
                 (source / package / '__init__.py').write_text('')
@@ -197,14 +244,16 @@ class InstallerTests(unittest.TestCase):
             current = source / 'maven_resources/templates/skills/current/SKILL.md'
             current.parent.mkdir(parents=True)
             current.write_text('current instructions')
-            with install._package_source(source) as first:
+            (current.parent / 'owner-note').write_text('not a distribution input')
+            with install._package_source(source, _checkout_files(source) | _packaging_inputs(source)) as first:
+                self.assertFalse((first / current.parent.relative_to(source) / 'owner-note').exists())
                 self.assertTrue((first / current.relative_to(source)).is_file())
                 self.assertFalse((first / 'build').exists())
                 self.assertFalse((first / metadata.name).exists())
                 self.assertFalse(any(first.rglob('retired')))
             self.assertFalse(first.exists())
             current.unlink()
-            with install._package_source(source) as second:
+            with install._package_source(source, _checkout_files(source) | _packaging_inputs(source)) as second:
                 self.assertFalse((second / current.relative_to(source)).exists())
             self.assertTrue(stale.is_file())
             self.assertTrue((metadata / 'SOURCES.txt').is_file())
@@ -428,7 +477,7 @@ with using(object()):
                     for name in HARNESS_PATHS:
                         options.extend(['--harness', name])
                     self.assertEqual(install.main(options), 1)
-                    self.assertIn('missing from PATH: hc, omp.', review.getvalue())
+                    self.assertIn('missing from PATH: hc, omp, herdr-app.', review.getvalue())
                     token = review.getvalue().split('--approve-harness-review ')[-1].split()[0]
                     self.assertFalse(home.exists())
                     self.assertFalse(staged.exists())
@@ -667,6 +716,19 @@ with using(object()):
             self.assertEqual(result, 1)
             self.assertFalse((root / 'instance').exists())
 
+    def test_staged_review_cannot_include_a_live_skill_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            user = Path(directory)
+            home, stage = user / 'instance', user / 'stage'
+            live = user / HARNESS_PATHS['omp'][2]
+            with patch.object(Path, 'home', return_value=user), patch.dict(os.environ, PATH=str(user)), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                result = install.main(['--local-only', '--home', str(home), '--harness', 'omp',
+                                       '--stage-harnesses', str(stage), '--skill-dir', str(live)])
+            self.assertEqual(result, 1)
+            self.assertIn('inside the inactive staging home', err.getvalue())
+            self.assertFalse(any(path.exists() for path in (home, stage, live)))
+
     def test_legacy_skill_cutover_requires_exact_unshared_ownership(self):
         from tools.uninstall.local import inventory
         with tempfile.TemporaryDirectory() as directory:
@@ -771,7 +833,7 @@ class HarnessFinishTests(unittest.TestCase):
         notice = f'Skipped skill root (conflict): {root}'
         ui.review.assert_called_once()
         self.assertIn(notice, ui.review.call_args.args[1].splitlines())
-        self.assertIn('missing from PATH: hc, omp.', ui.review.call_args.args[1])
+        self.assertIn('missing from PATH: hc, omp, herdr-app.', ui.review.call_args.args[1])
         self.assertEqual(ui.form.call_args.args[0], 'MAVEN setup result')
         self.assertIn(notice, ui.form.call_args.kwargs['description'].splitlines())
         self.assertIn(notice, terminal.getvalue().splitlines())

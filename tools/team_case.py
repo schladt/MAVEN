@@ -289,8 +289,8 @@ def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, 
             raise TeamInputError('Prepared brief changed; inspect the assignment before launching.')
         if claim is None:
             # An interrupted preparation has no immutable task claim to check yet.
-            from .team_launch import required_clis
-            if team_revival.brief_metadata(brief)[1] != required_clis(previous, fleet=True):
+            from .team_launch import is_agy, required_clis
+            if team_revival.brief_metadata(brief, agy=is_agy(previous))[1] != required_clis(previous, fleet=True):
                 raise TeamInputError('Prepared CLI requirements differ from the original brief; do not launch.')
             _claim_task(directory, previous)
         return directory, previous

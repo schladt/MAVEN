@@ -90,6 +90,8 @@ def _wiring(m):
     config = profile / '.gemini/config'
     _native_dir(config)
     workspace = Path(m['cwd']) / '.agents'
+    require(not os.path.lexists(workspace) or not workspace.is_symlink() and workspace.is_dir(),
+            'Preserve the redirected or malformed agy workspace configuration and defer this route.')
     expected = configuration(m['home'])
     for filename, data in expected.items():
         require(_native_json(config / filename, 65536) == data,
@@ -173,7 +175,7 @@ def prepare(directory, m, path, *, resume=False):
                 'The retained native agy conversation or binary changed; do not resume.')
     else:
         require(not m.get('conversation_id') and not m.get('session_file'))
-    herdr = {key: os.environ[key] for key in ('HC_SESSION', 'HC_SOCKET') if os.environ.get(key)}
+    herdr = {key: os.environ[key] for key in ('HC_SESSION', 'HC_SOCKET', 'XDG_RUNTIME_DIR') if os.environ.get(key)}
     m.update(worker_agy=binary, agy_binary=pin, session_dir=str(brain), agy_token=secrets.token_hex(32),
              agy_environment={'HOME': str(_profile(m)), 'PATH': path}, agy_herdr=herdr,
              fleet_launch=True, state='launching', start_acknowledged=False)
@@ -186,7 +188,7 @@ def environment(directory, m, path):
     herdr = m['agy_herdr']
     _check_history_root(m)
     require(directory == _directory(m) and m['agy_environment'] == {'HOME': str(Path.home()), 'PATH': path}
-            and herdr.keys() <= {'HC_SESSION', 'HC_SOCKET'} and m['launch_argv'] == _argv(m))
+            and herdr.keys() <= {'HC_SESSION', 'HC_SOCKET', 'XDG_RUNTIME_DIR'} and m['launch_argv'] == _argv(m))
     return {**m['agy_environment'], **herdr, 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
             'MAVEN_TEAM_DIRECTORY': str(directory), 'MAVEN_PROPOSAL_DIR': str(directory),
             'MAVEN_AGY_LAUNCH': m['launch_id'], 'MAVEN_AGY_TOKEN': m['agy_token']}
@@ -202,7 +204,8 @@ def _receipt(m):
     _check_history_root(m)
     proof = private_read(_directory(m), _record_name(m))
     require(isinstance(proof, dict) and proof.get('launch_id') == m['launch_id'] and proof.get('session_id') == m['session_id']
-            and proof.get('terminal') == m['terminal'] and proof.get('token_sha256') == hashlib.sha256(m['agy_token'].encode()).hexdigest()
+            and proof.get('terminal') == m['terminal'] and proof.get('terminal_created_at') == m['terminal_created_at']
+            and proof.get('token_sha256') == hashlib.sha256(m['agy_token'].encode()).hexdigest()
             and isinstance(proof.get('identity'), dict) and isinstance(proof.get('native'), dict))
     return proof
 
@@ -244,7 +247,7 @@ def verify_uninvoked(m):
     require(not proof.get('invalid') and not proof.get('closed') and evidence['returncode'] == 0
             and evidence['mcp'] is False and evidence['invoked'] is False
             and 0 <= evidence['stopped'] - evidence['observed'] <= MAX_AGE
-            and proof['terminal_created_at'] == m['terminal_created_at'] and m['launch_argv'] == _argv(m)
+            and m['launch_argv'] == _argv(m)
             and not any(m.get(k) for k in ('ever_ready', 'start_acknowledged', 'prior_launch', 'resume_boundary',
                                           'native_identity', 'session_file', 'conversation_id'))
             and not any(os.path.lexists(directory/name) for name in ('hello.json', 'report.json')),
@@ -275,8 +278,7 @@ def live(m, row, *, caller=False):
             and m['launch_argv'] == _argv(m) and str(_wiring(m)) == m['session_dir']
             and _binary(m) == (m['worker_agy'], m['agy_binary']))
     proof = _receipt(m)
-    require(not proof.get('closed') and not proof.get('invalid') and 'uninvoked' not in proof
-            and proof['terminal_created_at'] == m['terminal_created_at'])
+    require(not proof.get('closed') and not proof.get('invalid') and 'uninvoked' not in proof)
     identity = proof['identity']
     require(fg['pid'] in (pid, proof['native']['pid']) and identity['pid'] == pid and identity['start'] == _process_start(pid)
             and m.get('native_identity', identity) == identity)

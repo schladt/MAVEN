@@ -31,6 +31,20 @@ def registry():
         return machines, slugs
 
 
+def registered_seat(home, machine, project):
+    """Read only this project on this core; never initialize an unclaimed manual installation."""
+    from .fleet_dispatch import _open
+    home = Path(home)
+    try:
+        (home / 'runtime/addressing.sqlite3').lstat()
+    except FileNotFoundError:
+        return None
+    with closing(_open(home, read_only=True)) as db:
+        db.execute('BEGIN')
+        row = db.execute('SELECT session FROM leaders WHERE machine=? AND project=?', (machine, project)).fetchone()
+        return (row[0], address_local.seat_generation(db, machine, project, row[0])) if row else None
+
+
 def core_id(call):
     return machine_id(call('server.status')['core']['id'])
 
@@ -42,7 +56,8 @@ def process(row, address):
     foreground = row.get('foreground') or row
     pid = foreground['pid']
     require(type(pid) is int and pid > 1)
-    return pid, foreground['cwd']
+    # Some cores omit the duplicate cwd for a foreground terminal root.
+    return pid, foreground.get('cwd') or (row.get('cwd') if pid == row.get('pid') else None)
 
 
 def _caller(identity):
@@ -73,11 +88,13 @@ def endpoint(call, stable, terminal, *, caller=False):
         project = store.project_id
         label = store.selection['label']
         binding = digest([str(store.root), store.binding['instance_id'], store.binding['recovery_epoch']])
-    seat = _enrollment(instance_home(), project, session, 'leader')
-    require(seat and seat['machine_id'] == stable)
-    result = {**seat, 'profile': profile, 'cwd': cwd, 'terminal': terminal, 'created_ms': row['created_ms'],
+    seat = registered_seat(instance_home(), stable, project)
+    require(seat and seat[0] == session)
+    result = {'project_id': project, 'session_id': session, 'machine_id': stable, 'role': 'leader', 'generation': seat[1],
+              'profile': profile, 'cwd': cwd, 'terminal': terminal, 'created_ms': row['created_ms'],
               'pid': pid, 'start': start, 'instance': native['instance'], 'binding': binding, 'label': label}
-    result['generation'] = address_local.leader_generation(instance_home(), stable, project, session)
+    if where != cwd:
+        result['foreground_cwd'] = where  # Alias verified here, never resolved on the observing host.
     if caller:
         result['requests'] = native['requests']
         result['choices'] = native.get('choices', [])
@@ -85,7 +102,7 @@ def endpoint(call, stable, terminal, *, caller=False):
 
 
 def sender(call, stable, machines, *, leader_only=False):
-    require(stable in machines)
+    require(stable in machines and os.environ.get('MAVEN_ROLE') in (None, '', 'leader', 'worker'))
     if os.environ.get('MAVEN_ROLE') == 'worker':
         require(not leader_only)
         directory = Path(os.environ['MAVEN_TEAM_DIRECTORY'])
@@ -95,6 +112,7 @@ def sender(call, stable, machines, *, leader_only=False):
         if result.get('harness') != 'agy':
             _caller(result)
     else:
+        require(not os.environ.get('MAVEN_TEAM_DIRECTORY') and not os.environ.get('MAVEN_MCP_TEAM_DIRECTORY'))
         result = endpoint(call, stable, os.environ.get('HC_TERMINAL_ID'), caller=True)
         require(result)
     return {**result, 'nickname': machines[stable]['nickname']}
@@ -119,7 +137,7 @@ def worker(call, leader, directory, machine, session):
     from .team_exit import active_holds
     with case.case_lock(directory.parent), case.case_lock(directory), case.bound_case(directory, active=True) as m:
         require(not active_holds(directory) and m['state'] == 'ready' and m.get('start_acknowledged') is True
-                and m['machine'] == machine and (not leader or m['project_id'] == leader['project_id'])
+                and m['machine'] == machine and (not leader or m['project_id'] == leader['project_id'] and m['cwd'] == leader['cwd'])
                 and m['session_id'] == session and not os.path.lexists(directory / 'report.json')
                 and not os.path.lexists(directory / 'close-evidence.json'))
         hello = team_work._current_hello(case.private_read(directory, 'hello.json'), m)
@@ -127,18 +145,24 @@ def worker(call, leader, directory, machine, session):
         if 'revival_scope' in m:
             require(not case.private_read(directory, 'revival.json')['paused'])
     # Never wait on a socket or a child process holding task/case locks.
-    if leader:
-        from .fleet_dispatch import assignment_leader
-        original = assignment_leader(machine, m['project_id'], m['assignment_id'])
-        if original is not None:
-            require(original == (leader['session_id'], leader['generation']))
-        else:
-            staged = m.get('revival_scope', {}).get('leader')
-            require(staged and all(staged[k] == leader[k] for k in ('session_id', 'terminal', 'created_ms', 'pid', 'start')))
+    from .fleet_dispatch import assignment_leader
+    original = assignment_leader(machine, m['project_id'], m['assignment_id'])
+    staged = m.get('revival_scope', {}).get('leader')
+    if original is not None:
+        require(original == registered_seat(m['home'], machine, m['project_id']))
+        if leader:
+            require(original == (leader['session_id'], leader['generation']) and leader['profile'] == m['profile'])
+    else:
+        require('route' not in m)
+        if staged:
+            require((staged['session_id'], staged.get('generation', 0)) == registered_seat(m['home'], machine, m['project_id']))
+        if leader:
+            require(staged and all(staged[k] == leader[k] for k in ('session_id', 'terminal', 'created_ms', 'pid', 'start', 'profile'))
+                    and ('instance' not in staged or staged['instance'] == leader['instance']))
     row = launch._observed(call, m)
     observation = launch._live_identity(m, row, caller=leader is None)
-    foreground, _ = process(row, m['terminal'])
-    require(observation.get('instance') and observation['session_file'] == m['session_file']
+    foreground, where = process(row, m['terminal'])
+    require(launch.same_cwd(where, m['cwd']) and observation.get('instance') and observation['session_file'] == m['session_file']
             and row['pid'] == observation['pid'] and foreground == observation.get('foreground_pid', observation['pid']))
     seat = _enrollment(instance_home(), m['project_id'], session, 'worker')
     require(seat and seat['machine_id'] == machine and seat['assignment_id'] == m['assignment_id']

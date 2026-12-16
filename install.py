@@ -19,6 +19,15 @@ import sys
 import tempfile
 
 from uuid import UUID, uuid4
+
+# The installer imports tomllib and POSIX-only tools below. Diagnose older
+# system Python builds before importing anything that needs the new runtime.
+if sys.version_info < (3, 11):
+    raise SystemExit('Python 3.11 or newer is required. Install it, then rerun python3 install.py.')
+if sys.platform == 'win32':
+    raise SystemExit('Use Windows Subsystem for Linux; native Windows is not supported.')
+
+from tools.project import instance_home
 from tools.recovery import DEFAULT_NEXT_ACTION
 from tools.interaction import Field, OperationPaused, checkpoint, current, message, require, stage
 from tools.harness import (
@@ -55,8 +64,12 @@ def _no_symlink_parents(path: Path) -> None:
             raise ValueError(f'refusing symlink target: {parent}')
 
 
-
-
+def _installation_home(explicit: Path | None) -> Path:
+    home = explicit.expanduser().absolute() if explicit else instance_home()
+    if '..' in home.parts or home == Path(home.anchor):
+        raise ValueError('Select a private installation directory without parent traversal.')
+    _no_symlink_parents(home)
+    return home
 
 
 def _team_cli_notice() -> str:
@@ -78,31 +91,39 @@ def _team_cli_notice() -> str:
         except (OSError, subprocess.TimeoutExpired):
             pass  # Optional tooling cannot block ordinary installation.
         versions.append(f'{name}: {version}')
+    # herdr-app is also required on the worker PATH. Do not invoke a desktop
+    # application to check for it, or probe an optional provider CLI.
+    if shutil.which('herdr-app') is None:
+        missing.append('herdr-app')
+    else:
+        versions.append('herdr-app: found')
     notice = 'Optional team tools on PATH: ' + (', '.join(versions) or 'none') + '.'
     if missing:
         notice += (f' Team worker lifecycle unavailable: missing from PATH: {", ".join(missing)}. '
                    'Ordinary MAVEN installation, updates and memory do not require these tools. '
-                   'To use team workers, make both executables available on PATH in the terminal running MAVEN.')
-    return (notice + ' No machines or servers checked. Machine enrollment is optional: before saving a '
+                   'To use team workers, make the missing executables available on PATH in the terminal running MAVEN.')
+    return (notice + ' No machines or servers checked. The optional agy worker bridge is packaged, '
+            'not configured; personal agy settings are unchanged. Machine enrollment is optional: before saving a '
             'machine-directory entry, confirm the stable machine ID and its unique nickname with the owner.')
 
 
-def _prerequisites(require_aws: bool) -> None:
-    if sys.platform == 'win32':
-        raise ValueError('Use Windows Subsystem for Linux; native Windows is not supported.')
-    if sys.version_info < (3, 11):
-        raise ValueError('Python 3.11 or newer is required. Install it, then rerun python3 install.py.')
+def _check_python() -> None:
     missing = [name for name in ('venv', 'ensurepip') if importlib.util.find_spec(name) is None]
     if missing:
         raise ValueError(
             f'Python is missing {", ".join(missing)}. On Debian/Ubuntu install the venv package '
             'matching your Python (for example sudo apt install python3-venv), then rerun. '
             'On macOS use a complete Python installation from python.org or Homebrew.')
+
+
+def _prerequisites(require_aws: bool) -> None:
     _notify(f'Python {sys.version.split()[0]}: ready; venv and pip bootstrap available.')
     if shutil.which('git'):
         _notify('Git: available.')
     else:
         _notify('Git is not installed. Install Git for repository workflows, or choose a memory-only project.')
+    if not require_aws:
+        return
     aws = shutil.which('aws')
     version = None
     if aws:
@@ -114,11 +135,8 @@ def _prerequisites(require_aws: bool) -> None:
         notice = ('AWS CLI v2 version 2.32.0 or newer is required for aws login. '
                   'Install/update it from https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html '
                   '(macOS/Homebrew: brew install awscli), then rerun this installer.')
-        if require_aws:
-            raise ValueError(notice + ' Use --local-only only to install tools without configuring AWS.')
-        _notify(f'Not configured yet: {notice}')
-    else:
-        _notify(f'AWS CLI {".".join(map(str, version))}: ready.')
+        raise ValueError(notice + ' Use --local-only only to install tools without configuring AWS.')
+    _notify(f'AWS CLI {".".join(map(str, version))}: ready.')
 
 
 def _configure_ca(path: Path | None) -> Path | None:
@@ -136,8 +154,8 @@ def _configure_ca(path: Path | None) -> Path | None:
 def _private_file(path: Path) -> None:
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o600):
-        raise ValueError(f'{path} preserved: require an owner-owned regular file with mode 0600.')
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise ValueError(f'{path} preserved: require an owner-owned single-link regular file with mode 0600.')
 
 
 def _activation(home: Path, ca_bundle: Path | None) -> list[str]:
@@ -199,7 +217,15 @@ def _runtime_intent(home, source, owned):
             value['reconciliations'].append({'phase': value['applying'], 'before': value['inventory'], 'current': actual})
             value['inventory'] = actual
             save_private(path, value)
+        # pip may already have replaced the previous manifest's launcher. The
+        # exact pending inventory (or its guided reconciliation) now pins it.
+        if os.path.lexists(home / FLEET_BIN):
+            from tools.update import _verify_wheel_launcher
+            _verify_wheel_launcher(home)
         return path, value
+    if os.path.lexists(home / FLEET_BIN):
+        from tools.update import verify_fleet_launcher
+        verify_fleet_launcher(home)
     if target.exists() and not (target / 'pyvenv.cfg').is_file():
         raise ValueError(f'Existing non-venv target preserved: {target}')
     path = directory / (str(uuid4()) + '.json')
@@ -266,6 +292,7 @@ def main(argv=None) -> int:
     if args.claude_statusline and 'claude' not in args.harness:
         parser.error('--claude-statusline applies only together with --harness claude')
     try:
+        _check_python()
         # Bootstrap pip must inherit explicitly approved corporate trust settings.
         _configure_ca(args.ca_bundle)
         if args.local_only:
@@ -538,8 +565,7 @@ def _options(args):
     args.deployment_access = False
     while True:
         stage('Choose a task')
-        home = (args.home or Path(os.environ.get('MAVEN_HOME', '~/.maven'))).expanduser().absolute()
-        _no_symlink_parents(home)
+        home = _installation_home(args.home)
         existing = any((home / name).exists() for name in ('.env', 'venv', 'runtime/setup/state.json'))
         summary, pending, completed = _saved_installation(home) if existing else ('', None, False)
         ui.set_context('Local setup • No AWS identity verified yet • No cloud changes approved')
@@ -651,8 +677,7 @@ def _options(args):
            back=True)
         if selected is None:
             continue
-        chosen = Path(selected['home']).expanduser().absolute()
-        _no_symlink_parents(chosen)
+        chosen = _installation_home(Path(selected['home']))
         if (separate or task == 'new') and chosen.exists() and any(chosen.iterdir()):
             ui.review('Choose an unused installation folder',
                       'Creating a separate/new instance must not reuse existing settings or receipts. '
@@ -702,15 +727,16 @@ def _install_command(command):
 
 
 @contextlib.contextmanager
-def _package_source(source):
-    """Build from current distribution inputs, never stale checkout build/egg-info output."""
+def _package_source(source, inputs):
+    """Stage only the distribution inputs named by this installation intent."""
     with tempfile.TemporaryDirectory(prefix='maven-package-') as directory:
         clean = Path(directory)
-        for name in ('pyproject.toml', 'README.md', 'LICENSE'):
-            shutil.copy2(source / name, clean / name)
-        for name in ('tools', 'maven_resources'):
-            shutil.copytree(source / name, clean / name,
-                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        for name in inputs:
+            if Path(name).is_absolute() or '..' in Path(name).parts:
+                raise ValueError('Package inputs must stay within the selected checkout.')
+            target = clean / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / name, target)
         yield clean
 
 
@@ -725,15 +751,13 @@ def _install(args, handoff=None):
         team_notice = _team_cli_notice()
         if current() is None:
             _notify(team_notice)
-        home = args.home or Path(os.environ.get('MAVEN_HOME', '~/.maven')).expanduser()
-        home = home.expanduser().absolute()
-        _no_symlink_parents(home)
+        home = _installation_home(args.home)
         from tools.fleet_cutover import legacy_case_review
-        from tools.update import verify_fleet_launcher
+        from tools.update import _verify_wheel_launcher
         cases = getattr(args, 'legacy_case', [])
         with legacy_case_review(home, cases) as stopped_cases:
             if os.path.lexists(home / FLEET_BIN):
-                verify_fleet_launcher(home)
+                _verify_wheel_launcher(home)
         ca_bundle = _configure_ca(args.ca_bundle)
         source = Path(__file__).resolve().parent
         refresh = (getattr(args, 'refresh_integrations', False) and not
@@ -743,7 +767,7 @@ def _install(args, handoff=None):
             raise ValueError('No existing virtual environment at the selected home; nothing updated.')
         staging = getattr(args, 'stage_harnesses', None)
         integration_home = staging.expanduser().absolute() if staging else Path.home()
-        if staging and (integration_home == Path.home()
+        if staging and ('..' in integration_home.parts or integration_home == Path.home()
                         or any((integration_home / paths[0]).resolve() ==
                                (Path.home() / paths[0]).resolve() for paths in INTEGRATIONS.values())):
             raise ValueError('Staging must use an inactive directory, not the live user home.')
@@ -778,6 +802,8 @@ def _install(args, handoff=None):
         roots = (list(recorded['skill_roots']) if refresh else
                  [integration_home / HARNESS_PATHS[name] for name in args.harness if name not in custom]
                  + [path.expanduser().absolute() for path in args.skill_dir])
+        if staging and any('..' in root.parts or not root.is_relative_to(integration_home) for root in roots):
+            raise ValueError('With --stage-harnesses, every --skill-dir must be inside the inactive staging home.')
         selected_harnesses = sorted({name for name, _, _ in recorded['profiles']}) if refresh else list(args.harness)
         deferred = False
         require_stopped = bool(roots and not args.harness_stopped and not (staging and not args.skill_dir))
@@ -896,8 +922,6 @@ def _install(args, handoff=None):
         installation_locks.enter_context(_lock(home / 'runtime/registry.lock'))
         if installation_locks.enter_context(legacy_case_review(home, cases)) != stopped_cases:
             raise ValueError('Legacy worker registrations changed after review; review again before updating.')
-        if os.path.lexists(home / FLEET_BIN):
-            verify_fleet_launcher(home)
         if not deferred and (selected_harnesses or refresh) and plan_integrations() != integrations:
             raise ValueError('Harness configuration or ownership changed after review; re-plan before writing.')
         if pending_owned_skills(home, pending_targets) != pending_skills:
@@ -941,12 +965,13 @@ def _install(args, handoff=None):
             pip_ready = subprocess.run([str(python), '-I', '-m', 'pip', '--version'], capture_output=True, text=True)
             if pip_ready.returncode:
                 _install_command([str(python), '-I', '-m', 'ensurepip', '--upgrade'])
-            with _package_source(source) as package_source:
+            with _package_source(source, runtime_intent[1]['inputs']) as package_source:
                 packaged_inputs = {**_checkout_files(package_source), **_packaging_inputs(package_source)}
                 if packaged_inputs != runtime_intent[1]['inputs']:
                     raise ValueError('Package inputs changed after the original installation intent; restore them before retrying.')
                 package = str(package_source) + '[ui,mcp]'
                 _install_command([str(python), '-I', '-m', 'pip', 'install', '--upgrade', package])
+                _verify_wheel_launcher(home)
                 record_package_inputs(home, package_source)
             # pip derives entry-point mode from its umask; repair only reviewed owned launchers.
             launcher_repair = launcher_permission_plan(home)
@@ -961,6 +986,7 @@ def _install(args, handoff=None):
         activation = _activation(home, ca_bundle)
         # Skill and activation writes already have exact, per-file receipts; never re-inventory them.
         record_installation(home, source, [installation] if own_runtime else [], [],
+                            pinned={str(installation): runtime_intent[1]['inventory']},
                             cache_roots=new_caches, skill_roots=roots)
         from tools.uninstall.common import save_private
         runtime_intent[1]['completed'] = True

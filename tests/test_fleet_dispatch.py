@@ -114,6 +114,74 @@ class FleetDispatchTests(TestCase):
         team_case.private_write(directory.parent, m['session_id'] + '.close.json', receipt)
         address_local.worker_state(self.home, self.machine, self.project, m['assignment_id'], m['session_id'], 'closed')
 
+    def mark(self, request):
+        return self.call('intake','--request',request,'--configured',str(self.call('settings')['version']),
+                         '--prompt-digest','b'*64)
+
+    def test_interrupted_mark_durable_isolated_and_consumed_once(self):
+        saved = self.save_worker()
+        request = uid()
+        with self.assertRaises(team_case.TeamInputError):
+            self.mark(request)
+        self.seat['requests'] = [request]
+        ticket = self.mark(request)
+        self.assertEqual(self.mark(request), ticket)
+        retry = uid()
+        self.seat['requests'] = [retry]
+        with self.assertRaisesRegex(team_case.TeamInputError, 'already pending'):
+            self.mark(retry)
+        self.seat['requests'] = [request]
+        self.assertEqual(ticket['state'], 'awaiting_brief')
+        self.assertEqual(self.call('recover')['items'], [])
+        self.seat['instance'] = uid()
+        self.assertEqual(self.call('queue')['items'], [ticket])
+        with patch.dict(self.seat, profile='other'):
+            self.assertEqual(self.call('queue')['items'], [])
+            with self.assertRaises(team_case.TeamInputError):
+                self.call('queue','--request',request)
+        self.spawn.assert_not_called()
+        def submit():
+            return self.call('dispatch','--request',request,'--origin','owner','--configured',str(saved['version']),
+                             data=dict(title='Explicit request',brief='Only the original scope.'))
+        self.assertEqual(submit()['status'], 'ready')
+        self.assertTrue(submit()['duplicate_request'])
+        self.assertEqual([x['state'] for x in self.call('queue')['items']], ['ready'])
+        with self.assertRaises(team_case.TeamInputError):
+            self.mark(request)
+        self.spawn.assert_called_once()
+
+    def test_cancelled_ticket_and_followup_cannot_become_new_work(self):
+        active = self.dispatch()
+        version = str(self.call('settings')['version'])
+        for action in ('cancel','followup'):
+            request = uid()
+            self.seat['requests'] = [request]
+            ticket = self.mark(request)
+            if action == 'cancel':
+                self.assertEqual(self.pick(ticket,None)['state'],'cancelled')
+            else:
+                self.assertEqual(self.call('intake','--request',request,'--assignment',active['assignment_id'])['session_id'],
+                                 active['session_id'])
+            with self.assertRaises(team_case.TeamInputError):
+                self.call('intake','--request',request,'--assignment',active['assignment_id'])
+            with self.assertRaises(team_case.TeamInputError):
+                self.call('dispatch','--request',request,'--origin','owner','--configured',version,
+                          data=dict(title='Replay',brief='Do not dispatch'))
+        self.spawn.assert_called_once()
+
+    def test_picker_surfaces_unqualified_models_but_never_saves_them(self):
+        catalog = self.offer(None,None)
+        catalog['options'] += [dict(id=str(i), model=f'other-{i}', harness='agy', eligible=False,
+                                   label='Unknown pool', reason='No matching trial', route={}) for i in range(20)]
+        with patch.object(fleet.fleet_catalog,'manual_choices',return_value=catalog):
+            settings = self.call('settings','--harness','agy')
+            self.assertEqual(settings['options'], [])
+            self.assertEqual({x['model'] for x in settings['unavailable']}, {f'other-{i}' for i in range(20)})
+            self.seat['choices'] = [dict(request=fleet._SETTINGS_REQUEST,revision=settings['revision'],preset='7')]
+            with self.assertRaises(team_case.TeamInputError):
+                self.call('settings','--harness','agy','--revision',str(settings['revision']),'--preset','7')
+            self.assertIsNone(self.call('settings')['current'])
+
     def test_deferred_request_can_pick_new_native_preset_once(self):
         self.configured = False
         request = uid()

@@ -225,6 +225,9 @@ class Worker:
         require(data['hookEventName'] == op)
         self.check = 'working directory'
         require(launch.same_cwd(data['cwd'], m['cwd']))
+        # Herdr and native callbacks may use different spellings of the
+        # same macOS directory. Project only the verified canonical root.
+        data['cwd'] = m['cwd']
         self.check = 'workspace paths'
         require(isinstance(data['workspacePaths'], list) and len(data['workspacePaths']) == 1
                 and launch.same_cwd(data['workspacePaths'][0], m['cwd']))

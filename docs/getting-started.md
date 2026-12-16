@@ -275,7 +275,8 @@ Home is an optional, per-machine selection for personal knowledge and cross-proj
 `python3 install.py --local-only` installs local tools without invoking cloud setup.
 Use it for a package-only installation; downloads still require network access or an
 appropriate package cache, and it does not establish cloud readiness. `--home PATH`
-chooses another private home, and `--harness NAME`
+chooses another private home. If set, `MAVEN_HOME` must be an absolute path;
+an empty value uses `~/.maven`, never the working directory. `--harness NAME`
 selects a harness (repeat for several). `--skill-dir PATH` explicitly selects a custom
 destination. Prefer closing the affected harnesses before updating them. Only pass
 `--harness-stopped` if they are actually stopped. Running clients keep their loaded
@@ -283,9 +284,10 @@ skills and can overwrite configuration when they save; restart them and verify
 discovery after the update. Conflicting files are preserved and reported.
 Start a new harness afterward to discover the `maven` skill.
 
-The installer ships one [MAVEN skill](../maven_resources/templates/skills/maven/SKILL.md) with four local procedures: **maven project**, **maven reconcile**, **maven secrets** and **maven update**. Ask in plain language; these are not shell commands. Edited or shared copies are preserved. A client-launched stdio MCP entry and standing guidance complement the skill. Review conflicts rather than overwriting unrelated configuration. See the [integration matrix](integrations.md#harness-capability-matrix); hosted clients are not covered by local stdio installation.
+The installer ships one [MAVEN skill](../maven_resources/templates/skills/maven/SKILL.md) covering project selection, reconcile, secrets, updates, addressing and Fleet. Ask for project or memory work in plain language; use `/fleet` only for explicit delegation. Edited or shared copies are preserved. A client-launched stdio MCP entry and standing guidance complement the skill. Review conflicts rather than overwriting unrelated configuration. See the [integration matrix](integrations.md#harness-capability-matrix); hosted clients are not covered by local stdio installation.
 
 To stage selected integrations without live writes, use `--stage-harnesses PATH`.
+Keep any explicit skill destination inside that inactive directory.
 For custom profiles, pair `--harness-config NAME=ABSOLUTE_FILE` with
 `--harness-context NAME=ABSOLUTE_FILE` and `--skill-dir PATH`. A headless `--local-only` change first prints the planned writes and review digest. Review, then repeat with `--approve-harness-review SHA256` using that digest. Restart affected clients to load the new guidance and tools.
 
@@ -377,7 +379,7 @@ resource disposal requires separate review and approval.
 
 ## Existing-instance upgrade
 
-Ask **“Update MAVEN”** or choose **Update MAVEN** in `python3 install.py`. The [update procedure](../maven_resources/templates/skills/maven/references/update.md) describes the resumable operation. Review the selected checkout and installation, run any local software handoff in a separate terminal, then restart the affected harness and resume the same operation. Installation updates preserve modified or shared skills rather than replacing them silently.
+Ask **“Update MAVEN”** or choose **Update** in `python3 install.py`. Select **Update local software only** to refresh the installed package and recorded integrations without AWS sign-in. A headless refresh uses `python3 install.py --local-only --home "$MAVEN_HOME" --refresh-integrations` after activation, followed by the same command with the reviewed digest. A package-only reinstall does not refresh the OMP extension. The [update procedure](../maven_resources/templates/skills/maven/references/update.md) describes the resumable operation. Review the selected checkout and installation, run any local software handoff in a separate terminal, then restart the affected harness and resume the same operation. Installation updates preserve modified or shared skills rather than replacing them silently.
 
 If any skill file has been edited, replaced, or is shared, the installer names the skipped skill folder and leaves its whole bundle alone. Review the listed conflict before retrying; reinstalling the software does not resolve it. A filesystem device-number change alone does not block an update.
 

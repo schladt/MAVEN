@@ -422,6 +422,12 @@ def _text_change(path: Path, body: str, *, toml=False, prior: dict | None = None
     block = _block(body, toml=toml)
     if prior and text.count(prior['value']) != 1:
         raise ValueError(f'Installer-owned MAVEN block differs or is missing; preserved: {path}')
+    if toml:
+        servers = tomllib.loads(text).get('mcp_servers', {})
+        if not isinstance(servers, dict):
+            raise ValueError(f'Expected a TOML mcp_servers table; preserved: {path}')
+        if prior and servers.get('maven') != tomllib.loads(prior['value'])['mcp_servers']['maven']:
+            raise ValueError(f'Existing MAVEN MCP table differs; preserved: {path}')
     if 'MAVEN BEGIN' in text or 'MAVEN END' in text:
         if text.count('MAVEN BEGIN') != 1 or text.count('MAVEN END') != 1:
             raise ValueError(f'Existing MAVEN guidance differs; preserved: {path}')
@@ -437,14 +443,14 @@ def _text_change(path: Path, body: str, *, toml=False, prior: dict | None = None
             if toml:
                 receipt['server'] = tomllib.loads(after.decode())['mcp_servers']['maven']
             return Change(path, before, after, receipt)
-        if toml and tomllib.loads(text).get('mcp_servers', {}).get('maven') != tomllib.loads(body)['mcp_servers']['maven']:
+        if toml and servers.get('maven') != tomllib.loads(body)['mcp_servers']['maven']:
             raise ValueError(f'Existing MAVEN MCP table differs; preserved: {path}')
         receipt = {'path': str(path), 'format': 'text-block', 'key': 'maven',
                    'value': block, 'created': False, 'owned': False}
         if toml:
             receipt['server'] = tomllib.loads(body)['mcp_servers']['maven']
         return Change(path, before, before, receipt)
-    if toml and 'maven' in tomllib.loads(text).get('mcp_servers', {}):
+    if toml and 'maven' in servers:
         raise ValueError(f'Existing MAVEN MCP configuration preserved: {path}')
     # Own the separator too, so removing the block restores the original bytes.
     value = ('\n' if text and not text.endswith('\n') else '') + block
@@ -855,18 +861,23 @@ def _mcp_change(home, harness, path, ca_bundle, receipts):
     ca_keys = ('AWS_CA_BUNDLE', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE')
     text = receipts.get((str(path), 'text-block', 'maven'))
     entry = receipts.get((str(path), 'json-entry', 'maven'))
-    prior = text or entry or {}
-    old_env = (prior.get('server') or prior.get('value') or {}).get('env', {})
+    if text:
+        prior = text.get('server') or tomllib.loads(text['value'])['mcp_servers']['maven']
+    else:
+        prior = entry['value'] if entry else {}
+    old_env = prior.get('env', {})
     original = old_env.get(ca_keys[0])
-    if ca_bundle is not None:
-        environment.update(dict.fromkeys(ca_keys, str(ca_bundle)))
-    elif isinstance(original, str) and all(old_env.get(key) == original for key in ca_keys):
+    if isinstance(original, str) and all(old_env.get(key) == original for key in ca_keys):
         environment.update(dict.fromkeys(ca_keys, original))
+    previous_env = environment
+    if ca_bundle is not None:
+        environment = {**environment, **dict.fromkeys(ca_keys, str(ca_bundle))}
     if any('$' in value or '\n' in value or '\r' in value for value in environment.values()):
         raise ValueError('Integration paths must be literal, without environment interpolation or newlines')
     server = {'command': str(home / 'venv/bin/maven-mcp'), 'args': [], 'env': environment}
     if harness in ('claude', 'omp'):
         server['type'] = 'stdio'
+    predecessors = ()
     if harness == 'omp':
         # OMP expands argv during discovery and keys shared stdio processes by argv.
         # Unlike config env values, arguments undergo no !command or secret lookup.
@@ -882,9 +893,9 @@ def _mcp_change(home, harness, path, ca_bundle, receipts):
     elif harness == 'copilot':
         server.update(type='local', tools=['*'])
     if harness == 'codex':
-        body = '[mcp_servers.maven]\ncommand = ' + json.dumps(server['command'])
+        body = '[mcp_servers.maven]\ncommand = ' + json.dumps(server['command'], ensure_ascii=False)
         body += '\nargs = []\nenv = { ' + ', '.join(
-            json.dumps(key) + ' = ' + json.dumps(value) for key, value in environment.items()) + ' }'
+            json.dumps(key) + ' = ' + json.dumps(value, ensure_ascii=False) for key, value in environment.items()) + ' }'
         return _text_change(path, body, toml=True, prior=text)
     before = _read(path)
     value = _json(before)
@@ -897,7 +908,8 @@ def _mcp_change(home, harness, path, ca_bundle, receipts):
     if 'maven' in servers:
         if servers['maven'] == server:
             return Change(path, before, before, {**receipt, 'owned': False})
-        if not (harness == 'omp' and entry and entry.get('owned', True) and entry['value'] in predecessors):
+        if not (entry and entry.get('owned', True) and any(
+                entry['value'] == {**known, 'env': previous_env} for known in (server, *predecessors))):
             raise ValueError(f'Existing MAVEN MCP entry differs; preserved: {path}')
         receipt.update(created=entry.get('created', False), created_container=entry.get('created_container', False))
     servers['maven'] = server
