@@ -256,11 +256,13 @@ def _live_turn(m, row):
             'The live native session is not the original acknowledged worker.')
     foreground = (row.get('foreground') or {}).get('pid')
     agy = launch.is_agy(m)
-    require(foreground == (live['native_pid'] if agy else live['pid']),
+    # The native probe verifies both the supervisor and its child. Herdr can
+    # report either process as foreground for the same bound agy conversation.
+    require(foreground == (live['foreground_pid'] if agy else live['pid']),
             'The native worker is not in the foreground. Do not type.')
     if agy:
-        require(live['foreground_pid'] == foreground and live['active_child'] is False
-                and live['status'] in ('idle', 'done') and type(live['turn']) is int and live['turn'] >= 0,
+        require(live['active_child'] is False and live['status'] in ('idle', 'done')
+                and type(live['turn']) is int and live['turn'] >= 0,
                 'Wait for native Antigravity to have no work or permission dialog pending. Do not type.')
         return row['turn'], live['turn'], foreground
     return row['turn'], foreground

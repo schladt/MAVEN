@@ -134,6 +134,7 @@ class NativeAgyTests(TestCase):
         self.assertEqual(settings['toolPermission'], 'proceed-in-sandbox')
         self.assertIs(settings['enableTerminalSandbox'], True)
         self.assertFalse(settings['useG1Credits'])
+        self.assertEqual(settings['permissions'], {'allow': ['mcp(maven/maven_context)']})
         self.assertEqual(self.env['MAVEN_ROLE'], 'worker')
         self.assertEqual(self.env['HOME'], str(self.profile))
         self.assertEqual(self.env['MAVEN_AGY_TOKEN'], intent['agy_token'])
@@ -285,16 +286,29 @@ class NativeAgyTests(TestCase):
 
     def test_personal_settings_are_preserved_and_unsafe_configuration_holds(self):
         settings = self.cli/'settings.json'
+        permissions = {'allow': ['mcp(maven/maven_context)'], 'ask': ['mcp(maven/*)'], 'deny': ['command(rm)']}
         case.private_create(self.cli, settings.name, {'theme': 'personal', 'statusLine': {'enabled': False},
                                                       'agentMode': 'auto', 'enableTerminalSandbox': True,
                                                       'toolPermission': 'proceed-in-sandbox',
-                                                      'trustedWorkspaces': [str(self.profile)]})
+                                                      'trustedWorkspaces': [str(self.profile)], 'permissions': permissions})
         original = settings.read_bytes()
         agy.prepare(self.directory, self.m, self.path)
         self.assertEqual(settings.read_bytes(), original)
         argv = self.m['launch_argv']
-        self.assertEqual(json.loads(argv[argv.index('--settings') + 1])['trustedWorkspaces'], [str(self.cwd)])
-        for conflict in ({'permissions': {'allow': ['*']}}, {'modelProvider': 'other'}, {'agentMode': 'plan'},
+        override = json.loads(argv[argv.index('--settings') + 1])
+        self.assertEqual(override['trustedWorkspaces'], [str(self.cwd)])
+        self.assertEqual(override['permissions'], permissions)
+        # Case JSON sorts keys. The exact command pin must still verify after load.
+        staged = case.private_read(self.directory, 'manifest.json')
+        self.assertEqual(agy._argv(staged), argv)
+        changed = json.loads(original)
+        changed['permissions']['deny'].append('mcp(maven/maven_context)')
+        case.private_write(self.cli, settings.name, changed)
+        with self.assertRaisesRegex(ValueError, 'permissions changed after staging'):
+            agy._check_wiring(staged)
+        for conflict in ({'permissions': {'allow': ['mcp(maven/*)']}},
+                         {'permissions': {'allow': ['mcp(maven/maven_local_write)']}},
+                         {'permissions': {'ask': 'mcp(*)'}}, {'modelProvider': 'other'}, {'agentMode': 'plan'},
                          {'toolPermission': 'auto'}, {'toolPermission': 'always-proceed'}):
             case.private_write(self.cli, settings.name, conflict)
             with self.subTest(conflict=conflict), self.assertRaises(ValueError):

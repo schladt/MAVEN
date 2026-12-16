@@ -63,11 +63,20 @@ class ExitTests(fixture.CaseFixture):
                 'status': 'idle', 'turn': 4}
         self.row['foreground']['pid'] = live['native_pid']
         with patch.object(launch, 'is_agy', return_value=True), patch.object(launch, '_live_identity', return_value=live):
-            for changed in (dict(active_child=True), dict(status='permission'), dict(native_pid=self.row['pid'])):
+            for changed in (dict(active_child=True), dict(status='permission'), dict(foreground_pid=self.row['pid'])):
                 with self.subTest(changed=changed), patch.dict(live, changed):
                     self.assertEqual(self.supervise(send=True)['status'], 'blocked')
             self.assertFalse(self.sent)
             self.finish_on_keys = True
+            self.assertEqual(self.supervise(send=True)['status'], 'finished')
+        self.assertEqual(self.sent, [['/', 'e', 'x', 'i', 't', 'enter']])
+
+    def test_automatic_agy_exit_accepts_verified_supervisor_in_foreground(self):
+        self.row['status'] = {'app': 'antigravity', 'state': 'done'}
+        live = {**self.native, 'native_pid': 56789, 'foreground_pid': self.row['pid'],
+                'active_child': False, 'status': 'idle', 'turn': 4}
+        self.finish_on_keys = True
+        with patch.object(launch, 'is_agy', return_value=True), patch.object(launch, '_live_identity', return_value=live):
             self.assertEqual(self.supervise(send=True)['status'], 'finished')
         self.assertEqual(self.sent, [['/', 'e', 'x', 'i', 't', 'enter']])
 

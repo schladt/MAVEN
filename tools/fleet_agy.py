@@ -15,6 +15,7 @@ from .fleet_agy_runtime import require
 
 
 _LEGACY_EVENTS = ('SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop')
+_CONTEXT_ALLOW = 'mcp(maven/maven_context)'
 SETTINGS = {'enableTerminalSandbox': True, 'toolPermission': 'proceed-in-sandbox', 'artifactReviewPolicy': 'asks-for-review',
             'allowNonWorkspaceAccess': False, 'useG1Credits': False, 'modelProvider': ''}
 
@@ -108,16 +109,28 @@ def _wiring(m):
                                               and not path.is_symlink() and not any(path.iterdir())),
                 'Conflicting agy workspace or plugin configuration; do not launch this worker.')
     cli = profile / '.gemini/antigravity-cli'
+    permissions = {}
     if os.path.lexists(cli/'settings.json'):
         settings = _native_json(cli/'settings.json', 1024 * 1024)
-        require(isinstance(settings.get('permissions', {}), dict)
-                and not settings.get('permissions', {}).get('allow')
-                and not any(settings.get(k) for k in ('modelProvider', 'customModelsConfig', 'gcp', 'orchestrator',
-                                                       'useG1Credits', 'allowNonWorkspaceAccess'))
+        permissions = settings.get('permissions', {})
+        require(isinstance(permissions, dict) and permissions.keys() <= {'allow', 'ask', 'deny'}
+                and all(isinstance(rules, list) and all(isinstance(rule, str) for rule in rules)
+                        for rules in permissions.values()) and permissions.get('allow', []) in ([], [_CONTEXT_ALLOW]),
+                'Native agy permissions conflict with Fleet’s context-only allow rule. Preserve personal settings.')
+        require(not any(settings.get(k) for k in ('modelProvider', 'customModelsConfig', 'gcp', 'orchestrator',
+                                                   'useG1Credits', 'allowNonWorkspaceAccess'))
                 and settings.get('toolPermission', 'request-review') in ('strict', 'request-review', 'proceed-in-sandbox')
                 and settings.get('agentMode', '') in ('', 'auto'),
                 'Native agy settings conflict with subscription-only use or sandboxed Auto mode. Defer this route.')
-    return cli / 'brain'
+    # --settings can replace the whole permissions property. Carry existing
+    # Ask/Deny rules into the worker session without widening the Allow list.
+    return cli / 'brain', {**permissions, 'allow': [_CONTEXT_ALLOW]}
+
+
+def _check_wiring(m):
+    brain, permissions = _wiring(m)
+    require(str(brain) == m['session_dir'] and m.get('agy_permissions', permissions) == permissions,
+            'Native agy workspace or permissions changed after staging. Inspect the original worker.')
 
 
 def _binary(m):
@@ -150,6 +163,8 @@ def _argv(m):
     status = {'command': 'exec ' + shlex.join([*adapter, 'status']), 'type': 'command',
               'enabled': True, 'stack_with_default': True}
     settings = {**SETTINGS, 'trustedWorkspaces': [m['cwd']], 'statusLine': status}
+    if 'agy_permissions' in m:
+        settings['permissions'] = dict(sorted(m['agy_permissions'].items()))
     args = [m['worker_agy'], '--mode', 'auto', '--settings', json.dumps(settings), '--model', m['route']['model']]
     if m['route']['effort'] is not None:
         args.extend(['--effort', m['route']['effort']])
@@ -167,7 +182,7 @@ def prepare(directory, m, path, *, resume=False):
             and route['effort'] in (None, 'low', 'medium', 'high', 'xhigh', 'max'))
     require(os.access(_adapter(m['home'])[0], os.X_OK), 'Install the Fleet adapter in this MAVEN environment.')
     try:
-        brain = _wiring(m)
+        brain, permissions = _wiring(m)
     except FileNotFoundError:
         raise ValueError('Check the existing signed-in agy HOME and shared Fleet bridge before dispatch.') from None
     _binary(m)
@@ -179,7 +194,7 @@ def prepare(directory, m, path, *, resume=False):
     else:
         require(not m.get('conversation_id') and not m.get('session_file'))
     herdr = {key: os.environ[key] for key in ('HC_SESSION', 'HC_SOCKET', 'XDG_RUNTIME_DIR') if os.environ.get(key)}
-    m.update(worker_agy=route['executable'], session_dir=str(brain), agy_token=secrets.token_hex(32),
+    m.update(worker_agy=route['executable'], session_dir=str(brain), agy_token=secrets.token_hex(32), agy_permissions=permissions,
              agy_environment={'HOME': str(_profile(m)), 'PATH': path}, agy_herdr=herdr,
              fleet_launch=True, state='launching', start_acknowledged=False)
     m.pop('native_identity', None)
@@ -288,7 +303,8 @@ def live(m, row, *, caller=False):
     pid = row['pid']
     fg = row.get('foreground') or {}
     require(type(pid) is int and pid > 1 and type(fg.get('pid')) is int and same_cwd(fg.get('cwd'), m['cwd'])
-            and m['launch_argv'] == _argv(m) and str(_wiring(m)) == m['session_dir'])
+            and m['launch_argv'] == _argv(m))
+    _check_wiring(m)
     _binary(m)
     proof = _receipt(m)
     require(not proof.get('invalid'))

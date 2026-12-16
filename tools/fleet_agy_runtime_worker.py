@@ -266,7 +266,8 @@ def _intent(args):
         require(row['state'] == 'live' and row['address'] == terminal and row['pid'] == os.getpid())
     m.update(terminal=terminal, terminal_created_at=row['created_ms'])
     verify_worker(Path(m['home']), m)
-    require(str(agy._wiring(m)) == m['session_dir'] and m['worker_agy'] == m['route']['executable'])
+    agy._check_wiring(m)
+    require(m['worker_agy'] == m['route']['executable'])
     return directory, m
 
 
