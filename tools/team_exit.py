@@ -272,7 +272,8 @@ def _observation(directory, m, row):
 
 
 def _requested(m, request):
-    action = ('Use exit --notify with this request ID for the Herdr readiness message. Check exit --status before manual exit.'
+    action = ('Use exit --notify with this request ID for the Herdr readiness message. After ready_to_exit, run exit '
+              '--request-id with --confirm-no-dialog --confirm-no-hold; Fleet types /exit through Herdr.'
               if launch.is_agy(m) else
               'Ask this worker via the existing handback channel to confirm this request; wait for ready-to-exit. No prompt was sent.')
     return {'status': 'exit_requested', 'request_id': request['id'], 'terminal': m['terminal'], 'next_action': action}
@@ -323,18 +324,14 @@ def _advance(args, directory, m, row, revision, task_pin, target, addendum, seat
             'Wait for the exact worker’s ready-to-exit confirmation before attempting input.')
     if not checking:
         require(args.confirm_no_dialog and args.confirm_no_hold,
-                'Check all holds and confirm the regular OMP editor has focus with no dialog. Prompt text is not owner input.')
+                'Check all holds and confirm the worker prompt has focus with no dialog. Prompt text is not owner input.')
     require(state in ('idle', 'done') and turn == request['settled_turn']
             and _in_foreground(m, row, target),
             'The worker changed turns, is busy, or lost foreground. Do not type. Reassess and obtain fresh worker readiness.')
-    if launch.is_agy(m):
-        require(checking, 'Antigravity requires supervised native exit. Never use omp keys.')
-        return {'status': 'ready_to_exit', 'request_id': request['id'], 'terminal': m['terminal'],
-                'report_sha256': target['report_sha256'], 'next_action':
-                'Verify no holds or dialogs. Supervise the exact native Antigravity exit in person, then use exit --verify. No keys sent.'}
     if checking:
         return {'status': 'ready_to_exit', 'request_id': request['id'], 'terminal': m['terminal'],
-                'report_sha256': target['report_sha256'], 'next_action': 'Check for holds and a dialog before issuing exit. No input was sent.'}
+                'report_sha256': target['report_sha256'], 'next_action':
+                'Run exit --request-id with --confirm-no-dialog --confirm-no-hold now; Fleet types /exit through Herdr. Then exit --verify.'}
     request['phase'] = 'attempted'  # fsync BEFORE any terminal input, including a lost response.
     case.save_case(directory, m)
     return _RESERVED
@@ -374,9 +371,8 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
         if ready:
             work._worker_terminal(directory, m)
         if not ready and args.request_id is not None:
-            require(not launch.is_agy(m), 'Never use omp editor keys for Antigravity. Check exit --status and supervise native exit in person.')
             require('terminal.keys' in call.methods, 'This core did not advertise named keys. No input was attempted. '
-                    'Use a supported Herdr core with the original worker, or supervise the exact idle OMP prompt in person after fresh readiness and no holds.')
+                    'Update Herdr Core on the worker machine, then rerun this exit request.')
     row = launch._observed(call, m)
     if automatic and row and row['state'] == 'finished':
         observing = True
@@ -539,7 +535,10 @@ def _run(args):
             if result is not _RESERVED:
                 return result
             attempted = True
-            receipt = call('terminal.keys', terminal=m['terminal'], keys=revival.editor_keys('/exit'))
+            # Antigravity's prompt is empty after a settled readiness turn; OMP's
+            # editor may hold a draft, so it is cleared first.
+            keys = [*'/exit', 'enter'] if launch.is_agy(m) else revival.editor_keys('/exit')
+            receipt = call('terminal.keys', terminal=m['terminal'], keys=keys)
             require(isinstance(receipt, dict) and type(receipt.get('turn')) is int and receipt['turn'] >= 0,
                     'No valid keys receipt.')
             result = _observation(directory, m, launch._observed(call, m))

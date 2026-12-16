@@ -121,12 +121,12 @@ function handback(items) {
     return `${x.harness || 'omp'} ${target}: ${x.status}${request}.${peer} ${x.next_action}`;
   });
   if (items.some(x => x.harness !== 'agy'))
-    lines.push('omp only: for exit_requested, check the original worker route. If not already relayed, use peer_send with exactly "Confirm exit request UUID." substituting the exit request ID. Wait for ready-to-exit --nothing-pending, check holds, focus and dialogs, then supervise the single typed /exit with the exit helper. Only the exact stopped omp session can be cleaned up via the SDK after review.');
+    lines.push('omp only: for exit_requested, check the original worker route. If not already relayed, use peer_send with exactly "Confirm exit request UUID." substituting the exit request ID. Wait for ready-to-exit --nothing-pending, check holds, focus and dialogs, then run the exit helper yourself; it types /exit through Herdr keys. Only the exact stopped omp session can be cleaned up via the SDK after review.');
   if (items.some(x => x.harness === 'agy'))
-    lines.push('agy only: for exit_requested, use maven-fleet exit --directory DIR --notify REQUEST once to ask the verified worker for readiness via Herdr. Check exit --status; delivery is not readiness. After fresh readiness, no holds and no dialog, only the owner may supervise a manual /exit in that terminal. Do not use omp commands. Require independent native readback before confirming agy cleanup.');
+    lines.push('agy only: for exit_requested, use maven-fleet exit --directory DIR --notify REQUEST once to ask the verified worker for readiness via Herdr. Check exit --status; delivery is not readiness. After fresh readiness, no holds and no dialog, run maven-fleet exit --directory DIR --request-id REQUEST --confirm-no-dialog --confirm-no-hold yourself; it types /exit through Herdr keys. Do not use omp commands. Require independent native readback before confirming agy cleanup.');
   return `MAVEN Fleet: task completion is not worker closure. Handle these outstanding handbacks one at a time before declaring completion, or report the exact blocker:
 ${lines.join('\n')}
-Never repeat an uncertain send or replace a request. Wait for worker confirmation and check maven-fleet exit --status before exit; verify finished, then run maven-fleet close once and review only exceptions. Never automate keys or pickers. Stop on pending work, holds or uncertainty.`;
+Never repeat an uncertain send or replace a request. Wait for worker confirmation and check maven-fleet exit --status before exit; verify finished, then run maven-fleet close once and review only exceptions. Send every keystroke Herdr can deliver yourself; never ask the owner to type it. Stop on pending work, holds or uncertainty.`;
 }
 
 export default function fleet(pi) {

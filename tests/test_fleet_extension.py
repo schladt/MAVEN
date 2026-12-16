@@ -356,7 +356,7 @@ hooks.tool_approval_resolved({approvalId:'owner1'},ctx);
 const note = (await write()).additionalContext;
 for (const text of [target.assignment_id,target.session_id,target.terminal,target.request_id,target.peer,
   'peer_send','Confirm exit request UUID.','ready-to-exit','/exit','verify finished','review only exceptions','SDK after review',
-  'Never automate keys or pickers']) assert.ok(note.includes(text),text);
+  'never ask the owner to type']) assert.ok(note.includes(text),text);
 assert.equal(await stop(),undefined);
 publish({...target,status:'ready_to_exit',next_action:'Check holds.'});
 assert.ok((await hooks.tool_result({toolName:'mcp__maven_local_write'},ctx)).additionalContext.includes('ready_to_exit'));
@@ -373,7 +373,7 @@ assert.ok((await stop()).additionalContext.includes(target.request_id));
 assert.equal(await stop(),undefined);
 publish({...target,harness:'agy'});
 const agy = (await stop()).additionalContext;
-assert.ok(agy.includes('manual /exit') && agy.includes(target.terminal));
+assert.ok(agy.includes('--request-id REQUEST') && agy.includes('Herdr keys') && agy.includes(target.terminal));
 assert.ok(agy.includes('--notify') && agy.includes('Herdr') && !agy.includes('ask the owner to relay'));
 assert.ok(agy.includes('independent native readback') && !agy.includes('SDK'));
 assert.ok(!agy.includes('peer_send') && !agy.includes('Verified peer') && !agy.includes('exit helper'));

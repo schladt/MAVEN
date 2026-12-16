@@ -1247,13 +1247,13 @@ def _stopped_incomplete(directory, m):
     exit_request = m.get('exit_request', {})
     target = exit_request.get('target', {})
     agy = _agy(m)
-    # AGY exits in person, never through an OMP input-attempt reservation.
+    # Older AGY cases exited by hand after readiness; new ones reserve the Herdr keys attempt.
     if agy:
         require(m.get('start_acknowledged') is True and type(exit_request.get('settled_turn')) is int
                 and exit_request['settled_turn'] >= 0 and record_uuid(exit_request['id'])
                 and all(target.get(k) == m['native_identity'][k] for k in ('pid', 'start')),
                 'Verify the acknowledged AGY launch and manual readiness for this exact native worker.')
-    require(exit_request.get('phase') == ('ready' if agy else 'attempted') and exit_request.get('nothing_pending') is True
+    require(exit_request.get('phase') in (('ready', 'attempted') if agy else ('attempted',)) and exit_request.get('nothing_pending') is True
             and work['report_publication']['status'] == 'published'
             and target.get('report_sha256') == work['report_publication']['sha256']
             and target.get('context_call_id') == work['hello']['context_call_id']
