@@ -115,12 +115,17 @@ class Worker:
             require(launch.same_cwd(workspace[key], m['cwd']))
         self.check = 'session and conversation match'
         require(data['session_id'] == data['conversation_id'])
-        self.check = 'agent and cycle mode'
-        require(not data.get('cycle_mode') and not data.get('agent'))
+        self.check = 'default agent'
+        require(not data.get('agent'))
         self.check = 'agent state and pending work'
         status = _state(data)
         self.check = 'sandbox policy'
-        require(data['sandbox']['enabled'] is False)
+        require(data['sandbox']['enabled'] is True)
+        # Native status can omit the mode until after sign-in, even while idle.
+        if not data.get('cycle_mode'):
+            return self._waiting('Auto mode')
+        self.check = 'Auto mode'
+        require(data['cycle_mode'] == 'auto')
         conversation = data['conversation_id']
         if not conversation:
             self.check = 'empty conversation'

@@ -15,7 +15,7 @@ from .fleet_agy_runtime import require
 
 
 EVENTS = ('SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop')
-SETTINGS = {'agentMode': '', 'toolPermission': 'strict', 'artifactReviewPolicy': 'asks-for-review',
+SETTINGS = {'enableTerminalSandbox': True, 'toolPermission': 'proceed-in-sandbox', 'artifactReviewPolicy': 'asks-for-review',
             'allowNonWorkspaceAccess': False, 'useG1Credits': False, 'modelProvider': ''}
 MAX_AGE = 60
 
@@ -103,13 +103,13 @@ def _wiring(m):
     cli = profile / '.gemini/antigravity-cli'
     if os.path.lexists(cli/'settings.json'):
         settings = _native_json(cli/'settings.json', 1024 * 1024)
-        require(isinstance(settings.get('permissions', {}), dict) and not settings.get('enableTerminalSandbox'),
-                'This worker profile requires explicit review, not a sandboxed shell without Herdr proof.')
-        require(not any(settings.get(k) for k in ('modelProvider', 'customModelsConfig', 'gcp', 'orchestrator',
-                                                 'useG1Credits', 'allowNonWorkspaceAccess'))
-                and settings.get('toolPermission', 'strict') in ('strict', 'request-review')
-                and not settings.get('agentMode') and not settings.get('permissions', {}).get('allow'),
-                'Native agy settings conflict with subscription-only use or strict review. Defer this route.')
+        require(isinstance(settings.get('permissions', {}), dict)
+                and not settings.get('permissions', {}).get('allow')
+                and not any(settings.get(k) for k in ('modelProvider', 'customModelsConfig', 'gcp', 'orchestrator',
+                                                       'useG1Credits', 'allowNonWorkspaceAccess'))
+                and settings.get('toolPermission', 'request-review') in ('strict', 'request-review', 'proceed-in-sandbox')
+                and settings.get('agentMode', '') in ('', 'auto'),
+                'Native agy settings conflict with subscription-only use or sandboxed Auto mode. Defer this route.')
     return cli / 'brain'
 
 
@@ -142,7 +142,7 @@ def _argv(m):
     status = {'command': 'exec ' + shlex.join([*adapter, 'status']), 'type': 'command',
               'enabled': True, 'stack_with_default': True}
     settings = {**SETTINGS, 'trustedWorkspaces': [m['cwd']], 'statusLine': status}
-    args = [m['worker_agy'], '--settings', json.dumps(settings), '--model', m['route']['model']]
+    args = [m['worker_agy'], '--mode', 'auto', '--settings', json.dumps(settings), '--model', m['route']['model']]
     if m['route']['effort'] is not None:
         args.extend(['--effort', m['route']['effort']])
     if m.get('prior_launch'):

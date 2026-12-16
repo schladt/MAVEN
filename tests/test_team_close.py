@@ -1648,7 +1648,8 @@ class CloseCase(unittest.TestCase):
         worker = Worker(self.d, m, SimpleNamespace(returncode=0), proof)
         worker._status(dict(product='antigravity', cwd=m['cwd'],
                             workspace=dict(project_dir=m['cwd'], current_dir=m['cwd']),
-                            agent_state='idle', session_id='', conversation_id='', transcript_path='', sandbox={'enabled':False}))
+                            agent_state='idle', session_id='', conversation_id='', transcript_path='',
+                            cycle_mode='auto', sandbox={'enabled':True}))
         worker.finish()
         proof_name = agy._record_name(m)
         with patch.object(history, '_inventory', return_value={uid():'idle'}) as inventory:

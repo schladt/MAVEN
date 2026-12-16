@@ -70,7 +70,7 @@ class NativeAgyTests(TestCase):
         self.payload = dict(cwd=m['cwd'], conversation_id=self.root, session_id=self.root, transcript_path=str(self.file),
                             product='antigravity', workspace={'current_dir': m['cwd'], 'project_dir': m['cwd']},
                             model={'id': 'test-model', 'display_name': 'Test model', 'effort': 'high'}, agent_state='working',
-                            email='SYNTHETIC@example.invalid', plan_tier='Ultra', sandbox={'enabled': False})
+                            email='SYNTHETIC@example.invalid', plan_tier='Ultra', cycle_mode='auto', sandbox={'enabled': True})
         self.hook = dict(cwd=m['cwd'], workspacePaths=[m['cwd']], conversationId=self.root, rootConversationId=self.root,
                          transcriptPath=str(self.file), lastUserInput=agy._prompt(m))
         self.account = self.enterContext(patch.object(agy, '_verify_account'))
@@ -180,7 +180,9 @@ class NativeAgyTests(TestCase):
         self.assertNotIn(intent['agy_token'], repr(argv))
         settings = json.loads(argv[argv.index('--settings') + 1])
         self.assertEqual(settings['trustedWorkspaces'], [str(self.cwd)])
-        self.assertEqual(settings['toolPermission'], 'strict')
+        self.assertEqual(argv[argv.index('--mode') + 1], 'auto')
+        self.assertEqual(settings['toolPermission'], 'proceed-in-sandbox')
+        self.assertIs(settings['enableTerminalSandbox'], True)
         self.assertFalse(settings['useG1Credits'])
         self.assertEqual(self.env['MAVEN_ROLE'], 'worker')
         self.assertEqual(self.env['HOME'], str(self.profile))
@@ -311,14 +313,16 @@ class NativeAgyTests(TestCase):
     def test_personal_settings_are_preserved_and_unsafe_configuration_holds(self):
         settings = self.cli/'settings.json'
         case.private_create(self.cli, settings.name, {'theme': 'personal', 'statusLine': {'enabled': False},
+                                                      'agentMode': 'auto', 'enableTerminalSandbox': True,
+                                                      'toolPermission': 'proceed-in-sandbox',
                                                       'trustedWorkspaces': [str(self.profile)]})
         original = settings.read_bytes()
         agy.prepare(self.directory, self.m, self.path)
         self.assertEqual(settings.read_bytes(), original)
         argv = self.m['launch_argv']
         self.assertEqual(json.loads(argv[argv.index('--settings') + 1])['trustedWorkspaces'], [str(self.cwd)])
-        for conflict in ({'permissions': {'allow': ['*']}}, {'modelProvider': 'other'}, {'agentMode': 'auto'},
-                         {'toolPermission': 'auto'}, {'enableTerminalSandbox': True}):
+        for conflict in ({'permissions': {'allow': ['*']}}, {'modelProvider': 'other'}, {'agentMode': 'plan'},
+                         {'toolPermission': 'auto'}, {'toolPermission': 'always-proceed'}):
             case.private_write(self.cli, settings.name, conflict)
             with self.subTest(conflict=conflict), self.assertRaises(ValueError):
                 agy.prepare(self.directory, self.m, self.path)
@@ -354,6 +358,7 @@ class NativeAgyTests(TestCase):
         self.assertNotIn('native_identity', m)
         argv = m['launch_argv']
         self.assertEqual(argv[argv.index('--conversation') + 1], self.root)
+        self.assertEqual(argv[argv.index('--mode') + 1], 'auto')
         with self.assertRaises(ValueError):
             agy.live(m, self.row)
 
@@ -661,6 +666,11 @@ class NativeAgyTests(TestCase):
     def test_incomplete_initial_status_is_bounded_and_cannot_refresh_identity(self):
         self.event('SessionStart')
         self.callback('mcp')
+        pending_mode = dict(self.payload, agent_state='idle')
+        del pending_mode['cycle_mode']
+        self.callback('status', pending_mode)
+        self.assertTrue(self.event('PreInvocation')['waiting'])
+        self.account.assert_not_called()
         partial = dict(self.payload, transcript_path='')
         self.callback('status', partial)
         self.assertTrue(self.event('PreInvocation')['waiting'])
@@ -668,6 +678,8 @@ class NativeAgyTests(TestCase):
         self.assertEqual(self.worker.observed, 0)
         self.callback('status', self.payload)
         self.event('PreInvocation')
+        with self.assertRaises(ValueError):
+            self.callback('status', pending_mode)
         with self.assertRaises(ValueError):
             self.callback('status', partial)
 
@@ -687,9 +699,9 @@ class NativeAgyTests(TestCase):
 
     def test_native_identity_mode_and_workspace_drift_refused(self):
         self.start()
-        for change in ({'email': 'other@example.invalid'}, {'plan_tier': 'Pro'}, {'cycle_mode': 'auto'},
+        for change in ({'email': 'other@example.invalid'}, {'plan_tier': 'Pro'}, {'cycle_mode': ''}, {'cycle_mode': 'plan'},
                        {'model': {'id': 'test-model', 'effort': 'low'}}, {'model': {'id': 'other', 'effort': 'high'}},
-                       {'session_id': uid()}, {'product': 'other'}, {'sandbox': {'enabled': True}},
+                       {'session_id': uid()}, {'product': 'other'}, {'sandbox': {'enabled': False}},
                        {'cwd': str(self.profile)}, {'transcript_path': str(self.profile)}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.callback('status', self.payload | change)
