@@ -23,9 +23,7 @@ from .team_case import TeamInputError
 from .turn_memory import LocalApplication
 
 DEFAULT_LIMIT = 5
-_AUTO_REQUEST = str(UUID(int=0))
-_MODE_REQUEST = str(UUID(int=1))
-_MODES = ('off', 'auto', 'ask', 'always')
+_SETTINGS_REQUEST = str(UUID(int=0))
 _START_WINDOW = 90
 _QUEUE = 'fleet_jobs JOIN fleet_requests USING(machine,project,assignment,request)'
 _COLUMNS = ('id,assignment,request,binding,profile,nickname,brief_sha256,state,started,session,terminal,created,launch,'
@@ -78,12 +76,9 @@ def _leader(args):
         raise TeamInputError('Use the current live leader session and its exact bound project root.')
     if (args.command == 'revise' or args.command == 'dispatch' and args.origin == 'owner') and args.request not in seat['requests']:
         raise TeamInputError('Use the request ID of the current owner input in this leader.')
-    if args.command in ('select', 'cancel', 'mode') or args.command == 'auto' and args.set:
-        if args.command in ('mode', 'auto'):
-            request = _MODE_REQUEST if args.command == 'mode' else _AUTO_REQUEST
-            choice = dict(request=request, revision=args.revision, preset=args.set)
-        else:
-            choice = dict(request=args.request, revision=args.revision, preset=getattr(args, 'preset', None))
+    if args.command in ('select', 'cancel') or args.command == 'settings' and args.preset is not None:
+        choice = dict(request=_SETTINGS_REQUEST if args.command == 'settings' else args.request,
+                      revision=args.revision, preset=getattr(args, 'preset', None))
         if seat.get('choices') != [choice]:
             raise TeamInputError('Use the original leader’s native /fleet controls. A command alone is not an owner selection.')
     return seat
@@ -107,20 +102,6 @@ def _open(home, *, read_only=False):
     return db
 
 
-def _delegation(db, key):
-    # Older installs have no mode table. Enrollment is strictly read-only.
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_modes'").fetchone():
-        row = db.execute('SELECT mode,revision FROM fleet_modes WHERE machine=? AND project=?', key).fetchone()
-        if row:
-            return dict(row)
-    return dict(mode='auto', revision=1)
-
-
-def delegation(home, machine, project):
-    with closing(_open(home, read_only=True)) as db:
-        return _delegation(db, (machine, project))
-
-
 def assignment_leader(machine, project, assignment):
     """Return the original seat, never the sender of a later follow-up or the current seat."""
     with closing(_open(instance_home(), read_only=True)) as db:
@@ -137,10 +118,8 @@ _SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS fleet_cancellations (
         machine TEXT, project TEXT, request TEXT, original TEXT, binding TEXT, choice TEXT,
         PRIMARY KEY(machine, project, request))''',
-    '''CREATE TABLE IF NOT EXISTS fleet_last (
-        seat TEXT PRIMARY KEY, preset TEXT NOT NULL, proof TEXT NOT NULL)''',
-    '''CREATE TABLE IF NOT EXISTS fleet_auto (
-        seat TEXT PRIMARY KEY, policy TEXT, revision INTEGER NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS fleet_settings (
+        scope TEXT PRIMARY KEY, route TEXT NOT NULL, revision INTEGER NOT NULL)''',
     '''CREATE TABLE IF NOT EXISTS fleet_limits (
         machine TEXT, project TEXT, capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 999),
         PRIMARY KEY(machine, project))''',
@@ -167,8 +146,8 @@ class _Fleet:
                 raise TeamInputError('Select the exact project root and binding of the live leader.')
         self.binding = digest([str(app.home), seat['binding']])
         self.actor = seat['session_id'], seat['generation'], seat['profile'], seat['nickname']
-        self.seat_pin = digest([self.key, self.actor, self.binding])
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_cancellations'").fetchone():
+        self.settings_key = digest([self.key, self.binding, seat['profile']])
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_settings'").fetchone():
             with self.write():
                 for statement in _SCHEMA:
                     db.execute(statement)
@@ -200,15 +179,36 @@ class _Fleet:
             self.db.execute('INSERT INTO fleet_limits VALUES (?,?,?) ON CONFLICT(machine,project) '
                             'DO UPDATE SET capacity=excluded.capacity', (*self.key, limit))
 
-    def set_mode(self, mode, revision):
+    def _settings(self):
+        row = self.db.execute('SELECT route,revision FROM fleet_settings WHERE scope=?', (self.settings_key,)).fetchone()
+        return (json.loads(row[0]), row[1]) if row else (None, 0)
+
+    def settings(self, args):
+        saved, version = self._settings()
+        result = dict(status='settings', version=version, current=_summary(saved) if saved else None)
+        if not args.harness:
+            if args.preset is not None:
+                raise TeamInputError('Choose a harness first.')
+            return result
+        catalog = fleet_catalog.manual_choices(self.app.home, self.seat, args.harness)
+        options = [x for x in catalog['options'] if x['eligible'] and x['route']['harness'] == args.harness]
+        # Bind only what the owner is choosing. A meter tick need not invalidate a dialog.
+        routes = [x['route'] for x in options]
+        revision = int(digest([self.settings_key, self.actor, version, args.harness, routes])[:13], 16) + 1
+        if args.preset is None:
+            return result | dict(revision=revision, options=[_summary(r) for r in routes],
+                                 reason=catalog.get('unavailable', {}).get(args.harness))
+        chosen = [r for r in routes if r['id'] == args.preset]
+        if args.revision != revision or len(chosen) != 1:
+            raise TeamInputError('Worker availability changed. Choose again with /fleet.')
+        route = chosen[0]
+        fleet_catalog.validate(self.app.home, self.seat, route)
         with self.write():
-            self.db.execute('''CREATE TABLE IF NOT EXISTS fleet_modes (
-                machine TEXT, project TEXT, mode TEXT NOT NULL, revision INTEGER NOT NULL,
-                PRIMARY KEY(machine, project))''')
-            if _delegation(self.db, self.key)['revision'] != revision:
-                raise TeamInputError('Fleet mode changed. Refresh with /fleet before choosing again.')
-            self.db.execute('INSERT OR REPLACE INTO fleet_modes VALUES (?,?,?,?)', (*self.key, mode, revision + 1))
-        return dict(status='delegation', mode=mode, revision=revision + 1)
+            if self._settings()[1] != version:
+                raise TeamInputError('Another selection was saved. Reopen /fleet.')
+            self.db.execute('INSERT OR REPLACE INTO fleet_settings VALUES (?,?,?)',
+                            (self.settings_key, json.dumps(route), version + 1))
+        return dict(status='settings', version=version + 1, current=_summary(route))
 
     def _retired(self, request):
         return self.db.execute('SELECT original,binding,choice FROM fleet_cancellations '
@@ -236,6 +236,18 @@ class _Fleet:
         payload = json.dumps(data, ensure_ascii=False)
         pin = sha256(data['brief'].encode()).hexdigest()
         scope = digest(data['scope'].strip().casefold()) if 'scope' in data else None
+        saved, version = self._settings()
+        requested = getattr(args, 'configured', None)
+        if not self.db.execute('SELECT 1 FROM fleet_requests WHERE machine=? AND project=? AND request=?',
+                               (*self.key, request)).fetchone():
+            if requested is not None and (not saved or version != requested):
+                raise TeamInputError('Fleet configuration changed. No new worker started.')
+            if saved:
+                if requested is not None:
+                    offer = fleet_catalog.manual_choices(self.app.home, self.seat, saved['harness'])
+                    if not any(x['eligible'] and x['route'] == saved for x in offer['options']):
+                        raise TeamInputError('Saved worker unavailable. Check sign-in or choose another with /fleet.')
+                fleet_catalog.validate(self.app.home, self.seat, saved)
         if 'assignment' in data and not self.db.execute(
             "SELECT 1 FROM fleet_jobs WHERE machine=? AND project=? AND assignment=? AND state!='cancelled' "
             "UNION ALL SELECT 1 FROM fleet_requests WHERE machine=? AND project=? AND request=?",
@@ -251,50 +263,31 @@ class _Fleet:
                 if prior[0] != fingerprint:
                     raise TeamInputError('This request already has different inputs. Inspect its original queue entry.')
                 return True
+            if self._settings()[1] != version:
+                raise TeamInputError('Fleet configuration changed. No new worker started.')
             self._release_cancelled(assignment)
             self.db.execute('INSERT INTO fleet_requests VALUES (?,?,?,?,?,?,?,?)',
                             (*self.key, request, assignment, fingerprint, args.origin, self.seat['session_id'],
                              self.seat['generation']))
             self.db.execute('''INSERT INTO fleet_jobs (machine,project,assignment,request,binding,profile,nickname,
-                             scope,payload,brief_sha256,state) VALUES (?,?,?,?,?,?,?,?,?,?,'awaiting_selection')
+                             scope,payload,brief_sha256,state,route,admission) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,
+                             CASE WHEN ? THEN (SELECT coalesce(max(admission),0)+1 FROM fleet_jobs) END)
                              ON CONFLICT(machine,project,assignment) DO NOTHING''',
                             (*self.key, assignment, request, self.binding, self.seat['profile'], self.seat['nickname'],
-                             scope, payload, pin))
+                             scope, payload, pin, 'admitted' if saved else 'awaiting_selection',
+                             json.dumps(saved) if saved else None, bool(saved)))
         return False
-
-    def _auto_state(self):
-        row = self.db.execute('SELECT policy,revision FROM fleet_auto WHERE seat=?', (self.seat_pin,)).fetchone()
-        return tuple(row) if row else (None, 0)
-
-    def auto(self, args):
-        policy = fleet_catalog.auto_policy(self.app.home, self.seat)
-        pin, sequence = self._auto_state()
-        revision = int(digest([self.seat_pin, sequence, policy])[:13], 16) + 1
-        if args.set:
-            if revision != args.revision:
-                raise TeamInputError('Worker policy changed. Reopen /fleet auto.')
-            pin = policy['pin'] if args.set == 'enable' else None
-            if pin and not policy['options']:
-                raise TeamInputError('Import an approved Auto list before enabling it.')
-            with self.write():
-                if self._auto_state()[1] != sequence:
-                    raise TeamInputError('Another Auto decision intervened. Inspect /fleet auto.')
-                self.db.execute('INSERT OR REPLACE INTO fleet_auto VALUES (?,?,?)', (self.seat_pin, pin, sequence + 1))
-        return dict(status='auto_policy', enabled=pin is not None and pin == policy['pin'], revision=revision,
-                    options=_display(policy))
 
     def _offer(self, job):
         data = json.loads(job['payload'])
-        policy, sequence = self._auto_state()
-        offer = fleet_catalog.choices(self.app.home, self.seat, data['title'], data['brief'], allow_auto=policy)
-        # Bind the displayed options, including account/pool and capability
-        # pins. Keep the revision exactly representable by the JS dialog.
+        offer = fleet_catalog.choices(self.app.home, self.seat)
+        # Honor constraints on deferred pre-upgrade briefs, never infer new ones from prose.
+        harness = data.get('harness')
+        if harness:
+            offer['options'] = [x for x in offer['options'] if x['harness'] == harness]
         revision = int(digest([job['request'], job['assignment'], self.binding, self.actor,
-                               job['revision'], sequence, data, offer])[:13], 16) + 1
-        last = self.db.execute('SELECT preset,proof FROM fleet_last WHERE seat=?', (self.seat_pin,)).fetchone()
-        highlight = next((x['id'] for x in offer['options'] if last and x['eligible'] and x['id'] == last['preset']
-                          and x['route']['proof'] == last['proof']), None)
-        return offer | dict(revision=revision, title=data['title'], sequence=sequence, last=highlight)
+                               job['revision'], data, offer])[:13], 16) + 1
+        return offer | dict(revision=revision, title=data['title'], harness=harness)
 
     def _pending(self, request):
         job = self.db.execute(f'SELECT {_COLUMNS},payload FROM {_QUEUE} WHERE machine=? AND project=? AND request=?',
@@ -303,21 +296,17 @@ class _Fleet:
             raise TeamInputError('Inspect the original selection from the leader that received it.')
         return job
 
-    def choose(self, request, *, revision=None, preset=None, automatic=False):
+    def choose(self, request, *, revision=None, preset=None):
         if retired := self._retired(request):
             if preset is None and request == retired['original'] and json.loads(retired['choice']) == [revision, None]:
                 return False
             raise TeamInputError('This request was cancelled. Inspect its retained disposition.')
         job = self._pending(request)
         if job['state'] not in ('awaiting_selection', 'route_hold'):
-            if automatic or job['choice'] and json.loads(job['choice']) == [revision, preset]:
+            if job['choice'] and json.loads(job['choice']) == [revision, preset]:
                 return False
             raise TeamInputError('A different choice already settled this request. Inspect its original queue entry.')
         offer = self._offer(job)
-        if automatic:
-            if revision != offer['revision'] or job['revision'] or offer['mode'] != 'auto' or not offer['auto']:
-                return False
-            revision, preset = offer['revision'], offer['auto']
         if revision != offer['revision']:
             return None  # A fresh choice is required; never resubmit the old gesture.
         selected = None
@@ -334,8 +323,6 @@ class _Fleet:
         with self.write():
             # The claimant sees a route only after the native decision commits.
             # Deferred tickets occupy no slot or place in the scope FIFO.
-            if self._auto_state()[1] != offer['sequence']:
-                raise TeamInputError('Auto selection policy changed; reopen the picker.')
             state = 'admitted' if selected else 'cancelled'
             changed = self.db.execute('''UPDATE fleet_jobs SET state=?,choice=?,route=?,revision=revision+1,
                 payload=CASE WHEN ? THEN payload END,
@@ -347,8 +334,6 @@ class _Fleet:
                 if current['choice'] and json.loads(current['choice']) == [revision, preset]:
                     return False
                 raise TeamInputError('Selection changed while the picker was open. Inspect the same request.')
-            if selected and not automatic:
-                self.db.execute('INSERT OR REPLACE INTO fleet_last VALUES (?,?,?)', (self.seat_pin, preset, route['proof']))
         return True
 
     def revise(self, args, clarification):
@@ -511,8 +496,13 @@ class _Fleet:
             return  # A successor may observe closure, never release the original worker.
         if result is None and job['state'] == 'launching' and time.time() - job['started'] < 2:
             return  # Do not contend with an in-flight terminal.run.
-        stamp = _stamp(directory)
-        if result is None and stamp == job['observed']:
+        native = job['route'] and json.loads(job['route'])['harness'] == 'agy'
+        native_start = native and job['state'] == 'awaiting_start'
+        # A permission prompt can hold a worker just after acknowledgment.
+        # Stop and the final idle status may arrive in either order.
+        watch_launch = job['launch'] if native and job['state'] == 'hold' else None
+        stamp = _stamp(directory, watch_launch=watch_launch)
+        if result is None and not native_start and stamp == job['observed']:
             if job['state'] == 'awaiting_start' and time.time() - job['started'] >= _START_WINDOW:
                 self._record(job, 'hold', observed=stamp)
             return
@@ -527,7 +517,8 @@ class _Fleet:
             return
         if result is None and m['state'] in ('launching', 'launched', 'ready'):
             result = team_launch.status(SimpleNamespace(directory=str(directory), wait_seconds=0))
-            stamp = _stamp(directory)
+            if not watch_launch or result.get('status') == 'ready':
+                stamp = _stamp(directory)
             m = team_case.load_case(directory)
             self._verify(job, worker, m)
         if m['state'] == 'prepared':
@@ -544,7 +535,8 @@ class _Fleet:
               and m['state'] == 'ready'):
             state = 'ready'
         elif (result and result.get('waiting_for') in ('hello', 'start_acknowledgement')
-              and result.get('terminal_status') not in ('blocked', 'error') and time.time() - job['started'] < _START_WINDOW):
+              and (team_launch.is_agy(m) or result.get('terminal_status') not in ('blocked', 'error'))
+              and time.time() - job['started'] < _START_WINDOW):
             state = 'awaiting_start'
             # A hello/ack can arrive between the observation and our local snapshot.
             if m.get('start_acknowledged') or result['waiting_for'] == 'hello' and (directory / 'hello.json').exists():
@@ -553,6 +545,42 @@ class _Fleet:
             state = 'hold'
         if state != job['state'] or stamp != job['observed']:
             self._record(job, state, m, stamp)
+
+    def _native_activity(self, item):
+        """Display evidence only. A finished Herdr turn is not a published report."""
+        from . import fleet_agy, team_work
+        if item['harness'] != 'agy' or item['state'] not in ('awaiting_start', 'hold', 'ready') or not item['directory']:
+            return
+        directory = Path(item['directory'])
+        try:
+            m = team_case.load_case(directory)
+            if m.get('launch_id') != item['launch_id'] or m.get('exit_request'):
+                return
+            try:
+                proof = fleet_agy._receipt(m)
+            except FileNotFoundError:
+                proof = {}
+            if proof.get('invalid'):
+                item['attention'] = proof.get('reason') or 'Antigravity startup verification failed. Inspect this worker.'
+                return
+            with team_launch._core(m['machine']) as call:
+                row = team_launch._observed(call, m)
+            status = (row.get('status') or {}) if row else {}
+            if not row or row['state'] != 'live':
+                item['attention'] = 'Antigravity exited. Check the original report and work before closing.'
+            elif status.get('state') == 'blocked':
+                item['attention'] = ('Review the folder trust prompt in Antigravity.' if status.get('msg') == 'Trust this folder?'
+                                     else 'Antigravity needs input. Review the prompt in the worker tab.')
+            elif status.get('state') == 'error':
+                item['attention'] = 'Antigravity reported an error. Inspect the worker tab.'
+            elif status.get('state') == 'done' and not (directory / team_work.REPORT_RECEIPT).exists():
+                item['attention'] = ('Turn ended without a report. Check the work before marking it complete.'
+                                     if m.get('start_acknowledged') else
+                                     'Startup stopped before acknowledgment. The worker did not start the assignment.')
+            elif item['state'] == 'hold':
+                item['attention'] = 'Startup not confirmed. Check the original worker’s hello and permissions.'
+        except UNAVAILABLE:
+            item['attention'] = 'Cannot verify Antigravity status. Inspect the original worker tab.'
 
     def _recover(self):
         jobs = self.db.execute(f"SELECT {_COLUMNS} FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? "
@@ -697,19 +725,19 @@ class _Fleet:
             if current['state'] != state:
                 return self._item(current)
             offer = self._offer(current)
-            result['harness'] = None
-            result.update({k: offer[k] for k in ('mode', 'suggest', 'revision', 'title', 'last')})
+            result['harness'] = offer.get('harness')
+            result.update(revision=offer['revision'], title=offer['title'])
             result['options'] = _display(offer)
-            result['next_action'] = ('Choose a worker with /fleet pick ' + job['request']
+            result['next_action'] = ('Choose a worker with /fleet-pending.'
                                      if any(item['eligible'] for item in result['options']) else
                                      'No qualified worker preset. Check catalog show and refresh local route evidence.')
             if state == 'route_hold':
                 result.update(status='awaiting_selection', state='awaiting_selection', stale=True,
-                              next_action=f'Route no longer qualified. Use /fleet pick {job["request"]} or restore the exact original proof.')
+                              next_action='This worker is unavailable. Open /fleet-pending to choose again.')
         elif job['route']:
             route = json.loads(job['route'])
             result['harness'] = route['harness']
-            result['route'] = {k: route[k] for k in ('id', 'harness', 'provider', 'account', 'pool', 'model', 'effort')}
+            result['route'] = _summary(route)
         if state in _HOLDS:
             result['next_action'] = _HOLDS[state]
         return result
@@ -720,6 +748,9 @@ class _Fleet:
         if request is None and assignment is None:
             rows = self.db.execute(f'SELECT {_COLUMNS} {pending} ORDER BY id', key)
             items = [self._item(row) for row in rows]
+            if command == 'recover':
+                for item in items:
+                    self._native_activity(item)
             status = {'queue': 'queue', 'recover': 'recovered', 'configure': 'configured'}[command]
             return dict(status=status, items=items, limit=self.limit(), pending=bool(items))
         if request is not None:
@@ -743,6 +774,8 @@ class _Fleet:
             original = row['request']
             result = self._item(row)
         result.update(limit=self.limit(), pending=bool(self.db.execute(f'SELECT 1 {pending} LIMIT 1', key).fetchone()))
+        if command == 'queue' and not retired:
+            self._native_activity(result)
         if request is not None:
             result.update(request_id=request, origin=link['origin'])
             if request != original:
@@ -751,17 +784,26 @@ class _Fleet:
         return result
 
 
+def _summary(route):
+    return {k: route[k] for k in ('id', 'harness', 'provider', 'account', 'pool', 'model', 'effort')}
+
+
 def _display(offer):
-    return [{k: item[k] for k in ('id', 'label', 'eligible', 'reason')} |
-            {k: item['route'][k] for k in ('harness', 'provider', 'model', 'effort') if k in item.get('route', {})}
+    return [{k: item[k] for k in ('id', 'label', 'eligible', 'reason', 'refresh', 'harness') if k in item} |
+            {k: item['route'][k] for k in ('harness', 'provider', 'account', 'pool', 'model', 'effort') if k in item.get('route', {})}
             for item in offer['options']]
 
 
-def _stamp(directory):
+def _stamp(directory, *, watch_launch=None):
     # Stop re-probing held/ready workers on each leader tick. An operator's
     # manual status, resume or hello makes the retained case observable again.
+    names = ('manifest.json', 'hello.json')
+    if watch_launch:
+        from .fleet_agy import _record_name
+        from .fleet_agy_history import CHECKPOINT
+        names += (CHECKPOINT, _record_name({'launch_id': watch_launch}))
     times = []
-    for name in ('manifest.json', 'hello.json'):
+    for name in names:
         try:
             st = (directory / name).lstat()
             times.append((st.st_ino, st.st_mtime_ns))
@@ -777,12 +819,10 @@ def _run(args):
         fleet = _Fleet(db, app, seat)
         if args.command == 'dispatch':
             repeated = fleet.submit(args, data)
-            item = fleet.view('dispatch', request=args.request)
-            if not repeated and item['state'] == 'awaiting_selection' and not item.get('followup') and item['mode'] == 'auto':
-                if fleet.choose(args.request, revision=item['revision'], automatic=True):
-                    fleet.service(explicit_request=args.request if args.origin == 'explicit' else None)
-                    item = fleet.view('dispatch', request=args.request)
-            return item | {'duplicate_request': repeated}
+            if not repeated and db.execute("SELECT 1 FROM fleet_jobs WHERE machine=? AND project=? AND request=? "
+                                           "AND state='admitted'", (*fleet.key, args.request)).fetchone():
+                fleet.service(explicit_request=args.request if args.origin == 'explicit' else None)
+            return fleet.view('dispatch', request=args.request) | {'duplicate_request': repeated}
         if args.command == 'revise':
             original = fleet.revise(args, data['brief'])
             return fleet.view('queue', request=original)
@@ -792,12 +832,10 @@ def _run(args):
                 fleet.service()
             result = fleet.view('queue', request=args.request)
             if changed is None:
-                result.update(stale=True, next_action=f'The brief or available routes changed. Reopen /fleet pick {args.request}.')
+                result.update(stale=True, next_action='The brief or available workers changed. Reopen /fleet-pending.')
             return result | {'duplicate_request': changed is False}
-        if args.command == 'auto':
-            return fleet.auto(args)
-        if args.command == 'mode':
-            return fleet.set_mode(args.set, args.revision)
+        if args.command == 'settings':
+            return fleet.settings(args)
         if args.command == 'supervise':
             return dict(status='supervised', closeouts=fleet.supervise())
         if args.command == 'configure':
@@ -815,8 +853,7 @@ def _run(args):
 def register(commands):
     for name, description in (
         ('dispatch', 'dispatch sanitized JSON {title,brief,assignment?,scope?} from this live leader'),
-        ('auto', 'inspect approved presets; only the original leader’s native /fleet auto can opt in'),
-        ('mode', 'save the native leader’s /fleet mode decision for this project and machine'),
+        ('settings', 'inspect or save the worker selected in the native /fleet dialog'),
         ('select', 'commit one choice from the active native Fleet picker'),
         ('cancel', 'cancel an unadmitted request in the active native Fleet picker'),
         ('revise', 'append one fresh owner clarification to a pending brief'),
@@ -831,12 +868,11 @@ def register(commands):
         if name == 'dispatch':
             parser.add_argument('--request', required=True, help='stable UUID for this request')
             parser.add_argument('--origin', choices=('explicit', 'owner'), default='explicit')
-        elif name == 'mode':
-            parser.add_argument('--revision', type=int, required=True)
-            parser.add_argument('--set', choices=_MODES, required=True)
-        elif name == 'auto':
+            parser.add_argument('--configured', type=int, help='require this exact saved worker revision')
+        elif name == 'settings':
+            parser.add_argument('--harness', choices=('omp', 'agy'))
             parser.add_argument('--revision', type=int)
-            parser.add_argument('--set', choices=('enable', 'disable'))
+            parser.add_argument('--preset')
         elif name in ('select', 'cancel', 'revise'):
             parser.add_argument('--request', required=True)
             if name == 'revise':

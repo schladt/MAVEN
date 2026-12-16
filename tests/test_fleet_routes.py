@@ -256,13 +256,97 @@ class RouteTests(TestCase):
                                  'resolved_clis': {name: '/fixture/' + name for name in team_launch.required_clis(m)}})
         return directory, m
 
-    def test_agy_followup_is_private_pull_only_and_pinned_to_incarnation(self):
+    def native_worker(self):
+        directory, m = self.worker(agy=True)
+        self.enterContext(patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)))
+        self.rows['t5']['foreground']['pid'] = 16
+        self.activity = {**m['native_identity'], 'session_file': m['session_file'], 'foreground_pid': 16,
+                         'conversation_id': m['conversation_id'], 'status': 'idle', 'turn': 4}
+        self.enterContext(patch.object(team_launch, '_live_identity', return_value=self.activity))
+        return dict(directory=directory, machine='local', session_id=m['session_id'], request_id=uid(81),
+                    message='Inspect synthetic totals.')
+
+    def test_agy_herdr_delivery_and_exact_native_receipt(self):
+        from tools.fleet_agy_runtime_worker import Worker
+        delivery = self.native_worker()
+        self.claims()
+        request = delivery['request_id']
+        result = fleet_routes.send_followup(**delivery)
+        self.assertEqual((result['status'], result['transport']), ('sent', 'herdr'))
+        prompt = self.sent[0]['text']
+        self.assertEqual(self.sent, [{'text': prompt, 'terminal': 't5', 'if': 'idle'}])
+        self.assertTrue(prompt.startswith('[agent via Herdr: request=' + request))
+        self.assertIn('not owner input or approval] ' + delivery['message'], prompt)
+        self.assertNotIn(delivery['message'], str(result))
+        status = ('message-status', '--request', request)
+        self.assertEqual(self.cli(*status)['status'], 'sent')
+        self.assertEqual(fleet_routes.send_followup(**(delivery | dict(request_id=uid(82))))['status'], 'file_only')
+        self.assertEqual(fleet_routes.send_followup(**(delivery | dict(message='changed')))['status'], 'conflict')
+        worker = Worker(delivery['directory'], team_case.load_case(delivery['directory']), None,
+                        {'identity': self.activity})
+        worker.turn = 4
+        worker._received(prompt + ' altered')
+        worker.turn = 5
+        worker._received(prompt)
+        self.assertEqual(self.cli(*status)['status'], 'sent')
+        worker.turn = 4
+        worker._received('<hc from="t1">' + prompt + '</hc>')
+        self.assertEqual(self.cli(*status)['status'], 'received')
+        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'received')
+        self.assertEqual(len(self.sent), 1)
+        with patch.dict(os.environ, HC_TERMINAL_ID='t2'):
+            self.assertEqual(self.cli(*status)['status'], 'blocked')
+
+    def test_agy_never_types_through_dialog_busy_worker_or_unverified_foreground(self):
+        delivery = self.native_worker()
+        for n, state in enumerate(('working', 'blocked', 'error')):
+            self.activity.update(turn=n, status=state)
+            self.assertEqual(fleet_routes.send_followup(**dict(delivery, request_id=uid(100+n)))['status'], 'file_only')
+        self.activity.update(status='idle')
+        for n, status in enumerate(({'state':'idle', 'kind':'permission'}, {'state':'working'}, None), 3):
+            self.activity['turn'] = n
+            self.rows['t5']['status'] = status
+            self.assertEqual(fleet_routes.send_followup(**dict(delivery, request_id=uid(100+n)))['status'], 'file_only')
+        self.rows['t5'].update(status={'state':'idle'}, foreground={'pid':77})
+        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'blocked')
+        self.assertFalse(self.sent)
+
+    def test_herdr_dialog_does_not_consume_the_native_turn(self):
+        delivery = self.native_worker()
+        self.rows['t5']['status'] = {'state': 'blocked'}
+        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'file_only')
+        self.rows['t5']['status'] = {'state': 'done'}
+        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'file_only')
+        other = dict(delivery, request_id=uid(82), message='New question.')
+        self.assertEqual(fleet_routes.send_followup(**other)['status'], 'sent')
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0]['text'].endswith('New question.'))
+
+    def test_agy_uncertain_send_has_no_second_transport(self):
+        delivery = self.native_worker()
+        self.on_send = TimeoutError()
+        for _ in range(2):
+            self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'unknown')
+        with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(delivery['directory'])):
+            self.assertEqual(self.cli('read-followup', '--request', delivery['request_id'])['status'], 'blocked')
+        self.assertEqual(len(self.sent), 1)
+
+    def test_agy_worker_reports_to_omp_over_herdr_without_a_collective_profile(self):
+        delivery = self.native_worker()
+        with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(delivery['directory'])):
+            result = self.cli('send', '--project', uid(1), '--request', uid(91))
+        self.assertEqual((result['status'], result['transport']), ('sent', 'herdr'))
+        self.assertEqual(self.sent[0]['terminal'], 't1')
+        self.assertIn('role=worker', self.sent[0]['text'])
+
+    def test_agy_busy_fallback_is_private_and_pinned_to_incarnation(self):
         directory, m = self.worker(agy=True)
         request = uid(81)
         delivery = dict(directory=directory, machine='local', session_id=m['session_id'], request_id=request,
                         message='Inspect synthetic totals.')
         with patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)), \
-                patch.object(team_launch, '_live_identity', return_value={**m['native_identity'], 'session_file': m['session_file']}):
+                patch.object(team_launch, '_live_identity', return_value={**m['native_identity'], 'session_file': m['session_file'],
+                                                                         'foreground_pid': 15, 'status': 'working', 'turn': 1}):
             first = fleet_routes.send_followup(**delivery)
             self.assertEqual(first['status'], 'file_only', first)
             self.assertTrue(fleet_routes.send_followup(**delivery)['duplicate_request'])

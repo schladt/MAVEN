@@ -47,21 +47,27 @@ class FleetDispatchTests(TestCase):
         fleet.register(self.parser.add_subparsers(dest='command', required=True))
         self.starts = []
         self.waiting = None
-        self.mode = 'auto'
+        self.configured = True
         self.route = dict(id='code', harness='omp', provider='openai-codex', account='test', pool='weekly',
                           model='openai-codex/fixture', effort='high', profile='example', version='1',
                           proof='a'*64, executable='/fixture/omp')
-        self.policy = 'b'*64
         self.enterContext(patch.object(fleet.fleet_catalog, 'choices', side_effect=self.offer))
+        self.enterContext(patch.object(fleet.fleet_catalog, 'manual_choices', side_effect=self.offer))
         self.validator = self.enterContext(patch.object(fleet.fleet_catalog, 'validate'))
-        self.enterContext(patch.object(fleet.fleet_catalog, 'auto_policy', side_effect=lambda home, seat:
-                                       dict(pin=self.policy, options=self.offer(home, seat, '', '')['options'])))
 
-    def offer(self, home, seat, title, brief, *, allow_auto=None):
-        auto = self.mode == 'auto' or self.mode == 'opt-in' and allow_auto == self.policy
-        return dict(mode='auto' if auto else 'manual', suggest='code', auto='code' if auto else None, options=[
-            dict(id='code', label='Test route', eligible=True, reason='Available', route=self.route),
-            dict(id='held', label='Other profile', eligible=False, reason='Unqualified', route={})])
+    def offer(self, home, seat, harness=None):
+        return dict(options=[
+            dict(id='code', harness=self.route['harness'], label='Test route', eligible=True, reason='Available', route=self.route),
+            dict(id='held', harness='omp', label='Other profile', eligible=False, reason='Unqualified', route={})])
+
+    def save_worker(self):
+        args = ('settings', '--harness', self.route['harness'])
+        revision = self.call(*args)['revision']
+        self.seat['choices'] = [dict(request=fleet._SETTINGS_REQUEST, revision=revision, preset=self.route['id'])]
+        try:
+            return self.call(*args, '--revision', str(revision), '--preset', self.route['id'])
+        finally:
+            self.seat['choices'] = []
 
     def pick(self, offer, preset='code'):
         request, revision = offer['request_id'], offer['revision']
@@ -76,6 +82,8 @@ class FleetDispatchTests(TestCase):
 
     def dispatch(self, request=None, *, title='Inspect local data', brief='Review the sanitized synthetic fixture',
                  origin='explicit', **options):
+        if self.configured and not self.call('settings')['current']:
+            self.save_worker()
         return self.call('dispatch', '--request', request or uid(), '--origin', origin,
                          data=dict(title=title, brief=brief, **options))
 
@@ -83,7 +91,7 @@ class FleetDispatchTests(TestCase):
         directory, m = team_case.init_case(args.cwd, args.project, args.assignment, args.machine, args.nickname,
                                            args.profile, brief=Path(args.brief_file).read_text(), occupied=(), route=args.route)
         self.starts.append(args.assignment)
-        m.update(terminal=f't{len(self.starts)}', terminal_created_at=100 + len(self.starts),
+        m.update(terminal=f't{len(self.starts)}', terminal_created_at=100 + len(self.starts), launch_id=uid(),
                  state='launched', fleet_launch=True, start_acknowledged=False)
         team_case.save_case(directory, m)
         return self.observe(argparse.Namespace(directory=directory))
@@ -96,7 +104,8 @@ class FleetDispatchTests(TestCase):
         m.update(state='ready', start_acknowledged=True)
         m.setdefault('native_identity', {'instance': uid()})
         team_case.save_case(directory, m)
-        return dict(status='ready', start_acknowledged=True, terminal=m['terminal'], session_id=m['session_id'])
+        return dict(status='ready', start_acknowledged=True, terminal=m['terminal'], session_id=m['session_id'],
+                    launch_id=m['launch_id'])
 
     def close_worker(self, item, *, corrupt=False):
         directory = Path(item['directory'])
@@ -106,10 +115,10 @@ class FleetDispatchTests(TestCase):
         address_local.worker_state(self.home, self.machine, self.project, m['assignment_id'], m['session_id'], 'closed')
 
     def test_deferred_request_can_pick_new_native_preset_once(self):
-        self.mode = 'manual'
+        self.configured = False
         request = uid()
         with patch.object(fleet.fleet_catalog, 'choices', return_value=dict(
-                mode='manual', suggest=None, auto=None, options=[])):
+                options=[])):
             empty = self.dispatch(request)
         self.assertEqual(empty['state'], 'awaiting_selection')
         self.route.update(harness='agy', provider='google', pool='ultra-gemini', model='neon',
@@ -123,8 +132,55 @@ class FleetDispatchTests(TestCase):
         self.assertEqual(self.pick(offer)['session_id'], chosen['session_id'])
         self.assertEqual(self.starts, [empty['assignment_id']])
 
+    def test_saved_native_worker_reports_stopped_turn_not_completion(self):
+        from tools import fleet_agy
+        self.route.update(harness='agy', provider='google', pool='ultra-gemini', model='gemini-4-neon-high',
+                          version='1.5.31', executable='/fixture/agy')
+        item = self.dispatch()
+        self.assertEqual(item['route']['effort'], 'high')
+        with patch.object(fleet_agy, '_receipt', return_value={}), patch.object(team_launch, '_core'), \
+                patch.object(team_launch, '_observed') as observed:
+            observed.return_value = dict(state='live', status=dict(state='blocked', msg='Trust this folder?'))
+            self.assertIn('folder trust', self.call('recover')['items'][0]['attention'])
+            observed.return_value = dict(state='live', status=dict(state='done', msg='Task complete'))
+            result = self.call('recover')['items'][0]
+            self.assertIn('without a report', result['attention'])
+            self.assertEqual(result['state'], 'ready')
+            with patch.object(fleet_agy, '_receipt', return_value=dict(invalid=True, reason='Check agy SessionStart')):
+                self.assertIn('SessionStart', self.call('queue', '--request', item['request_id'])['attention'])
+        self.spawn.assert_called_once()
+
+    def test_native_permission_hold_recovers_after_ack_without_relaunch(self):
+        from tools import fleet_agy, fleet_agy_history
+        self.route.update(harness='agy', provider='google', pool='ultra-gemini', model='gemini-4-neon-high',
+                          version='1.5.31', executable='/fixture/agy')
+        item = self.dispatch()
+        directory = Path(item['directory'])
+        m = team_case.load_case(directory)
+        team_case.save_case(directory, m)
+        self.status.side_effect = None
+        self.status.return_value = dict(status='hold', terminal_status='blocked')
+        with patch.object(fleet_agy, '_receipt', return_value={}), patch.object(team_launch, '_core'), \
+                patch.object(team_launch, '_observed') as observed:
+            observed.return_value = dict(state='live', status=dict(state='blocked'))
+            self.assertEqual(self.call('recover')['items'][0]['state'], 'hold')
+            observed.return_value = dict(state='live', status=dict(state='done'))
+            held = self.call('recover')['items'][0]
+            self.assertIn('without a report', held['attention'])
+            # The root Stop can arrive while the native status is still blocked.
+            team_case.private_write(directory, fleet_agy_history.CHECKPOINT, {'chain': 'new native hook'})
+            self.status.reset_mock()
+            self.assertEqual(self.call('recover')['items'][0]['state'], 'hold')
+            self.status.return_value = dict(status='ready', terminal=m['terminal'], session_id=m['session_id'],
+                                            launch_id=m['launch_id'], start_acknowledged=True)
+            self.assertEqual(self.call('recover')['items'][0]['state'], 'hold')
+            self.status.assert_called_once()
+            team_case.private_write(directory, fleet_agy._record_name(m), {'idle_turn': 1})
+            self.assertEqual(self.call('recover')['items'][0]['state'], 'ready')
+        self.spawn.assert_called_once()
+
     def test_manual_defer_clarify_restart_and_immutable_selection(self):
-        self.mode = 'manual'
+        self.configured = False
         request, clarification = uid(), uid()
         self.seat['requests'] = [request, clarification]
         item = self.dispatch(request, origin='owner')
@@ -168,7 +224,7 @@ class FleetDispatchTests(TestCase):
             team_case.load_case(directory)
 
     def test_manual_no_slot_cancel_and_fifo_by_admission_not_dialog_time(self):
-        self.mode = 'manual'
+        self.configured = False
         self.call('configure', '--limit', '1')
         first, second, third, cancelled = [self.dispatch(scope='shared') for _ in range(4)]
         self.assertEqual(self.pick(cancelled, None)['status'], 'cancelled')
@@ -185,7 +241,7 @@ class FleetDispatchTests(TestCase):
         self.assertEqual(self.starts, [second['assignment_id'], third['assignment_id']])
 
     def test_cancel_releases_existing_task_without_redirecting_old_requests(self):
-        self.mode = 'manual'
+        self.configured = False
         task, clarification = uid(), uid()
         self.seat['requests'] = [clarification]
         with LocalApplication().local(self.root) as store:
@@ -213,16 +269,14 @@ class FleetDispatchTests(TestCase):
         self.assertEqual(self.starts, [task])
 
     def test_stale_offer_reserves_scope_but_not_slot_and_repick_preserves_order(self):
-        self.mode = 'manual'
+        self.configured = False
         self.call('configure', '--limit', '1')
         running = self.pick(self.dispatch())
         first = self.dispatch(scope='work')
-        self.assertEqual(first['last'], 'code')
         self.assertEqual(first['options'][0]['provider'], 'openai-codex')
         self.pick(first)
         self.route = dict(self.route, id='code', proof='d'*64)
         second = self.dispatch(scope='work')
-        self.assertIsNone(second['last'])
         self.pick(second)
         other = self.pick(self.dispatch(scope='other'))
         self.close_worker(running)
@@ -240,47 +294,35 @@ class FleetDispatchTests(TestCase):
         self.assertEqual(self.starts[-1], first['assignment_id'])
         self.assertEqual(self.call('queue', '--request', second['request_id'])['state'], 'queued')
 
-    def test_delegation_follows_project_and_machine_not_worker_preset_policy(self):
-        def saved():
-            return fleet.delegation(self.home, self.machine, self.project)
-        # A pre-upgrade queue keeps its selected worker after changing the default.
-        job = self.dispatch()
+    def test_settings_require_native_choice_and_pin_dispatch_across_restart(self):
+        self.assertIsNone(self.call('settings')['current'])
+        revision = self.call('settings', '--harness', 'omp')['revision']
         with self.assertRaises(team_case.TeamInputError):
-            self.call('mode', '--set', 'off', '--revision', '1')
-        for mode in ('off', 'ask', 'always', 'auto'):
-            revision = saved()['revision']
-            args = ('mode', '--set', mode, '--revision', str(revision))
-            self.seat['choices'] = [dict(request=fleet._MODE_REQUEST, revision=revision, preset=mode)]
-            self.call(*args)
-            self.seat['instance'] = uid()
-            self.assertEqual(saved(), {'mode': mode, 'revision': revision + 1})
-            self.assertEqual(fleet.delegation(self.home, 'other', self.project)['mode'], 'auto')
-            self.assertEqual(fleet.delegation(self.home, self.machine, uid())['mode'], 'auto')
-            with self.assertRaises(team_case.TeamInputError):
-                self.call(*args)
-            self.assertFalse(self.call('auto')['enabled'])
-            self.assertEqual(self.call('queue', '--request', job['request_id'])['session_id'], job['session_id'])
+            self.call('settings', '--harness', 'omp', '--revision', str(revision), '--preset', 'code')
+        first = self.save_worker()
+        self.seat['instance'] = uid()
+        self.assertEqual(self.call('settings'), first)
+        request = uid()
+        self.seat['requests'] = [request]
+        def submit(version):
+            return self.call('dispatch', '--origin', 'owner', '--request', request, '--configured', str(version),
+                             data=dict(title='Question', brief='What changed?'))
+        self.route.update(effort='low', proof='b'*64)
+        with self.assertRaises(team_case.TeamInputError):
+            submit(first['version'])
+        second = self.save_worker()
+        with self.assertRaises(team_case.TeamInputError):
+            submit(first['version'])
+        self.spawn.assert_not_called()
+        job = submit(second['version'])
+        self.assertEqual(job['route']['effort'], 'low')
+        self.route.update(effort='high', proof='c'*64)
+        self.save_worker()
+        self.assertEqual(submit(second['version'])['session_id'], job['session_id'])
+        self.assertEqual(self.spawn.call_args.args[0].route['effort'], 'low')
         self.spawn.assert_called_once()
-
-    def test_auto_requires_live_owner_gesture_and_pinned_unchanged_policy(self):
-        self.mode = 'opt-in'
-        deferred = self.dispatch()
-        self.assertEqual(deferred['state'], 'awaiting_selection')
-        policy = self.call('auto')
-        self.assertFalse(policy['enabled'])
-        args = ['auto', '--set', 'enable', '--revision', str(policy['revision'])]
-        with self.assertRaises(team_case.TeamInputError):
-            self.call(*args)
-        self.seat['choices'] = [dict(request=fleet._AUTO_REQUEST, revision=policy['revision'], preset='enable')]
-        self.assertTrue(self.call(*args)['enabled'])
-        with self.assertRaises(team_case.TeamInputError):
-            self.call(*args)
-        self.assertEqual(self.dispatch(deferred['request_id'])['state'], 'awaiting_selection')
-        self.assertEqual(self.dispatch()['state'], 'ready')
-        self.policy = 'c'*64
-        self.assertFalse(self.call('auto')['enabled'])
-        self.assertEqual(self.dispatch()['state'], 'awaiting_selection')
-        self.spawn.assert_called_once()
+        self.seat['profile'] = 'other'
+        self.assertIsNone(self.call('settings')['current'])
 
     def test_stale_quota_while_queued_does_not_launch_or_substitute(self):
         self.call('configure', '--limit', '1')

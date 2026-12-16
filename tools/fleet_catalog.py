@@ -1,4 +1,4 @@
-"""Private Fleet route discovery. Only an explicit refresh runs native commands."""
+"""Private Fleet worker catalog. Only explicit refresh and manual selection run native commands."""
 from datetime import datetime
 from hashlib import sha256
 import os
@@ -19,6 +19,8 @@ from .uninstall.common import digest, read_private, save_private
 _ROUTE = {'id', 'version', 'harness', 'provider', 'account', 'pool', 'model', 'effort'}
 _AGY_GROUPS = {'gemini': 'ultra-gemini', '3p': 'ultra-partner'}
 _REQUIRED = {'anthropic': {'5h', '7d'}, 'openai-codex': {'7d'}, 'google-ai-ultra': {'monthly'}}
+_POOLS = {'anthropic': 'direct', 'openai-codex': 'weekly', 'google-ai-ultra': 'pilot'}
+_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 _METER_AGE = 300
 _DISCOVERY_AGE = 86400
 
@@ -98,7 +100,7 @@ def _omp_pin(provider, metadata):
         # A display email alone cannot distinguish subscriptions or tenants.
         pin = metadata.get('account_sha256')
         return pin if not any(values) and _pin(pin) else None
-    if not all(isinstance(x, str) and '*' not in x and chr(0) not in x for x in values):
+    if not all(isinstance(x, str) and '*' not in x and chr(0) not in x and (not x or x.strip()) for x in values):
         return None
     return sha256(chr(0).join([provider, *values]).encode()).hexdigest()
 
@@ -143,9 +145,11 @@ def _omp(models, usage, observed):
 def _agy(models, usage, observed, identity):
     catalog = {}
     for line in models.splitlines():
-        variant, tab, _ = line.partition('\t')
-        if tab and _token(variant.strip()):
-            catalog[variant.strip()] = []  # The listing does not establish per-variant effort support.
+        variant, tab, display = line.partition('\t')
+        variant, display = variant.strip(), display.strip()
+        if tab and _token(variant):
+            # An ambiguous or unrecognized label cannot establish a sibling's status model.
+            catalog[variant] = display if variant not in catalog and re.fullmatch(r'[\w .()+-]{1,240}', display) else ''
     pools = {pool: {} for pool in _AGY_GROUPS.values()}
     for group in usage.get('command', {}).get('data', {}).get('groups', []):
         for bucket in group['buckets']:
@@ -258,8 +262,8 @@ def _enroll(data, seat, directory):
                          'Refresh the dedicated account and verify the observed subscription before enrollment.')
                 q.update(account_sha256=accounts[0]['account_sha256'], lifecycle_sha256=None)
             presets.append({**{k: route[k] for k in _ROUTE}, 'qualification': q,
-                            **{k: item[k] for k in ('keywords', 'windows', 'minimum') if k in item}})
-        policy = _policy({**data, 'presets': presets}, seat)
+                            **{k: item[k] for k in ('windows', 'minimum') if k in item}})
+        policy = _policy({'scope': data['scope'], 'presets': presets}, seat)
         discovery = None
         for preset in presets:
             if preset['harness'] != 'agy' or preset['qualification']['lifecycle_sha256'] is not None:
@@ -279,8 +283,7 @@ def _policy(data, seat):
     try:
         validation.reject_secrets(data)
         validation.fields(data, {'scope', 'presets'}, {'suggest', 'auto'})
-        _require(data['scope'] == _scope(seat) and type(data.get('suggest', True)) is bool,
-                 'Use this project, host and profile and a boolean suggest setting.')
+        _require(data['scope'] == _scope(seat), 'Use this project, host and profile.')
         ids, aliases = set(), {}
         _require(isinstance(data['presets'], list), 'Supply an ordered list of presets.')
         for p in data['presets']:
@@ -289,10 +292,9 @@ def _policy(data, seat):
                      and p['harness'] in ('omp', 'agy') and (p['effort'] is None or _token(p['effort']))
                      and re.fullmatch(r'[\w./:+-]{1,376}', p['model'], re.ASCII), 'Check preset IDs and native route fields.')
             ids.add(p['id'])
-            for key in ('windows', 'keywords'):
-                values = p.get(key, [])
-                _require(isinstance(values, list) and all(isinstance(x, str) and re.fullmatch(r'[\w.:+-]{1,100}', x, re.ASCII)
-                                                          for x in values), 'Check preset windows and task keywords.')
+            windows = p.get('windows', [])
+            _require(isinstance(windows, list) and all(isinstance(x, str) and re.fullmatch(r'[\w.:+-]{1,100}', x, re.ASCII)
+                                                       for x in windows), 'Check preset windows.')
             floor = p.get('minimum', 0)
             _require(type(floor) in (int, float) and 0 <= floor <= 1, 'Supply a quota floor between zero and one.')
             q = p['qualification']
@@ -321,9 +323,6 @@ def _policy(data, seat):
                         validation.fields(run[side][group], {'monthly'} if group == 'pilot' else {'5h', 'weekly'})
                         for meter in run[side][group].values():
                             validation.fields(meter, {'remaining'}, {'reset'})
-        auto = data.get('auto', {})
-        _require(isinstance(auto, dict) and all(_token(k) and _pin(v) for k, v in auto.items()),
-                 'Bind Auto to explicit preset IDs and exact preset pins.')
     except (validation.MemoryError, TypeError, KeyError, AttributeError):
         raise TeamInputError('Check the private Fleet policy schema. Use only non-secret aliases.') from None
     return data
@@ -380,12 +379,26 @@ def _limits(p, account, now):
     return known, blocked, ', '.join(display) or 'quota unknown'
 
 
+def _fresh(snapshot, cli, now, age):
+    return bool(cli and snapshot and snapshot['cli'] == cli and 0 <= now - snapshot['at'] <= age)
+
+
+def _offer(p, seat, cli, account, now, *, require_quota=False):
+    known, blocked, detail = _limits(p, account, now)
+    if require_quota and not known:
+        return 'Refresh native agy discovery: a first manual worker needs fresh target quota windows.'
+    if blocked or (not known and p.get('minimum')):
+        return 'Quota constraint not met: ' + detail
+    route = {**{k: p[k] for k in _ROUTE}, 'executable': cli['executable'], 'profile': seat['profile'], 'proof': digest(p)}
+    return route, detail
+
+
 def _assess(p, seat, snapshot, cli, now):
     q = p['qualification']
     model = p['model']
     agy = p['harness'] == 'agy'
     identity = {k: p[k] for k in _ROUTE}
-    if not cli or not snapshot or snapshot['cli'] != cli or not 0 <= now - snapshot['at'] <= _DISCOVERY_AGE:
+    if not _fresh(snapshot, cli, now, _DISCOVERY_AGE):
         return 'Refresh native discovery on this host and profile.'
     levels = snapshot['models'].get(model)
     if levels is None or (not agy and (not model.startswith(p['provider'] + '/') or p['effort'] not in levels)):
@@ -398,7 +411,7 @@ def _assess(p, seat, snapshot, cli, now):
         family = model.casefold()
         if (('claude' in family or 'gpt' in family) and p['pool'] != 'ultra-partner'
                 or ('gemini' in family or 'neon' in family) and p['pool'] != 'ultra-gemini'
-                or p['effort'] not in (None, 'low', 'medium', 'high', 'xhigh', 'max')
+                or p['effort'] is not None and p['effort'] not in _EFFORTS
                 or not re.fullmatch(r'v?[0-9]+[.][0-9]+[.][0-9]+', p['version'])
                 or tuple(map(int, p['version'].lstrip('v').split('.'))) < (1, 5, 22)):
             return 'Unsupported native CLI, effort or model group.'
@@ -418,80 +431,140 @@ def _assess(p, seat, snapshot, cli, now):
                 'Account missing, changed or ambiguous; use a dedicated profile.')
     else:
         account = accounts[0]
-    known, blocked, detail = _limits(p, account, now)
-    if agy and q['lifecycle_sha256'] is None and not known:
-        return 'Refresh native agy discovery: a first manual worker needs fresh target quota windows.'
-    if blocked or (not known and p.get('minimum')):
-        return 'Quota constraint not met: ' + detail
-    route = {**identity, 'executable': cli['executable'], 'profile': seat['profile'], 'proof': digest(p)}
-    return route, known, detail
+    return _offer(p, seat, cli, account, now, require_quota=agy and q['lifecycle_sha256'] is None)
 
 
-def _resolve(home, seat, title='', brief='', *, selected=None, allow_auto=None, preview=False):
+def _subscriptions(seat, snapshot, cli, now, reserved, selected):
+    """A native subscription pin is identity evidence, not a permission, plan or lifecycle receipt."""
+    for model, levels in snapshot.get('models', {}).items():
+        provider = model.partition('/')[0]
+        if provider not in _POOLS or selected and selected.get('model') != model:
+            continue
+        accounts = snapshot['accounts'].get(provider, [])
+        if not accounts:
+            continue
+        for effort in dict.fromkeys(levels):
+            if (model, effort) in reserved or selected and selected.get('effort') != effort:
+                continue
+            route = dict(id='omp-' + digest([model, effort]), harness='omp', provider=provider,
+                         model=model, effort=effort, account='signed-in', pool=_POOLS[provider],
+                         version='build-' + snapshot['cli']['build'])
+            if not _fresh(snapshot, cli, now, _DISCOVERY_AGE):
+                yield route, 'Refresh native discovery on this host and profile.'
+            elif len(accounts) != 1 or not _pin(accounts[0]['account_sha256']):
+                yield route, 'Account missing, changed or ambiguous; use a dedicated profile.'
+            else:
+                q = dict(route={**route, 'scope': _scope(seat), 'cli': cli}, account_sha256=accounts[0]['account_sha256'])
+                p = dict(route, qualification=q)
+                yield p, _offer(p, seat, cli, accounts[0], now)
+
+
+def _siblings(p, snapshot, reserved):
+    """Only extend a verified variant when both native IDs and display names agree on the effort."""
+    models = snapshot['models']
+    stem, _, level = p['model'].rpartition('-')
+    q = p['qualification']
+    label = models[p['model']]
+    if not stem or level not in _EFFORTS or level != p['effort'] or label != q.get('status_model'):
+        return
+    name, sep, suffix = label.rpartition(' (')
+    if not name or not sep or suffix.casefold() != level + ')':
+        return
+    for effort in _EFFORTS:
+        model = f'{stem}-{effort}'
+        display = models.get(model)
+        if (not isinstance(display, str) or (model, effort) in reserved
+                or not display.startswith(name) or display[len(name):].casefold() != f' ({effort})'):
+            continue
+        route = {k: p[k] for k in _ROUTE}
+        route.update(id='agy-' + digest([p['id'], model]), model=model, effort=effort)
+        # Bind the actual trial, not a copy claiming that the sibling itself was tested.
+        proof = dict(route={**q['route'], **route}, account_sha256=q['account_sha256'], plan_tier=q['plan_tier'],
+                     status_model=display, source=digest(p))
+        yield {**p, **route, 'qualification': proof}
+
+
+def _candidates(seat, harness, presets, snapshot, cli, now, selected):
+    reserved = {(p['model'], p['effort']) for p in presets}
+    for p in presets:
+        if selected and harness == 'omp' and selected['id'] != p['id']:
+            continue
+        assessed = _assess(p, seat, snapshot, cli, now)
+        yield p, assessed
+        if harness == 'agy' and not isinstance(assessed, str):
+            for sibling in _siblings(p, snapshot, reserved):
+                reserved.add((sibling['model'], sibling['effort']))
+                yield sibling, _offer(sibling, seat, cli, snapshot['accounts'][p['pool']][0], now, require_quota=True)
+    if harness == 'omp':
+        yield from _subscriptions(seat, snapshot, cli, now, reserved, selected)
+
+
+def _freeze(directory, proof, p):
+    path = directory / (proof + '.json')
+    if not path.exists():
+        save_private(path, p)
+
+
+def _resolve(home, seat, *, refresh=(), selected=None):
     directory = _directory(home, seat)
     policy = directory / 'policy.json'
-    data = _policy(read_private(policy), seat) if policy.exists() else {'presets': []}
-    result = {'mode': 'manual', 'options': [], 'suggest': None, 'auto': None}
-    if preview:
-        result['pin'] = digest(data)
-    enabled = allow_auto is not None and allow_auto == digest(data)
-    sources, now = {}, time.time()
-    text = (title + '\n' + brief).casefold()
-    best = automatic = None
-    for p in data['presets']:
-        key, harness = p['id'], p['harness']
-        if selected is not None and key != selected['id']:
+    presets = _policy(read_private(policy), seat)['presets'] if policy.exists() else []
+    options, unavailable = [], {}
+    for harness in ('omp', 'agy'):
+        if selected and selected.get('harness') != harness:
             continue
-        if preview and key not in data.get('auto', {}):
-            continue
-        if harness not in sources:
-            path = directory / (harness + '.json')
-            sources[harness] = (read_private(path) if path.exists() else {}, _cli(harness))
-        assessed = _assess(p, seat, *sources[harness], now)
-        eligible = not isinstance(assessed, str)
-        route, known, reason = assessed if eligible else ({}, False, assessed)
-        label = ' / '.join([harness, p['provider'], p['account'], p['pool'], p['model'], p['effort'] or 'fixed'])
-        option = {'id': key, 'label': label, 'eligible': eligible, 'reason': reason, 'route': route}
-        result['options'].append(option)
-        if not eligible:
-            continue
-        auto = (data.get('auto', {}).get(key) == route['proof'] and known and p.get('minimum', 0) > 0
-                and _pin(p['qualification']['lifecycle_sha256']))
-        if preview and not auto:
-            option.update(eligible=False, reason='Auto needs matching policy, lifecycle, positive floor and fresh limits.')
-        if selected is not None:
-            if selected == route or (auto and selected == {**route, 'proof': digest(['auto', route['proof']])}):
-                return p['qualification']
-            break
-        # A substring such as “ui” in “build” must not select a different subscription.
-        match = any(re.search(r'(?<!\w)' + re.escape(word.casefold()) + r'(?!\w)', text)
-                    for word in p.get('keywords', ()))
-        rank = (match, known)
-        if enabled and auto and (automatic is None or rank > automatic[0]):
-            automatic = rank, option
-        if data.get('suggest', True) and text.strip() and (best is None or rank > best[0]):
-            best = rank, option
-    if selected is not None:
-        raise TeamInputError('The original route, approval, account, CLI or quota changed. Hold this assignment.')
-    if automatic:
-        (match, _), option = automatic
-        result.update(mode='auto', auto=option['id'])
-        route = option['route']
-        route['proof'] = digest(['auto', route['proof']])
-        option['reason'] = ('Auto: task keyword match. ' if match else 'Auto: first approved preference. ') + option['reason']
-    elif best:
-        (match, _), option = best
-        result['suggest'] = option['id']
-        option['reason'] = ('Task keyword match. ' if match else 'First suitable saved preference. ') + option['reason']
-    return result
+        path = directory / (harness + '.json')
+        try:
+            cli = _cli(harness)
+            snapshot = read_private(path) if path.exists() else {}
+            if cli and harness in refresh and not _fresh(snapshot, cli, time.time(), _METER_AGE):
+                _refresh(home, seat, harness, None)
+                snapshot, cli = read_private(path), _cli(harness)
+        except (OSError, ValueError):
+            # Keep imported rows unavailable just as the invalidated offline cache does.
+            # Dropping them here would invalidate a selection made on the other harness.
+            unavailable[harness] = 'Discovery failed. Check the native CLI, profile and sign-in.'
+            snapshot, cli = {}, None
+        now = time.time()
+        stale = not _fresh(snapshot, cli, now, _METER_AGE)
+        imported = [p for p in presets if p['harness'] == harness]
+        start = len(options)
+        for p, assessed in _candidates(seat, harness, imported, snapshot, cli, now, selected):
+            eligible = not isinstance(assessed, str)
+            route, reason = assessed if eligible else ({}, assessed)
+            if selected:
+                if route == selected:
+                    _freeze(directory, route['proof'], p)
+                    return
+                continue
+            label = ' / '.join([harness, p['provider'], p['account'], p['pool'], p['model'], p['effort'] or 'fixed'])
+            option = dict(id=p['id'], label=label, eligible=eligible, reason=reason, route=route, harness=harness)
+            if stale or reason.startswith('Refresh native'):
+                option['refresh'] = True
+            options.append(option)
+        if not cli:
+            unavailable.setdefault(harness, 'Native CLI unavailable on the worker PATH.')
+        elif not snapshot:
+            unavailable[harness] = 'Refresh native discovery on this host and profile.'
+        elif len(options) == start:
+            unavailable[harness] = ('Sign in to one supported subscription account.' if harness == 'omp'
+                                    else 'Import a verified native Ultra trial for this account and pool.')
+        elif not any(options[i]['eligible'] for i in range(start, len(options))):
+            unavailable[harness] = options[start]['reason']
+    if selected:
+        raise TeamInputError('The original route, account, CLI or quota changed. Hold this assignment.')
+    return {'options': options, 'pin': digest(options), 'unavailable': unavailable}
 
 
-def choices(home, seat, title, brief, *, allow_auto: str | None = None):
-    return _resolve(home, seat, title, brief, allow_auto=allow_auto)
+def choices(home, seat, title='', brief=''):
+    """Offline. Task text never influences which workers are available."""
+    return _resolve(home, seat)
 
 
-def auto_policy(home, seat):
-    return _resolve(home, seat, preview=True)
+def manual_choices(home, seat, harness=None):
+    """Explicit configuration or marked dispatch only. Never probe an unrelated CLI."""
+    _require(harness in (None, 'omp', 'agy'), 'Choose omp or agy.')
+    return _resolve(home, seat, refresh=('omp', 'agy') if harness is None else (harness,))
 
 
 def validate(home, seat, route):
@@ -511,7 +584,7 @@ def _worker(home, m):
     cli = _cli(p['harness'])
     proof = digest(p)
     _require(cli and (route['proof'] == proof or
-                      (_pin(q['lifecycle_sha256']) and route['proof'] == digest(['auto', proof])))
+                      (_pin(q.get('lifecycle_sha256')) and route['proof'] == digest(['auto', proof])))
              and q['route'] == {**{k: route[k] for k in _ROUTE}, 'scope': _scope(seat), 'cli': cli}
              and route['profile'] == seat['profile'] and route['executable'] == cli['executable'],
              'The worker profile, preset, installation or native CLI changed.')
@@ -525,7 +598,7 @@ def verify_worker(home, m):
 
 def verify_omp_identity(home, m, account_sha256):
     q = _worker(home, m)
-    expected = None if q['billing'] == 'on-device' else q['account_sha256']
+    expected = None if q.get('billing') == 'on-device' else q['account_sha256']
     _require(m['route']['harness'] == 'omp' and account_sha256 == expected,
              'The active omp credential pin does not match the qualified worker account.')
 
@@ -553,9 +626,7 @@ def _command(args):
         pins = {}
         for p in data['presets']:
             proof = pins[p['id']] = digest(p)
-            save_private(directory / (proof + '.json'), p)
-            if _pin(p['qualification']['lifecycle_sha256']) and data.get('auto', {}).get(p['id']) == proof:
-                save_private(directory / (digest(['auto', proof]) + '.json'), p)
+            _freeze(directory, proof, p)
         save_private(directory / 'policy.json', data)
         return {'status': 'imported', 'pins': pins}
     inventory = {}
@@ -565,7 +636,7 @@ def _command(args):
         inventory[harness] = {'cli': _cli(harness), 'observed_at': snapshot.get('at'), 'models': snapshot.get('models', {}),
                               'usage': {key: [{k: v for k, v in a.items() if k != 'account_sha256'} for a in rows]
                                         for key, rows in snapshot.get('accounts', {}).items()}}
-    return {'status': 'catalog', 'scope': _scope(seat), 'inventory': inventory, **choices(home, seat, '', '')}
+    return {'status': 'catalog', 'scope': _scope(seat), 'inventory': inventory, **choices(home, seat)}
 
 
 def register(subparsers):

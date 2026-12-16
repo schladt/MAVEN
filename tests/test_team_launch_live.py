@@ -205,12 +205,27 @@ class LiveSmoke(unittest.TestCase):
                 self.assertIsNone(team_revival._preflight(rpc, sender, target, observed, no_dialog=True, expires=None))
                 self.assertEqual(team_revival._deliver(rpc, target, {'text':notice})[0], 'sent')
             hc_run('wait',pos,'--output',f'Offline fixture turn finished {pos}.','--timeout','5',check=False)
-            self.assertEqual((home/f'received-{pos}').read_text(), notice)
+            capture = home/f'received-{pos}'
+            self.assertEqual(capture.read_text(), notice)
+            # Exercise the actual Herdr paste contract after a completed turn.
+            # This editor captures input only; native agy proof is tested separately.
+            from tools import fleet_routes
+            request = str(uuid4())
+            source_seat = dict(machine_id=machine, terminal='t1', role='leader', project_id=str(uuid4()),
+                               session_id=sender['session_id'], cwd=str(project))
+            prompt = fleet_routes._prompt('herdr', source_seat, request, 'Inspect the synthetic result.')
+            with launch._core(machine) as rpc:
+                row = rpc('terminal.get', terminal=pos)
+                editor = {k: row[k] for k in ('pid', 'created_ms', 'cwd')}
+                self.assertEqual(fleet_routes._herdr(rpc, editor, pos, prompt), 'sent')
+            hc_run('wait',pos,'--output',f'Offline fixture turn finished {pos}.','--timeout','5',check=False)
+            self.assertEqual(capture.read_text(), prompt)
             (home/f'open-modal-{probe_id}-{pos}').touch()
             hc_run('wait',pos,'--output',f'Fixture modal {pos}','--timeout','5',check=False)
             self.assertTrue((home/f'modal-open-{probe_id}-{pos}').is_file())
             with launch._core(machine) as rpc:
                 observed = rpc('terminal.get', terminal=pos)
+                self.assertEqual(fleet_routes._herdr(rpc, editor, pos, prompt), 'blocked')
                 self.assertIn(team_revival._preflight(rpc, sender, target, observed, no_dialog=False, expires=None),
                               ('not_idle', 'file_only'))
             self.assertFalse((home/f'modal-answered-{probe_id}-{pos}').exists())
@@ -243,30 +258,29 @@ class LiveSmoke(unittest.TestCase):
                               cwd=str(project), name='fixture-leader', labels=labels, no_notify=True)
                 address = row['address']
                 self.addCleanup(end_owned, address, labels)
-                hc_run('wait',address,'--output','awaiting_selection','--timeout','5',check=False)
                 prime_editor(leader, address)
                 from tools.team_revival import editor_keys
                 with launch._core(machine) as rpc:
-                    rpc('terminal.keys', terminal=address, keys=editor_keys('/fleet pick'))
+                    rpc('terminal.keys', terminal=address, keys=editor_keys('/fleet-pending'))
                 # A native modal emits blocked before its first screen paint.
                 # Wait for the rendered choices, not just the status sequence.
                 import time
                 deadline = time.monotonic() + 6
                 screen = read_screen(address)
-                while 'Decide later' not in screen and time.monotonic() < deadline:
+                while 'Cancel assignment' not in screen and time.monotonic() < deadline:
                     time.sleep(0.1)
                     screen = read_screen(address)
                 self.assertIn('Synthetic review', screen, screen)
-                self.assertIn('Decide later', screen, screen)
+                self.assertNotIn(request, screen)
                 self.assertIn('Cancel assignment', screen, screen)
                 with launch._core(machine) as rpc:
                     rpc('terminal.keys', terminal=address, keys=['escape'])
-                hc_run('wait',address,'--output','awaiting_selection','--timeout','4',check=False)
+                hc_run('wait',address,'--timeout','4',check=False)
                 pending = queue.view('queue', request=request)
                 self.assertEqual(pending['status'], 'awaiting_selection')
                 self.assertIsNone(pending['session_id'])
                 self.assertEqual(len(json.loads(hc_run('ls','--all').stdout)['terminals']), 1)
-                print('Native picker: Synthetic review / Decide later / Cancel assignment; Esc retained one deferred request.')
+                print('Native picker: Esc retained the original deferred request.')
                 def keys(*sequence):
                     with launch._core(machine) as rpc:
                         rpc('terminal.keys', terminal=address, keys=list(sequence))
@@ -275,20 +289,17 @@ class LiveSmoke(unittest.TestCase):
                     screen = read_screen(address)
                     self.assertIn(text, screen, screen)
                     return screen
-                keys(*editor_keys('/fleet mode'))
-                menu = rendered('Choose leader or worker')
-                for label in ('Off ·', 'Auto ·', 'Ask ·', 'Always ·'):
-                    self.assertIn(label, menu)
-                keys('down','down','enter')
-                rendered('Saved for this project')
-                self.assertEqual(fleet_dispatch.delegation(install, machine, project_id)['mode'], 'ask')
+                for text in ('/fleet', 'synthetic routing question /fleet config'):
+                    keys(*editor_keys(text))
+                    menu = rendered('1/3 · Harness')
+                    self.assertIn('Antigravity (agy)', menu)
+                    self.assertIn('OMP', menu)
+                    keys('escape')
+                    hc_run('wait', address, '--timeout', '4', check=False)
                 keys(*editor_keys('synthetic routing question'))
-                dialog_screen = rendered('Delegate · worker')
-                self.assertIn('Handle here · leader', dialog_screen)
-                keys('enter')
                 rendered(f'Offline fixture turn finished {address}.')
                 self.assertEqual([i['request_id'] for i in queue.view('queue')['items']], [request])
-                print('Native mode picker: Off / Auto / Ask / Always. Ask → leader answered with no new assignment.')
+                print('Native settings: Esc cancelled both dialogs; unmarked question stayed local.')
                 print('Isolated native conditional deletion API (not invoked):',
                       (home/f'conditional-sdk-{leader}-{address}').read_text())
             return

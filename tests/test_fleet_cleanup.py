@@ -155,6 +155,48 @@ class SDKCleanupTests(unittest.TestCase):
         self.assertEqual(c.output.read_bytes(), b'delivered')
         c.removed.assert_called_once()
 
+    def test_legacy_upgrade_requires_exact_review_and_only_implied_directories(self):
+        c = self.c
+        native = team_close._native
+
+        def prior_format(*args, **kwargs):
+            evidence, pins, ids = native(*args, **kwargs)
+            return evidence, {k:v for k,v in pins.items() if not k.endswith('/')}, ids
+
+        with patch.object(team_close, '_native', side_effect=prior_format):
+            c.prepare()
+        old = read_private(c.receipt)
+        old.pop('approval_sha256')
+        fixture.write_json(c.receipt, old)
+        projection = (c.d / 'close-evidence.json').read_bytes()
+        self.assertEqual(self.recover()['status'], 'incomplete')
+        review = read_private(c.review)
+        other = self.base / 'different-review.json'
+        fixture.write_json(other, dict(review, evidence_sha256='0'*64))
+        self.assertEqual(c.invoke('--upgrade-review',str(other))['status'], 'incomplete')
+        extra = c.artifacts / 'unreviewed'
+        extra.mkdir(mode=0o700)
+        self.assertEqual(c.invoke('--upgrade-review',str(c.review))['status'], 'incomplete')
+        extra.rmdir()
+        saved = c.child_file.read_bytes()
+        c.child_file.write_bytes(saved + b'\n')
+        self.assertEqual(c.invoke('--upgrade-review',str(c.review))['status'], 'incomplete')
+        c.child_file.write_bytes(saved)
+        with patch.object(team_exit, 'active_holds', return_value=('issuer',)):
+            self.assertEqual(c.invoke('--upgrade-review',str(c.review))['status'], 'incomplete')
+        self.assertEqual(read_private(c.receipt), old)
+        self.assertEqual((c.d / 'close-evidence.json').read_bytes(), projection)
+        result = c.invoke('--upgrade-review',str(c.review))
+        self.assertEqual(result['status'], 'cleanup_pending', result)
+        upgraded = read_private(c.receipt)
+        self.assertEqual(upgraded['review_sha256'], old['review_sha256'])
+        self.assertEqual(upgraded['legacy_receipt_sha256'], fixture.digest(old))
+        self.assertEqual(upgraded['approval_sha256'], team_close._approval_pin(upgraded))
+        self.assertIn(str(c.artifacts.relative_to(c.d))+'/', upgraded['native'])
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(self.run_host('ok')['status'], 'closed')
+        self.assertEqual(self.calls.read_text().splitlines(), [str(c.session)])
+
     def test_no_review_wrong_generation_and_reviewed_hold_have_no_native_authority(self):
         c = self.c
         self.assertEqual(self.recover()['status'], 'incomplete')

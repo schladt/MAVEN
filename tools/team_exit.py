@@ -181,8 +181,10 @@ def _observation(directory, m, row):
 
 
 def _requested(m, request):
-    return {'status': 'exit_requested', 'request_id': request['id'], 'terminal': m['terminal'],
-            'next_action': 'Ask this worker via the existing handback channel to confirm this request; wait for ready-to-exit. No prompt was sent.'}
+    action = ('Use exit --notify with this request ID for the Herdr readiness message. Check exit --status before manual exit.'
+              if launch.is_agy(m) else
+              'Ask this worker via the existing handback channel to confirm this request; wait for ready-to-exit. No prompt was sent.')
+    return {'status': 'exit_requested', 'request_id': request['id'], 'terminal': m['terminal'], 'next_action': action}
 
 
 def _advance(args, directory, m, row, revision, task_pin, target, addendum):
@@ -221,7 +223,7 @@ def _advance(args, directory, m, row, revision, task_pin, target, addendum):
         return {'status': 'ready_to_exit', 'request_id': request['id'], 'terminal': m['terminal'],
                 'report_sha256': target['report_sha256'], 'next_action': 'End this turn. Do not type or take new work; tell the leader immediately if anything changes.'}
     if checking and request['phase'] == 'requested':
-        if args.command == 'supervise':
+        if args.command == 'supervise' or args.notify:
             return _requested(m, request)
         return {'status': 'incomplete', 'request_id': request['id'], 'next_action':
                 'The worker has not confirmed this request. Wait without typing. Recheck exit --status.'}
@@ -252,8 +254,14 @@ def _held(holds):
 
 def _sequence(args, directory, m, call, revision, task_pin, task_state):
     ready = args.command == 'ready-to-exit'
-    automatic = args.command == 'supervise'
+    notifying = not ready and args.command == 'exit' and args.notify is not None
+    automatic = args.command == 'supervise' or notifying
     request = m.get('exit_request')
+    if notifying:
+        require(launch.is_agy(m) and request and request['id'] == record_uuid(args.notify)
+                and request['phase'] == 'requested' and task_state == 'completed',
+                'Notify only the current completed Antigravity handback. Inspect exit --status without typing.')
+        args.status = True
     seat = None if ready else _leader(call, directory, m, automatic)
     observing = not ready and (args.verify or args.status and request and request['phase'] == 'attempted')
     if observing and request:
@@ -336,7 +344,23 @@ def _sequence(args, directory, m, call, revision, task_pin, task_state):
                 result = _advance(args, directory, m, row, revision, task_pin, target, addendum)
                 if automatic and result['status'] == 'exit_requested':
                     result['peer'] = latest.get('observed_name')
-                return result
+                if not notifying or result['status'] != 'exit_requested':
+                    return result
+
+    # Only the fixed readiness question may reach a worker after publication.
+    # All case, seat and project locks are released before Herdr delivery.
+    from . import fleet_routes
+    sender = fleet_presence.endpoint(call, m['machine'], os.environ['HC_TERMINAL_ID'], caller=True)
+    require(sender and (sender['session_id'], sender['generation']) == seat and sender['project_id'] == m['project_id'],
+            'The original leader is no longer available. Do not relay this request.')
+    target = {**m['native_identity'], 'machine_id': m['machine'], 'created_ms': m['terminal_created_at'],
+              'activity': {k: latest[k] for k in ('foreground_pid', 'status', 'turn')},
+              **{k: m[k] for k in ('session_id', 'project_id', 'terminal', 'conversation_id', 'cwd')}}
+    body = ('Has all work stopped and been handed back? Only if nothing is pending, run '
+            f'maven-fleet ready-to-exit --directory "$MAVEN_TEAM_DIRECTORY" --request-id {args.notify} --nothing-pending. '
+            'Otherwise report what remains. Stay open; do not exit yourself.')
+    return fleet_routes._agy_send(call, sender, target, directory, args.notify,
+                                  digest(['handback', str(directory), request['target']]), body, handback=True)
 
 
 def _select(directory):
@@ -445,6 +469,7 @@ def register(subparsers):
     leader.add_argument('--directory', required=True)
     mode = leader.add_mutually_exclusive_group(required=True)
     mode.add_argument('--request', action='store_true', help='Stage a fresh file-only request; invalidates prior readiness.')
+    mode.add_argument('--notify', metavar='REQUEST_UUID', help='Ask the original agy worker for readiness over Herdr once. Never exits.')
     mode.add_argument('--request-id', help='Supervise one confirmed request: replace editor text and type /exit once.')
     mode.add_argument('--status', action='store_true', help='Check current request, worker confirmation and settled state without typing.')
     mode.add_argument('--review-output-pins', action='store_true', help='Preview the missing journal output pins for a published partial report; no exit or write.')

@@ -149,7 +149,8 @@ class AntigravityEvidenceTests(_WorkerCase):
         result = {'status': 'consulted', 'team_role': 'worker', 'project_id': self.m['project_id'],
                   'root_sha256': hashlib.sha256(str(self.root).encode()).hexdigest()}
         for step, call, output in [(1, {'id': 'context', 'name': 'mcp_maven_maven_context',
-                                        'args': {'cwd': str(self.root), 'view': 'receipt'}}, json.dumps(result)),
+                                        'args': {'cwd': str(self.root), 'view': 'receipt',
+                                                 'toolSummary': 'Load worker receipt'}}, json.dumps(result)),
                                    (2, {'id': 'call-review', 'name': 'read_file', 'args': {'Path': 'fixture'}}, 'sensitive result')]:
             event = common | {'toolCall': call, 'stepIdx': step}
             record(self.directory, self.m, event | {'hookEventName': 'PreToolUse'})

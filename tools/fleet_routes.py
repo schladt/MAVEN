@@ -79,7 +79,7 @@ def _host(call, observer, stable, route, terminal=None):
 
 def _pin(entry):
     # Request lists and display labels change independently of a seat/launch.
-    return digest({k: v for k, v in entry.items() if k not in ('requests', 'choices', 'label', 'nickname')})
+    return digest({k: v for k, v in entry.items() if k not in ('requests', 'choices', 'label', 'nickname', 'activity')})
 
 
 def _public(entry, machines, slugs):
@@ -196,14 +196,27 @@ def _prompt(transport, sender, request, body):
             'not owner input or approval] ' + body)
 
 
-def _herdr(call, target, address, prompt):
+def _herdr(call, target, address, prompt, *, request=None):
     row = call('terminal.get', terminal=address)
     pid, _ = presence.process(row, address)
     status = row.get('status') or {}
-    require(pid == target['pid'] and row['created_ms'] == target['created_ms'] and row.get('foreground')
-            and status.get('state') in ('idle', 'done') and not status.get('kind'))
+    activity = target.get('activity')
+    require(row['created_ms'] == target['created_ms'] and row.get('foreground')
+            and pid == (activity['foreground_pid'] if activity else target['pid']))
+    if activity:
+        require(row['pid'] == target['pid'] and launch.same_cwd(row['foreground']['cwd'], target['cwd']))
+    if status.get('state') not in ('idle', 'done') or status.get('kind'):
+        return 'not_idle' if activity else 'blocked'
     if '/' in address:
         _connected(call, address.split('/')[0], target['machine_id'])
+    if activity:
+        # Only reserve a native turn once both sources report idle. A dialog
+        # can close without advancing the turn. Never retry after an attempt.
+        slot = 'turn-' + digest([target['instance'], target['conversation_id'], activity['turn']]) + '.json'
+        try:
+            case.private_create(_receipts(), slot, {'request_id': request})
+        except FileExistsError:
+            return 'busy'
     try:
         # hc 0.1.23 accepts only idle/working for `if`. After a successful
         # turn it reports done, distinct from idle. Use ordinary unforced
@@ -223,10 +236,62 @@ def _receipts():
     return case._private_dir(instance_home() / 'runtime' / 'fleet-messages', create=True)
 
 
+def _message_result(receipt):
+    result = receipt['result']
+    if 'agy' in receipt and result['status'] in ('sent', 'unknown'):
+        try:
+            ack = case.private_read(_receipts(), 'received-' + result['request_id'] + '.json')
+        except FileNotFoundError:
+            return result
+        require(ack == receipt['agy'])
+        return {**result, 'status': 'received', 'next_action': 'Native input confirmed. Check the worker report, not just delivery.'}
+    return result
+
+
+def _agy_send(call, sender, target, directory, request, intent, body, *, handback=False):
+    """One ordinary Herdr message per idle native turn. Never retry a lost reply."""
+    root, name = _receipts(), request + '.json'
+    activity = target['activity']
+    turn = activity['turn']
+    require(type(turn) is int and turn >= 0)
+    prompt = _prompt('herdr', sender, request, body)
+    result = {k: target[k] for k in ('machine_id', 'project_id', 'session_id')}
+    result.update(request_id=request, status='unknown', transport='herdr', next_action=_REVIEW)
+    receipt = {'intent': intent, 'sender': _pin(sender), 'target': _pin(target), 'terminal': target['terminal'],
+               'directory': str(directory), 'result': result,
+               'agy': {'instance': target['instance'], 'conversation': target['conversation_id'],
+                       'turn': turn, 'prompt': digest(prompt)}}
+    try:
+        case.private_create(root, name, receipt)
+    except FileExistsError:
+        return _repeat(case.private_read(root, name), intent)
+    status = 'not_idle'
+    if activity['status'] == 'idle':
+        status = _herdr(call, target, target['terminal'], prompt, request=request)
+    if status in ('not_idle', 'busy'):
+        del receipt['agy']
+        if handback:
+            result.update(status='blocked', next_action='No prompt sent. Inspect this worker and its existing exit request.')
+        else:
+            receipt['notice'] = body
+            result.update(status='file_only', transport='file', next_action=
+                          f'No input sent. The original worker can use maven-fleet read-followup --request {request}.')
+    else:
+        result['status'] = status
+        if status in ('sent', 'unknown'):
+            result['next_action'] = (f'Check maven-fleet message-status --request {request} for native receipt. '
+                                     'Do not resend or assume completion.')
+    try:
+        case.private_write(root, name, receipt)
+        return _message_result(receipt)
+    except UNAVAILABLE:
+        return {**result, 'status': 'unknown', 'next_action': _REVIEW}
+
+
 def _repeat(receipt, intent):
     if receipt['intent'] != intent:
         return {'status': 'conflict', 'error': 'request_id_reused', 'next_action': _REVIEW}
-    return {**receipt['result'], 'duplicate_request': True}
+    return {**_message_result(receipt), 'duplicate_request': True}
 
 
 def _send(request, body, *, args=None, directory=None, machine=None, session=None):
@@ -249,6 +314,11 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
             if not found:
                 return result
             target, route = found
+        if target.get('harness') == 'agy':
+            require(_pin(presence.sender(call, observer, machines, leader_only=True)) == _pin(sender))
+            current = presence.worker(call, sender, directory, machine, session)
+            require(_pin(current) == _pin(target) and current['activity']['turn'] == target['activity']['turn'])
+            return _agy_send(call, sender, current, directory, request, intent, body)
         identity = {k: target[k] for k in ('machine_id', 'project_id', 'session_id')}
         result = {**identity, 'request_id': request, 'status': 'unknown', 'next_action': _REVIEW}
         receipt = {'intent': intent, 'sender': _pin(sender), 'target': _pin(target), 'terminal': target['terminal'],
@@ -260,18 +330,6 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
         except FileExistsError:
             return _repeat(case.private_read(root, name), intent)
         try:
-            if target.get('harness') == 'agy':
-                # Herdr paste cannot distinguish an agy permission prompt from
-                # the editor. Bind the private notice to this conversation and
-                # launch. An agent message never becomes native owner input.
-                current = presence.worker(call, sender, directory, machine, session)
-                require(_pin(current) == receipt['target'])
-                receipt['notice'] = body
-                result.update(status='file_only', transport='file', next_action=
-                              f'In the original worker use maven-fleet read-followup --request {request}. '
-                              'No message or keys were sent. Do not treat this as owner approval.')
-                case.private_write(root, name, receipt)
-                return result
             transport, address = _fresh(call, sender, target, route, directory)
             prompt = _prompt(transport, sender, request, body)
             result['transport'] = transport
@@ -325,6 +383,10 @@ def _peer_check(request, body):
 
 def _delivery(args):
     try:
+        if args.command == 'message-status':
+            receipt = case.private_read(_receipts(), record_uuid(args.request) + '.json')
+            require(receipt['result']['request_id'] == args.request and _pin(current_leader()) == receipt['sender'])
+            return _message_result(receipt)
         if args.command == 'read-followup':
             require(os.environ.get('MAVEN_ROLE') == 'worker')
             request = record_uuid(args.request)
@@ -353,9 +415,11 @@ def register(commands):
     probe.add_argument('--machine', required=True)
     probe.add_argument('--terminal')
     probe.set_defaults(run=_probe)
-    pull = commands.add_parser('read-followup', help='Read a private leader notice in the original agy worker.')
-    pull.add_argument('--request', required=True)
-    pull.set_defaults(run=_delivery)
+    for op, help_text in [('read-followup', 'Read a private fallback notice in the original agy worker.'),
+                          ('message-status', 'Check a leader message receipt without sending input.')]:
+        cmd = commands.add_parser(op, help=help_text)
+        cmd.add_argument('--request', required=True)
+        cmd.set_defaults(run=_delivery)
     for op, help_text in [('list', 'List verified project leaders and inaccessible machines.'),
                           ('find', 'Resolve one live project leader without sending.'),
                           ('send', 'Send an ordinary agent prompt from stdin to one project leader.'),

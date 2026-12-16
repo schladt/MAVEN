@@ -50,7 +50,13 @@ Acknowledging deletion skips only the missing directory. If the project is later
 
 ## Run a MAVEN Fleet assignment
 
-Choose `/fleet mode` in a registered omp leader. **Off** keeps new turns here. **Auto** (default) delegates tasks but answers questions here. **Ask** lets you decide for each new task or question. **Always** delegates both. The setting persists per project on this machine, separate from model selection. Coordination, explicit inline work and approvals stay with the leader. Check the existing worker for follow-ups. See the [Fleet intake and queue guide](../maven_resources/templates/skills/maven/references/team.md#route-new-work) for limits and recovery. `maven-fleet list`, `find` and `send` use live observations rather than treating the address registry as presence.
+Only an explicit `/fleet` at the start or end of a message delegates it. Otherwise the leader answers or works in the current session. In a registered omp leader:
+
+- `/fleet` configures the worker without starting a task.
+- `/fleet Review the changes` and `Review the changes /fleet` use the saved worker settings.
+- `Review the changes /fleet config` saves a new selection, then delegates that request.
+
+Choose the harness, model and thinking level. The first marked request opens the chooser if needed. Escape keeps the previous settings and sends nothing. Settings persist for this project, machine and profile, not the leader’s model. See [worker choices](fleet-routes.md) and [queue recovery](../maven_resources/templates/skills/maven/references/team.md#route-new-work). `maven-fleet list`, `find` and `send` use live observations rather than treating the address registry as presence.
 
 Workers save records directly with `maven_local_write` on their own machine. A typed proposal is optional when a reviewer should see a change before it is saved. Only the leader reconciles the databases, including inspect and verify, on the owner's explicit request. Workers may use the normal secret, administration and lifecycle workflows; team membership neither grants secret access nor replaces owner review, assignment checks or receipts.
 

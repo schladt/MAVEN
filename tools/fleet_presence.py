@@ -90,7 +90,10 @@ def sender(call, stable, machines, *, leader_only=False):
         require(not leader_only)
         directory = Path(os.environ['MAVEN_TEAM_DIRECTORY'])
         result = worker(call, None, directory, stable, directory.name)
-        _caller(result)
+        # Native agy already proved the calling child and launch environment.
+        # Its shell does not inherit an OMP profile.
+        if result.get('harness') != 'agy':
+            _caller(result)
     else:
         result = endpoint(call, stable, os.environ.get('HC_TERMINAL_ID'), caller=True)
         require(result)
@@ -134,14 +137,17 @@ def worker(call, leader, directory, machine, session):
             require(staged and all(staged[k] == leader[k] for k in ('session_id', 'terminal', 'created_ms', 'pid', 'start')))
     row = launch._observed(call, m)
     observation = launch._live_identity(m, row, caller=leader is None)
+    foreground, _ = process(row, m['terminal'])
     require(observation.get('instance') and observation['session_file'] == m['session_file']
-            and process(row, m['terminal'])[0] == observation['pid'])
+            and row['pid'] == observation['pid'] and foreground == observation.get('foreground_pid', observation['pid']))
     seat = _enrollment(instance_home(), m['project_id'], session, 'worker')
     require(seat and seat['machine_id'] == machine and seat['assignment_id'] == m['assignment_id']
             and seat['worker_number'] == m['number'] and address_local.worker_hold(
                 m['home'], machine, m['project_id'], m['assignment_id'], session, m['number']) == 'active')
     return {**seat, 'profile': m['profile'], 'cwd': m['cwd'], 'terminal': m['terminal'],
-            **({'harness': 'agy', 'conversation_id': m['conversation_id']} if launch.is_agy(m) else {}),
+            **({'harness': 'agy', 'conversation_id': m['conversation_id'],
+                'activity': {key: observation[key] for key in ('foreground_pid', 'status', 'turn')}}
+               if launch.is_agy(m) else {}),
             'created_ms': row['created_ms'], 'binding': digest(m['binding']), **m['native_identity']}
 
 

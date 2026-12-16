@@ -143,7 +143,8 @@ def _argv(m):
     adapter = _adapter(m['home'])
     status = {'command': 'exec ' + shlex.join([*adapter, 'status']), 'type': 'command',
               'enabled': True, 'stack_with_default': True}
-    args = [m['worker_agy'], '--settings', json.dumps({**SETTINGS, 'statusLine': status}), '--model', m['route']['model']]
+    settings = {**SETTINGS, 'trustedWorkspaces': [m['cwd']], 'statusLine': status}
+    args = [m['worker_agy'], '--settings', json.dumps(settings), '--model', m['route']['model']]
     if m['route']['effort'] is not None:
         args.extend(['--effort', m['route']['effort']])
     if m.get('prior_launch'):
@@ -288,8 +289,16 @@ def live(m, row, *, caller=False):
     require(current['identity'] == identity and current['terminal'] == m['terminal'] and current['role'] == 'worker'
             and current['route'] == m['route'] and current['cwd'] == m['cwd'] and current['native'] == proof['native']
             and m.get('conversation_id', conversation) == conversation and m.get('session_file', str(transcript)) == str(transcript)
-            and current['session_file'] == str(transcript) and transcript.resolve(strict=True) == transcript
-            and 0 <= time.monotonic() - current['observed'] <= MAX_AGE)
+            and current['session_file'] == str(transcript) and transcript.resolve(strict=True) == transcript)
+    age = time.monotonic() - current['observed']
+    require(age >= 0)
+    if age > MAX_AGE:
+        # Only the leader may observe an already acknowledged, quiet turn.
+        # Startup and worker-originated operations still require fresh status.
+        terminal = row.get('status') or {}
+        require(not caller and m.get('start_acknowledged') is True and current['status'] == 'idle'
+                and current['turn'] > 0 and not current['active_child']
+                and terminal.get('state') in ('idle', 'done') and not terminal.get('kind'))
     st = transcript.stat()
     require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1 and not st.st_mode & 0o077
             and [st.st_dev, st.st_ino] == current['file_id'])

@@ -64,9 +64,6 @@ export default function fixture(pi) {
       let command;
       let id = `startup-${t}-${results.length}`;
       if (!dir) {
-        const owner = /\[MAVEN Fleet request ([0-9a-f-]{36})\]/.exec(prompt);
-        if (owner && prompt.includes('synthetic routing question') && !results.length)
-          command = `maven_fleet_intake ${owner[1]} question --title 'Synthetic question' --brief 'Answer the isolated routing question.'`;
         // This marker is NOT a name receipt: the test checks the actual claim too.
         const prompts = context.messages.filter(m => m.role === 'user');
         if (JSON.stringify(prompts).includes('/callsign positional-fixture'))

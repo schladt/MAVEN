@@ -25,6 +25,7 @@ class Core:
                     'cwd': m['cwd'], 'argv': m['launch_argv'], 'name': m['name'], 'state': 'live', 'pid': 12345,
                     'foreground': {'pid': 12345}, 'turn': 7, 'status': {'state': 'idle'}}
         self.keys = []
+        self.messages = []
         self.lose_reply = False
         self.receipt = {'turn': 7}
         self.on_call = None
@@ -39,6 +40,9 @@ class Core:
             self.on_call(method)
         if method == 'terminal.get':
             return deepcopy(self.row)
+        if method == 'terminal.send':
+            self.messages.append(params)
+            return self.receipt
         if method != 'terminal.keys' or params != {'terminal':'t4', 'keys':['super+a', 'backspace', '/', 'e', 'x', 'i', 't', 'enter']}:
             raise AssertionError('Only exact literal named keys to the confirmed worker')
         if case.private_read(self.directory, 'manifest.json')['exit_request']['phase'] != 'attempted':
@@ -195,6 +199,44 @@ class ExitTests(unittest.TestCase):
         stopped = self.supervise(pin)
         self.assertEqual((stopped['status'], stopped['request_id']), ('finished', req))
         self.assertEqual(len(self.core.keys), 1)
+
+    def test_native_handback_sends_one_fixed_herdr_question_without_exiting(self):
+        w = self.w = evidence_tests.AntigravityEvidenceTests()
+        self.addCleanup(w.doCleanups)
+        w.setUp()
+        w.m.update(launch_argv=['agy-fixture'])
+        case.save_case(w.directory, w.m)
+        self.assertEqual(w.cmd('hello')['status'], 'hello')
+        w.release()
+        self.assertEqual(w.cmd('hello', None, '--wait-ready')['status'], 'ready')
+        w.m = case.load_case(w.directory)
+        self.d, self.core = w.directory, Core(w.m, w.directory)
+        self.core.row['foreground']['cwd'] = w.m['cwd']
+        self.identity = dict(w.obs, status='idle', turn=7, foreground_pid=12345)
+        self.enterContext(patch('tools.fleet_agy.live', return_value=self.identity))
+        self.dispatch()
+        self.publish()
+        self.edit_task(state='completed')
+        request = self.supervise(self.task_pin())
+        self.assertEqual(request['status'], 'exit_requested', request)
+        self.assertFalse(self.core.messages)
+        req = request['request_id']
+        self.assertEqual(self.leader('--notify', evidence_tests.uid())['status'], 'blocked')
+        with patch.dict(self.identity, status='blocked'):
+            self.assertEqual(self.leader('--notify', req)['status'], 'blocked')
+        self.assertFalse(self.core.messages)
+        result = self.leader('--notify', req)
+        self.assertEqual(result['status'], 'sent', result)
+        self.assertTrue(self.leader('--notify', req)['duplicate_request'])
+        self.assertEqual(len(self.core.messages), 1)
+        text = self.core.messages[0]['text']
+        self.assertIn('ready-to-exit', text)
+        self.assertIn('--request-id ' + req, text)
+        self.assertNotIn('/exit', text)
+        self.assertEqual(self.leader('--status')['status'], 'incomplete')
+        self.assertEqual(self.attest(req)['status'], 'ready_to_exit')
+        self.assertEqual(self.leader('--notify', req)['status'], 'blocked')
+        self.assertFalse(self.core.keys)
 
     def test_automatic_request_requires_exact_pins_and_idle_foreground(self):
         self.dispatch()

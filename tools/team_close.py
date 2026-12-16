@@ -598,7 +598,7 @@ def _worker_identity(m, hello):
             and record_uuid(proof.get('instance')) == proof['instance'])
 
 
-def _review(directory, m, app, review_path, *, shadow=False):
+def _review(directory, m, app, review_path, *, shadow=False, legacy=None):
     terminal = team_launch.observe_terminal(m)
     live = shadow and terminal == 'live'
     require(live or terminal == 'finished', 'Hand back owner work and exit the exact worker normally; keep its finished terminal for inspection.')
@@ -648,6 +648,16 @@ def _review(directory, m, app, review_path, *, shadow=False):
     if verified and report['open_questions']:
         publication_times = {name: _publication_time(directory / name) for name in ('report.json', team_work.REPORT_RECEIPT)}
         evidence['publication_times_ns'] = publication_times
+    if legacy is not None:
+        # Reproduce the old projection, not a new adjudication. Only directory
+        # ancestors already implied by reviewed files may acquire inode pins.
+        old = legacy['native']
+        parents = {str(parent) + '/' for name in old for parent in Path(name).parents
+                   if parent != Path('.') and parent != Path('sessions')}
+        require(not any(name.endswith('/') for name in old) and native.keys() - old.keys() == parents
+                and old.items() <= native.items(),
+                'Native files or directories differ from the legacy review. Retain the case for independent inspection.')
+        evidence['native_files'] = old
     pin = digest(evidence)
     template = {'evidence_sha256': pin, 'entries': {k: {'disposition': '', 'events': [], 'decisions': []} for k in transcript},
                 'receipts': {}, 'followups': {str(i): '' for i in range(len(report['open_questions']))},
@@ -696,8 +706,12 @@ def _review(directory, m, app, review_path, *, shadow=False):
     assessment = {'phase': 'before_exit' if live else 'after_exit', 'exceptions': sorted(issues),
                   'parity': parity, 'matched_reviews': matches, 'automatic_eligible': automatic}
     # Private projection only. Never use a previously saved recommendation as approval.
-    save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template,
-                 'recommended_review': recommended, 'exceptions': issues, 'assessment': assessment})
+    if legacy is None:
+        save_private(directory / 'close-evidence.json', {'untrusted_evidence': evidence, 'review_template': template,
+                     'recommended_review': recommended, 'exceptions': issues, 'assessment': assessment})
+    else:
+        require(pin == legacy['evidence_sha256'] and files == legacy['transient'],
+                'Legacy evidence changed. Preserve the original review and inspect this case independently.')
     if shadow:
         return {'status': 'shadow', **assessment, 'evidence_sha256': pin,
                 'evidence_file': str(directory / 'close-evidence.json'),
@@ -876,6 +890,11 @@ def _review(directory, m, app, review_path, *, shadow=False):
                                     for eid, v in testimony.items()},
             'resolutions': {k: row for k, row in doc['entries'].items() if row['events'] or row['decisions'] or row.get('receipt_id')},
             'decisions': decision_pins, 'proposals': proposals, 'followups': followups}
+    if legacy is not None:
+        prior = {k: v for k, v in legacy.items() if k != 'next_action'}
+        require(digest(prior) == digest({**receipt, 'native': legacy['native']}),
+                'Original review or disposition differs. Retain the prior receipt; do not approve replacement evidence.')
+        receipt['legacy_receipt_sha256'] = digest(legacy)
     receipt['approval_sha256'] = _approval_pin(receipt)
     return receipt
 
@@ -1330,6 +1349,7 @@ def cleanup_reviewed(directory, expected):
 
 
 def close(args):
+    upgrade = getattr(args, 'upgrade_review', None)
     shadow = getattr(args, 'shadow', False)
     never_started = getattr(args, 'never_started', False)
     attestation = getattr(args, 'attest_unaccepted', None)
@@ -1345,6 +1365,31 @@ def close(args):
         with team_case.case_lock(directory.parent):
             from .team_exit import active_holds
             require(not active_holds(directory), 'Exit/close is on hold. Preserve this assignment until each issuing leader releases its hold.')
+            if upgrade is not None:
+                require(upgrade and not (shadow or never_started or attestation or args.resumable or args.review
+                                         or args.reason or args.next_step or is_worker()),
+                        'Supply only the original independent leader review for one stopped omp worker.')
+                receipt = read_private(directory.parent / receipt_name)
+                m = _binding(directory, app, receipt)
+                require(not _agy(m) and m.get('fleet_launch') is True and m.get('start_acknowledged') is True
+                        and m.get('native_identity', {}).get('instance') and os.environ.get('HC_TERMINAL_ID') != m['terminal']
+                        and receipt['phase'] == 'cleanup' and 'approval_sha256' not in receipt
+                        and not receipt.get('disposition') and not receipt.get('review_pending')
+                        and m['state'] in ('ready', 'incomplete') and receipt['verdict'] == 'complete'
+                        and worker_hold(m['home'], m['machine'], m['project_id'], m['assignment_id'],
+                                        m['session_id'], m['number']) in ('active', 'incomplete'),
+                        'Only a complete, previously reviewed legacy omp dispatch can be upgraded.')
+                with team_case.case_lock(directory):
+                    require(team_case.load_case(directory) == m, 'The previously reviewed launch changed; retain its evidence.')
+                    _task(app, m, closing=True)
+                    revised = _review(directory, m, app, upgrade, legacy=receipt)
+                    require(read_private(directory.parent / receipt_name) == receipt,
+                            'The prior review changed during inspection. Do not replace it.')
+                    team_case.private_write(directory.parent, receipt_name, revised)
+                # No deletion in this command. Normal supervision independently
+                # rechecks the bound dispatch, all pins, leases and terminal.
+                return {'status': 'cleanup_pending', 'review_sha256': revised['review_sha256'],
+                        'next_action': 'Return to the original leader for verified native cleanup.'}
             if shadow:
                 require(not (never_started or attestation or args.resumable or args.review or args.reason or args.next_step),
                         'Use --shadow separately from review, resume and handback modes.')
@@ -1459,6 +1504,7 @@ def register(subparsers):
     parser.add_argument('--directory', required=True)
     parser.add_argument('--shadow', action='store_true', help='Preview recommendations and exceptions before or after exit; never advance close-out.')
     parser.add_argument('--review', help='Private leader adjudication, based on the current close-evidence.json review_template.')
+    parser.add_argument('--upgrade-review', metavar='FILE', help='Revalidate the exact original legacy omp review without deleting anything.')
     parser.add_argument('--never-started', action='store_true', help='Retain and hand back an exact stopped, never-ready assignment.')
     parser.add_argument('--attest-unaccepted', metavar='SHA256', help='Leader reviewed this pinned launch: no successful hello/ready or assignment work accepted.')
     parser.add_argument('--resumable', action='store_true')

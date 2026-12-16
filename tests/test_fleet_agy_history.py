@@ -88,6 +88,22 @@ class NativeHistoryTests(unittest.TestCase):
         for secret in ('private user message', 'private transcript', 'private reasoning', 'private error detail'):
             self.assertNotIn(secret, projection)
 
+    def test_native_summary_is_outer_metadata_only(self):
+        wrapped = {'ServerName': 'maven', 'ToolName': 'maven_context', 'Arguments': self.args}
+        self.call('wrapped', 1, name='call_mcp_tool', args=wrapped | {'toolSummary': 'Load context'})
+        self.assertEqual(self.context(), 'wrapped')
+        self.call('nested', 2, name='call_mcp_tool', args=wrapped | {'Arguments': self.args | {'toolSummary': 'extra'}})
+        with self.assertRaises(work.EvidenceError):
+            self.context()
+        direct = self.args | {'toolSummary': 'Load receipt'}
+        self.call('direct', 3, args=direct)
+        self.assertEqual(self.context(), 'direct')
+        for step, extra in enumerate(({'toolSummary': {}}, {'unknown': 'extra'}, {'cwd': '/different'}), 4):
+            self.call(f'bad-{step}', step, args=direct | extra)
+            with self.assertRaises(work.EvidenceError):
+                self.context()
+        work.verify_context(self.m, self.m['session_file'], 'direct')
+
     def test_no_prose_shell_echo_child_or_old_context_as_fresh_receipt(self):
         self.call('echo', 1, name='run_command', args={'CommandLine': 'echo ...'})
         self.start(self.child)
@@ -158,6 +174,34 @@ class NativeHistoryTests(unittest.TestCase):
         for name in ('failed', 'shell', 'empty'):
             with self.subTest(name=name), self.assertRaisesRegex(work.EvidenceError, 'cannot confirm'):
                 work._verify_journal_operation(self.m['session_file'], self.m, {'status': 'confirmed', 'operation_id': name})
+
+    def test_declined_read_does_not_block_hello_or_supply_testimony(self):
+        self.call('context', 1)
+        path = self.path(self.root)
+        with path.open('ab') as out:
+            out.write(b'{"step_index":2}\n')
+        self.emit('PreToolUse', toolCall={'id':'read', 'name':'read_file', 'args':{'Path':'fixture'}}, stepIdx=3)
+        with path.open('ab') as out:
+            out.write(b'{"step_index":3,"type":"GENERIC","status":"CANCELED","source":"MODEL"}\n')
+        with self.assertRaises(work.EvidenceError):
+            self.context()  # Not yet pinned by a later callback.
+        self.emit('PreToolUse', toolCall={'id':'hello', 'name':'run_command', 'args':{}}, stepIdx=5)
+        self.assertEqual(self.context(), 'context')
+        with self.assertRaises(work.EvidenceError):
+            history.verify_operation(self.m['session_file'], self.m, {'operation_id':'read', 'status':'confirmed'})
+        entries = self.preview()[0]
+        self.assertNotIn('result', entries[self.root + ':call:read'])
+        path.write_bytes(path.read_bytes().replace(b'CANCELED', b'FINISHED'))
+        with self.assertRaises(work.EvidenceError):
+            self.context()
+
+    def test_wrong_step_cancellation_cannot_clear_a_pending_read(self):
+        self.emit('PreToolUse', toolCall={'id':'read', 'name':'read_file', 'args':{}}, stepIdx=3)
+        with self.path(self.root).open('ab') as out:
+            out.write(b'{"step_index":4,"type":"GENERIC","status":"CANCELED","source":"MODEL"}\n')
+        self.call('context', 5)
+        with self.assertRaises(work.EvidenceError):
+            self.context()
 
     def test_orphan_post_hook_cannot_attest_denied_or_skipped_call(self):
         self.emit('PostToolUse', toolCall={'id': 'denied', 'name': 'mcp_maven_maven_context', 'args': self.args},

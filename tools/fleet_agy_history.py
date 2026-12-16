@@ -97,7 +97,7 @@ def _advance(chain, raw):
 
 
 def record(directory, m, payload):
-    """Called only by the launch-bound hook receiver, never from worker testimony."""
+    """Record a launch-bound hook and return the transcript pin at a fully idle root Stop."""
     sid, root = record_uuid(payload['conversationId']), record_uuid(payload['rootConversationId'])
     path, kind = _path(m, sid), payload['hookEventName']
     _require(work._public(payload) and payload['cwd'] == m['cwd'] and payload['transcriptPath'] == str(path)
@@ -121,6 +121,7 @@ def record(directory, m, payload):
         files = head['files']
         _require(head.setdefault('root', root) == root and (sid in files or start) and (sid == root or root in files), _GAP)
         previous = files.get(sid)
+        idle_pin = None
         # SessionStart can precede creation of the documented transcript file.
         if start and not previous and not os.path.lexists(path):
             files[sid] = None
@@ -133,6 +134,8 @@ def record(directory, m, payload):
                     event['end'] = current['size']
                     event['sha256'] = _segment(source, current['size'])
                 files[sid] = current
+                if kind == 'Stop' and sid == root and event['fullyIdle']:
+                    idle_pin = os.fstat(source.fileno())
         raw = case._json(event)
         head['size'] += len(raw)
         _require(len(raw) <= _LIMIT and head['size'] <= work.SESSION_SCAN_LIMIT, _GAP)
@@ -141,6 +144,7 @@ def record(directory, m, payload):
         stream.flush()
         os.fsync(stream.fileno())
         case.private_write(directory, CHECKPOINT, head)
+        return idle_pin
 
 
 def _check_files(m, files, segments, idle, *, uninvoked):
@@ -162,9 +166,42 @@ def _check_files(m, files, segments, idle, *, uninvoked):
     return paths
 
 
+def _cancelled_read(m, pre, event):
+    """A declined native read may have no PostToolUse. Never infer a result."""
+    if (pre['name'] != 'read_file' or pre['conversationId'] != event['conversationId']
+            or pre['launch'] != event['launch'] or 'end' not in pre or 'end' not in event):
+        return False
+    # Only use the first row after the request, inside the next hook's
+    # authenticated segment. A live, unpinned transcript tail proves nothing.
+    start, end = pre['end'], event['end']
+    _require(type(start) is int and type(end) is int and 0 <= start < end, _GAP)
+    if end - start > _LIMIT:
+        return False
+    with _transcript(_path(m, pre['conversationId'])) as (source, _):
+        source.seek(start)
+        segment = source.read(end - start)
+    if not segment.endswith(b'\n') or hashlib.sha256(segment).hexdigest() != event['sha256']:
+        return False
+    try:
+        row = work._decode(segment[:segment.index(b'\n')])
+    except work.EvidenceError:
+        return False
+    return (isinstance(row, dict) and type(row.get('step_index')) is int and row['step_index'] == pre['stepIdx']
+            and row.get('type') == 'GENERIC' and row.get('source') == 'MODEL' and row.get('status') == 'CANCELED')
+
+
 def _view(event, m):
     args = event['args']
-    if event['name'] == 'call_mcp_tool' and args.get('ToolName') == 'maven_context':
+    wrapped = event['name'] == 'call_mcp_tool' and args.get('ToolName') == 'maven_context'
+    if not wrapped and event['name'] != 'mcp_maven_maven_context':
+        return None
+    # Antigravity adds display text to the outer call. Keep it in the
+    # pre/post argument digest, not in the MCP request being validated.
+    if 'toolSummary' in args:
+        if not isinstance(args['toolSummary'], str):
+            return 'invalid'
+        args = {k: v for k, v in args.items() if k != 'toolSummary'}
+    if wrapped:
         if args.keys() != {'ServerName', 'ToolName', 'Arguments'} or args['ServerName'] != 'maven':
             return 'invalid'
         args = args['Arguments']
@@ -173,8 +210,6 @@ def _view(event, m):
                 args = work._decode(args.encode())
             except work.EvidenceError:
                 return 'invalid'
-    elif event['name'] != 'mcp_maven_maven_context':
-        return None
     if (not isinstance(args, dict) or args.keys() - {'cwd', 'view'} or args.get('cwd') != m['cwd']
             or args.get('view', 'full') not in ('receipt', 'full')):
         return 'invalid'
@@ -249,6 +284,14 @@ def _read(directory, m, *, session_file=None, stopped=False, review=False, requi
                     starts_at = event['launch']
                 segments.setdefault(sid, [])
             if 'end' in event:
+                if len(pending) == 1 and kind in ('PreToolUse', 'Stop'):
+                    key, pre = next(iter(pending.items()))
+                    if _cancelled_read(m, pre, event):
+                        del pending[key]
+                        # Retain the unanswered call for independent close review,
+                        # but never offer it as an operation for worker testimony.
+                        if not review:
+                            del entries[key]
                 segments[sid].append((event['end'], event['sha256']))
             idle.discard(sid)
             if kind == 'Stop':

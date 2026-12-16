@@ -14,12 +14,36 @@ const profile = process.env.OMP_PROFILE || process.env.PI_PROFILE || 'default';
 const home = BIN.endsWith('/venv/bin/maven-fleet') ? path.resolve(path.dirname(BIN), '../..') : process.env.MAVEN_HOME;
 const agentNotice = /^\s*(?:<hc\b|\[collective\]|\[agent via (?:herdr|collective)\b|<irc\b|\[MAVEN[- ](?:Team|Fleet)\b)/i;
 const intake = 'maven_fleet_intake';
-const modes = new Map([
-  ['off', 'Off · Handle new turns here'],
-  ['auto', 'Auto · Delegate tasks, answer questions here'],
-  ['ask', 'Ask · Choose leader or worker on each new turn'],
-  ['always', 'Always · Delegate new tasks and questions'],
-]);
+
+function marker(input) {
+  const text = input.trim();
+  if (agentNotice.test(text)) return;
+  const prefix = /^\/fleet(?:\s+|$)/.test(text);
+  const suffix = /(?:^|\s+)\/fleet(?:\s+(config))?$/.exec(text);
+  if (!prefix && !suffix) return;
+  let prompt = suffix ? text.slice(0, suffix.index).trim() : text;
+  if (prefix) prompt = prompt.replace(/^\/fleet(?:\s+|$)/, '');
+  return {prompt, configure:!prompt || !!suffix?.[1]};
+}
+
+const pretty = value => value.replace(/[-_]+/g, ' ').replace(/\b[a-z]/g, c => c.toUpperCase());
+function workerLabel(x) {
+  if (!x.model) return x.label;
+  const model = x.model.split('/').pop().replace(/-(low|medium|high|xhigh|max)$/i,
+    (suffix, level) => level.toLowerCase() === x.effort ? '' : suffix);
+  const source = x.harness === 'agy' ? (x.pool === 'ultra-partner' ? 'Antigravity · Ultra partner' : 'Antigravity · Ultra')
+    : x.pool === 'pilot' ? 'OMP · Gemini pilot' : 'OMP';
+  const name = pretty(model).replace(/^Gpt\b/, 'GPT');
+  return `${name} · ${x.effort ? pretty(x.effort) : 'Fixed'} · ${source}`;
+}
+const harnesses = new Map([['omp','OMP'], ['agy','Antigravity (agy)']]);
+const settingsRequest = '00000000-0000-0000-0000-000000000000';
+function modelLabel(x) {
+  const provider = x.harness === 'agy' ? (x.pool === 'ultra-partner' ? 'Ultra partner' : 'Ultra') :
+    ({'openai-codex':'OpenAI', anthropic:'Claude', 'google-ai-ultra':'Gemini pilot'}[x.provider] || x.provider);
+  const model = x.harness === 'agy' ? workerLabel(x).split(' · ')[0] : x.model.split('/').slice(1).join('/') || x.model;
+  return `${provider} · ${model}`;
+}
 
 // No shell interpolation. A timeout is an unknown outcome, never permission to replay.
 function invoke(instance, args, input = '', stillCurrent) {
@@ -95,7 +119,7 @@ function handback(items) {
   if (items.some(x => x.harness !== 'agy'))
     lines.push('omp only: for exit_requested, check the original worker route and if not already relayed, give that worker the exact request ID via peer_send and ask it to confirm ready-to-exit --nothing-pending. Only after fresh readiness and checking holds, focus and dialogs, supervise the single typed /exit with the exit helper. Automatic cleanup is limited to the exact stopped omp session via the SDK after independent close review.');
   if (items.some(x => x.harness === 'agy'))
-    lines.push('agy only: when allowed, ask the owner to relay the exact outstanding exit request directly in the verified original agy terminal and obtain worker confirmation. After fresh readiness, no holds and no dialog, only the owner may supervise a manual /exit in that terminal. Do not use omp commands. Require independent native readback before confirming agy cleanup.');
+    lines.push('agy only: for exit_requested, use maven-fleet exit --directory DIR --notify REQUEST once to ask the verified worker for readiness via Herdr. Check exit --status; delivery is not readiness. After fresh readiness, no holds and no dialog, only the owner may supervise a manual /exit in that terminal. Do not use omp commands. Require independent native readback before confirming agy cleanup.');
   return `MAVEN Fleet: task completion is not worker closure. Handle these outstanding handbacks one at a time before declaring completion, or report the exact blocker:
 ${lines.join('\n')}
 Never repeat an uncertain send or replace a request. Wait for worker confirmation and check maven-fleet exit --status before exit; verify finished, then independently review close. Never automate keys or pickers. Stop on pending work, holds or uncertainty.`;
@@ -112,10 +136,7 @@ export default function fleet(pi) {
     const file = a.ctx.sessionManager.getSessionFile?.();
     if (!file) return null;
     const doc = {pid:process.pid, instance:a.instance, session_id:a.session, session_file:file, terminal,
-      profile, cwd:a.ctx.cwd, role:a.role, requests:[], choices:a.choices};
-    // Do not expose a dispatchable owner ID while the owner is deciding.
-    for (const [id,turn] of a.requests)
-      if (turn.mode !== 'ask' || turn.state === 'routing') doc.requests.push(id);
+      profile, cwd:a.ctx.cwd, role:a.role, requests:[...a.requests.keys()], choices:a.choices};
     if (a.role === 'worker') {
       // Read at challenge time: /model can change both fields after session_start.
       const model = a.ctx.models ? a.ctx.models.current() : a.ctx.model;
@@ -156,6 +177,43 @@ export default function fleet(pi) {
     }
     return result.closeouts.length ? handback(result.closeouts) : undefined;
   }
+  // Persist only the fingerprint of the current exception set. No case
+  // contents, commands or identifiers belong in owner notifications.
+  function notifyRecovery(a, result) {
+    const issues = new Map();
+    if (!Array.isArray(result.items)) issues.set('recovery', 'unavailable');
+    else {
+      for (const item of result.items) {
+        if (item.attention || (item.state !== 'awaiting_start' && ['hold','unknown','launch_failed','blocked','conflict'].includes(item.status)))
+          issues.set(item.assignment_id, `${item.terminal || 'Worker'}: ${item.attention || item.next_action || 'Inspect the original assignment.'}`);
+      }
+      for (const item of result.closeouts || []) {
+        issues.delete(item.assignment_id);
+        if (['hold','blocked','incomplete','cleanup_pending'].includes(item.status) ||
+            (item.harness === 'agy' && ['exit_requested','ready_to_exit'].includes(item.status)))
+          issues.set(item.assignment_id, `${item.terminal || 'Worker'}: ${item.harness === 'agy' && ['exit_requested','ready_to_exit'].includes(item.status)
+            ? 'Review the Antigravity tab before exit.' : 'Handback paused. Check the original review and holds.'}`);
+      }
+    }
+    const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+    const key = issues.size ? hash([...issues].sort()) : '';
+    if (key === a.notice) return;
+    const file = path.join(home || os.homedir(), 'runtime', `fleet-notice-${hash([a.root,profile,a.session])}`);
+    let previous = a.notice;
+    try {
+      if (previous === undefined && fs.existsSync(file)) previous = fs.readFileSync(file, 'utf8');
+      if (key !== (previous || '')) {
+        const tmp = `${file}.${randomUUID()}`;
+        fs.writeFileSync(tmp, key, {flag:'wx', mode:0o600});
+        fs.renameSync(tmp, file);
+      }
+    } catch { /* A read-only installation still suppresses repeats in this process. */ }
+    a.notice = key;
+    if (!key || key === previous) return;
+    const message = issues.has('recovery') ? 'Worker status unavailable. Check the original terminal.'
+      : [...issues.values()].join('\n');
+    a.ctx.ui.notify(message, 'warning');
+  }
   function schedule(a, delay) {
     if (active !== a || a.role !== 'leader' || a.timer) return;
     a.timer = a.ctx.setTimeout(async () => {
@@ -167,50 +225,20 @@ export default function fleet(pi) {
       const result = await supervision(a, ['recover', ...a.args, ...(launchesOnly ? ['--launch-only'] : [])]);
       a.recovering = false;
       if (active !== a || !current(a.ctx)) return;
-      if (!Array.isArray(result.items)) {
-        if (!a.held) a.ctx.ui.notify('MAVEN Fleet: recovery held. Inspect queue before dispatching again.', 'warning');
-        a.held = true;
-        return schedule(a, 15000);
-      }
-      a.held = false;
-      if (Array.isArray(result.closeouts)) {
-        const notice = result.closeouts.length ? handback(result.closeouts) : undefined;
-        if (notice && notice !== a.notice) a.ctx.ui.notify(notice, 'warning');
-        a.notice = notice;
-      }
-      for (const item of result.items) {
-        const state = item.state || item.status;
-        if (a.states.get(item.request_id) === state) continue;
-        a.states.set(item.request_id, state);
-        announce(a, item);
-      }
+      if (!launchesOnly && !deferred(a)) notifyRecovery(a, result);
+      if (!Array.isArray(result.items)) return schedule(a, 15000);
       if (result.pending) schedule(a, result.items.some(x => x.state === 'awaiting_start') ? 1000 : 15000);
-      else a.states.clear();
     }, delay);
   }
   async function enter(_event, ctx) {
     if (ctx.agent.kind !== 'main' || ctx.mode !== 'tui') return;
-    // Refreshing the same seat via /fleet must not drop live intake IDs or approvals.
-    const refresh = _event === null && current(ctx);
-    if (!refresh) leave();
+    leave();
     const rev = revision, session = ctx.sessionManager.getSessionId(), instance = randomUUID();
     const identity = await invoke(instance, ['identify','--cwd',ctx.cwd,'--session',session]);
     if (rev !== revision || session !== ctx.sessionManager.getSessionId()) return;
-    if (refresh) {
-      if (identity.status === 'enrolled' && active.role === identity.role && active.root === identity.root) {
-        if (identity.delegation) active.delegation = identity.delegation;
-        return schedule(active, 100);
-      }
-      leave();
-    }
-    if (identity.status !== 'enrolled') {
-      if (identity.status !== 'unmanaged')
-        ctx.ui.notify('MAVEN Fleet enrollment check failed. Use /fleet to refresh before delegating.', 'warning');
-      return;
-    }
+    if (identity.status !== 'enrolled') return;
     const a = {ctx, instance, session, root:identity.root, role:identity.role, args:['--cwd',identity.root,'--session',session],
-      inputs:new Map(), requests:new Map(), states:new Map(), approvals:new Set(), stop:new AbortController(),
-      choices:[], suggest:true, delegation:identity.delegation ?? {mode:'auto', revision:1}};
+      inputs:[], requests:new Map(), approvals:new Set(), stop:new AbortController(), choices:[]};
     active = a;
     try {
       opening ??= listen(snapshot);
@@ -218,7 +246,6 @@ export default function fleet(pi) {
     } catch {
       opening = undefined;
       if (active === a) leave();
-      ctx.ui.notify('MAVEN Fleet identity unavailable. Check this omp session and restart before dispatch.', 'warning');
       return;
     }
     schedule(a, 100);
@@ -232,10 +259,12 @@ export default function fleet(pi) {
   });
   function announce(a, item) {
     const state = item.state || item.status;
-    const next = item.followup || item.stale ? item.next_action :
-      state === 'awaiting_selection' ? `Choose or cancel with /fleet pick ${item.request_id}.` : item.next_action || '';
-    a.ctx.ui.notify(`Fleet ${item.assignment_id || item.request_id || ''}: ${state} ${item.terminal || ''} ${next}`.trim(),
-      item.followup || item.stale || ['unknown','launch_failed','blocked','hold','conflict'].includes(state) ? 'warning' : 'info');
+    if (item.followup) return a.ctx.ui.notify('Already assigned. The additional instructions were not sent.', 'warning');
+    if (item.stale) return a.ctx.ui.notify('Choices changed. Reopen /fleet-pending.', 'warning');
+    if (state === 'awaiting_selection') return;
+    const message = {ready:'Worker ready.', queued:'Worker queued.', awaiting_start:'Starting worker…',
+      cancelled:'Assignment cancelled.', launching:'Starting worker…'}[state];
+    a.ctx.ui.notify(message || item.attention || 'Worker not confirmed. Check the original assignment.', message ? 'info' : 'warning');
   }
 
   // A transport failure can follow a committed decision. Inspect once, outside the
@@ -247,12 +276,11 @@ export default function fleet(pi) {
       notify = true;
     }
     if (result.original_request_id || result.followup) {
-      const original = result.original_request_id || request;
-      const next = result.state === 'awaiting_selection' ? `Use /fleet pick ${original} for the original brief.` :
-        `Inspect original request ${original} before any follow-up.`;
+      const next = result.state === 'awaiting_selection' ? 'Use /fleet-pending for the original brief.' :
+        'Inspect the original assignment before any follow-up.';
       result = {...result, followup:true, next_action:`Existing assignment. The additional brief was not sent or applied. ${next}`};
     } else if (result.stale) {
-      result = {...result, next_action:`The offer changed. No choice applied. Re-pick with /fleet pick ${request}.`};
+      result = {...result, next_action:'The offer changed. No choice applied. Reopen /fleet-pending.'};
     }
     if (live(a)) {
       if (notify) announce(a, result);
@@ -299,243 +327,201 @@ export default function fleet(pi) {
       a.choices.length = 0;
     }
   }
-  async function pick(a, request, signal) {
-    // A queued dialog may have waited through another selection or clarification.
-    const item = await invoke(a.instance, ['queue', ...a.args, '--request', request]);
-    if (!live(a) || signal.aborted || a.approvals.size || !offer(item, request)) return item;
-    const {revision} = item;
-    const available = [], excluded = [];
-    for (const option of item.options) {
-      if (option.eligible !== true) excluded.push(`${option.label}: ${option.reason || 'unavailable'}`);
-      else if (a.suggest && option.id === item.suggest) available.unshift(option);
-      else available.push(option);
-    }
-    if (excluded.length) a.ctx.ui.notify(`Fleet unavailable: ${excluded.join('; ')}`, 'warning');
-    if (!available.length) a.ctx.ui.notify(item.next_action || 'No eligible Fleet presets. Review the catalog.', 'warning');
-    const label = x => {
-      const reason = x.reason || 'quota unknown';
-      const detail = a.suggest ? reason : reason.replace(/^(Task keyword match|First suitable saved preference)\. /, '');
-      return `${a.suggest && x.id === item.suggest ? 'Suggested: ' : ''}${x.id === item.last ? 'Last: ' : ''}${x.label} [${x.id}] — ${detail}`;
-    };
-    const groups = new Map();
-    for (const x of available) {
-      const key = x.provider ? `${x.harness} / ${x.provider}` : x.id;
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(x);
-    }
-    const rows = new Map();
-    for (const [key, group] of groups) {
-      rows.set(label(group[0]), group[0]);
-      if (group.length > 1) rows.set(`More · ${key} · models and effort`, group);
-    }
-    const cancel = 'Cancel assignment';
-    const title = `Fleet · ${request.slice(0,8)} · ${item.title} · Esc to defer`;
-    const selected = await a.ctx.ui.select(title, [...rows.keys(), 'Decide later', cancel], {signal});
-    if (!live(a) || signal.aborted || a.approvals.size) return item;
-    let choice = rows.get(selected);
-    if (Array.isArray(choice)) {
-      const labels = choice.map(x => `${x.model} · ${x.effort || 'fixed'} · ${label(x)}`);
-      const alternative = await a.ctx.ui.select(title, labels, {signal});
-      if (!live(a) || signal.aborted || a.approvals.size) return item;
-      choice = choice[labels.indexOf(alternative)];
-    }
-    if (!choice && selected !== cancel) return item;
-    const preset = selected === cancel ? null : choice.id;
-    const args = [preset === null ? 'cancel' : 'select', ...a.args, '--request', request, '--revision', String(revision)];
-    if (preset !== null) args.push('--preset', preset);
-    return decide(a, request, revision, preset, args);
+  const available = a => live(a) && !a.approvals.size && !a.stop.signal.aborted;
+  async function select(a, title, labels) {
+    if (!available(a)) return;
+    const answer = await a.ctx.ui.select(title, labels, {signal:a.stop.signal});
+    if (available(a) && labels.includes(answer)) return answer;
   }
-  async function setMode(a, mode) {
-    const {ui} = a.ctx;
-    const {mode:currentMode,revision} = a.delegation;
-    if (!mode) {
-      const answer = await ui.select(`Fleet mode · ${currentMode} · this project on this machine`,
-        [...modes.values()], {signal:a.stop.signal});
-      if (!live(a) || a.approvals.size || !answer) return;
-      mode = [...modes].find(([,label]) => label === answer)?.[0];
-    }
-    if (!mode) return;
-    if (mode === currentMode) return ui.notify(`Fleet mode: ${modes.get(mode)}.`, 'info');
-    const result = await decide(a, '00000000-0000-0000-0000-000000000001', revision, mode,
-      ['mode', ...a.args, '--revision', String(revision), '--set', mode]);
-    if (!live(a)) return;
-    if (result.status !== 'delegation' || result.mode !== mode || result.revision !== revision + 1) {
-      // A lost reply may follow a committed change. Refresh, never resubmit.
-      await enter(null,a.ctx);
-      return ui.notify(`Fleet mode change not confirmed. ${live(a) ? `Current mode: ${a.delegation.mode}.` : 'Refresh with /fleet.'}`, 'warning');
-    }
-    a.delegation = result;
-    ui.notify(`Fleet mode: ${modes.get(mode)}. Saved for this project on this machine.`, 'info');
-  }
-  async function askDelegate(a, title, signal) {
-    if (signal.aborted || a.approvals.size) return;
-    const here = 'Handle here · leader', worker = 'Delegate · worker';
-    const answer = await a.ctx.ui.select(`Fleet · ${title} · Esc to cancel`, [here, worker], {signal});
-    if (!live(a) || signal.aborted || a.approvals.size) return;
-    if (answer === here) return 'inline';
-    if (answer === worker) return 'worker';
-  }
-  async function autoPolicy(a, enable) {
-    const args = ['auto', ...a.args];
-    const policy = await invoke(a.instance, args);
-    if (!live(a) || a.approvals.size) return;
-    const {ui} = a.ctx;
-    if (policy.status !== 'auto_policy' || !validRevision(policy.revision) || !Array.isArray(policy.options))
-      return ui.notify(policy.next_action || 'Fleet Auto policy unavailable. Inspect the local catalog.', 'warning');
-    if (policy.enabled === enable)
-      return ui.notify(`Fleet Auto is already ${enable ? 'on' : 'off'}.`, 'info');
-    if (enable && !policy.options.length)
-      return ui.notify('Fleet Auto stays off: no pre-approved presets. Review the local catalog.', 'warning');
-    const action = enable ? 'enable' : 'disable';
-    const review = enable ? [
-      'For new work, allow Fleet to choose automatically among these pre-approved presets when eligible:',
-      ...policy.options.map(x => `${x.label} [${x.id}] — ${x.eligible ? 'eligible' : `held: ${x.reason || 'unavailable'}`}`)
-    ].join('\n') : 'Return to manual selection for new work. Existing choices stay unchanged.';
-    const ok = await ui.confirm(`Fleet · ${enable ? 'Enable' : 'Disable'} Auto?`, review, {signal:a.stop.signal});
-    if (ok !== true || !live(a) || a.approvals.size) return;
-    // Reserved policy proof only. Never create an intake ID or a dispatch for it.
-    let result = await decide(a, '00000000-0000-0000-0000-000000000000', policy.revision, action,
-      [...args, '--revision', String(policy.revision), '--set', action]);
-    if (result.status === 'unknown' && live(a)) result = await invoke(a.instance, args);
-    if (!live(a)) return;
-    if (result.status !== 'auto_policy' || result.enabled !== enable)
-      return ui.notify(result.next_action || 'Fleet Auto change not confirmed. Inspect the current policy before trying again.', 'warning');
-    ui.notify(`Fleet Auto is ${enable ? 'on' : 'off'} for new work. Existing choices are unchanged.`, 'info');
-  }
-  async function reopen(a, request) {
-    if (!request) {
-      const queue = await invoke(a.instance, ['queue', ...a.args]);
-      if (!live(a) || a.approvals.size) return;
-      if (!Array.isArray(queue.items)) return announce(a, queue);
-      const waiting = queue.items.filter(x => offer(x, x.request_id));
-      if (!waiting.length) return a.ctx.ui.notify('Fleet: no assignments awaiting selection.', 'info');
-      let item = waiting[0];
-      if (waiting.length > 1) {
-        const labels = waiting.map(x => `${x.title} [${x.request_id}]`);
-        const selected = await a.ctx.ui.select('Fleet · choose an assignment', labels, {signal:a.stop.signal});
-        item = waiting[labels.indexOf(selected)];
-        if (!item || !live(a)) return;
-      }
-      request = item.request_id;
-    }
-    await outcome(a, request, await pick(a, request, a.stop.signal), true);
-  }
-  pi.registerCommand('fleet', {description:'mode [off|auto|ask|always] · pick [request UUID] · suggest [on|off] · auto [off] for presets',
-    async handler(args,ctx) {
-      if (ctx.mode !== 'tui' || ctx.hasUI === false || ctx.agent.kind !== 'main') return;
-      const command = args.trim();
-      const pickArgs = /^pick(?:\s+([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}))?$/.exec(command);
-      const suggest = /^suggest(?:\s+(on|off))?$/.exec(command);
-      const auto = /^auto(?:\s+(off))?$/.exec(command);
-      const mode = /^mode(?:\s+(off|auto|ask|always))?$/.exec(command);
-      if (command && !pickArgs && !suggest && !auto && !mode)
-        return ctx.ui.notify('Use /fleet, /fleet mode [off|auto|ask|always], /fleet pick [request UUID], /fleet suggest [on|off], or /fleet auto [off] for presets.', 'warning');
-      if (!command || !current(ctx)) await enter(null,ctx);
-      if (!current(ctx)) return ctx.ui.notify('No local Fleet seat. Check maven-address registration.', 'info');
-      const a = active;
-      if (!command || a.role !== 'leader') ctx.ui.notify(`MAVEN Fleet: ${a.role}, ${a.session}${a.role === 'leader' ? ` · mode: ${a.delegation.mode}` : ''}`, 'info');
-      if (a.role !== 'leader') return;
-      if (suggest) {
-        a.suggest = suggest[1] ? suggest[1] === 'on' : !a.suggest;
-        return ctx.ui.notify(`Fleet suggestions ${a.suggest ? 'on' : 'off'} for this session.`, 'info');
-      }
-      if (a.dialog || a.approvals.size) return ctx.ui.notify('Finish the open dialog before using /fleet.', 'warning');
-      if (mode) return serialized(a, () => setMode(a, mode[1]));
-      await serialized(a, () => auto ? autoPolicy(a, !auto[1]) : reopen(a, pickArgs?.[1]));
-    }});
-
-  // Only interactive ingress creates an ID. Delivery/steering retries reuse it. OMP does not
-  // emit input on history replay, automated API messages, or synthetic continuations.
-  pi.on('input', (event,ctx) => {
-    if (!current(ctx) || active.role !== 'leader' || event.source !== 'interactive') return;
-    const text = event.text.trim();
-    if (!text || /^[\/!]/.test(text) || agentNotice.test(text) || ctx.sessionModes?.getState().plan === 'active') return;
-    if (active.delegation.mode === 'off') return;
-    if (active.inputs.size + active.requests.size >= 64) {
-      ctx.ui.notify('Fleet intake at capacity. No dispatch for this input; inspect the queue.', 'warning');
+  async function configure(a, current) {
+    const names = [...harnesses.keys()];
+    if (current?.harness === 'agy') names.reverse();
+    const name = await select(a, 'Fleet · 1/3 · Harness', names.map(k => harnesses.get(k)));
+    if (!name) return;
+    const harness = names.find(k => harnesses.get(k) === name);
+    const args = ['settings', ...a.args, '--harness', harness];
+    const result = await invoke(a.instance, args);
+    if (!available(a)) return;
+    if (!validRevision(result.revision) || !result.options?.length) {
+      a.ctx.ui.notify(result.reason || result.next_action || `No available models for ${name}. Check your sign-in.`, 'warning');
       return;
     }
-    const id = randomUUID();
-    active.inputs.set(id, active.delegation.mode);
-    return {text:`${text}\n\n[MAVEN Fleet request ${id}]`};
+    const models = new Map();
+    for (const x of result.options) {
+      const key = JSON.stringify([modelLabel(x), x.account, x.provider, x.pool]);
+      if (!models.has(key)) models.set(key, []);
+      models.get(key).push(x);
+    }
+    const groups = [...models.values()];
+    const first = xs => xs.some(x => x.id === current?.id) ? -1 : 0;
+    groups.sort((a,b) => first(a) - first(b));
+    const labels = groups.map(([x]) => modelLabel(x) + (x.account && !['personal','signed-in'].includes(x.account) ? ` · ${x.account}` : ''));
+    const selected = await select(a, 'Fleet · 2/3 · Model', labels);
+    if (!selected) return;
+    const levels = groups[labels.indexOf(selected)];
+    levels.sort((a,b) => first([a]) - first([b]));
+    const choices = levels.map(x => x.effort ? pretty(x.effort) : 'Fixed');
+    const level = choices.length === 1 && !levels[0].effort ? choices[0] :
+      await select(a, 'Fleet · 3/3 · Thinking level', choices);
+    if (!level) return;
+    const preset = levels[choices.indexOf(level)].id;
+    const saved = await decide(a, settingsRequest, result.revision, preset,
+      [...args, '--revision', String(result.revision), '--preset', preset]);
+    if (!available(a)) return;
+    if (saved.status !== 'settings' || saved.current?.id !== preset) {
+      a.ctx.ui.notify(saved.next_action || 'Selection not confirmed. Check /fleet before continuing.', 'warning');
+      return;
+    }
+    a.ctx.ui.notify(`Saved · ${workerLabel(saved.current)}`, 'info');
+    return saved;
+  }
+
+  // One-off recovery for previously deferred briefs. Never replay them as new owner inputs.
+  pi.registerCommand('fleet-pending', {description:'Resume or cancel a deferred assignment by name',
+    async handler(_args,ctx) {
+      if (!current(ctx) || active.role !== 'leader') return;
+      const a = active;
+      await serialized(a, async () => {
+        const queue = await invoke(a.instance, ['queue', ...a.args]);
+        if (!available(a)) return;
+        const waiting = queue.items?.filter(x => offer(x,x.request_id));
+        if (!waiting?.length) return ctx.ui.notify(queue.next_action || 'No deferred assignments.', 'info');
+        const names = waiting.map((x,i) => `${i+1}. ${x.title}`);
+        const index = waiting.length === 1 ? 0 : names.indexOf(await select(a,'Deferred assignments',names));
+        if (index < 0) return;
+        const request = waiting[index].request_id;
+        const harnesses = new Set(waiting[index].options.filter(x => x.refresh).map(x => x.harness));
+        for (const harness of harnesses) {
+          if (!available(a)) return;
+          await invoke(a.instance, ['settings', ...a.args, '--harness', harness]);
+        }
+        const item = await invoke(a.instance, ['queue', ...a.args, '--request', request]);
+        if (!available(a) || !offer(item,request)) return;
+        const routes = item.options.filter(x => x.eligible);
+        const labels = routes.map((x,i) => `${i+1}. ${workerLabel(x)} · ${x.account}`);
+        labels.push('Cancel assignment');
+        const answer = await select(a, item.title, labels);
+        if (!answer) return;
+        const preset = routes[labels.indexOf(answer)]?.id ?? null;
+        const result = await decide(a, request, item.revision, preset,
+          [preset ? 'select' : 'cancel', ...a.args, '--request', request, '--revision', String(item.revision),
+           ...(preset ? ['--preset',preset] : [])]);
+        await outcome(a, request, result, true);
+      });
+    }});
+
+  async function prepare(ctx, parsed) {
+    if (ctx.mode !== 'tui' || ctx.hasUI === false || ctx.agent.kind !== 'main') return;
+    if (!current(ctx)) await enter(null,ctx);
+    if (!current(ctx) || active.role !== 'leader') {
+      ctx.ui.notify('Use /fleet in a registered OMP leader.', 'warning');
+      return;
+    }
+    const a = active;
+    if (a.approvals.size || ctx.sessionModes?.getState().plan === 'active') {
+      ctx.ui.notify('Finish the open approval or leave plan mode before using /fleet.', 'warning');
+      return;
+    }
+    return serialized(a, async () => {
+      let saved = await invoke(a.instance, ['settings', ...a.args]);
+      if (!available(a)) return;
+      if (saved.status !== 'settings') {
+        ctx.ui.notify('Could not read worker settings. Check the registered leader.', 'warning');
+        return;
+      }
+      if (parsed.configure || !saved.current) saved = await configure(a, saved.current);
+      if (!saved?.current || !parsed.prompt || !available(a)) return;
+      // Keep the explicit marker through the input pipeline. A cancelled or
+      // queued turn can never confer delegation on identical unmarked text.
+      return {text:`${parsed.prompt} /fleet`, version:saved.version};
+    });
+  }
+  // OMP times out an input hook after 30 seconds and then runs the original
+  // input. Consume it synchronously; the human dialog has no such deadline.
+  function enqueue(ctx, parsed, images) {
+    const session = ctx.sessionManager.getSessionId();
+    ctx.setTimeout(async () => {
+      if (ctx.sessionManager.getSessionId() !== session) return;
+      const input = await prepare(ctx, parsed);
+      if (!input || !current(ctx) || active.session !== session) return;
+      const a = active;
+      a.inputs.push(input);
+      try {
+        await pi.sendUserMessage(images?.length ? [{type:'text',text:input.text},...images] : input.text,
+          {deliverAs:'followUp'});
+      } catch {
+        const index = a.inputs.indexOf(input);
+        if (index >= 0) a.inputs.splice(index,1);
+        if (live(a)) ctx.ui.notify('Prompt not confirmed. Check the original assignment before retrying.', 'warning');
+      }
+    }, 0);
+  }
+  pi.registerCommand('fleet', {description:'Configure workers, or /fleet <prompt> to use the saved worker',
+    handler(args,ctx) { enqueue(ctx, marker(`/fleet ${args}`)); }});
+  pi.on('input', (event,ctx) => {
+    if (event.source !== 'interactive' || ctx.agent.kind !== 'main' || active?.role === 'worker') return;
+    const parsed = marker(event.text);
+    if (!parsed) return;
+    enqueue(ctx, parsed, event.images);
+    return {handled:true};
   });
   pi.on('before_agent_start', (event,ctx) => {
-    if (!current(ctx) || active.role !== 'leader' || event.reason === 'revive') return;
-    active.reminded = undefined;
-    const ids = [];
-    for (const [,id] of event.prompt.matchAll(/^\[MAVEN Fleet request ([0-9a-f-]{36})\]$/gm)) {
-      const mode = active.inputs.get(id);
-      if (mode) {
-        active.inputs.delete(id);
-        active.requests.set(id, {state:'pending',mode});
-      }
-      const turn = active.requests.get(id);
-      if (turn?.state !== 'pending') continue;
-      ids.push(`${id}: ${turn.mode}`);
-    }
-    if (ids.length) return {message:{customType:'maven.fleet.intake', display:false,
-      content:`Route each fresh owner request (ID: mode — ${ids.join(', ')}) using ${intake} before work. Use task for new work including investigations and edits, question for new questions. Supply a sanitized title and self-contained brief for tasks and for questions in ask/always mode; no secrets, raw evidence or authorization tokens. The extension applies the mode. If inline, handle it here. If cancelled, stop. Status, approvals, coordination, planning only, explicit inline requests and database reconcile stay inline in every mode. Send continuations to the existing worker, never create another on uncertainty. A blocked or queued assignment stays with Fleet. Never assume completion from dispatch.`}};
+    if (!current(ctx) || active.role !== 'leader') return;
+    const a = active;
+    a.fleetTurn = agentNotice.test(event.prompt);
+    if (event.reason === 'revive') return;
+    a.reminded = undefined;
+    if (!a.inputs.length || a.fleetTurn) return;
+    // OMP joins queued user prompts with a blank line. Only the marked
+    // messages in this batch belong to workers, never adjacent local work.
+    let batch = `\n\n${event.prompt.trim()}\n\n`;
+    const requests = [];
+    a.inputs = a.inputs.filter(input => {
+      const part = `\n\n${input.text}\n\n`;
+      const index = batch.indexOf(part);
+      if (index < 0) return true;
+      batch = batch.slice(0,index) + '\n\n' + batch.slice(index + part.length);
+      const request = randomUUID();
+      a.requests.set(request, {version:input.version, state:'pending'});
+      requests.push(`request ${request}`);
+      return false;
+    });
+    if (!requests.length) return;
+    a.fleetTurn = true;
+    return {message:{customType:'maven.fleet.intake', display:false,
+      content:`The owner delegated only the /fleet-marked prompts, including questions. In order: ${requests.join(', ')}. Call ${intake} once per request with title and a self-contained, sanitized brief using conversation context. For a continuation supply the original assignment and brief instead. Never perform delegated work inline, repeat uncertain work, or infer tool approval. Keep IDs private. A worker turn ending is not assignment completion; verify its report and output.`}};
   });
   const z = pi.zod;
-  pi.registerTool({name:intake, label:'Route owner request', deferrable:false,
-    description:'Required once per fresh MAVEN Fleet request. Supply title and brief for task and for question in ask/always mode. Continuation: followup with assignment UUID and brief. Leader only: coordination, approval, inline, clarify.',
-    parameters:z.object({request:z.string(), kind:z.enum(['task','followup','question','coordination','approval','inline','clarify']),
-      title:z.string().optional(), brief:z.string().optional(), assignment:z.string().optional(), scope:z.string().optional()}),
-    async execute(_id, params, signal, _progress, ctx) {
-      const a = active, {request,kind,title,brief,assignment,scope} = params;
-      const turn = a?.requests.get(request);
+  pi.registerTool({name:intake, label:'Start worker', deferrable:false,
+    description:'Only for a current explicit /fleet request. Supply a title and sanitized brief, or the original assignment and follow-up brief.',
+    parameters:z.object({request:z.string(), title:z.string().optional(), brief:z.string(), assignment:z.string().optional(), scope:z.string().optional()}),
+    async execute(_id, {request,title,brief,assignment,scope}, _signal, _progress, ctx) {
+      const a = active, turn = a?.requests.get(request);
       if (!current(ctx) || a.role !== 'leader' || turn?.state !== 'pending')
-        return receipt({status:'blocked', next_action:'Not a fresh owner request. Inspect the original assignment.'});
-      const fresh = kind === 'task' || (kind === 'question' && (turn.mode === 'ask' || turn.mode === 'always'));
-      if (!fresh && kind !== 'followup') {
-        a.requests.delete(request);
-        return receipt({status:'inline',kind});
-      }
-      if (!brief?.trim() || (fresh ? !title?.trim() : !assignment))
-        return receipt({status:'blocked',next_action:'Supply a sanitized brief and a title or followup assignment.'});
-      if (fresh && turn.mode === 'ask') {
-        turn.state = 'deciding';
-        const stop = signal ? AbortSignal.any([signal, a.stop.signal]) : a.stop.signal;
-        try {
-          const answer = await serialized(a, () => askDelegate(a, title, stop));
-          if (!live(a) || stop.aborted || a.approvals.size || !answer)
-            return receipt({status:'cancelled',next_action:'No delegation decision. Stop without starting work.'});
-          if (answer === 'inline') return receipt({status:'inline',kind});
-          turn.state = 'routing';
-        } finally {
-          // An interrupted native dialog must not strand the session behind the intake gate.
-          if (turn.state === 'deciding') a.requests.delete(request);
+        return receipt({status:'blocked', next_action:'Not a fresh owner request. Do not retry.'});
+      if (!brief?.trim() || (!title?.trim() && !assignment))
+        return receipt({status:'blocked', next_action:'Supply a brief and a title or follow-up assignment.'});
+      turn.state = 'routing';
+      try {
+        if (assignment) {
+          const item = await invoke(a.instance, ['queue',...a.args,'--assignment',assignment]);
+          if (!live(a) || item.assignment_id !== assignment || item.state !== 'ready' || !item.directory)
+            return receipt({status:'hold',next_action:'Check the original worker before sending. Do not respawn.'});
+          return receipt(await invoke(a.instance, ['followup','--directory',item.directory,'--machine',item.machine,
+            '--session',item.session_id,'--request',request],brief));
         }
-      } else turn.state = 'routing';
-      let result, target;
-      if (fresh) {
-        target = request;
-        result = await invoke(a.instance, ['dispatch',...a.args,'--request',request,'--origin','owner'],
-          JSON.stringify({title,brief,assignment,scope}));
-      } else {
-        const item = await invoke(a.instance, ['queue',...a.args,'--assignment',assignment]);
-        if (live(a) && item.assignment_id === assignment && item.state === 'awaiting_selection') {
-          target = item.request_id;
-          result = await invoke(a.instance, ['revise',...a.args,'--assignment',assignment,'--request',request], JSON.stringify({brief}));
-        } else if (live(a) && item.status === 'ready' && item.assignment_id === assignment && item.directory && item.machine && item.session_id)
-          result = await invoke(a.instance, ['followup','--directory',item.directory,'--machine',item.machine,'--session',item.session_id,'--request',request],brief);
-        else result = {status:'hold',next_action:'Verify the existing assignment and worker before sending. Do not respawn.'};
+        const result = await invoke(a.instance, ['dispatch', ...a.args,'--origin','owner','--request',request,
+          '--configured',String(turn.version)], JSON.stringify({title,brief,scope}));
+        return receipt(await outcome(a, request, result, false));
+      } finally {
+        a.requests.delete(request);
       }
-      // The intake gate covers classification and routing, never owner deliberation.
-      a.requests.delete(request);
-      if (!target) return receipt(result);
-      const prompt = offer(result, target) && !result.followup;
-      if (prompt) {
-        const stop = signal ? AbortSignal.any([signal, a.stop.signal]) : a.stop.signal;
-        result = await serialized(a, () => pick(a, target, stop)) ?? result;
-      }
-      return receipt(await outcome(a, target, result, prompt || !!result.original_request_id || !!result.followup));
     }});
 
   pi.on('tool_call', async (event,ctx) => {
     if (!current(ctx)) return;
     const {toolName,input} = event;
-    if (toolName === 'bash' && /\bmaven-fleet\s+(?:select|cancel|revise|auto|mode)\b/.test(input?.command))
+    if (toolName === 'bash' && /\bmaven-fleet\s+(?:select|cancel|revise|settings)\b/.test(input?.command))
       return {block:true,reason:'Only the native Fleet workflow can submit owner choices or changes.'};
     if (toolName === 'peer_send') {
       const id = /^\[agent via Collective: request=([0-9a-f-]{36})\b/.exec(input.message)?.[1];
@@ -548,7 +534,7 @@ export default function fleet(pi) {
     // Extension tools may also be exposed as omp bash commands. Let that command
     // reach the inner native handler; do not gate independent subagent sessions.
     if (toolName === 'bash' && /^\s*maven_fleet_intake(?:\s|$)/.test(input.command)) return;
-    return {block:true,reason:`First use ${intake} to classify the submitted owner request(s): ${[...active.requests.keys()].join(', ')}.`};
+    return {block:true,reason:`First use ${intake} for the explicit request: ${[...active.requests.keys()].join(', ')}.`};
   });
   pi.on('tool_approval_requested', (event,ctx) => {
     if (current(ctx)) active.approvals.add(event.approvalId);
@@ -557,7 +543,7 @@ export default function fleet(pi) {
     if (current(ctx)) active.approvals.delete(event.approvalId);
   });
   pi.on('tool_result', async (event,ctx) => {
-    if (!current(ctx) || active.role !== 'leader') return;
+    if (!current(ctx) || active.role !== 'leader' || !active.fleetTurn) return;
     // Both native MCP and omp's command bridge return through this hook.
     const {toolName,input} = event;
     if (![intake,'maven_local_write','mcp__maven_local_write'].includes(toolName) &&
@@ -582,6 +568,7 @@ export default function fleet(pi) {
     if (!current(ctx) || active.role !== 'leader') return;
     const a = active;
     if (a.requests.size) return {decision:'block',reason:`Missing ${intake} decision for ${[...a.requests.keys()].join(', ')}.`};
+    if (!a.fleetTurn) return;
     // Catch writes outside tool_result and interrupted/restarted turns. Never
     // trap a leader in a stop loop waiting for another person or a held worker.
     const note = await supervise(a);

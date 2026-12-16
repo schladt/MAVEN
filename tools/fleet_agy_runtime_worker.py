@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -10,7 +11,7 @@ from uuid import uuid4
 
 from . import fleet_agy as agy, fleet_agy_runtime as wire, team_case as case, team_launch as launch
 from .fleet_agy_runtime import require
-from .reconcile_records import record_uuid
+from .reconcile_records import digest, record_uuid
 
 
 def _state(payload):
@@ -43,32 +44,86 @@ class Worker:
         self.conversation = m.get('conversation_id')
         self.mcp = self.account = self.status = self.file_id = None
         self.observed = self.turn = 0
-        self.started = self.invoked = self.idle = self.active_child = False
+        self.started = self.invoked = self.active_child = False
+        self.idle_pin = None
         self.status_conversation = None
         self.empty_status = self.bridge = None
         self.hook_parents = {}
         self.denied = set()
         self.incomplete_stop = False
+        self.startup_deadline = time.monotonic() + 12
+        self.check = 'native foreground process'
 
-    def invalidate(self):
+    def invalidate(self, reason):
         if not self.proof.get('invalid'):
-            self.proof['invalid'] = True
+            self.proof.update(invalid=True, reason=reason)
             case.private_write(self.directory, agy._record_name(self.m), self.proof)
 
+    def reject(self, op):
+        # Only fixed check names, never an exception, path or native payload.
+        stage = op if op in ('status', 'mcp', 'supervisor', *agy.EVENTS) else 'callback'
+        self.invalidate(f'Check agy {stage}: failed {self.check} verification. Inspect the original terminal.')
+
+    def _waiting(self, field):
+        self.check = field + ' continuity'
+        require(not self.account and not self.invoked)
+        self.check = field + ' startup deadline'
+        require(time.monotonic() <= self.startup_deadline)
+        self.status = 'blocked'
+        return 'Fleet: waiting for ' + field
+
     def _bind(self, conversation):
+        self.check = 'root conversation'
         require(record_uuid(conversation) and (not self.conversation or self.conversation == conversation))
         self.conversation = conversation
 
+    def _transcript(self, conversation, reported, *, hook=False):
+        # Never read a hint. Only the canonical, public transcript is evidence.
+        self.check = 'transcript path'
+        path = agy._transcript(self.m, conversation)
+        if reported == str(path):
+            return reported
+        if hook:
+            # Native 1.5.31 hooks identify the private full log, which can be
+            # created after SessionStart. It is not the status-line alias.
+            full = path.with_name('transcript_full.jsonl')
+            if reported == str(full):
+                self.check = 'private full transcript path'
+                require(full.resolve() == full)
+                if os.path.lexists(full):
+                    case._regular(full.lstat())
+                return str(path)
+        brain = Path(self.m['session_dir'])
+        alias = brain.parent.with_name('antigravity') / 'brain' / path.relative_to(brain)
+        require(reported == str(alias))
+        self.check = 'display transcript alias isolation'
+        require(not os.path.lexists(alias) and alias.resolve() == alias)
+        return str(path)
+
     def _status(self, data):
         m, route = self.m, self.m['route']
-        require(data['product'] == 'antigravity' and data['version'].removeprefix('v') == route['version'].removeprefix('v')
-                and all(launch.same_cwd(path, m['cwd']) for path in (data['cwd'], data['workspace']['current_dir'],
-                                                                    data['workspace']['project_dir']))
-                and data['session_id'] == data['conversation_id'] and not data.get('cycle_mode') and not data.get('agent'))
+        self.check = 'product'
+        require(data['product'] == 'antigravity')
+        self.check = 'CLI version'
+        require(data['version'].removeprefix('v') == route['version'].removeprefix('v'))
+        self.check = 'working directory'
+        require(launch.same_cwd(data['cwd'], m['cwd']))
+        self.check = 'workspace'
+        workspace = data['workspace']
+        for key in ('current_dir', 'project_dir'):
+            self.check = 'workspace ' + key
+            require(launch.same_cwd(workspace[key], m['cwd']))
+        self.check = 'session and conversation match'
+        require(data['session_id'] == data['conversation_id'])
+        self.check = 'agent and cycle mode'
+        require(not data.get('cycle_mode') and not data.get('agent'))
+        self.check = 'agent state and pending work'
         status = _state(data)
+        self.check = 'sandbox policy'
         require(data['sandbox']['enabled'] is False)
         conversation = data['conversation_id']
         if not conversation:
+            self.check = 'empty conversation'
             require(conversation == '' and not self.status_conversation and not self.invoked)
             self.empty_status = None
             if (not self.conversation and not data.get('transcript_path') and not data.get('subagents')
@@ -76,25 +131,46 @@ class Worker:
                     and data['agent_state'] in ('idle', 'authenticating', 'initializing')):
                 self.empty_status = data['agent_state']
                 self.observed = time.monotonic()
-            self.status = status
-            return 'Fleet: waiting for conversation'
+                self.status = status
+                return 'Fleet: waiting for conversation'
+            return self._waiting('conversation')
         self._bind(conversation)
-        require(data['transcript_path'] == str(agy._transcript(m, conversation)))
-        if data['agent_state'] in ('initializing', 'authenticating') and not self.invoked:
-            self.status = status
-            return 'Fleet: waiting for native identity'
-        model = data['model']
+        if data.get('transcript_path') in (None, ''):
+            return self._waiting('transcript path')
+        self._transcript(conversation, data['transcript_path'])
+        # Initial status can precede native account and model hydration. It
+        # cannot authorize a callback, extend the deadline or refresh identity.
+        if not self.account and data['agent_state'] in ('initializing', 'authenticating'):
+            return self._waiting('native identity')
+        model = data.get('model')
+        self.check = 'model'
+        require(model is None or isinstance(model, dict))
+        if not model or model.get('id') in (None, ''):
+            return self._waiting('model')
         if self.status_model is None:
             from .fleet_catalog import agy_status_model
+            self.check = 'qualified route'
             self.status_model = agy_status_model(Path(m['home']), m)
-        require(isinstance(model, dict) and model['id'] == self.status_model and model.get('effort') == route['effort'])
+        self.check = 'qualified model'
+        require(model['id'] == self.status_model)
+        self.check = 'qualified effort'
+        require(model.get('effort') == route['effort'])
+        if data.get('email') in (None, '') or data.get('plan_tier') in (None, ''):
+            return self._waiting('native account and plan')
+        self.check = 'account and plan format'
         account = _account(data)
+        self.check = 'qualified account and plan'
         require(not self.account or self.account == account)
         if not self.account:
             agy._verify_account(m, *account)
         self.account = account
         self.status_conversation, self.observed = conversation, time.monotonic()
         self.active_child = any(s['status'] == 'running' for s in data.get('subagents', []))
+        if self.idle_pin and status == 'idle' and self.status != 'idle':
+            # Stop can precede the final status callback. Wake a cached hold
+            # once on that transition, never on a timer or an observation.
+            self.proof['idle_turn'] = self.turn
+            case.private_write(self.directory, agy._record_name(m), self.proof)
         self.status = status
         return 'Fleet: ' + status
 
@@ -116,18 +192,48 @@ class Worker:
         return parent
 
     def _server(self):
+        self.check = 'worker MCP process'
         require(self.mcp and self.authorize('mcp', self.mcp['pid']) == self.mcp['parent']
                 and launch._process_start(self.mcp['pid']) == self.mcp['start'])
 
+    def _received(self, text):
+        """Only a verified root invocation can corroborate the exact Herdr paste."""
+        if not isinstance(text, str):
+            return
+        if text.startswith('<hc ') and text.endswith('</hc>'):
+            text = text.partition('>')[2][:-5]
+        match = re.match(r'\[agent via Herdr: request=([0-9a-f-]{36}) ', text)
+        if not match:
+            return
+        root = Path(self.m['home']) / 'runtime' / 'fleet-messages'
+        try:
+            name = record_uuid(match[1]) + '.json'
+            receipt = case.private_read(root, name)
+            proof = {'instance': self.proof['identity']['instance'], 'conversation': self.conversation,
+                     'turn': self.turn, 'prompt': digest(text)}
+            if (receipt.get('agy') == proof and receipt.get('directory') == str(self.directory)
+                    and receipt['result']['status'] in ('sent', 'unknown')):
+                case.private_create(root, 'received-' + name, proof)
+        except (OSError, ValueError, KeyError, TypeError):
+            # Missing or duplicate evidence must never acknowledge a different
+            # request or invalidate an otherwise healthy native conversation.
+            return
+
     def _hook(self, op, data):
         m = self.m
-        require(data['hookEventName'] == op and launch.same_cwd(data['cwd'], m['cwd'])
-                and isinstance(data['workspacePaths'], list) and len(data['workspacePaths']) == 1
+        self.check = 'hook event name'
+        require(data['hookEventName'] == op)
+        self.check = 'working directory'
+        require(launch.same_cwd(data['cwd'], m['cwd']))
+        self.check = 'workspace paths'
+        require(isinstance(data['workspacePaths'], list) and len(data['workspacePaths']) == 1
                 and launch.same_cwd(data['workspacePaths'][0], m['cwd']))
-        self._bind(data['rootConversationId'])
-        root = self.conversation == data['conversationId']
-        require(data['transcriptPath'] == str(agy._transcript(m, data['conversationId'])))
+        self._bind(data.get('rootConversationId'))
+        self.check = 'hook conversation'
+        root = self.conversation == record_uuid(data['conversationId'])
+        data['transcriptPath'] = self._transcript(data['conversationId'], data.get('transcriptPath'), hook=True)
         if op == 'SessionStart' and root:
+            self.check = 'session start order'
             require(not self.started and not self.invoked)
             self.started = True
         if op == 'PreInvocation':
@@ -136,17 +242,25 @@ class Worker:
             if not self._fresh() or not self.mcp or self.status in ('error', 'blocked'):
                 return {'waiting': True}
             self._server()
-            require((self.started or m.get('prior_launch')) and str(agy._wiring(m)) == m['session_dir']
-                    and agy._binary(m) == (m['worker_agy'], m['agy_binary'])
-                    and wire.native_process(self.child.pid, self.proof['identity']['pid'], m['worker_agy'])
+            self.check = 'session start order'
+            require(self.started or m.get('prior_launch'))
+            self.check = 'shared bridge configuration'
+            require(str(agy._wiring(m)) == m['session_dir'])
+            self.check = 'native executable'
+            require(agy._binary(m) == (m['worker_agy'], m['agy_binary']))
+            self.check = 'foreground process'
+            require(wire.native_process(self.child.pid, self.proof['identity']['pid'], m['worker_agy'])
                     == self.proof['native']['start'])
             if not self.invoked:
+                self.check = 'root bootstrap prompt'
                 require(root and data.get('lastUserInput') == agy._prompt(m))
-            if root:
-                self.idle = False
+            if root and self.idle_pin:
+                self._received(data.get('lastUserInput'))
+            self.idle_pin = None
             self.invoked = True
             return {}
         if op in ('PreToolUse', 'PostToolUse'):
+            self.check = 'tool call and invocation order'
             call_id = data['toolCall']['id']
             require(self.invoked and isinstance(call_id, str) and call_id)
             if op == 'PreToolUse':
@@ -155,30 +269,40 @@ class Worker:
                     self.denied.add(call_id)
                     return {'decision': 'deny', 'reason': 'Wait for fresh, unblocked native Fleet status; no tool was authorized.'}
                 self._server()
+                self.check = 'shared bridge configuration'
                 require(str(agy._wiring(m)) == m['session_dir'])
             else:
+                self.check = 'tool authorization'
                 require(call_id not in self.denied)
         from .fleet_agy_history import record
-        record(self.directory, m, data)
+        self.check = 'private transcript and history checkpoint'
+        pin = record(self.directory, m, data)
         if op == 'Stop' and not data['fullyIdle']:
             self.incomplete_stop = True
-        if op == 'Stop' and root:
-            # Herdr settles a turn on departure from working, not at its start.
-            if data['fullyIdle'] and not self.idle:
-                self.turn += 1
-            self.idle = data['fullyIdle'] is True
+        # Herdr settles a turn on departure from working, not at its start.
+        if pin and not self.idle_pin:
+            self.turn += 1
+        self.idle_pin = pin
         return {}
 
     def callback(self, op, peer, data):
         m = self.m
-        require(not self.proof.get('invalid') and self.child.poll() is None and data['terminal'] == m['terminal']
-                and data['role'] == 'worker' and data['directory'] == str(self.directory)
-                and data['installation'] == m['home'] and data['home'] == m['agy_environment']['HOME'])
+        self.check = 'live native process'
+        require(not self.proof.get('invalid') and self.child.poll() is None)
+        self.check = 'Herdr terminal'
+        require(data['terminal'] == m['terminal'])
+        self.check = 'worker role and assignment directory'
+        require(data['role'] == 'worker' and data['directory'] == str(self.directory))
+        self.check = 'installation and native home'
+        require(data['installation'] == m['home'] and data['home'] == m['agy_environment']['HOME'])
         if op == 'mcp':
+            self.check = 'single worker MCP connection'
             require(not self.mcp)
+            self.check = 'worker MCP process'
             self.mcp = {'pid': peer, 'parent': self.hook_parents['mcp'], 'start': launch._process_start(peer)}
             require(self.mcp['start'])
             return {}
+        self.check = 'callback payload format'
         require(isinstance(data['payload'], dict))
         if op == 'status':
             return self._status(data['payload'])
@@ -187,7 +311,11 @@ class Worker:
 
     def observe(self):
         m = self.m
-        require(not self.proof.get('invalid') and self.invoked and self._fresh() and self.child.poll() is None)
+        require(not self.proof.get('invalid') and self.invoked and self.child.poll() is None)
+        # statusLine is event-driven. A live challenge may corroborate a
+        # settled turn, but it must never renew the timestamp for new work.
+        settled = self.status == 'idle' and self.idle_pin is not None
+        require(self._fresh() or (settled and self.status_conversation == self.conversation and self.account))
         self._server()
         path = agy._transcript(m, self.conversation)
         st = path.lstat()
@@ -195,10 +323,13 @@ class Worker:
                 and st.st_nlink == 1 and not st.st_mode & 0o077)
         identity = [st.st_dev, st.st_ino]
         if self.file_id and self.file_id != identity:
-            self.invalidate()
+            self.invalidate('Native agy transcript was replaced. Preserve the original case.')
             raise ValueError('Native transcript was replaced.')
         self.file_id = identity
-        status = self.status if self.status != 'idle' or self.idle else 'working'
+        if settled:
+            require(os.path.samestat(self.idle_pin, st) and self.idle_pin.st_ctime_ns == st.st_ctime_ns
+                    and self.idle_pin.st_size == st.st_size)
+        status = self.status if self.status != 'idle' or settled else 'working'
         return {'identity': self.proof['identity'], 'terminal': m['terminal'], 'role': 'worker', 'route': m['route'],
                 'cwd': m['cwd'], 'native': self.proof['native'], 'conversation_id': self.conversation,
                 'session_file': str(path), 'file_id': identity, 'account_sha256': self.account[0],
@@ -220,9 +351,16 @@ class Worker:
                                          'status': self.status if self.conversation else self.empty_status})
             case.private_write(self.directory, agy._record_name(self.m), self.proof)
             return
-        if (self.proof.get('invalid') or self.child.returncode != 0 or not self.invoked or not self.idle
-                or self.status != 'idle' or self.status_conversation != self.conversation):
-            self.invalidate()
+        if self.proof.get('invalid'):
+            return
+        if self.child.returncode != 0:
+            self.invalidate('Native agy exited with an error. Inspect the original terminal.')
+            return
+        if not self.invoked:
+            self.invalidate('No verified agy invocation. Check native status, worker MCP and startup hooks.')
+            return
+        if not self.idle_pin or self.status != 'idle' or self.status_conversation != self.conversation:
+            self.invalidate('No matching idle agy status and Stop hook. Preserve the original case.')
             return
         history = case.private_bytes(self.directory, 'agy-history.json', wire.LIMIT)
         self.proof.update(closed=True, conversation_id=self.conversation, history_sha256=hashlib.sha256(history).hexdigest())
@@ -274,10 +412,14 @@ def run(args):
             case.private_write(directory, agy._record_name(m), proof)
             while child.poll() is None:
                 wire.serve_one(server, worker)
+            worker.check = 'final history checkpoint'
             worker.finish()
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            worker.invalidate()
+            worker.reject('supervisor')
             print('Fleet: hold. Inspect this worker; no automatic exit.', flush=True)
             child.wait()
             return 1
+    if proof.get('invalid'):
+        print('Fleet: hold. ' + proof['reason'], flush=True)
+        return child.returncode or 1
     return child.returncode

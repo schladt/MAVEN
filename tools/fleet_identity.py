@@ -92,9 +92,6 @@ def _identify(args):
     if bound and role in ('worker', 'leader') and (home / 'runtime/addressing.sqlite3').is_file():
         identity = _enrollment(home, bound['project_id'], record_uuid(args.session), role, timeout=1)
         if identity:
-            if role == 'leader':
-                from .fleet_dispatch import delegation
-                identity['delegation'] = delegation(home, identity['machine_id'], bound['project_id'])
             return {'status': 'enrolled', 'root': bound['root'], **identity}
     return {'status': 'unmanaged'}
 
