@@ -56,9 +56,9 @@ Only an explicit `/fleet` at the start or end of a message delegates it. Otherwi
 - `/fleet Review the changes` and `Review the changes /fleet` use the saved worker settings.
 - `Review the changes /fleet config` saves a new selection, then delegates that request.
 
-Choose one saved harness, model and thinking level. Antigravity adds a permission/sandbox preset; OMP inherits its existing permissions. Escape saves nothing. The leader plans independent work, submits a scoped batch and keeps task dependencies, approval and verification local. See [worker choices](fleet-routes.md) and [planning and recovery](../maven_resources/templates/skills/maven/references/team.md#route-new-work).
+Choose one saved harness, model and thinking level. Antigravity adds a permission/sandbox preset; OMP inherits its existing permissions. Escape saves nothing. The leader parallelizes independent work by default up to the configured limit, using fewer workers when splitting would slow the job down. The leader handles dependencies, approval and verification locally. See [worker choices](fleet-routes.md) and [planning and recovery](../maven_resources/templates/skills/maven/references/team.md#route-new-work).
 
-Workers start as native interactive OMP or AGY in dedicated Herdr tabs with private briefs. They end with a plain summary, checks and any blockers. No worker-side MAVEN, handshake or report is required. Herdr signals when the original worker needs attention or is done; the leader verifies deliverables before recording task completion. Only the leader reconciles, and only on request.
+Each leader's OMP or AGY workers share one background Herdr tab named `<project> - workers`. Each worker gets a named pane and a private brief. Workers finish with a plain summary, checks and any blockers. No worker-side MAVEN, handshake or report is required. Herdr signals when the original worker needs attention or is done; the leader verifies deliverables before recording task completion. Only the leader reconciles, and only on request.
 
 Fleet closes the exact finished terminal after completion, without changing the task or deleting native history. It can send literal `/exit` only when its [safety checks](../maven_resources/templates/skills/maven/references/team.md#exit-one-worker) pass. Use the original retained protocol for legacy or resumable workers.
 

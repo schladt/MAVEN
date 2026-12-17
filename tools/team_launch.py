@@ -800,13 +800,13 @@ def spawn(args):
     with Path(args.brief_file).open('rb') as f:
         brief = f.read(65537).decode('utf-8')
     with _core(args.machine) as call:
-        _launch_leader(call, intent, spawning=True, managed=managed)
+        seat = _launch_leader(call, intent, spawning=True, managed=managed)
         directory, m = init_case(Path(args.cwd), args.project, args.assignment, args.machine, args.nickname,
                                  args.profile, brief=brief, core=call, asserted_slug=getattr(args, 'slug', None),
                                  route=getattr(args, 'route', None), **plain_options)
         if m['state'] == 'prepared':
             try:
-                target = team_placement.plan(call, m, getattr(args, 'placement', 'tab'))
+                target = team_placement.plan(call, m, getattr(args, 'placement', 'tab'), seat if plain else None)
                 _launch_leader(call, m, spawning=True, managed=managed)
                 path = worker_path()
                 with case_lock(directory), bound_case(directory, active=True) as current:

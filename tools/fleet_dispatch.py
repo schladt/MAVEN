@@ -1045,7 +1045,8 @@ class _Fleet:
             return team_launch.spawn(SimpleNamespace(cwd=str(self.root), project=self.key[1],
                                      assignment=job['assignment'], machine=self.key[0], nickname=self.seat['nickname'],
                                      profile=self.seat['profile'], slug=None, brief_file=brief.name,
-                                     placement='tab', wait_seconds=0 if member else wait_seconds, route=route, managed=True,
+                                     placement='workers' if member else 'tab', wait_seconds=0 if member else wait_seconds,
+                                     route=route, managed=True,
                                      plain_worker=bool(member), worker_permissions=member['permissions'] if member else None))
 
     def service(self, *, recover=False, explicit_request=None):

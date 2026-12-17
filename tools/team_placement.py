@@ -147,6 +147,8 @@ def _task_slot(spaces, space, target, terminal, prior):
                 if address and address in (terminal, previous):
                     _require(node is pane, 'The worker already has a pane outside its reserved task slot.')
     if tab is not None:
+        if pane is None and target['mode'] == 'workers':
+            return tab, None  # Another worker already created the leader's tab.
         _require(pane is not None, 'The reserved task tab was edited; restore the original worker pane.')
         address = pane['content'].get('terminal')
         if not terminal or address != terminal:
@@ -162,7 +164,7 @@ def _destination(call, spaces, target, terminal=None, prior=None):
     _require(len(matches) == 1 and matches[0]['folder'] == target['space_folder'],
              'Restore the original project space on this core before placing the worker.')
     space = matches[0]
-    if target['mode'] == 'tab':
+    if 'tab' in target:
         tab, pane = _task_slot(spaces, space, target, terminal, prior or {})
         return space, tab, pane
     leader = target.get('leader')
@@ -176,7 +178,7 @@ def _destination(call, spaces, target, terminal=None, prior=None):
     return locations[0]
 
 
-def plan(call, manifest, mode):
+def plan(call, manifest, mode, seat=None):
     from .team_revival import _caller_pid
     from .team_launch import same_cwd
     _require(mode in ('tab', 'workers', 'below-leader'), 'Select --placement tab, workers or below-leader.')
@@ -205,8 +207,14 @@ def plan(call, manifest, mode):
     target = {'mode': mode, 'space': space['id'], 'space_folder': space['folder']}
     if leader:
         target['leader'] = leader
-    if mode == 'tab':
-        # Persist both IDs with launch intent, not after terminal.run or a layout write.
+    if mode == 'workers' and seat:
+        # A native restart keeps the seat; a handover gets a different tab.
+        _require(leader and leader['terminal'] == seat['terminal'] and leader['created_ms'] == seat['created_ms'],
+                 'Restore the registered leader pane before placing workers.')
+        target.update(tab=f"maven-workers-{seat['project_id']}-{seat['session_id']}-{seat['generation']}",
+                      tab_name=f"{seat['label']} - workers", pane='maven-pane-' + uuid4().hex)
+        _destination(call, spaces, target)
+    elif mode == 'tab':
         target.update(tab='maven-tab-' + uuid4().hex, pane='maven-pane-' + uuid4().hex)
         _destination(call, spaces, target)
     elif mode == 'workers':
@@ -254,27 +262,36 @@ def place(call, manifest):
     from .team_launch import CoreError
     target, terminal = manifest['placement'], manifest['terminal']
     prior = manifest.get('prior_launch') or {}
-    dedicated = target['mode'] == 'tab'
+    reserved = 'tab' in target
     canonical = manifest['name'] if manifest.get('plain_worker') else None
+    tab_name = target.get('tab_name') or (manifest['name'] if target['mode'] == 'tab' else 'workers')
     for _ in range(3):
         doc, version = _snapshot(call)
         spaces = doc['spaces']
         space, tab, anchor = _destination(call, spaces, target, terminal, prior)
-        pane = anchor if dedicated else _shared_slot(spaces, space, tab, anchor, terminal, prior)
+        pane = anchor if reserved else _shared_slot(spaces, space, tab, anchor, terminal, prior)
         changed = False
         if pane is None:
-            pane_id = target['pane'] if dedicated else 'maven-pane-' + uuid4().hex
+            pane_id = target['pane'] if reserved else 'maven-pane-' + uuid4().hex
             pane = dict(id=pane_id, type='block', content={'terminal': terminal})
             changed = True
             if tab is None:
-                tab_id = target['tab'] if dedicated else 'maven-tab-' + uuid4().hex
-                name = manifest['name'] if dedicated else 'workers'
-                tab = dict(id=tab_id, name=name, root=dict(id=tab_id, type='row', children=[pane]))
+                tab_id = target['tab'] if reserved else 'maven-tab-' + uuid4().hex
+                tab = dict(id=tab_id, name=tab_name, root=dict(id=tab_id, type='row', children=[pane]))
                 space['tabs'].append(tab)
             elif anchor:
                 _below(tab['root'], anchor, pane)
             else:
-                tab['root']['children'].append(pane)
+                root = tab['root']
+                # Start side by side, then fill a second row before adding more columns.
+                split = None
+                if 'tab_name' in target and root['type'] == 'row' and len(root['children']) >= 2:
+                    split = next((child for child in root['children'] if child['type'] == 'block'
+                                  and child['id'].startswith('maven-pane-')), None)
+                if split:
+                    _below(root, split, pane)
+                else:
+                    root['children'].append(pane)
         elif pane['content']['terminal'] != terminal:
             # Herdr may not yet have removed the exited predecessor. Keep its exact slot.
             pane['content']['terminal'] = terminal
@@ -282,8 +299,8 @@ def place(call, manifest):
         if canonical and pane.get('title') != canonical:
             pane['title'] = canonical
             changed = True
-        if canonical and dedicated and tab['name'] != canonical:
-            tab['name'] = canonical
+        if canonical and reserved and tab['name'] != tab_name:
+            tab['name'] = tab_name
             changed = True
         if not changed:
             break
@@ -299,5 +316,5 @@ def place(call, manifest):
     else:
         raise PlacementError('Herdr layout changed concurrently. Recheck status on this assignment after layout changes settle.')
     if canonical:
-        _rename_app(space['id'], tab['id'], pane['id'], terminal, canonical, dedicated=dedicated)
+        _rename_app(space['id'], tab['id'], pane['id'], terminal, canonical, dedicated=target['mode'] == 'tab')
     return {'mode': target['mode'], 'space': space['id'], 'tab': tab['id'], 'pane': pane['id']}

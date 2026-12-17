@@ -1,6 +1,6 @@
 # Antigravity CLI workers in Fleet
 
-Fleet runs native interactive `agy` in a dedicated Herdr tab, not ACP, print mode or an OMP provider. Use the worker machine’s existing personal sign-in and owner-controlled `~/.gemini/antigravity-cli`. Fleet does not sign in, copy credentials, switch accounts or use paid credit fallback. It starts the exact saved native selector and thinking level. If unavailable, inspect the original selection rather than trying another provider.
+Fleet runs native interactive `agy` in its own pane in the leader’s shared `<project> - workers` Herdr tab, not ACP, print mode or an OMP provider. Use the worker machine’s existing personal sign-in and owner-controlled `~/.gemini/antigravity-cli`. Fleet does not sign in, copy credentials, switch accounts or use paid credit fallback. It starts the exact saved native selector and thinking level. If unavailable, inspect the original selection rather than trying another provider.
 
 The initial prompt is scoped to the worker’s private brief. A plain worker does not call MAVEN, run hello or load a Fleet tool hook. The exact old MAVEN-only bridge remains dormant without a legacy launch token; it need not be installed or removed for plain Fleet. Unrelated native configuration is not edited. A real project, provider or integration conflict is an actionable hold. Trust and sign-in prompts are native and remain the owner’s decision.
 
@@ -24,4 +24,4 @@ maven-fleet permissions --cwd "$ROOT" --session "$SESSION" --set yolo
 
 Use `--set safe` to restore Review or `--set auto` for sandboxed Auto. Omit `--set` to inspect the preset. A lost response is not permission to start another worker.
 
-Use [Fleet supervision](../maven_resources/templates/skills/maven/references/team.md) to read startup, resolve any prompts, follow up and close the original tab. Closing a finished worker does not delete its native conversation. Legacy AGY workers retain their original bridge and resume contract; a plain worker does not retrofit that protocol.
+Use [Fleet supervision](../maven_resources/templates/skills/maven/references/team.md) to read startup, resolve any prompts, follow up and close the individual worker, not the shared tab. Closing a finished worker does not delete its native conversation. Legacy AGY workers retain their original bridge and resume contract; a plain worker does not retrofit that protocol.

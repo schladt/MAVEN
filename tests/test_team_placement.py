@@ -80,6 +80,53 @@ class PlacementTests(TestCase):
             self.assertEqual((tab['id'], pane['id']), (m['placement']['tab'], m['placement']['pane']))
             self.assertEqual(receipts[m['terminal']], dict(mode='tab', space='A', tab=tab['id'], pane=pane['id']))
 
+    @patch.object(layout, '_rename_app', return_value=False)
+    def test_fleet_four_workers_share_grid_by_seat_across_conflict_and_lost_reply(self, _rename):
+        os.environ['HC_TERMINAL_ID'] = 't1'
+        self.doc['focus'] = 'leader-pane'
+        space = self.doc['spaces'][0]
+        owner = dict(id='other', name='Project A - workers', root=dict(id='other', type='row', children=[]))
+        space['tabs'].append(deepcopy(owner))
+        seat = dict(project_id='project', label='Project A', session_id='leader', generation=1,
+                    terminal='t1', created_ms=102)
+
+        def worker(i, leader):
+            m = dict(cwd=self.cwd, plain_worker=True, name=f'project-mac-worker-{i}', terminal=f't{i+1}')
+            m['placement'] = layout.plan(self.rpc, m, 'workers', leader)
+            return m
+
+        workers = [worker(i, seat) for i in range(1, 5)]
+        receipts = {}
+
+        def contend(method, **params):
+            if method == 'doc.set' and not receipts:
+                receipts[0] = layout.place(self.rpc, workers[0])
+            return self.rpc(method, **params)
+
+        receipts[1] = layout.place(contend, workers[1])
+        receipts[2] = layout.place(self.rpc, workers[2])
+        with self.assertRaises(CoreError):
+            layout.place(self.lose_reply, workers[3])
+        receipts[3] = layout.place(self.rpc, workers[3])
+        leader, unrelated, tab = self.doc['spaces'][0]['tabs']
+        self.assertEqual(self.writes, 4)
+        self.assertEqual(self.doc['focus'], 'leader-pane')
+        self.assertEqual(leader['root']['children'], [self.leader])
+        self.assertEqual(unrelated, owner)
+        self.assertEqual(tab['name'], 'Project A - workers')
+        left, right = tab['root']['children']
+        self.assertEqual([left['type'], right['type']], ['column', 'column'])
+        for i, m in enumerate(workers):
+            pane = (left, right)[i % 2]['children'][i // 2]
+            self.assertEqual((pane['title'], pane['content']['terminal']), (m['name'], m['terminal']))
+            self.assertEqual((receipts[i]['tab'], receipts[i]['pane']), (tab['id'], pane['id']))
+        tab['name'] = 'edited'
+        fifth = worker(5, seat)
+        self.assertEqual(layout.place(self.rpc, fifth)['tab'], tab['id'])
+        self.assertEqual(self.doc['spaces'][0]['tabs'][-1]['name'], 'Project A - workers')
+        successor = worker(6, seat | {'generation': 2})
+        self.assertNotEqual(layout.place(self.rpc, successor)['tab'], tab['id'])
+
     def test_lost_response_recovers_renamed_tab_by_id_not_display_name(self):
         m = self.task()
         persisted = deepcopy(m)
