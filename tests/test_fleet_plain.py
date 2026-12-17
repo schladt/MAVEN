@@ -164,7 +164,7 @@ class PlainWorkerTests(TestCase):
         legacy = fleet_agy.configuration(self.home)['mcp_config.json']
         legacy['mcpServers']['unrelated'] = {'command': '/test/native-server'}
         case.private_write(config, 'mcp_config.json', legacy)
-        hooks = {'unrelated': {'SessionStart': []}}
+        hooks = fleet_agy._legacy_hooks(self.home) | {'unrelated': {'SessionStart': []}}
         case.private_write(config, 'hooks.json', hooks)
         result = launch.spawn(self.args('agy'))
         self.assertEqual(result['state'], 'launched')
@@ -173,6 +173,18 @@ class PlainWorkerTests(TestCase):
         self.assertNotIn('tools.fleet_agy', ' '.join(self.runs[0]['argv']))
         self.assertEqual(case.private_read(config, 'mcp_config.json'), legacy)
         self.assertEqual(case.private_read(config, 'hooks.json'), hooks)
+
+    def test_agy_holds_for_modified_fleet_hooks_without_rewriting_them(self):
+        config = self.profile_home / '.gemini/config'
+        config.mkdir(mode=0o700)
+        hooks = fleet_agy._legacy_hooks(self.home)
+        hooks['maven-fleet']['Stop'][0]['command'] = '/test/custom-stop'
+        case.private_write(config, 'hooks.json', hooks)
+        result = launch.spawn(self.args('agy'))
+        self.assertEqual((result['status'], result['state']), ('hold', 'prepared'))
+        self.assertIn('active MAVEN Fleet hook', result['reason'])
+        self.assertEqual(case.private_read(config, 'hooks.json'), hooks)
+        self.assertFalse(self.runs)
 
     def test_agy_holds_for_a_different_maven_bridge_without_altering_it(self):
         config = self.profile_home / '.gemini/config'
