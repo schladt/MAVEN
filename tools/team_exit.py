@@ -388,10 +388,10 @@ def _exit(directory, *, expected=None, task_pin=None, send=False, verify=False):
                         'Use the exact released worker.')
                 require(_completed(task), 'Complete the exact bound task and settle pending work and approvals before exit.')
                 turn = _live_turn(m, row)
-                result = _manual_exit(directory, m) if plain else {
-                    'status': 'ready_to_exit', 'terminal': m['terminal'],
-                    'next_action': 'If needed, use exit --confirm-no-dialog to type /exit into the verified worker.'}
-                plain_auto = plain and automatic and send and {'terminal.keys', 'terminal.read'} <= call.methods
+                result = {'status': 'ready_to_exit', 'terminal': m['terminal'],
+                          'next_action': 'After checking the empty editor, use maven-fleet exit --directory '
+                                         + shlex.quote(str(directory)) + ' --confirm-no-dialog once.'}
+                plain_auto = plain and {'terminal.keys', 'terminal.read'} <= call.methods
             reserving = send and not observing and (not plain or not automatic or plain_auto)
             seat = _leader(call, directory, m, automatic, require_idle=automatic and reserving)
             if reserving:
@@ -405,8 +405,11 @@ def _exit(directory, *, expected=None, task_pin=None, send=False, verify=False):
                 else:
                     require(row and row['state'] == 'live' and _live_turn(m, row) == turn,
                             'The worker changed turns, lost foreground or stopped. Inspect without typing.')
-                    if plain_auto and not _empty_editor(call, m, row):
-                        reserving = False
+            if plain and not observing and (not plain_auto or not _empty_editor(call, m, row)):
+                result = _manual_exit(directory, m)
+                plain_auto = False
+                # Only an explicit confirmation can reserve a supervised fallback.
+                reserving = send and not automatic
             with case.case_lock(directory.parent):
                 latest = _holds(directory)
                 if not plain_finished:
@@ -497,7 +500,7 @@ def register(subparsers):
     mode.add_argument('--hold', nargs='?', const=True, metavar='ISSUER', help='Stop as your own registered project leader.')
     mode.add_argument('--release-hold', metavar='ISSUER', help='Explicitly release the exact issuer’s hold.')
     mode.add_argument('--confirm-no-dialog', action='store_true',
-                      help='Confirm the original worker has an empty editor and no dialog; reserve a manual exit '
-                           'for plain workers, or type /exit once for legacy workers.')
+                      help='Confirm the original worker has an empty editor and no dialog. Send /exit once, '
+                           'or reserve manual input if the plain editor cannot be verified.')
     parser.add_argument('--issued-generation', type=int, help='After handover back, confirm the original hold generation.')
     parser.set_defaults(run=_run)

@@ -252,6 +252,20 @@ class ExitTests(fixture.CaseFixture):
         self.assertEqual(self.supervise(send=True)['status'], 'finished')
         self.assertEqual(self.sent, [['/', 'e', 'x', 'i', 't', 'enter']])
 
+    def test_plain_done_worker_can_exit_during_the_leaders_turn(self):
+        self.plain_worker()
+        self.caller['can_exit'] = False
+        self.row['status'] = {'app': 'omp', 'state': 'done'}
+        self.visible = 'Finished\n\n π > ◒ GPT-6.3 Astra > Folder > S0.07 ▶──3%────╎──┃──272K─\n╰─'
+        self.assertEqual(self.invoke('--status')['status'], 'ready_to_exit')
+        self.assertEqual(self.supervise()['status'], 'ready_to_exit')
+        self.assertEqual(self.supervise(send=True)['status'], 'blocked')
+        self.assertFalse(self.sent)
+        self.assertNotIn('exit_attempt', case.load_case(self.d))
+        self.assertEqual(self.invoke('--confirm-no-dialog')['status'], 'verify_required')
+        self.assertEqual(self.invoke('--confirm-no-dialog')['status'], 'verify_required')
+        self.assertEqual(self.sent, [[*'/exit', 'enter']])
+
     def test_plain_automatic_exit_refuses_draft_or_modal_and_does_not_reserve(self):
         self.plain_worker('agy')
         for screen in (self.agy_editor('> a draft'), self.agy_editor('> draft\n>'),
