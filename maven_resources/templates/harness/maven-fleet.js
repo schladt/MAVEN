@@ -103,8 +103,13 @@ function receipt(doc) {
   return {content:[{type:'text', text:JSON.stringify(result)}], details:result};
 }
 
-function handback(items) {
-  const lines = items.map(x => `${x.harness || 'omp'} ${x.terminal} directory ${JSON.stringify(x.directory)}: ${x.status}. ${x.next_action}`);
+function handback(a, items) {
+  // Each write returns the whole pending list. Repeat a line only if it changed or reappeared.
+  const pending = items.filter(x => x.status !== 'closed')
+    .map(x => `${x.harness || 'omp'} ${x.terminal} directory ${JSON.stringify(x.directory)}: ${x.status}. ${x.next_action}`);
+  const lines = pending.filter(line => !a.closeouts?.has(line));
+  a.closeouts = new Set(pending);
+  if (!lines.length) return;
   return `MAVEN Fleet: completed tasks still have workers to close.
 ${lines.join('\n')}
 Recover records exact finished terminals and preserves holds, sessions and outputs. If automatic input is unsupported, follow the supervised exit instructions for the exact worker. After an attempt only verify, never repeat input.`;
@@ -159,10 +164,12 @@ export default function fleet(pi) {
     if (active !== a || !current(a.ctx) || deferred(a)) return;
     if (!Array.isArray(result.closeouts)) {
       schedule(a, 15000);
+      if (a.handbackUnavailable) return;
+      a.handbackUnavailable = true;
       return 'MAVEN Fleet: handback check unavailable. Inspect maven-fleet supervise from this leader before claiming worker closure. Do not replay an exit.';
     }
-    const pending = result.closeouts.filter(x => x.status !== 'closed');
-    return pending.length ? handback(pending) : undefined;
+    a.handbackUnavailable = false;
+    return handback(a, result.closeouts);
   }
   // Retained legacy workers still use their original notices during drain.
   // New workers use Herdr event recovery and a real agent-tagged leader turn.
@@ -588,7 +595,9 @@ export default function fleet(pi) {
     const a = active;
     if (event.reason === 'revive') return;
     a.fleetTurn = agentNotice.test(event.prompt);
-    a.reminded = undefined;
+    a.intakeReminded = false;
+    a.handbackUnavailable = false;
+    a.closeouts = undefined;
     if (a.batch.size && a.prepared === event.prompt && !a.inputs.length) {
       // OMP may repeat policy preparation for the same delivery.
       const pending = [...a.batch].filter(id => a.requests.get(id)?.state === 'pending');
@@ -676,12 +685,8 @@ export default function fleet(pi) {
     const {toolName,input} = event;
     if (![intake,'maven_local_write','mcp__maven_local_write'].includes(toolName) &&
         !(toolName === 'bash' && /\b(?:maven_fleet_intake|(?:mcp__)?maven_local_write|maven-fleet\s+(?:exit|close|supervise))\b/.test(input?.command))) return;
-    const a = active;
-    const note = await supervise(a);
-    if (note && note !== a.reminded) {
-      a.reminded = note;
-      return {additionalContext:note};
-    }
+    const note = await supervise(active);
+    if (note) return {additionalContext:note};
   });
   pi.on('agent_end', (event,ctx) => {
     if (!current(ctx) || !active.requests.size) return;
@@ -703,17 +708,14 @@ export default function fleet(pi) {
     if (!current(ctx) || active.role !== 'leader') return;
     const a = active;
     if (a.batch.size) {
-      if (a.reminded === intakeReminder) return;
-      a.reminded = intakeReminder;
+      if (a.intakeReminded) return;
+      a.intakeReminded = true;
       return {continue:true, additionalContext:intakeReminder};
     }
     if (!a.fleetTurn) return;
     // Catch writes outside tool_result and interrupted/restarted turns. Never
     // trap a leader in a stop loop waiting for another person or a held worker.
     const note = await supervise(a);
-    if (note && note !== a.reminded) {
-      a.reminded = note;
-      return {continue:true, additionalContext:note};
-    }
+    if (note) return {continue:true, additionalContext:note};
   });
 }

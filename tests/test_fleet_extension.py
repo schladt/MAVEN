@@ -354,7 +354,7 @@ const write = () => hooks.tool_result({toolName:'bash',input:{command:'mcp__mave
 const stop = () => hooks.session_stop({},ctx);
 const target = {assignment_id:randomUUID(),session_id:randomUUID(),terminal:'t4',directory:'/private/one case',
   status:'ready_to_exit',next_action:'Check the exact foreground editor.'};
-const publish = item => fs.writeFileSync('pending',JSON.stringify({status:'supervised',closeouts:[item]}));
+const publish = (...closeouts) => fs.writeFileSync('pending',JSON.stringify({status:'supervised',closeouts}));
 hooks.before_agent_start({prompt:'owner answer'},ctx);
 assert.equal(await write(),undefined);
 hooks.before_agent_start({prompt:'[collective] worker finished'},ctx);
@@ -367,6 +367,19 @@ const note = (await write()).additionalContext;
 for (const text of [target.terminal,target.directory,'supervised exit','never repeat input'])
   assert.ok(note.includes(text),text);
 assert.equal(await stop(),undefined);
+const second = {...target,assignment_id:randomUUID(),session_id:randomUUID(),harness:'agy',terminal:'t5',directory:'/private/two'};
+publish(target,second);
+const added = (await write()).additionalContext;
+assert.ok(added.includes('agy t5') && !added.includes(target.directory));
+publish(second,target);
+assert.equal(await stop(),undefined);
+publish({...second,status:'closed'},target);
+assert.equal(await write(),undefined);
+publish(target,second);
+assert.equal((await write()).additionalContext,added);
+publish(target,{...second,next_action:'Check the new editor.'});
+const changed = (await stop()).additionalContext;
+assert.ok(changed.includes('Check the new editor.') && !changed.includes(target.directory));
 publish({...target,status:'hold',next_action:'Check holds.'});
 assert.ok((await hooks.tool_result({toolName:'mcp__maven_local_write'},ctx)).additionalContext.includes('Check holds.'));
 assert.equal(await stop(),undefined);
