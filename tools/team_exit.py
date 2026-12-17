@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 import os
 from pathlib import Path
+import re
 import shlex
 
 from . import address_local, fleet_presence, team_policy
@@ -152,7 +153,7 @@ def _leader(call, directory, m, automatic, *, release=False, require_idle=False)
         require(sender and sender['role'] == 'leader' and sender['machine_id'] == m['machine']
                 and (sender['session_id'], sender['generation']) == seat and sender['session_id'] != m['session_id']
                 and sender['project_id'] == m['project_id'] and sender['cwd'] == m['cwd']
-                and (not original or sender['profile'] == m['profile'])
+                and (not original or m.get('plain_worker') is True or sender['profile'] == m['profile'])
                 and (not m.get('revival_scope') or _staged(m) == expected),
                 'Use the original registered Fleet leader and seat generation for this assignment.')
         if require_idle:
@@ -199,10 +200,11 @@ def _matches(m, key, value):
 
 
 def _dispatch_matches(m, expected):
-    pins = {'assignment_id', 'session_id', 'terminal', 'terminal_created_at', 'binding', 'launch_id', 'native_identity'}
+    pins = {'assignment_id', 'session_id', 'terminal', 'terminal_created_at', 'binding', 'launch_id'}
     return (isinstance(expected, dict) and pins <= expected.keys()
-            and isinstance(expected['native_identity'], dict) and expected['native_identity'].get('instance')
-            and m.get('fleet_launch') is True and m.get('start_acknowledged') is True
+            and m.get('fleet_launch') is True
+            and (m.get('plain_worker') is True or (m.get('start_acknowledged') is True
+                 and isinstance(expected.get('native_identity'), dict) and expected['native_identity'].get('instance')))
             and all(_matches(m, key, value) for key, value in expected.items()))
 
 
@@ -249,12 +251,55 @@ def _quiet(row):
             and type(row.get('turn')) is int and row['turn'] >= 0)
 
 
+_AGY_EDITOR_HINT = '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
+_AGY_FOOTER = re.compile(r'\? for shortcuts {2,}(?:auto · )?[^·]+ · (?:none|low|medium|high|xhigh|max)')
+_OMP_BAND = re.compile(r' π > .+ > .+ > .+─+(?:◀ ⚙\ufe0f? [0-9]+)?')
+_OMP_WATCHER = re.compile(r'  ⟳ Starting Fleet watcher {2,}[0-9]+(?:\.[0-9]+)?s')
+
+
+def _plain_prompt(text, cols, *, agy):
+    # Trust only a bottom editor frame from the complete on-screen read, not
+    # an old prompt in scrollback. Other styles and orientations fail shut.
+    lines = text.rstrip(' \r\n').split('\n')
+    if agy:
+        if len(lines) < 4:
+            return False
+        top, editor, bottom, footer = (line.rstrip(' \r') for line in lines[-4:])
+        return (len(top) == cols and len(top) >= 4 and not top.strip('─') and bottom == top
+                and editor in ('>', _AGY_EDITOR_HINT) and _AGY_FOOTER.fullmatch(footer) is not None)
+    # OMP's default status-band composer paints the gutter only on the first
+    # editor row; any subsequent visible text follows it, not the status band.
+    if len(lines) < 3:
+        return False
+    gap, band, editor = (line.rstrip(' \r') for line in lines[-3:])
+    # A leader can leave the Fleet watcher running in a Bash background job
+    # while the regular native composer is idle. No other activity row or
+    # overlay is evidence of an input target.
+    clean = gap == '' or (len(lines) >= 4 and not lines[-4].strip() and _OMP_WATCHER.fullmatch(gap))
+    return bool(clean and editor == '╰─' and _OMP_BAND.fullmatch(band))
+
+
+def _empty_editor(call, m, row):
+    if row.get('screen') != 'exact':
+        return False
+    screen = call('terminal.read', terminal=m['terminal'], lines=0)
+    if screen.get('how') != 'screen' or screen.get('complete') is not True or screen.get('why'):
+        return False
+    return _plain_prompt(screen['text'], row.get('cols'), agy=launch.is_agy(m))
+
+
 def _live_turn(m, row):
     require(_quiet(row), 'Wait for this worker to be idle or done without a modal or permission prompt. Do not type.')
+    foreground = (row.get('foreground') or {}).get('pid')
+    if m.get('plain_worker') is True:
+        require(m.get('native_identity'), 'Wait for the original live worker process to be pinned. Do not type.')
+        live = launch.plain_observation(m, row)
+        require(foreground == live['foreground_pid'] == live['pid'],
+                'The pinned native worker is not in the foreground. Do not type.')
+        return row['turn'], foreground
     live = launch._live_identity(m, row)
     require(m.get('native_identity', {}).get('instance') and live['session_file'] == m.get('session_file'),
             'The live native session is not the original acknowledged worker.')
-    foreground = (row.get('foreground') or {}).get('pid')
     agy = launch.is_agy(m)
     # The native probe verifies both the supervisor and its child. Herdr can
     # report either process as foreground for the same bound agy conversation.
@@ -271,10 +316,30 @@ def _live_turn(m, row):
 def _observation(directory, m, row, *, attempted=False):
     require(row is not None, 'The exact worker terminal is absent, not verified finished.')
     if row['state'] == 'finished':
-        return {'status': 'finished', 'terminal': m['terminal'],
+        outcome = _finished_outcome(row) if m.get('plain_worker') is True else {}
+        return {'status': 'finished', 'terminal': m['terminal'], **outcome,
                 'next_action': 'maven-fleet close --directory ' + shlex.quote(str(directory))}
     return {'status': 'verify_required' if attempted else 'incomplete', 'terminal': m['terminal'],
             'next_action': 'The exact terminal is still live. Inspect without input; use exit --verify. Never repeat attempted keys.'}
+
+
+def _finished_outcome(row):
+    require(row and row['state'] == 'finished',
+            'Keep the exact finished terminal available. A live, missing or replaced terminal is not proof.')
+    stamp = row.get('finished_ms')
+    require(type(stamp) is int and 0 <= stamp < 2**63,
+            'Herdr has no valid finish timestamp for the exact terminal. Do not infer an exit or release its number.')
+    code, signal = row.get('exit_code'), row.get('signal')
+    require(all(value is None or type(value) is int and -2**31 <= value < 2**31 for value in (code, signal)),
+            'Herdr returned an invalid exit code or signal. Inspect the original terminal.')
+    return {'finished_ms': stamp, 'exit_code': code, 'signal': signal}
+
+
+def _manual_exit(directory, m):
+    return {'status': 'manual_exit_required', 'terminal': m['terminal'],
+            'next_action': 'MAVEN could not verify a safe automatic exit. Check the original worker tab '
+                           'for an empty editor and no modal or approval, then run: maven-fleet exit --directory '
+                           + shlex.quote(str(directory)) + ' --confirm-no-dialog'}
 
 
 def _completed(task):
@@ -289,78 +354,121 @@ def _check_snapshot(current, task, m, pin):
 
 
 def _exit(directory, *, expected=None, task_pin=None, send=False, verify=False):
-    attempted = False
+    reserved = attempted = False
     automatic = expected is not None
     try:
         _select(directory)
         with case.case_lock(directory.parent):
             holds = _holds(directory)
-            if holds['sources']:
-                return _held(holds)
             with case.case_lock(directory), case._bound_case(directory) as (m, task):
+                plain = m.get('plain_worker') is True
+                if holds['sources'] and not plain:
+                    return _held(holds)
                 require(not automatic or _dispatch_matches(m, expected),
-                        'Inspect the original dispatch, acknowledged launch and native worker.')
+                        'Inspect the original dispatch, exact launch and native worker.')
                 pin = digest(task)
                 require(not automatic or pin == task_pin, 'The bound task changed. Review its current state.')
                 prior = _attempted(m)
         with launch._core(m['machine']) as call:
             row = launch._observed(call, m)
-            observing = verify or prior or bool(row and row['state'] == 'finished')
-            delivering = send and not observing
+            finished = bool(row and row['state'] == 'finished')
+            plain_finished = plain and finished
+            if holds['sources'] and not plain_finished:
+                return _held(holds)
+            observing = verify or prior or finished
+            plain_auto = False
             if observing:
                 result = _observation(directory, m, row, attempted=prior)
             else:
                 require(row and row['state'] == 'live', 'The exact worker is absent. Do not send keys.')
-                require(m['state'] == 'ready' and (not m.get('fleet_launch') or m.get('start_acknowledged') is True),
-                        'Use the exact released worker after it acknowledges this launch.')
+                require(m['state'] == 'ready' and (plain or not m.get('fleet_launch') or m.get('start_acknowledged') is True),
+                        'Use the exact released worker.')
                 require(_completed(task), 'Complete the exact bound task and settle pending work and approvals before exit.')
                 turn = _live_turn(m, row)
-                result = {'status': 'ready_to_exit', 'terminal': m['terminal'],
-                          'next_action': 'If needed, use exit --confirm-no-dialog to type /exit into the verified worker.'}
-            seat = _leader(call, directory, m, automatic, require_idle=automatic and delivering)
-            if delivering:
-                require('terminal.keys' in call.methods, 'This core did not advertise named keys. No input was attempted.')
+                result = _manual_exit(directory, m) if plain else {
+                    'status': 'ready_to_exit', 'terminal': m['terminal'],
+                    'next_action': 'If needed, use exit --confirm-no-dialog to type /exit into the verified worker.'}
+                plain_auto = plain and automatic and send and {'terminal.keys', 'terminal.read'} <= call.methods
+            reserving = send and not observing and (not plain or not automatic or plain_auto)
+            seat = _leader(call, directory, m, automatic, require_idle=automatic and reserving)
+            if reserving:
+                if not plain:
+                    require('terminal.keys' in call.methods, 'This core did not advertise named keys. No input was attempted.')
                 row = launch._observed(call, m)
-                require(row and row['state'] == 'live' and _live_turn(m, row) == turn,
-                        'The worker changed turns, lost foreground or stopped. Inspect without typing.')
+                if plain and row and row['state'] == 'finished':
+                    result = _observation(directory, m, row)
+                    plain_finished = observing = True
+                    reserving = False
+                else:
+                    require(row and row['state'] == 'live' and _live_turn(m, row) == turn,
+                            'The worker changed turns, lost foreground or stopped. Inspect without typing.')
+                    if plain_auto and not _empty_editor(call, m, row):
+                        reserving = False
             with case.case_lock(directory.parent):
                 latest = _holds(directory)
-                if latest['sources']:
-                    return _held(latest)
-                require(latest['revision'] == holds['revision'], 'A hold intervened. Reassess without input.')
-                with (case.case_lock(directory), case._bound_case(directory, exiting=delivering) as (current, task),
+                if not plain_finished:
+                    if latest['sources']:
+                        return _held(latest)
+                    require(latest['revision'] == holds['revision'], 'A hold intervened. Reassess without input.')
+                with (case.case_lock(directory), case._bound_case(directory, exiting=reserving) as (current, task),
                       _reservation(m, seat, not observing and (automatic or send))):
                     _check_snapshot(current, task, m, pin)
-                    if not delivering:
+                    if not reserving:
                         return result
-                    # The manifest CAS also pins the absence of an exact prior attempt.
-                    # Persist the single no-replay guard before any key can reach Herdr.
+                    # Persist the no-replay guard before handing off or sending input.
                     m['exit_attempt'] = _attempt_target(m)
                     case.save_case(directory, m)
+                    reserved = True
+            if plain and not plain_auto:
+                return {'status': 'manual_exit_reserved', 'terminal': m['terminal'],
+                        'next_action': f"In the original worker tab ({m['terminal']}), type /exit once only "
+                                       'if it is still idle, its editor is visibly empty and no dialog, approval '
+                                       'or hold intervened. Do not clear or overwrite a draft. Nothing was sent. '
+                                       'Verify with: maven-fleet exit --directory '
+                                       + shlex.quote(str(directory)) + ' --verify'}
+            if plain_auto:
+                row = launch._observed(call, m)
+                if row and row['state'] == 'finished':
+                    return _observation(directory, m, row)
+                require(row and _live_turn(m, row) == turn and _empty_editor(call, m, row),
+                        'The original worker changed or its editor is no longer known empty.')
+                with case.case_lock(directory.parent):
+                    latest = _holds(directory)
+                    if latest['sources']:
+                        return _held(latest)
+                    require(latest['revision'] == holds['revision'], 'A hold intervened. Use exit --verify.')
+                    with case.case_lock(directory), case._bound_case(directory) as (current, task), _reservation(m, seat, True):
+                        _check_snapshot(current, task, m, pin)
+                # Herdr keys cannot atomically bind input to the screen/turn:
+                # a person can still start typing after the last observation.
+                # Never clear the editor and never replay an uncertain delivery.
             attempted = True
-            keys = [*'/exit', 'enter'] if launch.is_agy(m) else revival.editor_keys('/exit')
+            keys = [*'/exit', 'enter'] if plain or launch.is_agy(m) else revival.editor_keys('/exit')
             receipt = call('terminal.keys', terminal=m['terminal'], keys=keys)
             require(isinstance(receipt, dict) and type(receipt.get('turn')) is int and receipt['turn'] >= 0,
                     'Herdr did not confirm keys.')
             result = _observation(directory, m, launch._observed(call, m), attempted=True)
             with case.case_lock(directory.parent):
-                latest = _holds(directory)
-                if latest['sources']:
-                    return _held(latest)
-                require(latest['revision'] == holds['revision'], 'A hold intervened. Use exit --verify.')
+                if not (plain and result['status'] == 'finished'):
+                    latest = _holds(directory)
+                    if latest['sources']:
+                        return _held(latest)
+                    require(latest['revision'] == holds['revision'], 'A hold intervened. Use exit --verify.')
                 with case.case_lock(directory), case._bound_case(directory) as (current, task), _reservation(m, seat, False):
                     _check_snapshot(current, task, m, pin)
             return result
     except _FAILURES as exc:
-        if attempted:
+        if reserved:
+            message = ('Exit input may already have arrived. Do not repeat it.' if attempted else
+                       'Exit was reserved but no keys were sent. Preserve the reservation.')
             return {'status': 'verify_required', 'terminal': m['terminal'],
-                    'next_action': 'Exit input may already have arrived. Do not repeat it. Inspect with: maven-fleet exit '
-                                   '--directory ' + shlex.quote(str(directory)) + ' --verify'}
+                    'next_action': message + ' Inspect with: maven-fleet exit --directory '
+                                   + shlex.quote(str(directory)) + ' --verify'}
         return _blocked(exc)
 
 
 def supervise(directory, expected, task_pin, *, send=False):
-    """Observe or type one exit for the original dispatch. Only idle leader recovery opts into keys."""
+    """Observe or exit the original dispatch; only idle leader recovery opts into keys."""
     return _exit(Path(directory), expected=expected if expected is not None else {}, task_pin=task_pin, send=send)
 
 
@@ -385,6 +493,8 @@ def register(subparsers):
     mode.add_argument('--verify', action='store_true', help='Read only: check whether the original terminal is finished.')
     mode.add_argument('--hold', nargs='?', const=True, metavar='ISSUER', help='Stop as your own registered project leader.')
     mode.add_argument('--release-hold', metavar='ISSUER', help='Explicitly release the exact issuer’s hold.')
-    mode.add_argument('--confirm-no-dialog', action='store_true', help='Type /exit once after checking the original worker has no dialog.')
+    mode.add_argument('--confirm-no-dialog', action='store_true',
+                      help='Confirm the original worker has an empty editor and no dialog; reserve a manual exit '
+                           'for plain workers, or type /exit once for legacy workers.')
     parser.add_argument('--issued-generation', type=int, help='After handover back, confirm the original hold generation.')
     parser.set_defaults(run=_run)

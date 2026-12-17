@@ -14,7 +14,7 @@ import sys
 import time
 from uuid import uuid4
 
-from . import team_placement
+from . import fleet_plain, team_placement
 from .address_names import occupied_workers
 from .project import instance_home
 from .coordination import CoordinationBusy
@@ -176,10 +176,15 @@ def _observed(call, m):
         raise
 
 
-def observe_terminal(manifest):
+def observe_terminal_row(manifest):
+    """Return the exact pinned Herdr row, or None if that address is absent."""
     with _core(manifest['machine']) as call:
-        row = _observed(call, manifest)
-        return row['state'] if row else 'absent'
+        return _observed(call, manifest)
+
+
+def observe_terminal(manifest):
+    row = observe_terminal_row(manifest)
+    return row['state'] if row else 'absent'
 
 
 def _predecessor(m):
@@ -363,6 +368,9 @@ def _session_file(m):
 
 def _live_identity(m, row, *, caller=False):
     """Bind this terminal generation to the active native session, not a persisted header alone."""
+    if m.get('plain_worker') is True:
+        return plain_observation(m, row, caller=caller)
+
     from .fleet_identity import observe
     from .team_revival import _caller_pid
 
@@ -413,6 +421,11 @@ def _live_identity(m, row, *, caller=False):
     return {**identity, 'terminal': m['terminal'], 'observed_name': name, 'session_file': path}
 
 
+def plain_observation(manifest, row, *, caller=False):
+    """Verify the exact plain native root; this does not authorize terminal input."""
+    return fleet_plain.observe(manifest, row, caller=caller)
+
+
 def worker_observation(manifest):
     with _core(manifest['machine']) as call:
         return _live_identity(manifest, _observed(call, manifest), caller=True)
@@ -437,6 +450,8 @@ def _environment(m):
 
 
 def _prepare(directory, m, path):
+    if m.get('plain_worker') is True:
+        return fleet_plain.prepare(directory, m)
     if is_agy(m):
         from . import fleet_agy
         m['launch_id'] = str(uuid4())
@@ -498,15 +513,23 @@ def _record_terminal(directory, m, row):
 
 
 def _run_worker(call, directory, m, path):
-    if is_agy(m):
+    if m.get('plain_worker') is True:
+        env = fleet_plain.environment(m, path)
+    elif is_agy(m):
         from . import fleet_agy
         env = fleet_agy.environment(directory, m, path)
     else:
         herdr = {key: os.environ[key] for key in ('HC_SOCKET', 'HC_SESSION') if os.environ.get(key)}
         env = {**m['omp_environment'], **herdr, 'PATH': path, 'MAVEN_ROLE': 'worker', 'MAVEN_HOME': m['home'],
                'MAVEN_TEAM_DIRECTORY': str(directory), 'MAVEN_PROPOSAL_DIR': str(directory)}
+    parent = (m.get('placement') or {}).get('leader') if m.get('plain_worker') else None
+    if parent:
+        owner = _launch_leader(call, m)
+        if not owner or (owner['terminal'], owner['created_ms']) != (parent['terminal'], parent['created_ms']):
+            raise TeamInputError('The original leader terminal changed. Do not repeat the launch.')
     row = call('terminal.run', argv=m['launch_argv'], name=m['name'], cwd=m['cwd'],
-               labels=_labels(m), env=env, outlive_parent=True, no_notify=True)
+               labels=_labels(m), env=env, outlive_parent=True, no_notify=True,
+               **({'parent': parent['terminal']} if parent else {}))
     return _record_terminal(directory, m, row)
 
 
@@ -516,7 +539,10 @@ def _result(directory, m):
                                   'observed_name', 'launch_id')} | {
         'directory': str(directory), 'placement': m.get('placement_receipt'),
         'harness': m.get('route', {}).get('harness', 'omp'),
-        'start_acknowledged': m.get('start_acknowledged') is True}
+        'start_acknowledged': m.get('start_acknowledged') is True} | (
+        {'plain_worker': True, 'worker_permissions': m['worker_permissions'], 'native_identity': m.get('native_identity'),
+         'terminal_state': None, 'terminal_status': None, 'terminal_turn': None}
+        if m.get('plain_worker') is True else {})
 
 
 def _hold(directory, m, reason):
@@ -561,10 +587,62 @@ def _launch_leader(call, m, *, spawning=False, managed=False):
     return leader
 
 
+def _plain_status(directory, m, row):
+    from .team_exit import active_holds
+
+    observed = fleet_plain.activity(row)
+    if row is None:
+        return _hold(directory, m, 'The exact native worker terminal is absent. Do not replay the launch.') | observed
+    if row['state'] == 'finished':
+        return _result(directory, m) | observed | {
+            'status': 'finished', 'next_action': 'Inspect the original output; use maven-fleet close for this directory.'}
+
+    def hold(reason, **extra):
+        return _hold(directory, m, reason) | observed | extra
+
+    try:
+        observation = plain_observation(m, row)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        if not m.get('native_identity') and not observed['terminal_status']:
+            return hold(exc, waiting_for='native_start')
+        return hold(exc)
+    identity = {k: observation[k] for k in ('pid', 'start', 'instance')}
+    started = fleet_plain.started(observation) and not (row.get('status') or {}).get('kind')
+    if m.get('native_identity') is None or started and not m.get('start_acknowledged'):
+        with case_lock(directory), bound_case(directory) as current:
+            _match(row, current)
+            if current['state'] not in ('launched', 'ready'):
+                return _hold(directory, current, 'Launch changed during observation.') | observed
+            if current.get('native_identity', identity) != identity:
+                return _hold(directory, current, 'Native process pin changed during observation.') | observed
+            current['native_identity'] = identity
+            if started and not current.get('start_acknowledged'):
+                current.update(state='ready', start_acknowledged=True, ever_ready=True)
+                if not is_agy(current):
+                    try:
+                        current['session_file'] = _session_file(current)
+                    except (ValueError, OSError):
+                        pass  # The exact native status, not a conversation file, proves this turn.
+            save_case(directory, current)
+            m = current
+    with case_lock(directory.parent):
+        holds = active_holds(directory)
+    if holds:
+        return hold('This native worker has an active hold. Inspect the original terminal without input.')
+    if observation['status'] in ('blocked', 'error') or (row.get('status') or {}).get('kind'):
+        return hold('Native worker needs attention. Review the original terminal without resending the brief.')
+    if not m.get('start_acknowledged'):
+        return hold('Waiting for the first observed native turn. Do not resend the brief.', waiting_for='native_start')
+    return _result(directory, m) | observed | {'status': 'ready', 'role': 'worker', 'collective_available': False}
+
+
 def _status(directory, m, call):
     """One observed transition. Never hold the worker's case lock over a core call."""
-    from .team_work import path_blocked, validate_hello, verify_context
-
+    plain = m.get('plain_worker') is True
+    if plain and m.get('terminal'):
+        from .team_close import read_disposition
+        if closed := read_disposition(m):
+            return _result(directory, m) | closed | {'terminal_state': 'finished'}
     if m['state'] == 'launching' and not m.get('terminal'):
         listing = call('terminal.list', all=True, labels=_labels(m))
         rows = [row for row in listing['terminals'] if '/' not in row['address']]
@@ -574,9 +652,12 @@ def _status(directory, m, call):
     if m['state'] not in ('launched', 'ready'):
         return _hold(directory, m, 'Assignment is not in a launchable or active state')
     row = _observed(call, m)
+    activity = fleet_plain.activity(row)
     if not row or row['state'] != 'live':
-        return _hold(directory, m, 'Worker terminal absent or exited; inspect the original worker')
-    terminal_status = (row.get('status') or {}).get('state')
+        if plain:
+            return _plain_status(directory, m, row)
+        return _hold(directory, m, 'Worker terminal absent or exited; inspect the original worker') | activity
+    terminal_status = activity['terminal_status']
     if m.get('placement') and not m.get('placement_receipt'):
         try:
             _launch_leader(call, m)
@@ -584,7 +665,7 @@ def _status(directory, m, call):
         except (ValueError, OSError) as exc:
             return _hold(directory, m, f'Herdr pane placement: {exc}') | {
                 'next_action': 'Restore the original project layout on this core and rerun maven-fleet status '
-                               'for this directory. Keep the existing terminal; do not spawn a replacement.'}
+                               'for this directory. Keep the existing terminal; do not spawn a replacement.'} | activity
         with case_lock(directory):
             current = load_case(directory)
             _match(row, current)
@@ -595,6 +676,10 @@ def _status(directory, m, call):
             current['placement_receipt'] = receipt
             save_case(directory, current)
             m = current
+    if plain:
+        return _plain_status(directory, m, row)
+
+    from .team_work import path_blocked, validate_hello, verify_context
 
     # Pair the hello with its committed native pin, even if publication raced
     # placement or the leading terminal observation.
@@ -611,8 +696,7 @@ def _status(directory, m, call):
             hello = None
     prior = m.get('prior_launch')
     if hello is None or prior and hello == prior['hello']:
-        return _hold(directory, m, 'Waiting for the current worker hello.') | {
-            'waiting_for': 'hello', 'terminal_status': terminal_status}
+        return _hold(directory, m, 'Waiting for the current worker hello.') | activity | {'waiting_for': 'hello'}
     try:
         observation = _live_identity(m, row)
         session = observation['session_file']
@@ -647,13 +731,13 @@ def _status(directory, m, call):
         elif m.get('session_file') != session or m.get('observed_name') != hello['observed_name']:
             raise TeamInputError('Saved release disagrees with the current hello; retain this assignment for review.')
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        return _hold(directory, m, exc) | {'terminal_status': terminal_status}
+        return _hold(directory, m, exc) | activity | {'terminal_status': terminal_status}
     if m.get('fleet_launch') and m.get('start_acknowledged') is not True:
-        return _hold(directory, m, 'Leader released this launch; waiting for the worker to acknowledge it.') | {
+        return _hold(directory, m, 'Leader released this launch; waiting for the worker to acknowledge it.') | activity | {
             'waiting_for': 'start_acknowledgement', 'terminal_status': terminal_status,
             'next_action': 'Keep this worker. If its hello wait expired, repeat only hello --wait-ready in that worker; '
                            'never repeat the work or dispatch another worker.'}
-    return _result(directory, m) | {'status': 'ready', 'role': 'worker', 'terminal_status': terminal_status,
+    return _result(directory, m) | activity | {'status': 'ready', 'role': 'worker', 'terminal_status': terminal_status,
                                    'collective_available': observation['observed_name'] is not None}
 
 
@@ -707,6 +791,10 @@ def spawn(args):
     deadline = _deadline(args, 90)
     _profile(args.profile)
     managed = getattr(args, 'managed', False)
+    plain = getattr(args, 'plain_worker', False)
+    if plain and not managed:
+        raise TeamInputError('Start a new native Fleet worker from the saved-route picker.')
+    plain_options = {'plain_worker': True, 'worker_permissions': args.worker_permissions} if plain else {}
     intent = dict(machine=args.machine, project_id=args.project, assignment_id=args.assignment, profile=args.profile,
                   home=instance_home(), cwd=str(Path(args.cwd)), route=getattr(args, 'route', None))
     with Path(args.brief_file).open('rb') as f:
@@ -715,7 +803,7 @@ def spawn(args):
         _launch_leader(call, intent, spawning=True, managed=managed)
         directory, m = init_case(Path(args.cwd), args.project, args.assignment, args.machine, args.nickname,
                                  args.profile, brief=brief, core=call, asserted_slug=getattr(args, 'slug', None),
-                                 route=getattr(args, 'route', None))
+                                 route=getattr(args, 'route', None), **plain_options)
         if m['state'] == 'prepared':
             try:
                 target = team_placement.plan(call, m, getattr(args, 'placement', 'tab'))
@@ -794,6 +882,10 @@ def resume(args):
     deadline = _deadline(args, 90)
     directory = Path(args.directory)
     m = load_case(directory)
+    if m.get('plain_worker') is True:
+        if m['state'] in ('launching', 'launched', 'ready'):
+            return _drive(directory, m, deadline)
+        return _hold(directory, m, 'This native worker has no Fleet resume handoff. Inspect its original terminal and retained output.')
     if m['state'] != 'resumable':
         if m.get('launch_id') and m['state'] in ('launching', 'launched', 'ready'):
             return _drive(directory, m, deadline)
@@ -879,7 +971,7 @@ def register(subparsers):
     reopen = subparsers.add_parser('resume', help='resume one explicitly retained, stopped worker by its exact session file')
     reopen.add_argument('--directory', required=True)
     reopen.set_defaults(run=resume)
-    query = subparsers.add_parser('status', help='recover a launch receipt and verify a fresh worker hello')
+    query = subparsers.add_parser('status', help='observe the original worker and recover its launch receipt')
     query.add_argument('--directory', required=True)
     query.set_defaults(run=status)
     for parser, default in ((launch, 90), (reopen, 90), (query, 0)):

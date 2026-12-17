@@ -13,7 +13,7 @@ const home = BIN.endsWith('/venv/bin/maven-fleet') ? path.resolve(path.dirname(B
 const agentNotice = /^\s*(?:<hc\b|\[collective\]|\[agent via (?:herdr|collective)\b|<irc\b|\[MAVEN[- ](?:Team|Fleet)\b)/i;
 const intake = 'maven_fleet_intake';
 const promptDigest = text => createHash('sha256').update(text).digest('hex');
-const intakeReminder = `Prepare the marked delegation with ${intake} before starting any delegated work. Use only the original request; do not include identifiers in owner-facing messages.`;
+const intakeReminder = `When the plan is ready, use ${intake} for the marked delegation, or explain what owner input is still needed. Keep identifiers private.`;
 
 function marker(input) {
   const text = input.trim();
@@ -31,27 +31,26 @@ function workerLabel(x) {
   if (!x.model) return x.label;
   const model = x.model.split('/').pop().replace(/-(low|medium|high|xhigh|max)$/i,
     (suffix, level) => level.toLowerCase() === x.effort ? '' : suffix);
-  const source = x.harness === 'agy' ? (x.pool === 'ultra-partner' ? 'Antigravity · Ultra partner' : 'Antigravity · Ultra')
-    : x.pool === 'pilot' ? 'OMP · Gemini pilot' : 'OMP';
+  const source = x.harness === 'agy' ? 'Antigravity' : 'OMP';
   const name = pretty(model).replace(/^Gpt\b/, 'GPT');
   return `${name} · ${x.effort ? pretty(x.effort) : 'Fixed'} · ${source}`;
 }
 const harnesses = new Map([['omp','OMP'], ['agy','Antigravity (agy)']]);
 const settingsRequest = '00000000-0000-0000-0000-000000000000';
 function modelLabel(x) {
-  const provider = x.harness === 'agy' ? (x.pool === 'ultra-partner' ? 'Ultra partner' : 'Ultra') :
-    ({'openai-codex':'OpenAI', anthropic:'Claude', 'google-ai-ultra':'Gemini pilot'}[x.provider] || x.provider);
-  const model = x.harness === 'agy' ? workerLabel(x).split(' · ')[0] : x.model.split('/').slice(1).join('/') || x.model;
-  return `${provider} · ${model}`;
+  return x.harness === 'agy' ? workerLabel(x).split(' · ')[0] : x.model;
+}
+
+function childEnv(instance) {
+  return {...process.env, MAVEN_HOME:home,
+    PATH:[path.dirname(BIN), path.join(os.homedir(), '.local/bin'), process.env.PATH].filter(Boolean).join(':'),
+    MAVEN_FLEET_PID:String(process.pid), MAVEN_FLEET_INSTANCE:instance};
 }
 
 // No shell interpolation. A timeout is an unknown outcome, never permission to replay.
 function invoke(instance, args, input = '') {
   return new Promise(resolve => {
-    const env = {...process.env, MAVEN_HOME: home,
-      PATH: [path.dirname(BIN), path.join(os.homedir(), '.local/bin'), process.env.PATH].filter(Boolean).join(':'),
-      MAVEN_FLEET_PID: String(process.pid), MAVEN_FLEET_INSTANCE: instance};
-    const proc = spawn(BIN, args, {env, stdio:['pipe', 'pipe', 'ignore'], timeout:30000});
+    const proc = spawn(BIN, args, {env:childEnv(instance), stdio:['pipe', 'pipe', 'ignore'], timeout:30000});
     const unknown = {status:'unknown', next_action:'Inspect the original request in maven-fleet queue. Do not repeat it.'};
     let output = '';
     proc.on('error', () => resolve(unknown));
@@ -108,7 +107,7 @@ function handback(items) {
   const lines = items.map(x => `${x.harness || 'omp'} ${x.terminal} directory ${JSON.stringify(x.directory)}: ${x.status}. ${x.next_action}`);
   return `MAVEN Fleet: completed tasks still have workers to close.
 ${lines.join('\n')}
-Recover closes finished workers and can type /exit through Herdr keys when both sessions are safe. For one verified idle worker with no dialog use maven-fleet exit --directory DIR --confirm-no-dialog yourself. After an attempt only verify, never repeat input. Preserve holds, native sessions and outputs.`;
+Recover records exact finished terminals and preserves holds, sessions and outputs. If automatic input is unsupported, follow the supervised exit instructions for the exact worker. After an attempt only verify, never repeat input.`;
 }
 
 export default function fleet(pi) {
@@ -162,19 +161,22 @@ export default function fleet(pi) {
       schedule(a, 15000);
       return 'MAVEN Fleet: handback check unavailable. Inspect maven-fleet supervise from this leader before claiming worker closure. Do not replay an exit.';
     }
-    return result.closeouts.length ? handback(result.closeouts) : undefined;
+    const pending = result.closeouts.filter(x => x.status !== 'closed');
+    return pending.length ? handback(pending) : undefined;
   }
-  // Persist only the fingerprint of the current exception set. No case
-  // contents, commands or identifiers belong in owner notifications.
+  // Retained legacy workers still use their original notices during drain.
+  // New workers use Herdr event recovery and a real agent-tagged leader turn.
   function notifyRecovery(a, result) {
     const issues = new Map();
     if (!Array.isArray(result.items)) issues.set('recovery', 'unavailable');
     else {
       for (const item of result.items) {
+        if (item.plain_worker) continue;
         if (item.attention || (item.state !== 'awaiting_start' && ['hold','unknown','launch_failed','blocked','conflict'].includes(item.status)))
           issues.set(item.assignment_id, `${item.terminal || 'Worker'}: ${item.attention || item.next_action || 'Inspect the original assignment.'}`);
       }
       for (const item of result.closeouts || []) {
+        if (item.plain_worker) continue;
         issues.delete(item.assignment_id);
         if (['hold','blocked','incomplete','unknown'].includes(item.status))
           issues.set(item.assignment_id, `${item.terminal || 'Worker'}: ${item.next_action || 'Check the original worker and holds.'}`);
@@ -212,9 +214,33 @@ export default function fleet(pi) {
       if (active !== a || !current(a.ctx)) return;
       if (!launchesOnly && !deferred(a)) notifyRecovery(a, result);
       if (!Array.isArray(result.items)) return schedule(a, 15000);
-      if (result.pending) schedule(a, result.items.some(x => x.state === 'awaiting_start') ? 1000 : 15000);
+      const legacy = result.items.filter(x => !x.plain_worker);
+      if (legacy.length) schedule(a, legacy.some(x => x.state === 'awaiting_start') ? 1000 : 15000);
     }, delay);
   }
+  function watch(a, rescan = false) {
+    if (!live(a) || a.role !== 'leader') return;
+    if (a.watcher) {
+      a.watchAgain ||= rescan;
+      return;
+    }
+    const child = spawn(BIN, ['watch', ...a.args], {
+      env:childEnv(a.instance), stdio:'ignore', signal:a.stop.signal,
+    });
+    a.watcher = child;
+    const forget = () => {
+      if (a.watcher !== child) return;
+      a.watcher = undefined;
+      if (a.watchAgain) {
+        a.watchAgain = false;
+        watch(a);
+      }
+    };
+    child.on('error', forget);
+    child.on('close', forget);
+    child.unref();
+  }
+
   async function enter(_event, ctx) {
     if (ctx.agent.kind !== 'main' || ctx.mode !== 'tui') return;
     leave();
@@ -233,6 +259,7 @@ export default function fleet(pi) {
       if (active === a) leave();
       return;
     }
+    watch(a);
     schedule(a, 100);
   }
   for (const name of ['session_start','session_switch','session_branch','session_tree','session_clear']) pi.on(name, enter);
@@ -246,6 +273,7 @@ export default function fleet(pi) {
     const state = item.state || item.status;
     if (item.followup) return a.ctx.ui.notify('Already assigned. The additional instructions were not sent.', 'warning');
     if (item.stale) return a.ctx.ui.notify('Choices changed. Reopen /fleet-pending.', 'warning');
+    if (state === 'batch') return a.ctx.ui.notify(`Fleet plan recorded · ${item.items.length} ${item.items.length === 1 ? 'worker' : 'workers'}.`, 'info');
     if (state === 'awaiting_selection') return;
     if (state === 'awaiting_brief')
       return a.ctx.ui.notify('Brief not submitted. Resume or cancel with /fleet-pending.', 'info');
@@ -271,7 +299,8 @@ export default function fleet(pi) {
     }
     if (live(a)) {
       if (notify) announce(a, result);
-      if (result.state !== 'awaiting_selection' && (result.pending || result.state === 'awaiting_start')) {
+      if (result.state === 'batch') watch(a, true);
+      else if (result.state !== 'awaiting_selection' && (result.pending || result.state === 'awaiting_start')) {
         if (a.timer) a.ctx.clearTimer(a.timer);
         a.timer = undefined;
         schedule(a, 500);
@@ -323,10 +352,10 @@ export default function fleet(pi) {
   async function configure(a, current) {
     const names = [...harnesses.keys()];
     if (current?.harness === 'agy') names.reverse();
-    const name = await select(a, 'Fleet · 1/3 · Harness', names.map(k => harnesses.get(k)));
+    const name = await select(a, 'Fleet · Harness', names.map(k => harnesses.get(k)));
     if (!name) return;
     const harness = names.find(k => harnesses.get(k) === name);
-    const args = ['settings', ...a.args, '--harness', harness];
+    const args = ['settings', ...a.args, '--harness', harness, '--plain'];
     const result = await invoke(a.instance, args);
     if (!available(a)) return;
     const excluded = result.unavailable || [];
@@ -336,15 +365,15 @@ export default function fleet(pi) {
     }
     const models = new Map();
     for (const x of result.options) {
-      const key = JSON.stringify([modelLabel(x), x.account, x.provider, x.pool]);
+      const key = modelLabel(x);
       if (!models.has(key)) models.set(key, []);
       models.get(key).push(x);
     }
     const groups = [...models.values()];
-    const first = xs => xs.some(x => x.id === current?.id || current && x.harness === current.harness &&
-      x.provider === current.provider && x.model === current.model && x.effort === current.effort) ? -1 : 0;
+    const first = xs => xs.some(x => current && x.harness === current.harness &&
+      x.model === current.model && x.effort === current.effort) ? -1 : 0;
     groups.sort((a,b) => first(a) - first(b));
-    const labels = groups.map(([x]) => modelLabel(x) + (x.account && !['personal','signed-in'].includes(x.account) ? ` · ${x.account}` : ''));
+    const labels = groups.map(([x]) => modelLabel(x));
     const disambiguate = (labels, rows) => {
       const counts = new Map();
       for (const label of labels) counts.set(label, (counts.get(label) || 0) + 1);
@@ -358,7 +387,7 @@ export default function fleet(pi) {
     const menu = missing.length ? [...namesForModels, ...missing.map(x => `Unavailable · ${x}`)] : namesForModels;
     let levels;
     while (!levels) {
-      const selected = await select(a, 'Fleet · 2/3 · Model', menu);
+      const selected = await select(a, 'Fleet · Model', menu);
       if (!selected) return;
       const index = menu.indexOf(selected);
       levels = groups[index];
@@ -370,11 +399,21 @@ export default function fleet(pi) {
     levels.sort((a,b) => first([a]) - first([b]));
     const choices = disambiguate(levels.map(x => x.effort ? pretty(x.effort) : 'Fixed'), levels);
     const level = choices.length === 1 && !levels[0].effort ? choices[0] :
-      await select(a, 'Fleet · 3/3 · Thinking level', choices);
+      await select(a, 'Fleet · Thinking level', choices);
     if (!level) return;
     const preset = levels[choices.indexOf(level)].id;
-    const saved = await decide(a, settingsRequest, result.revision, preset,
-      [...args, '--revision', String(result.revision), '--preset', preset]);
+    let permissions;
+    if (harness === 'agy') {
+      const presets = new Map([['safe','Review · terminal sandbox'], ['auto','Auto · terminal sandbox'],
+        ['yolo','YOLO · unrestricted, sandbox off']]);
+      const order = [result.permissions || 'safe', ...presets.keys()].filter((key,i,keys) => keys.indexOf(key) === i);
+      const picked = await select(a, 'Fleet · AGY permissions across projects', order.map(key => presets.get(key)));
+      if (!picked) return;
+      permissions = order.find(key => presets.get(key) === picked);
+    }
+    const saved = await decide(a, settingsRequest, result.revision, permissions ? `${preset}:${permissions}` : preset,
+      [...args, '--revision', String(result.revision), '--preset', preset,
+       ...(permissions ? ['--permissions',permissions] : [])]);
     if (!available(a)) return;
     if (saved.status !== 'settings' || saved.current?.id !== preset) {
       a.ctx.ui.notify(saved.next_action || 'Selection not confirmed. Check /fleet before continuing.', 'warning');
@@ -386,7 +425,7 @@ export default function fleet(pi) {
 
   function instruction(requests) {
     return {customType:'maven.fleet.intake', display:false,
-      content:`The owner delegated only the /fleet-marked prompts, including questions. In order: ${requests.map(id => `request ${id}`).join(', ')}. Call ${intake} once per request with title and a self-contained, sanitized brief using conversation context. For a continuation supply the original assignment and brief instead. Planning and context reads may precede intake. Never perform delegated work inline, repeat uncertain work, or infer tool approval. Keep IDs private. Before completing a task, read the worker’s summary and check its actual outputs.`};
+      content:`The owner delegated only the /fleet-marked prompts. In order: ${requests.map(id => `request ${id}`).join(', ')}. Plan and decompose first. Call ${intake} once per request with workers [{key,title,brief,depends_on?,scope?}], using multiple workers only for distinct scoped work. Depends_on names other keys in this plan; all workers inherit the same settings. For an existing worker continuation use its assignment and brief instead. Do not repeat uncertain work or infer approval. Keep IDs private. Read the worker’s summary and verify its outputs; settle owner approvals before completing its task. The leader integrates and verifies the result.`};
   }
   function originalPrompt(a, ticket) {
     // No prompt is duplicated in Fleet's database. Only the original leader
@@ -580,14 +619,18 @@ export default function fleet(pi) {
   });
   const z = pi.zod;
   pi.registerTool({name:intake, label:'Start worker', deferrable:false,
-    description:'Only for a current explicit /fleet request. Supply a title and sanitized brief, or the original assignment and follow-up brief.',
-    parameters:z.object({request:z.string(), title:z.string().optional(), brief:z.string(), assignment:z.string().optional(), scope:z.string().optional()}),
-    async execute(_id, {request,title,brief,assignment,scope}, _signal, _progress, ctx) {
+    description:'Submit one plan for a current explicit /fleet request, or send one brief to the original assignment.',
+    parameters:z.object({request:z.string(), assignment:z.string().optional(), brief:z.string().optional(),
+      workers:z.array(z.object({key:z.string(),title:z.string(),brief:z.string(),
+        depends_on:z.array(z.string()).optional(),scope:z.string().optional(),assignment:z.string().optional()})).optional(),
+      title:z.string().optional(),scope:z.string().optional()}),
+    async execute(_id, {request,title,brief,assignment,scope,workers}, _signal, _progress, ctx) {
       const a = active, turn = a?.requests.get(request);
       if (_signal?.aborted || !current(ctx) || a.role !== 'leader' || turn?.state !== 'pending')
         return receipt({status:'unchanged', next_action:'No new worker started by this call. Inspect the original assignment or use /fleet-pending for interrupted requests.'});
-      if (!brief?.trim() || (!title?.trim() && !assignment))
-        return receipt({status:'blocked', next_action:'Supply a brief and a title or follow-up assignment.'});
+      if (assignment ? !brief?.trim() || workers || title || scope : workers ? !workers.length || title || brief || scope :
+          !brief?.trim() || !title?.trim())
+        return receipt({status:'blocked', next_action:'Supply one worker plan or a brief for the original assignment.'});
       turn.state = 'routing';
       try {
         if (assignment) {
@@ -598,7 +641,7 @@ export default function fleet(pi) {
             '--session',item.session_id,'--request',request],brief));
         }
         const result = await invoke(a.instance, ['dispatch', ...a.args,'--origin','owner','--request',request,
-          '--configured',String(turn.version)], JSON.stringify({title,brief,scope}));
+          '--configured',String(turn.version)], JSON.stringify({workers:workers || [{key:'work',title,brief,scope}]}));
         return receipt(await outcome(a, request, result, false));
       } finally {
         a.requests.delete(request);
@@ -610,7 +653,7 @@ export default function fleet(pi) {
   pi.on('tool_call', async (event,ctx) => {
     if (!current(ctx)) return;
     const {toolName,input} = event;
-    if (toolName === 'bash' && /\bmaven-fleet\s+(?:select|cancel|revise|settings)\b/.test(input?.command))
+    if (toolName === 'bash' && /\bmaven-fleet\s+(?:select|cancel|revise|settings|permissions)\b/.test(input?.command))
       return {block:true,reason:'Only the native Fleet workflow can submit owner choices or changes.'};
     if (toolName === 'peer_send') {
       const id = /^\[agent via Collective: request=([0-9a-f-]{36})\b/.exec(input.message)?.[1];
@@ -619,13 +662,7 @@ export default function fleet(pi) {
         if (!current(ctx) || result.status !== 'verified') return {block:true,reason:'Fleet target or delivery changed. Inspect the original request; do not resend.'};
       }
     }
-    if (!active.batch.size || toolName === intake) return;
-    // Allow planning and local context gathering before a sanitized brief.
-    // A later, unmarked batch is not another delegation.
-    if (['todo','read','glob','grep','lsp','maven_context','mcp__maven_context','maven_local_read',
-         'mcp__maven_local_read','maven_orient','mcp__maven_orient'].includes(toolName)) return;
-    if (toolName === 'bash' && /^\s*(?:maven_fleet_intake|(?:mcp__)?maven_(?:context|orient|local_read))(?:\s|$)/.test(input?.command)) return;
-    return {block:true,reason:intakeReminder};
+    // The gesture authorizes only the intake call; normal leader tools remain available.
   });
   pi.on('tool_approval_requested', (event,ctx) => {
     if (current(ctx)) active.approvals.add(event.approvalId);

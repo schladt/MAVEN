@@ -24,8 +24,15 @@ class ExitTests(fixture.CaseFixture):
         self.on_keys = None
         self.receipt = {'turn': 7}
         self.finish_on_keys = False
+        self.visible = ''
+        self.on_read = None
 
     def rpc(self, method, **params):
+        if method == 'terminal.read':
+            self.assertEqual(params, {'terminal': self.m['terminal'], 'lines': 0})
+            if self.on_read:
+                self.on_read()
+            return {'how': 'screen', 'complete': True, 'text': self.visible}
         if method != 'terminal.keys':
             return super().rpc(method, **params)
         self.assertEqual(params['terminal'], self.m['terminal'])
@@ -37,7 +44,7 @@ class ExitTests(fixture.CaseFixture):
         if self.on_keys:
             self.on_keys()
         if self.finish_on_keys:
-            self.row['state'] = 'finished'
+            self.row.update(state='finished', finished_ms=123, exit_code=0)
         return self.receipt
 
     def invoke(self, *flags):
@@ -201,6 +208,87 @@ class ExitTests(fixture.CaseFixture):
         self.finish_on_keys = True
         self.assertEqual(self.supervise(send=True)['status'], 'finished')
         self.assertEqual(len(self.sent), 1)
+
+    def plain_worker(self, harness='omp'):
+        self.mark_plain(harness=harness)
+        self.enterContext(patch('tools.fleet_plain.process_executable', return_value=self.m['worker_' + harness]))
+        self.row.update(screen='exact', cols=30)
+        self.core_call.methods |= {'terminal.read'}
+
+    def agy_editor(self, contents='>'):
+        return 'A finished answer\n' + '\n'.join(('─' * 30, contents, '─' * 30,
+                                                 '? for shortcuts         Gemini 4 Carbon · medium'))
+
+    def test_plain_uncertain_screen_only_offers_manual_exit_without_sending(self):
+        self.plain_worker()
+        self.assertEqual(self.supervise(send=True)['status'], 'manual_exit_required')
+        self.assertNotIn('exit_attempt', case.load_case(self.d))
+        self.assertEqual(self.invoke('--confirm-no-dialog')['status'], 'manual_exit_reserved')
+        self.assertEqual(self.invoke('--confirm-no-dialog')['status'], 'verify_required')
+        self.assertEqual(self.supervise(send=True)['status'], 'verify_required')
+        self.row.update(state='finished', finished_ms=555123, exit_code=0)
+        result = self.invoke('--verify')
+        self.assertEqual((result['status'], result['finished_ms'], result['exit_code']), ('finished', 555123, 0))
+        self.assertFalse(self.sent)
+
+    def test_plain_automatic_exit_types_only_literal_command_in_empty_editor(self):
+        self.plain_worker('agy')
+        self.row['status'] = {'app': 'antigravity', 'state': 'done'}
+        self.visible = self.agy_editor()
+        self.finish_on_keys = True
+        result = self.supervise(send=True)
+        self.assertEqual((result['status'], result['finished_ms'], result['exit_code']), ('finished', 123, 0))
+        self.assertEqual(self.sent, [['/', 'e', 'x', 'i', 't', 'enter']])
+
+    def test_plain_omp_automatic_exit_requires_empty_status_band_editor(self):
+        self.plain_worker()
+        editor = 'Finished answer\n\n π > ◔ GPT-6.2 Sol > Folder > S0.01 ▶─0.8%──╎──┃──500K─\n╰─'
+        for text in (editor + ' unfinished', editor + '\n continuation', 'old answer\n╰─'):
+            self.visible = text
+            self.assertEqual(self.supervise(send=True)['status'], 'manual_exit_required')
+        self.assertNotIn('exit_attempt', case.load_case(self.d))
+        self.visible = editor
+        self.finish_on_keys = True
+        self.assertEqual(self.supervise(send=True)['status'], 'finished')
+        self.assertEqual(self.sent, [['/', 'e', 'x', 'i', 't', 'enter']])
+
+    def test_plain_automatic_exit_refuses_draft_or_modal_and_does_not_reserve(self):
+        self.plain_worker('agy')
+        for screen in (self.agy_editor('> a draft'), self.agy_editor('> draft\n>'),
+                       self.agy_editor() + '\nApprove this action?'):
+            with self.subTest(screen=screen):
+                self.visible = screen
+                self.assertEqual(self.supervise(send=True)['status'], 'manual_exit_required')
+        self.assertNotIn('exit_attempt', case.load_case(self.d))
+        self.assertFalse(self.sent)
+
+    def test_plain_automatic_exit_rechecks_editor_after_reserving_and_never_replays(self):
+        self.plain_worker('agy')
+        self.visible = self.agy_editor()
+        def draft_after_reservation():
+            if 'exit_attempt' in case.load_case(self.d):
+                self.visible = self.agy_editor('> draft just typed')
+        self.on_read = draft_after_reservation
+        self.assertEqual(self.supervise(send=True)['status'], 'verify_required')
+        self.on_read = None
+        self.visible = self.agy_editor()
+        self.assertEqual(self.supervise(send=True)['status'], 'verify_required')
+        self.assertFalse(self.sent)
+
+    def test_plain_manual_reservation_checks_idle_process_hold_and_task_again(self):
+        self.plain_worker()
+        for changes in ({'foreground': {'pid': 555}}, {'status': {'state': 'idle', 'kind': 'question'}},
+                        {'pid': 555}, {'created_ms': 85}):
+            with self.subTest(changes=changes), patch.dict(self.row, changes):
+                self.assertEqual(self.invoke('--confirm-no-dialog')['status'], 'blocked')
+        self.at_second_get(lambda: self.edit_task(pending_approvals=['Review approval']))
+        self.assertEqual(self.invoke('--confirm-no-dialog')['status'], 'blocked')
+        self.on_get = None
+        self.edit_task(pending_approvals=[])
+        self.add_stale_exit_hold()
+        self.assertEqual(self.invoke('--confirm-no-dialog')['status'], 'hold')
+        self.assertNotIn('exit_attempt', case.load_case(self.d))
+        self.assertFalse(self.sent)
 
     def test_finished_worker_with_legacy_cleanup_receipt_never_receives_exit(self):
         legacy = {'phase': 'cleanup', 'review_pending': True}

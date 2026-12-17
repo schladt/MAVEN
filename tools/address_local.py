@@ -1,5 +1,6 @@
 """Local session assignments. One private installation DB, independent of cwd/omp profile."""
 from contextlib import closing, contextmanager
+import json
 from pathlib import Path
 import sqlite3
 
@@ -120,12 +121,14 @@ def worker_state(home, machine, project, assignment, session, state):
     return {'assignment_id': assignment, 'session_id': session, 'state': state}
 
 
-def register_leader(home, machine, project, session):
+def register_leader(home, machine, project, session, *, proof=None):
     """Claim an empty local seat; an unmanaged second session cannot become a managed worker in place."""
     key = machine_id(machine), record_uuid(project)
     session = record_uuid(session)
     with _transaction(home) as db:
         holder = _leader(db, key, session)
+        if holder == session and proof is not None:
+            _save_leader_proof(db, key, session, proof)
     if holder != session:
         return {'status': 'occupied', 'leader_session_id': holder,
                 'next_action': 'Keep the existing leader. Have it launch a worker for the task, or explicitly hand over.'}
@@ -171,7 +174,38 @@ def leader_generation(home, machine, project, session):
         return seat_generation(db, machine, project, session)
 
 
-def handover(home, machine, project, expected_session, successor):
+def leader_proof(db, machine, project, generation):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leader_proofs'").fetchone():
+        return None
+    row = db.execute('SELECT proof FROM leader_proofs WHERE machine=? AND project=? AND revision=?',
+                     (machine, project, generation)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _save_leader_proof(db, key, session, proof):
+    generation = seat_generation(db, *key, session)
+    db.execute('CREATE TABLE IF NOT EXISTS leader_proofs (machine TEXT, project TEXT, revision INTEGER NOT NULL, '
+               'proof TEXT NOT NULL, PRIMARY KEY(machine, project))')
+    old = leader_proof(db, *key, generation)
+    if old is not None:
+        if old != proof:
+            raise ValueError('The registered leader incarnation changed. Use explicit handover; do not reuse its session UUID.')
+        return
+    db.execute('INSERT OR REPLACE INTO leader_proofs VALUES (?,?,?,?)',
+               (*key, generation, json.dumps(proof, sort_keys=True)))
+
+
+def refresh_leader_proof(home, machine, project, session, generation, *, previous, current):
+    """Rebind the same authenticated native session; never replace a different seat."""
+    key = machine_id(machine), record_uuid(project)
+    with _transaction(home) as db:
+        if seat_generation(db, *key, session) != generation or leader_proof(db, *key, generation) != previous:
+            raise ValueError('The leader seat changed. Inspect the original registered session.')
+        db.execute('UPDATE leader_proofs SET proof=? WHERE machine=? AND project=? AND revision=?',
+                   (json.dumps(current, sort_keys=True), *key, generation))
+
+
+def handover(home, machine, project, expected_session, successor, *, proof=None):
     key = machine_id(machine), record_uuid(project)
     expected_session, successor = record_uuid(expected_session), record_uuid(successor)
     if expected_session == successor:
@@ -184,4 +218,6 @@ def handover(home, machine, project, expected_session, successor):
                    'PRIMARY KEY(machine, project))')
         db.execute('INSERT INTO leader_generations VALUES (?,?,1) ON CONFLICT(machine,project) '
                    'DO UPDATE SET revision=revision+1', key)
+        if proof is not None:
+            _save_leader_proof(db, key, successor, proof)
     return {'role': 'leader', 'session_id': successor}

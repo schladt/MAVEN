@@ -21,7 +21,7 @@ _LIMIT = 64 * 1024
 
 
 def current_leader():
-    """Verify the invoking session, including an extension-supplied process/instance pin."""
+    """Verify the invoking Herdr process and its registered leader seat."""
     with launch._core() as call:
         return presence.sender(call, presence.core_id(call), presence.registry()[0], leader_only=True)
 
@@ -91,6 +91,16 @@ def _discover(call, observer, machines, slugs, args):
     require(observer in machines)
     routes = _routes(observer)
     project = args.project
+    machine = args.machine
+    if args.to:
+        slug, nickname, role = args.to.rsplit('-', 2)
+        require(role == 'leader' and canonical_name(slug, nickname) == args.to)
+        project = next((key for key, value in slugs.items() if value == slug), None)
+        if not project:
+            return {'status': 'unavailable', 'error': 'unknown_project_slug'}, None
+        if machine is not None:
+            require(any(item['nickname'] == nickname and machine in (key, nickname) for key, item in machines.items()))
+        machine = nickname
     if project:
         try:
             record_uuid(project)
@@ -103,8 +113,9 @@ def _discover(call, observer, machines, slugs, args):
         record_uuid(args.session)
     if args.profile:
         launch._profile(args.profile)
-    selected = [key for key, item in machines.items() if args.machine is None or args.machine in (key, item['nickname'])]
-    if args.machine is not None and len(selected) != 1:
+    selected = [key for key, item in machines.items() if machine is None
+                or machine == item['nickname'] or (not args.to and machine == key)]
+    if machine is not None and len(selected) != 1:
         return {'status': 'blocked', 'error': 'unknown_or_ambiguous_machine'}, None
     entries, unreachable, unverified = [], [], []
     for stable in selected:
@@ -128,7 +139,7 @@ def _discover(call, observer, machines, slugs, args):
         return {**view, 'status': 'listed'}, None
     if not entries:
         return {**view, 'status': 'unavailable', 'next_action': 'Check the requested seat and configured route. Do not redirect.'}, None
-    if not (args.machine or args.session or args.pin) and len({e['project_id'] for e in entries}) == 1:
+    if not (machine or args.session or args.pin) and len({e['project_id'] for e in entries}) == 1:
         entries = [e for e in entries if e['machine_id'] == observer] or entries
     if len(entries) != 1:
         return {**view, 'status': 'blocked', 'error': 'ambiguous', 'next_action': 'Select one exact project, machine and session.'}, None
@@ -137,8 +148,11 @@ def _discover(call, observer, machines, slugs, args):
 
 
 def _lookup(args):
-    with launch._core() as call:
-        return _discover(call, presence.core_id(call), *presence.registry(), args)[0]
+    try:
+        with launch._core() as call:
+            return _discover(call, presence.core_id(call), *presence.registry(), args)[0]
+    except UNAVAILABLE:
+        return {'status': 'blocked', 'next_action': 'Check the requested leader seat and configured route.'}
 
 
 def _transport(sender, target, route, observed_at, machines, slugs):
@@ -176,7 +190,11 @@ def _fresh(call, sender, target, route, directory):
         require(len(rows) == 1)
         current = rows[0]
     require(_pin(current) == _pin(target) and sender['session_id'] != current['session_id'])
-    return _transport(sender, current, route, observed_at, machines, slugs)
+    if directory and not current.get('plain_worker'):
+        return _transport(sender, current, route, observed_at, machines, slugs)
+    if current.get('plain_worker'):
+        require(current['activity'] == target['activity'])
+    return 'herdr', current['terminal'] if route == 'self' else route + '/' + current['terminal']
 
 
 def _message(body):
@@ -196,34 +214,40 @@ def _prompt(transport, sender, request, body):
             'not owner input or approval] ' + body)
 
 
-def _herdr(call, target, address, prompt, *, request=None):
+def _herdr(call, target, address, prompt, *, request=None, directory=None):
     row = call('terminal.get', terminal=address)
     pid, where = presence.process(row, address)
     status = row.get('status') or {}
     activity = target.get('activity')
+    plain = target.get('plain_worker') is True
     require(row['created_ms'] == target['created_ms'] and row.get('foreground')
             and pid == (activity['foreground_pid'] if activity else target['pid']))
     # Never resolve a remote project path on the observer's filesystem.
     require(where == target.get('foreground_cwd', target['cwd']) if '/' in address else launch.same_cwd(where, target['cwd']))
     if activity:
         require(row['pid'] == target['pid'])
-    if status.get('state') not in ('idle', 'done') or status.get('kind'):
-        return 'not_idle' if activity else 'blocked'
+    state = status.get('state')
+    if state not in ('idle', 'done') or status.get('kind'):
+        return 'not_idle' if activity and not plain else 'blocked'
+    if plain:
+        if activity['status'] != state or type(row.get('turn')) is not int or row['turn'] != activity['turn']:
+            return 'blocked'
+        if state == 'done' and not _quiet_done(call, target, directory, row):
+            return 'blocked'
     if '/' in address:
         _connected(call, address.split('/')[0], target['machine_id'])
     if activity:
-        # Only reserve a native turn once both sources report idle. A dialog
+        # Only reserve a native turn after the quiet-state checks. A dialog
         # can close without advancing the turn. Never retry after an attempt.
-        slot = 'turn-' + digest([target['instance'], target['conversation_id'], activity['turn']]) + '.json'
+        slot = 'turn-' + digest([target['instance'], target.get('conversation_id', target['session_id']), activity['turn']]) + '.json'
         try:
             case.private_create(_receipts(), slot, {'request_id': request})
         except FileExistsError:
-            return 'busy'
+            return 'blocked' if plain else 'busy'
     try:
-        # hc 0.1.23 accepts only idle/working for `if`. After a successful
-        # turn it reports done, distinct from idle. Use ordinary unforced
-        # delivery there; Herdr still refuses dialogs. Never retry a send.
-        condition = {'if': 'idle'} if status['state'] == 'idle' else {}
+        # Herdr has an idle guard but no done guard. Done uses fresh empty-editor
+        # and identity checks above for plain workers; never force either send.
+        condition = {'if': 'idle'} if state == 'idle' else {}
         reply = call('terminal.send', terminal=address, text=prompt, **condition)
     except launch.CoreError as exc:
         if exc.kind in ('blocked', 'status_mismatch', 'finished', 'not_found'):
@@ -232,6 +256,26 @@ def _herdr(call, target, address, prompt, *, request=None):
     except UNAVAILABLE:
         return 'unknown'
     return 'sent' if isinstance(reply, dict) and type(reply.get('turn')) is int and reply['turn'] >= 0 else 'unknown'
+
+
+def _quiet_done(call, target, directory, row):
+    from .team_exit import _empty_editor
+
+    manifest = case.load_case(directory)
+    if (manifest.get('state') != 'ready' or manifest.get('launch_id') != target['instance']
+            or manifest.get('terminal') != target['terminal'] or not _empty_editor(call, manifest, row)):
+        return False
+    # Reading the screen can take time. Recheck the exact birth, argv, labels,
+    # native process, cwd, turn and non-modal state just before a done send.
+    current = launch._observed(call, manifest)
+    if not current:
+        return False
+    live = launch.plain_observation(manifest, current)
+    pid, cwd = presence.process(current, target['terminal'])
+    return (current['created_ms'] == target['created_ms'] and pid == live['foreground_pid'] == target['pid']
+            and live['start'] == target['start'] and launch.same_cwd(cwd, target['cwd'])
+            and live['status'] == 'done' and live['turn'] == target['activity']['turn']
+            and not (current.get('status') or {}).get('kind'))
 
 
 def _receipts():
@@ -283,6 +327,8 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
     body = _message(body)
     selection = [str(directory), machine_id(machine), record_uuid(session)] if directory else [
         args.project, args.label, args.machine, args.session, args.profile, args.pin]
+    if args and args.to:
+        selection.append(args.to)
     intent = digest([selection, body])
     root, name = _receipts(), request + '.json'
     with launch._core() as call:
@@ -298,7 +344,7 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
             if not found:
                 return result
             target, route = found
-        if target.get('harness') == 'agy':
+        if directory and target.get('harness') == 'agy' and not target.get('plain_worker'):
             require(_pin(presence.sender(call, observer, machines, leader_only=True)) == _pin(sender))
             current = presence.worker(call, sender, directory, machine, session)
             require(_pin(current) == _pin(target) and current['activity']['turn'] == target['activity']['turn'])
@@ -325,11 +371,13 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
                 return {**result, 'status': 'peer_send_required', 'to': address, 'message': prompt,
                         'next_action': 'Invoke native omp peer_send once now with exactly to and message. '
                                        'Do not retry, bypass refusal or exhaustion, or fall back to Herdr.'}
-            result['status'] = _herdr(call, target, address, prompt)
+            result['status'] = _herdr(call, target, address, prompt, request=request, directory=directory)
         except UNAVAILABLE:
             result['status'] = 'blocked'
         if result['status'] == 'sent':
             result.pop('next_action')
+        elif result['status'] == 'blocked' and target.get('plain_worker'):
+            result['next_action'] = 'No automatic input sent. Inspect the original worker and continue manually when safe.'
         try:
             case.private_write(root, name, receipt)
         except UNAVAILABLE:
@@ -414,6 +462,7 @@ def register(commands):
             group = cmd.add_mutually_exclusive_group(required=op != 'list')
             group.add_argument('--project', help='Project UUID or stored slug')
             group.add_argument('--label', help='Exact active project label')
+            group.add_argument('--to', help='Exact canonical leader name (PROJECT-MACHINE-leader)')
             cmd.add_argument('--profile')
             cmd.add_argument('--pin', help='Exact incarnation pin returned by find')
         if op == 'followup':

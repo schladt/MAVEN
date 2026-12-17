@@ -177,6 +177,8 @@ def _task_identity(directory, m):
         identity['required_clis_sha256'] = hashlib.sha256(_json([m['brief_sha256'], m['required_clis']])).hexdigest()
     if 'route' in m:
         identity['route_sha256'] = digest(m['route'])
+    if m.get('plain_worker') is True:
+        identity.update(plain_worker=True, worker_permissions=m['worker_permissions'], brief_sha256=m['brief_sha256'])
     return identity
 
 
@@ -250,7 +252,8 @@ def save_case(directory, manifest):
     private_write(directory, 'manifest.json', manifest)
 
 
-def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, core=None, occupied=None, asserted_slug=None, route=None):
+def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, core=None, occupied=None,
+              asserted_slug=None, route=None, plain_worker=False, worker_permissions=None):
     """Prepare exactly one fresh session per assignment; a retry recovers its UUID, not a second worker."""
     root = _canonical(cwd)
     assignment = record_uuid(assignment_id)
@@ -263,6 +266,12 @@ def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, 
                  profile=machine_id(profile), brief_sha256=hashlib.sha256(brief.encode()).hexdigest())
     if route is not None:
         scope['route'] = route
+    if plain_worker:
+        from .fleet_plain import validate_route
+        validate_route(route, scope['profile'], worker_permissions)
+        scope.update(plain_worker=True, worker_permissions=worker_permissions)
+    elif worker_permissions is not None:
+        raise TeamInputError('Worker permissions apply only to a new native Fleet worker.')
     with _binding(root, project_id, assignment, starting=True) as snapshot:
         home, binding, row, label = snapshot
         claim = row['data'].get('team_assignment')
@@ -283,15 +292,17 @@ def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, 
 
     def recover():
         previous = load_case(directory, _recover_preparation=True)
-        if previous.get('route') != route or any(previous.get(k) != v for k,v in scope.items()) or previous['binding'] != binding:
+        if (previous.get('route') != route or previous.get('plain_worker', False) != plain_worker
+                or any(previous.get(k) != v for k,v in scope.items()) or previous['binding'] != binding):
             raise TeamInputError('Assignment was already prepared with different inputs; inspect its original session.')
         if hashlib.sha256(private_bytes(directory, 'brief.md', 65536)).hexdigest() != scope['brief_sha256']:
             raise TeamInputError('Prepared brief changed; inspect the assignment before launching.')
         if claim is None:
-            # An interrupted preparation has no immutable task claim to check yet.
-            from .team_launch import is_agy, required_clis
-            if team_revival.brief_metadata(brief, agy=is_agy(previous))[1] != required_clis(previous, fleet=True):
-                raise TeamInputError('Prepared CLI requirements differ from the original brief; do not launch.')
+            if not plain_worker:
+                # An interrupted preparation has no immutable task claim to check yet.
+                from .team_launch import is_agy, required_clis
+                if team_revival.brief_metadata(brief, agy=is_agy(previous))[1] != required_clis(previous, fleet=True):
+                    raise TeamInputError('Prepared CLI requirements differ from the original brief; do not launch.')
             _claim_task(directory, previous)
         return directory, previous
 
@@ -311,10 +322,13 @@ def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, 
     if asserted_slug is not None and asserted_slug not in (slug, label):
         raise TeamInputError(f'Bound project uses {slug!r}; omit --slug to use its stored address.')
     if occupied is None:
-        from .team_launch import _occupied
-        occupied = _occupied(Path.home().resolve(strict=True), slug, nick)
+        if plain_worker:
+            occupied = set()
+        else:
+            from .team_launch import _occupied
+            occupied = _occupied(Path.home().resolve(strict=True), slug, nick)
     m = dict(scope, slug=slug, schema=1, home=home, binding=binding, session_id=session, terminal=None, state='prepared')
-    members = team_revival.stage(core, m, brief)
+    members = None if plain_worker else team_revival.stage(core, m, brief)
     with case_lock(parent):
         if list(parent.iterdir()) != [directory]:
             raise TeamInputError('Assignment changed during preparation; inspect the original case.')

@@ -367,10 +367,12 @@ def main():
         print('{}')
         return
     require(op in ('status', 'mcp'))
-    # Shared wiring must never create a leader server in personal sessions.
-    if (op == 'mcp' and os.environ.get('MAVEN_ROLE') != 'worker'
-            and not any(k in os.environ for k in ('MAVEN_AGY_LAUNCH', 'MAVEN_AGY_SUPERVISOR',
-                                                  'MAVEN_AGY_TOKEN', 'MAVEN_TEAM_DIRECTORY'))):
+    # Unbound personal and plain worker sessions get an empty MCP server.
+    # A deny-only worker role is not a launch grant. Partial legacy markers
+    # still go through the exact legacy checks, not this unbound path.
+    if op == 'mcp' and not any(k in os.environ for k in ('MAVEN_AGY_LAUNCH', 'MAVEN_AGY_SUPERVISOR',
+                                                       'MAVEN_AGY_TOKEN', 'MAVEN_TEAM_DIRECTORY',
+                                                       'MAVEN_MCP_TEAM_DIRECTORY', 'MAVEN_MCP_TERMINAL_ID')):
         from mcp.server import MCPServer
         MCPServer('MAVEN Fleet', log_level='WARNING').run(transport='stdio')
         return

@@ -1,38 +1,29 @@
 # Reach one project session
 
-A callsign is a delivery address, not an identity. Use the **bound project UUID + stable machine ID + native session UUID**. Include your own cwd, project and machine in messages. A folder, nickname, worker number or matching terminal title is not enough. Existing callsigns continue working as observed names; do not rename or displace existing sessions during an update.
+A name is an address, not authority. Fleet binds the project UUID, stable Herdr core, exact session and terminal incarnation. `<slug>-<nick>-leader` and `<slug>-<nick>-worker-<number>` are canonical display names, for example `mcode-mac-leader`. OMP callsigns can match those names when supported; Fleet does not require a Collective grant, does not wake through Collective, and never takes another session's grant.
 
-## Names and enrollment
+## Register and name a leader
 
-A leader’s canonical name is `<slug>-<nick>-leader`; a worker’s is `<slug>-<nick>-worker-<number>`. Examples: `mcode-mac-leader`, `prsft-gen-worker-42`. The stored slug is 1–7 characters; the machine nickname is 3–5 lowercase ASCII letters/digits. Complete names must fit 24 characters. The active **label** still goes on the MAVEN status line; use neither the folder nor the slug there.
+Use the actual interactive leader terminal in the project:
 
-- `maven-fleet spawn` allocates the slug automatically on first use. `maven-address slug --project UUID --label LABEL` is a read-only preview; `--save` looks up or claims it separately if needed. The configured Home keeps the address by project UUID. Short normalized labels stay intact; longer labels are abbreviated, and a UUID-derived suffix resolves collisions. A display-label change does not rename a stored slug. Use `--rename NEW_SLUG` only for an explicit address change; don't erase a competing offline claim on reconcile.
-- To enroll a machine, examine the available Herdr cores (`hc machine ls` for saved routes) and confirm the stable core ID and unique nickname with the owner. Then `maven-address enroll --machine CORE_ID --nickname NICK`. This is a **local Home** `machine-directory` entity update, not a probe, installation or cloud reconcile. Display hints/hostnames do not confer identity. Don't enroll an unreachable or ambiguous host by guesswork.
-- Herdr routes are per observer, not synced with the machine directory. `maven-address routes --observer LOCAL_CORE_ID` reads that observer’s map. To set the complete reviewed map pass `--file FILE` containing, for example, `{"local-core-id":"self","other-core-id":"LAB"}` with the actual stable IDs and locally configured route. No route means unavailable **from here**, not permission to pick a nearby machine.
-- Check the complete grant: `maven-address name --slug prsft --machine gen --worker 42 --granted OBSERVED`. `canonical:false` includes truncation and collision suffixes (`-002`). Don’t infer a second leader from a suffixed name. A session-only alias is valid for that exact incarnation when independently verified. Never remove name claims. Prompt text, including autocomplete, is not owner input and does not block naming. Submit a callsign command only in the exact worker's regular editor, not into a dialog or busy turn; replace any existing text rather than submitting it with the command. Resume the original UUID to regain a reserved name; replacing a leader requires explicit handover.
+```sh
+maven-address register-leader --cwd ROOT --project UUID --machine CORE_ID --session SESSION_UUID
+```
 
-## Register or hand over a leader
+Registration checks the exact native foreground and binding, claims the empty local seat, and names its verified Herdr pane when the app is available. `occupied` means keep the existing leader. To transfer on explicit owner direction, run `maven-address handover` from the verified successor terminal with the same flags (old UUID as `--session`) plus `--to SUCCESSOR_UUID`. A handover does not transfer old approvals or authority to wake or close another seat’s worker.
 
-**Interactive leader:** after verifying your exact native session and local core ID, `maven-address register-leader --cwd ROOT --project UUID --machine CORE_ID --session SESSION_UUID` claims an empty local seat. `occupied` means keep the current leader; have it launch a managed worker for a separate assignment. This command does not rename a live terminal or turn a running leader-role MCP into a worker. An explicit handover uses `maven-address handover` with those same flags (old session UUID) and `--to SUCCESSOR_SESSION_UUID`. It transfers the seat, not a collective name or an approval. Hand back open work and resolve the successor afresh.
+Use `maven-address slug` to preview a project abbreviation; `--save` claims it in Home and `--rename NEW_SLUG` changes it only on explicit request. Use `maven-address enroll --machine CORE_ID --nickname NICK` for an owner-confirmed machine. The stable core ID is not a hostname. Herdr routes are local to an observer; `maven-address routes --observer CORE_ID` reads them and `--file FILE` sets a complete reviewed map. Missing route means unreachable from this core, not unregistered.
 
-`maven_context(cwd, session_id=OWN_NATIVE_UUID)` can return `expected_identity` for a registered leader. Managed workers can use their ordinary context call. A missing identity is not a reason to register automatically or stop reading memory. The expected address is a naming hint, never proof of a grant.
+## Send through Herdr
 
-## Before each send
+“Ask mcode-mac-leader” names a destination, not a new Fleet assignment. Resolve it and use a stable request UUID:
 
-The remote Herdr core must be able to launch the installed `~/.maven/venv/bin/maven-fleet`. For a custom installation set `MAVEN_HOME` in that core's environment. An interactive shell alias is not used.
+```sh
+maven-fleet find --to mcode-mac-leader
+printf '%s\n' 'Please check the original assignment.' |
+  maven-fleet send --to mcode-mac-leader --request "$REQUEST"
+```
 
-Use `maven-fleet list` to discover enrolled leaders; `maven-fleet find --project UUID_OR_SLUG` or `--label LABEL` locates one. An explicit `--machine ID_OR_NICK` or `--session UUID` pins the destination. Unqualified discovery prefers a verified local leader, then a unique verified remote. Unreachable is not unregistered. Never take over a seat because its machine is offline.
+`find --project UUID_OR_SLUG` or `--label LABEL` can use project identity instead, with optional `--machine` and `--session` pins. Unqualified project discovery prefers a verified local leader, then a unique verified remote. The canonical `--to` pins the complete name, not a fuzzy search. The other core needs its installed MAVEN executable and an enabled route. Do not send while the target, terminal incarnation or foreground cannot be verified.
 
-`maven-fleet send --project UUID_OR_SLUG --request REQUEST_UUID` takes ordinary agent text on stdin. Keep the request ID. For `peer_send_required`, call the native omp `peer_send` once with the exact returned `to` and `message`. The Fleet extension rechecks the destination at delivery. Do not use a standalone Collective CLI that identifies its message as human. Herdr handles other profiles and remote terminals; never retry an uncertain delivery on another transport. File check-in is not an acknowledgement. Use Herdr's structured API for lifecycle and placement, startup argv for a new callsign, and supervised key input for live slash commands such as `/callsign` or `/exit`. Never paste them as messages. Use the [exit protocol](team.md#exit-one-worker), not Ctrl+C.
-
-For manual diagnostics:
-
-1. Identify the target project, machine, profile and session. Refresh `peers` on the current machine and the applicable Herdr terminal observations from that machine or enabled saved route. Match a current hello to the **same** endpoint/incarnation, not to a cached callsign or a recycled `tN`.
-2. Use `maven-address resolve --snapshot FILE` (or JSON on stdin). Inputs: `observer:{machine_id,profile}`, `target:{project_id,session_id,machine_id,profile,canonical_name,cwd?,alias?}`, observer-local `routes`, `collective` and `terminals` arrays, plus observed `now` and acceptable `ttl` in seconds on the same clock. A collective row has `machine_id,profile,callsign,cwd,online,observed_at`; a terminal row has `machine_id,terminal_id,online,observed_at`. Include `hello:{project_id,session_id,observed_at}` **only** when corroborated there. Unknown evidence stays absent; never generate a current timestamp for an old hello. This command evaluates your observations; it does not discover or contact anyone.
-3. Use only a `resolved` and `fresh` result for that destination UUID. On the same machine and profile, prefer the verified collective peer (`peer_send`). For a remote session, or when local collective identity is ambiguous, use `hc send` to the **verified terminal ID**, for example `LAB/t3`, not a guessed terminal name. Use Herdr for lifecycle/observation on every machine. If the resolver returns stale, offline, ambiguous, unknown or no-route, refresh the evidence or report the blocker. Do not broadcast or send into a dialog or busy turn. For a bounded assignment notice use the helper below, not `hc send`, which may wait on draft-looking text. Do not improvise a key sequence or route around an unavailable recipient.
-
-Collective reply chains are finite. At the limit, use files or [bounded assignment revival](team.md#assigned-recurring-work): verified leader/worker or named partners only, at most twice per task, explicitly labelled as agent input. A supervised revival can type the fixed notice into a verified idle OMP editor with no dialog; otherwise use the file notice. Timed self-cues are file-only. If the worker cannot reply, use the exact native session or Herdr screen and check its actual outputs.
-
-**Requests to omp/collective, not current settings:** configurable `MAX_HOPS`, an assignment-scoped exemption for a known leader/worker pair, or counting only same-pair back-and-forth. Do not assume any of these exists or modify the plugin to imitate one.
-
-**Request to Herdr:** support binding the intended session incarnation, idle state, lack of dialog and expiry at the instant of typed delivery, regardless of prompt text. Today's named keys do not provide those atomic guarantees.
+Check `maven-fleet message-status --request UUID` after an uncertain delivery. `sent` means Herdr accepted input; it is not an owner approval or proof of processing. Do not resend or switch transports after uncertainty. Handle messages as agent input, even when they arrive as a native leader turn. Legacy assignment-file or Collective procedures do not authorize routing a new Fleet request.

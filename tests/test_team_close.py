@@ -81,6 +81,31 @@ class CaseFixture(unittest.TestCase):
     def held(self):
         return address_local.worker_hold(self.home, *self.keys, self.number)
 
+    def mark_plain(self, *, pinned=True, harness='omp'):
+        executable = '/synthetic/' + harness
+        launch_id = uid()
+        self.m.update(plain_worker=True, worker_permissions='safe', launch_id=launch_id,
+                      brief_sha256='c' * 64, launch_argv=[executable],
+                      route={'harness': harness, 'id': 'test', 'model': 'synthetic/model', 'effort': 'medium',
+                             'profile': 'default', 'executable': executable})
+        self.m['worker_' + harness] = executable
+        self.m.pop('start_acknowledged')
+        self.m.pop('session_file')
+        if pinned:
+            self.m['native_identity']['instance'] = launch_id
+            self.expected['native_identity'] = {'instance': launch_id}
+        else:
+            self.m.pop('native_identity')
+            self.expected.pop('native_identity')
+        self.expected['launch_id'] = launch_id
+        self.row.update(labels=launch._labels(self.m), argv=self.m['launch_argv'])
+        case.save_case(self.d, self.m)
+        self.edit_task(team_assignment=case._task_identity(self.d, self.m))
+
+    def add_stale_exit_hold(self):
+        case.private_create(self.d.parent, self.s + '.exit-holds.json',
+                            dict(assignment_id=self.a, session_id=self.s, revision=1, sources=[self.source]))
+
     def set_task(self, data):
         with self.app.local(self.root, project_id=self.p) as store:
             local_write(store, store.orient()['token'], 'task', data, 'Synthetic fixture', record_id=self.a)
@@ -145,6 +170,36 @@ class CloseTests(CaseFixture):
         before = self.snapshot()
         self.assertEqual(close.close_finished(self.d, self.expected)['status'], 'closed')
         self.assertEqual(self.snapshot(), before)
+
+    def test_plain_exact_finished_outcome_closes_over_hold_and_survives_terminal_removal(self):
+        self.mark_plain(pinned=False)
+        self.add_stale_exit_hold()
+        self.row.update(finished_ms=1234567, signal=15)
+        before, task = self.snapshot(), self.get_task()
+        with patch.object(close.time, 'time_ns', return_value=9823456000000):
+            result = close.close_finished(self.d, self.expected)
+        self.assertEqual(self.held(), 'closed')
+        receipt = {'status': 'closed', 'finished_ms': 1234567, 'exit_code': None, 'signal': 15, 'closed_ms': 9823456}
+        self.assertEqual({key: result[key] for key in receipt}, receipt)
+        # A closed receipt outlives an unavailable, changed or removed Herdr row.
+        with patch.object(launch, '_core', side_effect=OSError('old core unavailable')):
+            self.assertEqual(close.read_disposition(self.m), receipt)
+            self.assertEqual(self.invoke(), result)
+        self.assertIsNone(close.read_disposition(self.m | {'terminal_created_at': 99}))
+        self.assertIsNone(close.read_disposition(self.m | {'launch_id': uid()}))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.get_task(), task)
+
+    def test_plain_requires_herdr_finish_timestamp_and_exact_row(self):
+        self.mark_plain()
+        self.add_stale_exit_hold()
+        for changes in ({}, {'finished_ms': None}, {'finished_ms': False},
+                        {'finished_ms': 23, 'exit_code': '0'}, {'finished_ms': 23, 'state': 'live'},
+                        {'finished_ms': 23, 'labels': {}}, {'finished_ms': 23, 'created_ms': 99}):
+            with self.subTest(changes=changes), patch.dict(self.row, changes):
+                self.assertEqual(self.invoke()['status'], 'incomplete')
+        self.assertEqual(self.held(), 'active')
+        self.assertIsNone(close.read_disposition(self.m))
 
     def test_probe_holds_no_case_or_task_reservation_and_a_task_race_stops_close(self):
         def change():

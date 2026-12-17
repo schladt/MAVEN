@@ -1,11 +1,11 @@
-"""Compute addresses locally; resolve only from caller-supplied observations. Never send."""
+"""Compute addresses locally and register an exact live Herdr leader. Never send."""
 import argparse
 import json
 from pathlib import Path
-import sqlite3
 import sys
 
 from tools.address_names import canonical_name, grant_matches, project_slug
+from tools.fleet_presence import UNAVAILABLE
 from tools.project import instance_home
 
 
@@ -29,8 +29,8 @@ def main(argv=None):
     routes = ops.add_parser('routes', help='read observer-local routes, or explicitly replace them from a JSON object')
     routes.add_argument('--observer', required=True, help='stable ID of the observing core')
     routes.add_argument('--file', type=Path, help='complete confirmed ID-to-route map, including observer: self')
-    for op, help_text in [('register-leader', 'claim the empty local leader seat, without launching or renaming'),
-                          ('handover', 'transfer the exact local leader seat on explicit owner direction')]:
+    for op, help_text in [('register-leader', 'claim the local seat from the exact leader’s own Herdr terminal'),
+                          ('handover', 'transfer the exact local seat from the verified successor’s Herdr terminal')]:
         seat = ops.add_parser(op, help=help_text)
         seat.add_argument('--cwd', required=True)
         seat.add_argument('--project', required=True, help='bound project UUID')
@@ -66,14 +66,33 @@ def main(argv=None):
                     save_routes(home, args.observer, json.load(f))
             result = {'routes': read_routes(home, args.observer)}
         elif args.op in ('register-leader', 'handover'):
-            from tools.address_local import handover, register_leader
-            from tools.reconcile import select_project
+            from tools import address_local, fleet_presence as presence, team_launch, team_placement
+            from tools.address_registry import stored_slug
             home = instance_home()
-            bound = select_project(args.cwd, home)
-            if not bound or bound['project_id'] != args.project:
-                raise ValueError('selected folder does not belong to the named project')
-            seat = (home, args.machine, args.project, args.session)
-            result = handover(*seat, args.to) if args.op == 'handover' else register_leader(*seat)
+            successor = args.to if args.op == 'handover' else args.session
+            with team_launch._core(args.machine) as call:
+                proof, label = presence.registration_proof(call, args.machine, args.cwd, args.project, successor)
+                machines, _ = presence.registry()
+                if args.machine not in machines:
+                    raise ValueError('Enroll this Herdr core before registering a Fleet leader.')
+                seat = (home, args.machine, args.project, args.session)
+                if args.op == 'handover':
+                    result = address_local.handover(*seat, successor, proof=proof)
+                else:
+                    result = address_local.register_leader(*seat, proof=proof)
+                if result.get('role') == 'leader':
+                    named = False
+                    try:
+                        name = canonical_name(stored_slug(home, args.project, label), machines[args.machine]['nickname'])
+                        result['name'] = name
+                        entry = presence.endpoint(call, args.machine, proof['terminal'], caller=True)
+                        named = bool(entry and entry['session_id'] == successor and
+                                     team_placement.name_leader(call, proof['terminal'], proof['created_ms'], name))
+                    except UNAVAILABLE:
+                        pass  # The committed seat is authoritative even if its display could not be named.
+                    result['pane_named'] = named
+                    if not named:
+                        result['next_action'] = 'To name the pane, open the registered leader in the project space and rerun register-leader.'
         else:
             from tools.address_resolve import resolve as lookup
             if args.snapshot == '-':
@@ -82,7 +101,7 @@ def main(argv=None):
                 with Path(args.snapshot).open(encoding='utf-8') as f:
                     snapshot = json.load(f)
             result = lookup(snapshot)
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except UNAVAILABLE as exc:
         print(json.dumps({'status': 'blocked', 'reason': str(exc), 'next_action':
                           'Correct the supplied address, Home binding or observation snapshot, then retry.'}), file=sys.stderr)
         return 2

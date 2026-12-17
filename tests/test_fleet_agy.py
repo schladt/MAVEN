@@ -188,20 +188,23 @@ class NativeAgyTests(TestCase):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
-        env = {'HOME': str(self.profile), 'MAVEN_ROLE': 'leader'}
         args = ['-B', '-m', 'tools.fleet_agy']
 
-        async def tools():
+        async def tools(role):
+            env = {'HOME': str(self.profile), 'MAVEN_ROLE': role}
             params = StdioServerParameters(command=sys.executable, args=[*args, 'mcp'], env=env)
             async with stdio_client(params) as (rx, tx), ClientSession(rx, tx) as client:
                 await client.initialize()
                 return (await client.list_tools()).tools
-        self.assertEqual(asyncio.run(tools()), [])
+        for role in ('leader', 'worker'):
+            with self.subTest(role=role):
+                self.assertEqual(asyncio.run(tools(role)), [])
 
     def test_partial_launch_cannot_connect_native_mcp(self):
-        for env in ({'MAVEN_ROLE': 'worker'}, {'MAVEN_AGY_LAUNCH': uid()}, {'MAVEN_TEAM_DIRECTORY': str(self.directory)}):
+        for env in ({'MAVEN_AGY_LAUNCH': uid()}, {'MAVEN_AGY_SUPERVISOR': '42'}, {'MAVEN_AGY_TOKEN': 'invalid'},
+                    {'MAVEN_TEAM_DIRECTORY': str(self.directory)}, {'MAVEN_MCP_TEAM_DIRECTORY': str(self.directory)}):
             result = subprocess.run([sys.executable, '-B', '-m', 'tools.fleet_agy', 'mcp'],
-                                    env={'HOME': str(self.profile), **env}, capture_output=True, timeout=10)
+                                    env={'HOME': str(self.profile), 'MAVEN_ROLE': 'worker', **env}, capture_output=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b'Unverified Fleet worker connection', result.stderr)
 

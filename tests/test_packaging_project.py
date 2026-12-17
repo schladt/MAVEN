@@ -62,10 +62,10 @@ sys.path.insert(0, str(Path('installed').resolve()))
 from maven_resources import resource_path
 from tools.harness import _fleet_source, skill_plan, write_skill
 from importlib.metadata import distribution
-from tools import fleet_agy, fleet_agy_runtime_worker
+from tools import fleet_agy, fleet_agy_runtime_worker, fleet_plain, fleet_watch
 import json
 installed = Path('installed').resolve()
-for module in (fleet_agy, fleet_agy_runtime_worker):
+for module in (fleet_agy, fleet_agy_runtime_worker, fleet_plain, fleet_watch):
     assert Path(module.__file__).resolve().is_relative_to(installed)
 fleet, = distribution('maven-cloud-memory').entry_points.select(group='console_scripts', name='maven-fleet')
 assert fleet.load().__module__ == 'tools.team_cli'

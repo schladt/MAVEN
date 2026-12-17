@@ -1,6 +1,8 @@
 """Release the exact finished worker number without changing the task or deleting files."""
+from contextlib import closing
 from pathlib import Path
 import shlex
+import time
 from types import SimpleNamespace
 
 from . import address_local, team_case, team_exit, team_launch
@@ -8,8 +10,66 @@ from .memory.validation import reject_secrets
 from .reconcile_records import digest
 
 
+def _allocation_key(m):
+    return tuple(m[k] for k in ('machine', 'project_id', 'assignment_id', 'session_id', 'number'))
+
+
+def _close_key(m):
+    # These launch fields are stable even if the worker exited before a native
+    # observation was saved. A revival must not inherit this terminal's receipt.
+    return (*_allocation_key(m), digest({k: m.get(k) for k in (
+        'binding', 'cwd', 'launch_id', 'terminal', 'terminal_created_at', 'launch_argv', 'name',
+    )}))
+
+
+def disposition(db, m):
+    """Read the committed close facts for the exact plain launch, even if Herdr is absent."""
+    if m.get('plain_worker') is not True or not db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_close_receipts'"
+    ).fetchone():
+        return None
+    row = db.execute('SELECT finished_ms, exit_code, signal, closed_ms FROM fleet_close_receipts '
+                     'WHERE machine=? AND project=? AND assignment=? AND session=? AND number=? AND launch_pin=?',
+                     _close_key(m)).fetchone()
+    if row is not None:
+        finished_ms, exit_code, signal, closed_ms = row
+        return dict(status='closed', finished_ms=finished_ms, exit_code=exit_code, signal=signal, closed_ms=closed_ms)
+    return None
+
+
+def read_disposition(m):
+    """Read a plain launch's close receipt without mutating the allocator or contacting Herdr."""
+    from .fleet_dispatch import _open
+
+    if m.get('plain_worker') is True:
+        with closing(_open(Path(m['home']), read_only=True)) as db:
+            return disposition(db, m)
+    return None
+
+
+def _record_close(db, m, outcome):
+    if receipt := disposition(db, m):
+        return receipt
+    db.execute('''CREATE TABLE IF NOT EXISTS fleet_close_receipts (
+        machine TEXT NOT NULL, project TEXT NOT NULL, assignment TEXT NOT NULL, session TEXT NOT NULL,
+        number INTEGER NOT NULL, launch_pin TEXT NOT NULL, finished_ms INTEGER NOT NULL,
+        exit_code INTEGER, signal INTEGER, closed_ms INTEGER NOT NULL,
+        PRIMARY KEY(machine, project, assignment, session)
+    )''')
+    closed_ms = time.time_ns() // 1_000_000
+    db.execute('INSERT INTO fleet_close_receipts VALUES (?,?,?,?,?,?,?,?,?,?)',
+               (*_close_key(m), outcome['finished_ms'], outcome['exit_code'], outcome['signal'], closed_ms))
+    return dict(status='closed', closed_ms=closed_ms, **outcome)
+
+
+def _closed_result(directory, m, task, receipt=None):
+    return {'status': 'closed', 'assignment_id': m['assignment_id'], 'session_id': m['session_id'],
+            'retained_directory': str(directory), 'task_state': task['data']['state'], 'task_state_changed': False,
+            'number_released': True} | (receipt or {})
+
+
 def _set_disposition(db, directory, m, *, resumable, reason, next_step):
-    key = tuple(m[k] for k in ('machine', 'project_id', 'assignment_id', 'session_id', 'number'))
+    key = _allocation_key(m)
     row = db.execute('SELECT state FROM workers WHERE machine=? AND project=? AND assignment=? AND session=? AND number=?',
                      key).fetchone()
     team_exit.require(row is not None, 'The exact assignment no longer owns this worker number.')
@@ -53,30 +113,40 @@ def close(args, *, expected=None):
             reject_secrets([reason, next_step])
         else:
             team_exit.require(reason is None and next_step is None, 'Use --reason and --next-step only with --resumable.')
-        with team_case.case_lock(directory.parent):
-            holds = team_exit._holds(directory)
-            if holds['sources']:
-                return team_exit._held(holds)
-            with team_case.case_lock(directory), team_case._bound_case(directory) as (m, task):
+        with team_case.case_lock(directory.parent), team_case.case_lock(directory):
+            with team_case._bound_case(directory) as (m, task):
                 team_exit.require(not automatic or team_exit._dispatch_matches(m, expected),
                                   'Inspect the original dispatch and exact launch; do not close a replacement.')
+                plain_close = m.get('plain_worker') is True and not resumable
+                if plain_close and (receipt := read_disposition(m)):
+                    return _closed_result(directory, m, task, receipt)
+                if not plain_close:
+                    holds = team_exit._holds(directory)
+                    if holds['sources']:
+                        return team_exit._held(holds)
                 if resumable:
                     team_exit.require(task['data']['state'] == 'in_progress',
                                       'Keep the bound task in progress to retain the worker for resume.')
                 pin = digest(task)
         # Herdr and native stopped-session probes run without local locks.
+        outcome = None
         with team_launch._core(m['machine']) as call:
             seat = team_exit._leader(call, directory, m, automatic)
             row = team_launch._observed(call, m)
-            team_exit.require(row and row['state'] == 'finished',
-                              'Keep the exact finished terminal available. A live, missing or replaced terminal is not proof.')
+            if plain_close:
+                outcome = team_exit._finished_outcome(row)
+            else:
+                team_exit.require(row and row['state'] == 'finished',
+                                  'Keep the exact finished terminal available. A live, missing or replaced terminal is not proof.')
         if resumable:
             team_launch.verify_stopped_session(directory, m)
+        receipt = None
         with team_case.case_lock(directory.parent):
-            latest = team_exit._holds(directory)
-            if latest['sources']:
-                return team_exit._held(latest)
-            team_exit.require(latest['revision'] == holds['revision'], 'A hold intervened. Reassess the original case.')
+            if not plain_close:
+                latest = team_exit._holds(directory)
+                if latest['sources']:
+                    return team_exit._held(latest)
+                team_exit.require(latest['revision'] == holds['revision'], 'A hold intervened. Reassess the original case.')
             with team_case.case_lock(directory), team_case._bound_case(directory, exclusive=True) as (current, task):
                 team_exit._check_snapshot(current, task, m, pin)
                 txn = team_exit._reservation(m, seat, False) if seat else address_local._transaction(m['home'])
@@ -85,16 +155,16 @@ def close(args, *, expected=None):
                         team_exit.require(not db.execute('SELECT 1 FROM leaders WHERE machine=? AND project=?',
                                                          (m['machine'], m['project_id'])).fetchone(),
                                           'Use the registered leader for this project and machine.')
-                    disposition = _set_disposition(db, directory, m, resumable=resumable, reason=reason, next_step=next_step)
+                    state = _set_disposition(db, directory, m, resumable=resumable, reason=reason, next_step=next_step)
+                    if plain_close:
+                        receipt = _record_close(db, m, outcome)
                     if seat:
                         db.commit()
-        if disposition == 'resumable':
+        if state == 'resumable':
             return {'status': 'resumable', 'reason': reason, 'next_step': next_step,
                     'worker_resume_target': m['session_file'], 'worker_profile': m['profile'],
                     'next_action': 'maven-fleet resume --directory ' + shlex.quote(str(directory))}
-        return {'status': 'closed', 'assignment_id': m['assignment_id'], 'session_id': m['session_id'],
-                'retained_directory': str(directory), 'task_state': task['data']['state'], 'task_state_changed': False,
-                'number_released': True}
+        return _closed_result(directory, m, task, receipt)
     except team_exit._FAILURES as exc:
         return {'status': 'incomplete',
                 'next_action': str(exc) if isinstance(exc, team_case.TeamInputError)

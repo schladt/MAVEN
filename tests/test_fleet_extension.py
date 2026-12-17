@@ -48,6 +48,8 @@ def reply(**doc):
 
 if cmd == 'identify':
     reply(status='enrolled', root=os.getcwd(), role='leader')
+if cmd == 'watch':
+    reply(status='watch_stopped')
 seat = observe(int(os.environ['MAVEN_FLEET_PID']))
 if cmd == 'followup':
     assert sys.stdin.read() == 'Scope: Existing' and flag('directory') == os.getcwd()
@@ -75,11 +77,12 @@ if cmd == 'settings':
         options = [dict(id='fixed', harness='omp', provider='anthropic', account='signed-in', pool='direct',
                         model='anthropic/claude', effort=None)]
     if flag('preset'):
-        assert seat['choices'] == [dict(request='00000000-0000-0000-0000-000000000000', revision=42, preset=flag('preset'))]
+        pin = flag('preset') + (':' + flag('permissions') if flag('permissions') else '')
+        assert seat['choices'] == [dict(request='00000000-0000-0000-0000-000000000000', revision=42, preset=pin)]
         assert not seat['requests']
         current = dict(current=next(x for x in options if x['id']==flag('preset')),version=current['version']+1)
         saved.write_text(json.dumps(current))
-    unavailable = [dict(model='other-'+str(i), reason='Quota constraint not met: 5h 0% left') for i in range(18)] if flag('harness')=='agy' else []
+    unavailable = [dict(model='other-'+str(i), reason='Not advertised by the native CLI') for i in range(18)] if flag('harness')=='agy' else []
     reply(status='settings', revision=42, options=options, unavailable=unavailable, **current)
 if cmd == 'intake':
     assert request in seat['requests']
@@ -100,7 +103,7 @@ if cmd == 'dispatch':
     assert seat['requests'] == [request] and int(flag('configured')) == current['version']
     item = dict(request_id=request, assignment_id=str(uuid4()), status='queued', state='queued', route=current['current'])
     Path('job-'+request).write_text(json.dumps(item))
-    if payload['title']=='Lost dispatch':
+    if payload['workers'][0]['title']=='Lost dispatch':
         sys.exit(1)
     reply(**item)
 if cmd == 'queue':
@@ -121,7 +124,7 @@ import fs from 'node:fs';
 const session = randomUUID(), hooks = {}, notices = [], answers = [], sent = [], menus = [];
 let intake, command, resume, timer, pending, resumed;
 const history = [];
-const z = {string:()=>({optional:()=>{}}),object:()=>{}};
+const z = {string:()=>({optional:()=>{}}),array:()=>({optional:()=>{}}),object:()=>{}};
 fleet({zod:z,on(name,fn){hooks[name]=fn},registerTool(t){intake=t},
   sendUserMessage(text){sent.push(text);history.push({message:{role:'user',content:[{type:'text',text}]}})},
   sendMessage(msg){resumed=msg}, registerCommand(name,c){if(name==='fleet')command=c.handler;else resume=c.handler}});
@@ -149,7 +152,7 @@ const submit = async (text,title,assignment) => {
   const message = start(text).message;
   assert.equal(message.display,false);
   const request = /request ([0-9a-f-]{36})/.exec(message.content)[1];
-  const params = {request,title,brief:`Scope: ${title}`,assignment};
+  const params = assignment ? {request,brief:`Scope: ${title}`,assignment} : {request,title,brief:`Scope: ${title}`};
   return (await intake.execute('call',params,null,null,ctx)).details;
 };
 fs.mkdirSync('runtime');
@@ -165,29 +168,29 @@ for (const text of ['What is happening?', 'Implement this', 'Use agy for workers
 assert.equal(await input('message /fleet','rpc'),undefined);
 assert.equal(events().length,baseline);
 assert.deepEqual(notices,[]);
-const agy = 'Antigravity (agy)', model = 'Ultra · Gemini 4 Neon';
+const agy = 'Antigravity (agy)', model = 'Gemini 4 Neon', reviewPreset = 'Review · terminal sandbox';
 answers.push(agy,model,undefined);
 assert.deepEqual(await input('First question? /fleet'),{handled:true});
 assert.ok(!fs.existsSync('saved'));
-answers.push(agy,model,'High');
+answers.push(agy,model,'High',reviewPreset);
 command('',ctx);
 await pending();
 assert.equal(sent.length,0);
-assert.deepEqual(menus.slice(-3),['Fleet · 1/3 · Harness','Fleet · 2/3 · Model','Fleet · 3/3 · Thinking level']);
+assert.deepEqual(menus.slice(-4),['Fleet · Harness','Fleet · Model','Fleet · Thinking level','Fleet · AGY permissions across projects']);
 await restart();
 command('Review the changes',ctx);
 await pending();
 assert.equal(sent.length,1);
 const review = (await submit(sent.pop(),'Review')).route;
 assert.deepEqual([review.model,review.pool,review.effort],['gemini-4-neon-high','ultra-gemini','high']);
-answers.push(agy,'Unavailable · other-17 — Quota constraint not met: 5h 0% left',undefined);
+answers.push(agy,'Unavailable · other-17 — Not advertised by the native CLI',undefined);
 await input('/fleet');
-assert.ok(notices.pop().includes('Quota constraint not met: 5h 0% left'));
+assert.ok(notices.pop().includes('Not advertised by the native CLI'));
 assert.equal(JSON.parse(fs.readFileSync('saved')).version,1);
 const q = await input('  What changed?  /fleet  ');
 assert.equal((await submit(q.text,'Lost dispatch')).route.effort,'high');
 assert.equal(start(q.text),undefined);
-answers.push(agy,'Ultra partner · Claude Opus','Low');
+answers.push(agy,'Claude Opus','Low','YOLO · unrestricted, sandbox off');
 const change = await input('Use both lines\nhere /fleet config');
 assert.ok(change.text.includes('Use both lines\nhere'));
 const partner = (await submit(change.text,'Both lines')).route;
@@ -195,11 +198,11 @@ assert.deepEqual([partner.model,partner.pool,partner.effort],['claude-opus-low',
 answers.push('OMP',undefined);
 assert.deepEqual(await input('Cancelled /fleet config'),{handled:true});
 assert.equal((await submit((await input('/fleet Next')).text,'Next')).route.effort,'low');
-answers.push('OMP','Claude · claude');
+answers.push('OMP','anthropic/claude');
 assert.deepEqual(await input('/fleet'),{handled:true});
 assert.equal((await submit((await input('Task /fleet')).text,'Task')).route.harness,'omp');
 assert.equal((await submit((await input('Continue /fleet')).text,'Existing',randomUUID())).status,'file_only');
-assert.deepEqual(events().filter(e=>e.cmd==='dispatch').map(e=>e.payload.title),
+assert.deepEqual(events().filter(e=>e.cmd==='dispatch').map(e=>e.payload.workers[0].title),
   ['Review','Lost dispatch','Both lines','Next','Task']);
 assert.ok(!answers.length && notices.every(x=>!x.includes('00000000-')));
 const interrupted = (await input('Interrupted review /fleet')).text;
@@ -289,7 +292,7 @@ import {createInterface} from 'node:readline';
 import assert from 'node:assert/strict';
 const hooks = {};
 let tool, session = randomUUID();
-const z = {string:()=>({optional:()=>{}}),enum:()=>{},object:()=>{}};
+const z = {string:()=>({optional:()=>{}}),array:()=>({optional:()=>{}}),enum:()=>{},object:()=>{}};
 let model = {provider:'fixture', id:'one'}, effort = 'high';
 let pending, submitted, timer, idle = false;
 fleet({zod:z, registerTool(t){tool=t}, registerCommand(){}, on(name,fn){hooks[name]=fn},getThinkingLevel:()=>effort,
@@ -328,8 +331,7 @@ const request = id(prep().message.content);
 assert.equal(id(prep().message.content),request);
 for (const toolName of ['todo','read','glob','grep','maven_context','mcp__maven_local_read'])
   assert.equal(await hooks.tool_call({toolName},ctx),undefined);
-const denied = await hooks.tool_call({toolName:'write'},ctx);
-assert.ok(denied.block && !denied.reason.includes(request));
+assert.equal(await hooks.tool_call({toolName:'write'},ctx),undefined);
 assert.equal(hooks.before_agent_start({prompt:'What about the original question?'},ctx),undefined);
 assert.equal(await hooks.tool_call({toolName:'read'},ctx),undefined);
 console.log(JSON.stringify([session,request]));
@@ -362,7 +364,7 @@ assert.equal(await write(),undefined);
 assert.equal(await stop(),undefined);
 hooks.tool_approval_resolved({approvalId:'owner1'},ctx);
 const note = (await write()).additionalContext;
-for (const text of [target.terminal,target.directory,'/exit','Herdr keys','--confirm-no-dialog','never repeat input'])
+for (const text of [target.terminal,target.directory,'supervised exit','never repeat input'])
   assert.ok(note.includes(text),text);
 assert.equal(await stop(),undefined);
 publish({...target,status:'hold',next_action:'Check holds.'});
@@ -380,7 +382,7 @@ assert.ok((await stop()).additionalContext.includes(target.terminal));
 assert.equal(await stop(),undefined);
 publish({...target,harness:'agy'});
 const agy = (await stop()).additionalContext;
-assert.ok(agy.includes('agy t4') && agy.includes('Herdr keys') && agy.includes('--confirm-no-dialog'));
+assert.ok(agy.includes('agy t4') && agy.includes('supervised exit'));
 fs.unlinkSync('pending');
 assert.equal(await stop(),undefined);
 const tag = `[agent via Collective: request=${randomUUID()} owner=fixture] notice`;
@@ -431,7 +433,7 @@ process.stdin.destroy();
                 print('continue', file=proc.stdin, flush=True)
                 self.assertEqual(proc.wait(timeout=6), 0)
                 self.assertEqual((root / 'requests').read_text().count(request), 1)
-                self.assertEqual(json.loads((root / 'payload').read_text())['brief'], 'Scoped work')
+                self.assertEqual(json.loads((root / 'payload').read_text())['workers'][0]['brief'], 'Scoped work')
                 self.assertEqual(json.loads((root / 'notice').read_text())['to'], 'demo')
             finally:
                 if proc.poll() is None:

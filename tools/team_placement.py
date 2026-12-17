@@ -5,8 +5,10 @@ another process. Neither can put an existing worker below an explicit pane witho
 steering the user's screen. doc.get/set on the verified hc connection are the same
 versioned compare-and-set protocol Herdr uses for its shared spaces/tabs/pane tree.
 """
+import json
 import os
 from pathlib import Path
+import subprocess
 from uuid import uuid4
 
 
@@ -53,6 +55,68 @@ def _snapshot(call):
 def _locations(spaces, terminal):
     return [(s, t, n) for s in spaces for t in s['tabs'] for n in _nodes(t['root'])
             if n.get('content', {}).get('terminal') == terminal]
+
+
+def _rename_app(space, tab, pane, terminal, name, *, dedicated):
+    """The desktop command always receives explicit identifiers; never target by focus."""
+    from .team_launch import worker_path
+    env = {**os.environ, 'PATH': worker_path()}
+
+    def app(*args):
+        result = subprocess.run(['herdr-app', *args], capture_output=True, text=True,
+                                env=env, timeout=3)
+        if result.returncode:
+            raise PlacementError('Herdr desktop naming unavailable.')
+        return result.stdout
+
+    try:
+        layout = json.loads(app('ls'))
+        slots = [(s, t, p) for s in layout['spaces'] if s['machine'] is None
+                 for t in s['tabs'] for p in t['terminals']
+                 if p['terminal'] == terminal or p['pane'] == pane]
+        if len(slots) != 1:
+            return False
+        s, t, p = slots[0]
+        if (s['id'], t['id'], p['pane'], p['terminal']) != (space, tab, pane, terminal):
+            return False
+        if p.get('name') != name:
+            app('do', 'pane.rename', json.dumps({'pane': pane, 'name': name}))
+        if dedicated and len(t['terminals']) == 1 and t.get('name') != name:
+            app('do', 'tab.rename', json.dumps({'id': tab, 'name': name}))
+        return True
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def name_leader(call, terminal, created_ms, name):
+    """Rename only the bound leader's existing pane (and its dedicated tab, if any)."""
+    from .team_launch import CoreError
+    try:
+        doc, version = _snapshot(call)
+    except PlacementError:
+        return False
+    found = _locations(doc['spaces'], terminal)
+    if len(found) != 1:
+        return False
+    row = call('terminal.get', terminal=terminal)
+    if (row.get('address'), row.get('created_ms'), row.get('state')) != (terminal, created_ms, 'live'):
+        return False
+    space, tab, pane = found[0]
+    dedicated = sum(n['type'] == 'block' for n in _nodes(tab['root'])) == 1
+    if pane.get('title') == name and (not dedicated or tab['name'] == name):
+        return True
+    if _rename_app(space['id'], tab['id'], pane['id'], terminal, name, dedicated=dedicated):
+        return True
+    # The project may be headless. The name belongs to the existing shared
+    # pane, not to a terminal title, a new pane, or the focused desktop view.
+    pane['title'] = name
+    if dedicated:
+        tab['name'] = name
+    try:
+        result = call('doc.set', name='herdr-app', version=version, value=doc)
+    except CoreError:
+        return False
+    return isinstance(result, dict) and type(result.get('version')) is int and result['version'] > version
 
 
 def _workers(space, leader):
@@ -186,19 +250,22 @@ def _shared_slot(spaces, space, tab, anchor, terminal, prior):
 
 
 def place(call, manifest):
-    """CAS only. On a lost acknowledgement the next status finds the existing exact pane."""
+    """Place by CAS; on lost acknowledgement recover only the original reserved slot."""
     from .team_launch import CoreError
     target, terminal = manifest['placement'], manifest['terminal']
     prior = manifest.get('prior_launch') or {}
     dedicated = target['mode'] == 'tab'
+    canonical = manifest['name'] if manifest.get('plain_worker') else None
     for _ in range(3):
         doc, version = _snapshot(call)
         spaces = doc['spaces']
         space, tab, anchor = _destination(call, spaces, target, terminal, prior)
         pane = anchor if dedicated else _shared_slot(spaces, space, tab, anchor, terminal, prior)
+        changed = False
         if pane is None:
             pane_id = target['pane'] if dedicated else 'maven-pane-' + uuid4().hex
             pane = dict(id=pane_id, type='block', content={'terminal': terminal})
+            changed = True
             if tab is None:
                 tab_id = target['tab'] if dedicated else 'maven-tab-' + uuid4().hex
                 name = manifest['name'] if dedicated else 'workers'
@@ -208,11 +275,18 @@ def place(call, manifest):
                 _below(tab['root'], anchor, pane)
             else:
                 tab['root']['children'].append(pane)
-        elif pane['content']['terminal'] == terminal:
-            break
-        else:
-            # Herdr may not yet have removed the exited predecessor. Keep all user edits.
+        elif pane['content']['terminal'] != terminal:
+            # Herdr may not yet have removed the exited predecessor. Keep its exact slot.
             pane['content']['terminal'] = terminal
+            changed = True
+        if canonical and pane.get('title') != canonical:
+            pane['title'] = canonical
+            changed = True
+        if canonical and dedicated and tab['name'] != canonical:
+            tab['name'] = canonical
+            changed = True
+        if not changed:
+            break
         try:
             result = call('doc.set', name='herdr-app', version=version, value=doc)
         except CoreError as exc:
@@ -224,4 +298,6 @@ def place(call, manifest):
         break
     else:
         raise PlacementError('Herdr layout changed concurrently. Recheck status on this assignment after layout changes settle.')
+    if canonical:
+        _rename_app(space['id'], tab['id'], pane['id'], terminal, canonical, dedicated=dedicated)
     return {'mode': target['mode'], 'space': space['id'], 'tab': tab['id'], 'pane': pane['id']}

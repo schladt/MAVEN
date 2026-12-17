@@ -297,62 +297,57 @@ class LiveSmoke(unittest.TestCase):
                     return screen
                 for text in ('/fleet', 'synthetic routing question /fleet config'):
                     keys(*editor_keys(text))
-                    menu = rendered('1/3 · Harness')
+                    menu = rendered('Fleet · Harness')
                     self.assertIn('Antigravity (agy)', menu)
                     self.assertIn('OMP', menu)
                     keys('escape')
                     hc_run('wait', address, '--timeout', '4', check=False)
-                from tools import fleet_catalog
-                from tools.uninstall.common import save_private as save_capture
                 agy = bindir/'agy'
-                agy.write_text('#!/bin/sh\nexit 1\n')
-                agy.chmod(0o700)
-                capture = base/'model-list.json'
-                def discover(models, remaining):
-                    now = int(time.time())
-                    buckets = [dict(id=f'{pool}-{window}', remaining_fraction=remaining, reset_time=now + 600)
-                               for pool in ('gemini', '3p') for window in ('5h', 'weekly')]
-                    save_capture(capture, dict(scope=fleet_catalog._scope(seat), cli=dict(executable=str(agy)),
-                                 harness='agy', account_sha256='a'*64, observed_at=now, models=models,
-                                 usage=dict(command=dict(data=dict(groups=[dict(buckets=buckets)])))))
-                    fleet_catalog._refresh(install, seat, 'agy', capture)
-                discover(''.join(f'gemini-synthetic-{i}\tGemini Synthetic {i}\n' for i in range(20)), 0)
+                (home/'.gemini/antigravity-cli').mkdir(parents=True, mode=0o700)
+                def discover(models):
+                    listing = base/'native-models.txt'
+                    listing.write_text(models)
+                    agy.write_text('#!/bin/sh\n[ "$*" = models ] || exit 2\nexec /bin/cat '+shlex.quote(str(listing))+'\n')
+                    agy.chmod(0o700)
+                discover(''.join(f'gemini-synthetic-{i}\tGemini Synthetic {i}\n' for i in range(20)))
                 keys(*editor_keys('/fleet'))
-                rendered('1/3 · Harness')
+                rendered('Fleet · Harness')
                 keys('down', 'enter')
-                model_menu = rendered('gemini-synthetic-0')
-                self.assertIn('Quota', model_menu)
+                model_menu = rendered('Gemini Synthetic 0')
                 self.assertIn('1/20', model_menu)
                 self.assertNotIn(request, model_menu)
                 keys('escape')
                 hc_run('wait',address,'--timeout','4',check=False)
                 self.assertEqual(queue._settings(), (None, 0))
-                print('Native agy picker showed exhausted models without saving a selection.')
+                print('Native agy picker showed its model list without saving a selection.')
                 discover('gemini-4-neon-low\tGemini 4 Neon (Low)\n'
                          'gemini-4-neon-high\tGemini 4 Neon (High)\n'
                          'claude-opus-low\tClaude Opus (Low)\n'
-                         'claude-opus-high\tClaude Opus (High)\n', .8)
+                         'claude-opus-high\tClaude Opus (High)\n')
                 keys(*editor_keys('/fleet'))
-                rendered('1/3 · Harness')
+                rendered('Fleet · Harness')
                 keys('down', 'enter')
-                model_menu = rendered('Ultra · Gemini 4 Neon')
-                partner = 'Ultra partner · Claude Opus'
+                model_menu = rendered('Gemini 4 Neon')
+                partner = 'Claude Opus'
                 self.assertEqual(model_menu.count(partner), 1)
-                self.assertEqual(model_menu.count('Ultra · Gemini 4 Neon'), 1)
-                if model_menu.index(partner) > model_menu.index('Ultra · Gemini 4 Neon'):
+                self.assertEqual(model_menu.count('Gemini 4 Neon'), 1)
+                if model_menu.index(partner) > model_menu.index('Gemini 4 Neon'):
                     keys('down')
                 keys('enter')
-                levels = rendered('3/3 · Thinking level')
+                levels = rendered('Fleet · Thinking level')
                 self.assertIn('High', levels)
                 self.assertIn('Low', levels)
                 if levels.index('High') > levels.index('Low'):
                     keys('down')
                 keys('enter')
+                rendered('Review · terminal sandbox')
+                keys('enter')
                 rendered('Saved · Claude Opus · High')
                 route, revision = queue._settings()
                 self.assertEqual(revision, 1)
-                self.assertEqual((route['harness'], route['model'], route['pool'], route['effort'], route['executable']),
-                                 ('agy', 'claude-opus-high', 'ultra-partner', 'high', str(agy)))
+                self.assertEqual((route['harness'], route['model'], route['effort'], route['executable']),
+                                 ('agy', 'claude-opus-high', 'high', str(agy)))
+                self.assertNotIn('pool', route)
                 self.assertNotIn('version', route)
                 self.assertNotIn('build', route)
                 print('Native agy picker saved the discovered partner model and selected effort.')

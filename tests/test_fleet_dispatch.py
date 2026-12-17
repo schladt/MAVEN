@@ -1,5 +1,6 @@
 """Real local task/queue/allocator; synthetic live leader and launch boundary, no external sessions."""
 import argparse
+from contextlib import closing
 import io
 import json
 import os
@@ -79,9 +80,11 @@ class FleetDispatchTests(TestCase):
         args = ['--request', request, '--revision', str(revision)]
         return self.call('cancel', *args) if preset is None else self.call('select', *args, '--preset', preset)
 
-    def call(self, command, *options, data=None):
+    def call(self, command, *options, data=None, tty=False):
         args = self.parser.parse_args([command, '--cwd', str(self.root), '--session', self.leader, *options])
-        with patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(json.dumps(data).encode()))):
+        with (io.TextIOWrapper(io.BytesIO(json.dumps(data).encode())) as input,
+              patch.object(sys, 'stdin', input), patch.object(input, 'isatty', return_value=tty),
+              patch.object(sys.stdout, 'isatty', return_value=tty)):
             return args.run(args)
 
     def dispatch(self, request=None, *, title='Inspect local data', brief='Review the sanitized synthetic fixture',
@@ -92,8 +95,10 @@ class FleetDispatchTests(TestCase):
                          data=dict(title=title, brief=brief, **options))
 
     def launch(self, args):
+        plain = getattr(args, 'plain_worker', False)
         directory, m = team_case.init_case(args.cwd, args.project, args.assignment, args.machine, args.nickname,
-                                           args.profile, brief=Path(args.brief_file).read_text(), occupied=(), route=args.route)
+                                           args.profile, brief=Path(args.brief_file).read_text(), occupied=(), route=args.route,
+                                           plain_worker=plain, worker_permissions=getattr(args, 'worker_permissions', None))
         self.starts.append(args.assignment)
         m.update(terminal=f't{len(self.starts)}', terminal_created_at=100 + len(self.starts), launch_id=uid(),
                  state='launched', fleet_launch=True, start_acknowledged=False)
@@ -104,12 +109,19 @@ class FleetDispatchTests(TestCase):
         directory = Path(args.directory)
         m = team_case.load_case(directory)
         if self.waiting:
+            if m.get('plain_worker'):
+                if self.waiting == 'working':
+                    m['native_identity'] = dict(instance=m['launch_id'], pid=101, start='original')
+                    team_case.save_case(directory, m)
+                return dict(status='hold', waiting_for='native_start', terminal=m['terminal'], session_id=m['session_id'],
+                            terminal_state='live', terminal_status=self.waiting, terminal_turn=0)
             return dict(status='hold', waiting_for=self.waiting, terminal=m['terminal'], session_id=m['session_id'])
         m.update(state='ready', start_acknowledged=True)
         m.setdefault('native_identity', {'instance': uid()})
         team_case.save_case(directory, m)
         return dict(status='ready', start_acknowledged=True, terminal=m['terminal'], session_id=m['session_id'],
-                    launch_id=m['launch_id'])
+                    launch_id=m['launch_id'], **(dict(terminal_state='live', terminal_status='working', terminal_turn=1)
+                                                if m.get('plain_worker') else {}))
 
     def close_worker(self, item, *, corrupt=False):
         directory = Path(item['directory'])
@@ -120,6 +132,165 @@ class FleetDispatchTests(TestCase):
     def mark(self, request):
         return self.call('intake','--request',request,'--configured',str(self.call('settings')['version']),
                          '--prompt-digest','b'*64)
+
+    def plain_settings(self, *, permissions=None):
+        harness = self.route['harness']
+        plain = fleet.fleet_catalog.plain_route(harness, self.route['model'], self.route['effort'],
+                                               self.route['executable'], self.seat['profile'])
+        options = dict(options=[dict(**plain, route=plain, eligible=True)])
+        self.enterContext(patch.object(fleet.fleet_catalog, 'plain_choices', return_value=options))
+        self.enterContext(patch.object(fleet.fleet_catalog, '_cli', return_value={'executable': plain['executable']}))
+        args = ('settings', '--plain', '--harness', harness)
+        revision = self.call(*args)['revision']
+        self.seat['choices'] = [dict(request=fleet._SETTINGS_REQUEST, revision=revision,
+                                     preset=plain['id'] + (':' + permissions if permissions else ''))]
+        try:
+            return self.call(*args, '--revision', str(revision), '--preset', plain['id'],
+                             *(['--permissions', permissions] if permissions else []))
+        finally:
+            self.seat['choices'] = []
+
+    def task_result(self, rid, *, pending=False):
+        with LocalApplication().local(self.root, project_id=self.project) as store:
+            token = store.context_view(active=False, nexus=False)['token']
+            body = store.lookup(rid, token)['record']['data']
+            local_write(store, token, 'task', body | {'state': 'completed', 'pending_work': pending},
+                        'Check planned fixture', record_id=rid)
+
+    def test_plain_batch_runs_independent_workers_then_verified_dependencies_once(self):
+        choice = self.plain_settings()
+        self.call('configure', '--limit', '2')
+        request = uid()
+        self.seat['requests'] = [request]
+        self.mark(request)
+        workers = [
+            dict(key='integrate', title='Integrate', brief='Combine the checked output', depends_on=['left', 'right']),
+            dict(key='left', title='Left fixture', brief='Create left output', scope='shared'),
+            dict(key='right', title='Right fixture', brief='Create right output'),
+        ]
+        flags = ('--origin', 'owner', '--request', request, '--configured', str(choice['version']))
+        plan = self.call('dispatch', *flags, data={'workers': workers})
+        left, right, after = plan['items']
+        self.assertEqual([job['member'] for job in plan['items']], ['left', 'right', 'integrate'])
+        self.assertEqual(self.starts, [left['assignment_id'], right['assignment_id']])
+        self.assertEqual(after['depends_on'], self.starts)
+        self.assertTrue(all(job['route'] == choice['current'] for job in plan['items']))
+        self.assertTrue(all(c.args[0].plain_worker and c.args[0].worker_permissions == 'safe' for c in self.spawn.call_args_list))
+        self.seat['instance'] = uid()
+        self.assertTrue(self.call('dispatch', *flags, data={'workers': workers})['duplicate_request'])
+        with self.assertRaisesRegex(team_case.TeamInputError, 'different inputs'):
+            self.call('dispatch', *flags, data={'workers': workers[::-1]})
+        self.task_result(left['assignment_id'])
+        with patch.object(fleet.team_exit, 'supervise', return_value={'status': 'finished'}), \
+                patch.object(team_launch, '_observed', return_value={'state': 'finished', 'finished_ms': 1000,
+                                                                    'exit_code': 0, 'signal': None}), \
+                patch.object(fleet.team_exit, '_leader', return_value=(self.leader, 0)), \
+                patch.object(team_launch, '_core'):
+            closed, = self.call('supervise')['closeouts']
+            self.assertEqual((closed['status'], closed['finished_ms']), ('closed', 1000))
+        self.task_result(right['assignment_id'], pending=True)
+        self.call('recover')
+        self.assertEqual(len(self.starts), 2)
+        self.task_result(right['assignment_id'])
+        self.call('recover')
+        self.assertEqual(self.starts[-1], after['assignment_id'])
+        self.assertEqual(self.call('queue', '--request', request)['items'][0]['state'], 'closed')
+        self.call('recover')
+        self.assertEqual(len(self.starts), 3)
+
+    def test_plain_batch_rejects_missing_dependency_cycle_and_duplicate_without_consuming_ticket(self):
+        choice = self.plain_settings()
+        request = uid()
+        self.seat['requests'] = [request]
+        self.mark(request)
+        flags = ('--origin', 'owner', '--request', request, '--configured', str(choice['version']))
+        left = dict(key='left', title='Left', brief='Read left')
+        right = dict(key='right', title='Right', brief='Read right')
+        for workers in ([dict(left, depends_on=['right'])],
+                        [dict(left, depends_on=['right']), dict(right, depends_on=['left'])],
+                        [left, dict(right, key='left')]):
+            with self.subTest(workers=workers), self.assertRaises(team_case.TeamInputError):
+                self.call('dispatch', *flags, data={'workers': workers})
+        self.assertEqual(self.call('queue', '--request', request)['status'], 'awaiting_brief')
+        self.assertEqual(self.starts, [])
+        self.assertEqual(self.call('dispatch', *flags, data={'workers': [left]})['items'][0]['member'], 'left')
+
+    def test_plain_batch_pins_permission_for_waiting_workers_and_shares_next_choice_across_projects(self):
+        self.route.update(harness='agy', model='native-test-high', executable='/fixture/agy')
+        chosen = self.plain_settings(permissions='yolo')
+        self.call('configure', '--limit', '1')
+        plan = self.call('dispatch', '--request', uid(), data={'workers': [
+            dict(key='a', title='First', brief='Read fixture A'),
+            dict(key='b', title='Second', brief='Read fixture B'),
+        ]})
+        first, second = plan['items']
+        self.assertEqual(self.spawn.call_args.args[0].worker_permissions, 'yolo')
+        with self.assertRaisesRegex(team_case.TeamInputError, 'interactive terminal'):
+            self.call('permissions', '--set', 'safe')
+        other, project = self.root.parent / 'other-workspace', uid()
+        other.mkdir(mode=0o700)
+        binding = dict(schema=2, root=str(other), project_id=project, instance_id=uid(), recovery_epoch=uid())
+        save_private(other, '.maven/project.json', binding)
+        leader = uid()
+        address_local.register_leader(self.home, self.machine, project, leader)
+        with closing(LocalApplication()) as app, closing(fleet._open(self.home)) as db:
+            seat = self.seat | dict(cwd=str(other), project_id=project, session_id=leader,
+                                    binding=digest([str(other), binding['instance_id'], binding['recovery_epoch']]))
+            other_fleet = fleet._Fleet(db, app, seat)
+            self.assertEqual(other_fleet._permission('agy'), 'yolo')
+            self.assertEqual(self.call('permissions', '--set', 'safe', tty=True)['current'], 'safe')
+            self.assertEqual(other_fleet._permission('agy'), 'safe')
+        self.assertNotEqual(self.call('settings')['version'], chosen['version'])
+        self.task_result(first['assignment_id'])
+        with patch.object(fleet.team_exit, 'supervise', return_value={'status': 'finished'}), \
+                patch.object(team_launch, '_observed', return_value={'state': 'finished', 'finished_ms': 1500,
+                                                                    'exit_code': 0, 'signal': None}), \
+                patch.object(fleet.team_exit, '_leader', return_value=(self.leader, 0)), \
+                patch.object(team_launch, '_core'):
+            observed = self.call('recover')
+        self.assertEqual(self.starts, [first['assignment_id'], second['assignment_id']])
+        self.assertEqual(self.spawn.call_args.args[0].worker_permissions, 'yolo')
+        self.assertEqual(observed['closeouts'][0]['finished_ms'], 1500)
+
+    def test_plain_ordinary_start_is_not_reported_as_a_failed_dispatch(self):
+        self.plain_settings()
+        self.waiting = 'idle'
+        request = uid()
+        plan = self.call('dispatch', '--request', request,
+                         data={'workers': [dict(key='one', title='Hydrating native UI', brief='Read input')]})
+        item, = plan['items']
+        self.assertEqual((plan['status'], item['status'], item['state'], item['terminal_status']),
+                         ('starting', 'starting', 'awaiting_start', 'idle'))
+        self.assertEqual(self.call('queue', '--request', request)['status'], 'starting')
+        self.waiting = None
+        recovered, = self.call('recover')['items']
+        self.assertEqual((recovered['status'], recovered['terminal']), ('ready', item['terminal']))
+        self.assertEqual(self.starts, [item['assignment_id']])
+
+    def test_plain_first_working_turn_is_not_a_stale_start_or_a_completion(self):
+        self.plain_settings()
+        self.waiting = 'working'
+        plan = self.call('dispatch', '--request', uid(),
+                         data={'workers': [dict(key='one', title='One long turn', brief='Read input')]})
+        item, = plan['items']
+        self.assertEqual((item['state'], item['terminal_turn'], item['start_acknowledged']), ('running', 0, False))
+        self.assertNotIn('startup_deadline_ms', item)
+        self.waiting = None
+        ended, = self.call('recover')['items']
+        self.assertEqual((ended['state'], ended['terminal'], ended['start_acknowledged']), ('ready', item['terminal'], True))
+        self.assertEqual(self.starts, [item['assignment_id']])
+ 
+    def test_plain_blocked_start_recovers_the_original_terminal(self):
+        self.plain_settings()
+        self.waiting = 'blocked'
+        plan = self.call('dispatch', '--request', uid(), data={'workers': [dict(key='one', title='One', brief='Read input')]})
+        item, = plan['items']
+        self.assertEqual((item['state'], item['terminal_status'], item['terminal_turn']), ('hold', 'blocked', 0))
+        self.waiting = None
+        recovered, = self.call('recover')['items']
+        self.assertEqual((recovered['state'], recovered['terminal'], recovered['launch_id']),
+                         ('ready', item['terminal'], item['launch_id']))
+        self.assertEqual(self.starts, [item['assignment_id']])
 
     def test_interrupted_mark_durable_isolated_and_consumed_once(self):
         saved = self.save_worker()

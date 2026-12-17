@@ -32,11 +32,52 @@ _HOLDS = {
     'launch_failed': 'Preparation failed. Inspect the original assignment before requesting a launch.',
     'unknown': 'Inspect the original case and use status on its exact directory. Do not repeat the launch.',
     'hold': 'Inspect the retained worker and its status or close receipt. Do not start a replacement.',
-    'awaiting_start': 'Waiting for the worker start acknowledgment. Use recover; do not relaunch.',
+    'awaiting_start': 'Waiting for evidence the first worker turn started. Inspect the original terminal; do not relaunch.',
     'task_hold': 'Inspect the bound task and local write outcome before assigning any further work.',
     'handover_hold': 'The original leader, profile or nickname changed. Review this assignment and hand it back explicitly; '
                      'do not automatically transfer, repeat or restart the work.',
 }
+
+
+def _plan(data):
+    validation.fields(data, {'workers'}, set())
+    if not isinstance(data['workers'], list) or not 1 <= len(data['workers']) <= MAX_BATCH:
+        raise ValueError
+    members = {}
+    for item in data['workers']:
+        validation.fields(item, {'key', 'title', 'brief'}, {'depends_on', 'scope', 'assignment'})
+        key = item['key']
+        if not isinstance(key, str) or not 1 <= len(key) <= 48 or not key.isascii() or not all(
+                c.isalnum() or c in '_-' for c in key) or key in members:
+            raise ValueError
+        validation.text(item['title'], 240)
+        validation.text(item['brief'], 65536)
+        if not item['title'].isprintable() or len(item['brief'].encode()) > 65536:
+            raise ValueError
+        if 'scope' in item:
+            validation.text(item['scope'], 240)
+            if not item['scope'].isprintable():
+                raise ValueError
+        if 'assignment' in item:
+            record_uuid(item['assignment'])
+        deps = item.get('depends_on', [])
+        if not isinstance(deps, list) or len(deps) >= MAX_BATCH or not all(isinstance(dep, str) for dep in deps):
+            raise ValueError
+        if len(set(deps)) != len(deps):
+            raise ValueError
+        members[key] = item
+    # Preserve input order among ready nodes; forward references are fine, cycles/missing keys are not.
+    ordered = []
+    settled = set()
+    while len(ordered) < len(members):
+        for key, item in members.items():
+            if key not in settled and settled.issuperset(item.get('depends_on', [])):
+                ordered.append(item)
+                settled.add(key)
+                break
+        else:
+            raise ValueError
+    return ordered
 
 
 def _input(*, revise=False):
@@ -47,6 +88,10 @@ def _input(*, revise=False):
         data = validation.decode_json(raw.decode('utf-8'))
         if revise:
             validation.fields(data, {'brief'}, set())
+        elif isinstance(data, dict) and 'workers' in data:
+            _plan(data)
+            validation.reject_secrets(data)
+            return data
         else:
             validation.fields(data, {'title', 'brief'}, {'assignment', 'scope'})
             validation.text(data['title'], 240)
@@ -62,8 +107,8 @@ def _input(*, revise=False):
         validation.reject_secrets(data)
         return data
     except (validation.MemoryError, ValueError):
-        raise TeamInputError('Supply sanitized JSON: title (1–240 characters), brief (1–65536 bytes), '
-                             'optional assignment UUID and optional single-line scope. Do not include secrets.') from None
+        raise TeamInputError('Supply a sanitized workers list with unique keys, titles, briefs and acyclic depends_on keys, '
+                             'or a single title and brief. Do not include secrets.') from None
 
 
 def _leader(args):
@@ -76,9 +121,18 @@ def _leader(args):
         raise TeamInputError('Use the current live leader session and its exact bound project root.')
     if (args.command in ('intake', 'revise') or args.command == 'dispatch' and args.origin == 'owner') and args.request not in seat['requests']:
         raise TeamInputError('Use the request ID of the current owner input in this leader.')
-    if args.command in ('select', 'cancel') or args.command == 'settings' and args.preset is not None:
+    operator = getattr(args, 'operator', False)
+    if operator or args.command == 'permissions' and args.set:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise TeamInputError('Change worker permissions or the saved choice from the registered leader’s interactive terminal.')
+        if operator and not args.plain:
+            raise TeamInputError('Use --plain for a native worker choice.')
+    if args.command in ('select', 'cancel') or args.command == 'settings' and args.preset is not None and not operator:
+        preset = getattr(args, 'preset', None)
+        if args.command == 'settings' and getattr(args, 'permissions', None):
+            preset += ':' + args.permissions
         choice = dict(request=_SETTINGS_REQUEST if args.command == 'settings' else args.request,
-                      revision=args.revision, preset=getattr(args, 'preset', None))
+                      revision=args.revision, preset=preset)
         if seat.get('choices') != [choice]:
             raise TeamInputError('Use the original leader’s native /fleet controls. A command alone is not an owner selection.')
     return seat
@@ -141,6 +195,20 @@ _SCHEMA = (
 )
 
 
+_PLAIN_SCHEMA = (
+    '''CREATE TABLE IF NOT EXISTS fleet_batches (
+        machine TEXT, project TEXT, request TEXT, binding TEXT NOT NULL, actor TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, permissions TEXT NOT NULL,
+        PRIMARY KEY(machine,project,request))''',
+    '''CREATE TABLE IF NOT EXISTS fleet_batch_members (
+        machine TEXT, project TEXT, batch TEXT, request TEXT, member TEXT NOT NULL, dependencies TEXT NOT NULL,
+        PRIMARY KEY(machine,project,request), UNIQUE(machine,project,batch,member))''',
+    '''CREATE TABLE IF NOT EXISTS fleet_permissions (
+        machine TEXT, profile TEXT, harness TEXT, preset TEXT NOT NULL,
+        PRIMARY KEY(machine,profile,harness))''',
+)
+
+
 class _Fleet:
     def __init__(self, db, app, seat):
         self.db, self.app, self.seat = db, app, seat
@@ -166,6 +234,10 @@ class _Fleet:
                     db.execute('ALTER TABLE fleet_jobs ADD COLUMN admission INTEGER')
                     db.execute('UPDATE fleet_jobs SET admission=id')
                     db.execute('CREATE UNIQUE INDEX fleet_order ON fleet_jobs(admission)')
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fleet_batches'").fetchone():
+            with self.write():
+                for statement in _PLAIN_SCHEMA:
+                    db.execute(statement)
 
     @contextmanager
     def write(self):
@@ -190,34 +262,73 @@ class _Fleet:
         row = self.db.execute('SELECT route,revision FROM fleet_settings WHERE scope=?', (self.settings_key,)).fetchone()
         return (json.loads(row[0]), row[1]) if row else (None, 0)
 
+    def _permission(self, harness):
+        row = self.db.execute('SELECT preset FROM fleet_permissions WHERE machine=? AND profile=? AND harness=?',
+                              (self.key[0], self.seat['profile'], harness)).fetchone()
+        return row[0] if row else 'safe'
+
+    def _settings_version(self, saved, version):
+        if saved and 'proof' not in saved:
+            return int(digest([version, self._permission(saved['harness'])])[:13], 16) + 1
+        return version
+
     def settings(self, args):
-        saved, version = self._settings()
+        saved, serial = self._settings()
+        version = self._settings_version(saved, serial)
         result = dict(status='settings', version=version, current=_summary(saved) if saved else None)
+        if saved:
+            result['permissions'] = self._permission(saved['harness'])
         if not args.harness:
             if args.preset is not None:
                 raise TeamInputError('Choose a harness first.')
             return result
-        catalog = fleet_catalog.manual_choices(self.app.home, self.seat, args.harness)
+        plain = getattr(args, 'plain', False)
+        permission = self._permission(args.harness)
+        catalog = (fleet_catalog.plain_choices(self.app.home, self.seat, args.harness) if plain
+                   else fleet_catalog.manual_choices(self.app.home, self.seat, args.harness))
         options = [x for x in catalog['options'] if x['eligible'] and x['route']['harness'] == args.harness]
         # Bind only what the owner is choosing. A meter tick need not invalidate a dialog.
         routes = [x['route'] for x in options]
-        revision = int(digest([self.settings_key, self.actor, version, args.harness, routes])[:13], 16) + 1
+        revision = int(digest([self.settings_key, self.actor, version, args.harness, routes, permission])[:13], 16) + 1
         if args.preset is None:
-            unavailable = [{k: x[k] for k in ('label', 'model', 'effort', 'pool', 'reason') if k in x}
+            unavailable = [{k: x[k] for k in ('label', 'model', 'effort', 'reason') if k in x}
                            for x in catalog['options'] if x['harness'] == args.harness and not x['eligible']]
             return result | dict(revision=revision, options=[_summary(r) for r in routes], unavailable=unavailable,
-                                 reason=catalog.get('unavailable', {}).get(args.harness))
+                                 permissions=permission, reason=catalog.get('reason') or
+                                 catalog.get('unavailable', {}).get(args.harness))
         chosen = [r for r in routes if r['id'] == args.preset]
         if args.revision != revision or len(chosen) != 1:
             raise TeamInputError('Worker availability changed. Choose again with /fleet.')
         route = chosen[0]
-        fleet_catalog.validate(self.app.home, self.seat, route)
+        if plain:
+            fleet_catalog.validate_plain(self.app.home, self.seat, route)
+        else:
+            fleet_catalog.validate(self.app.home, self.seat, route)
+        chosen_permission = getattr(args, 'permissions', None)
+        if chosen_permission and (not plain or args.harness != 'agy'):
+            raise TeamInputError('OMP already uses its native permission settings.')
         with self.write():
-            if self._settings()[1] != version:
+            if self._settings()[1] != serial or self._permission(args.harness) != permission:
                 raise TeamInputError('Another selection was saved. Reopen /fleet.')
+            if chosen_permission:
+                self._set_permission(args.harness, chosen_permission)
             self.db.execute('INSERT OR REPLACE INTO fleet_settings VALUES (?,?,?)',
-                            (self.settings_key, json.dumps(route), version + 1))
-        return dict(status='settings', version=version + 1, current=_summary(route))
+                            (self.settings_key, json.dumps(route), serial + 1))
+        return dict(status='settings', version=self._settings_version(route, serial + 1), current=_summary(route),
+                    permissions=chosen_permission or permission)
+
+    def _set_permission(self, harness, preset):
+        self.db.execute('INSERT OR REPLACE INTO fleet_permissions VALUES (?,?,?,?)',
+                        (self.key[0], self.seat['profile'], harness, preset))
+
+    def permissions(self, args):
+        # This is the trusted local operator CLI. The OMP picker uses `settings`
+        # with a pinned native owner gesture and does not call this setter.
+        if args.set:
+            with self.write():
+                self._set_permission('agy', args.set)
+        return dict(status='permissions', harness='agy', current=self._permission('agy'),
+                    scope='this machine and leader profile, across projects, new AGY workers only')
 
     def _ticket(self, request):
         row = self.db.execute('SELECT * FROM fleet_intakes WHERE machine=? AND project=? AND request=?',
@@ -254,7 +365,7 @@ class _Fleet:
                 return self._item(job)
             if (not args.prompt_digest or len(args.prompt_digest) != 64
                     or any(c not in '0123456789abcdef' for c in args.prompt_digest)
-                    or not args.configured or args.configured != self._settings()[1]):
+                    or not args.configured or args.configured != self._settings_version(*self._settings())):
                 raise TeamInputError('Worker settings changed. Review /fleet before delegating.')
             if row:
                 if row['configured'] != args.configured or row['prompt_digest'] != args.prompt_digest:
@@ -290,6 +401,117 @@ class _Fleet:
                            WHERE machine=? AND project=? AND assignment=?''', (*previous, *self.key, assignment))
         self.db.execute("DELETE FROM fleet_jobs WHERE machine=? AND project=? AND assignment=? AND state='cancelled'",
                         (*self.key, assignment))
+
+    def _batch(self, request):
+        return self.db.execute('SELECT * FROM fleet_batches WHERE machine=? AND project=? AND request=?',
+                               (*self.key, request)).fetchone()
+
+    def _member(self, request):
+        return self.db.execute('''SELECT batch,member,dependencies,permissions FROM fleet_batch_members
+            JOIN fleet_batches USING(machine,project) WHERE machine=? AND project=?
+            AND fleet_batch_members.request=? AND fleet_batches.request=batch''', (*self.key, request)).fetchone()
+
+    def submit_batch(self, args, data):
+        request = record_uuid(args.request)
+        ordered = _plan(data)
+        bound = digest(self.actor)
+        fingerprint = digest([args.origin, data])
+        existing = self._batch(request)
+        if existing:
+            if (existing['fingerprint'], existing['binding'], existing['actor']) != (fingerprint, self.binding, bound):
+                raise TeamInputError('This batch already has different inputs or a different leader. Inspect the original.')
+            return True
+        saved, serial = self._settings()
+        version = self._settings_version(saved, serial)
+        ticket = self._ticket(request)
+        requested = getattr(args, 'configured', None)
+        if not saved or requested is not None and requested != version or args.origin == 'owner' and (
+                not ticket or ticket['disposition'] or requested != ticket['configured']):
+            raise TeamInputError('Use the original owner request and saved worker settings. No worker started.')
+        permission = self._permission(saved['harness'])
+        route = fleet_catalog.plain_route(saved['harness'], saved['model'], saved['effort'], saved['executable'], saved['profile'])
+        fleet_catalog.validate_plain(self.app.home, self.seat, route, discover=True)
+        encoded = json.dumps(route)
+        requests = {item['key']: str(uuid5(UUID(request), 'worker:' + item['key'])) for item in ordered}
+        assignments = {item['key']: item.get('assignment') or
+                       str(uuid5(UUID(self.key[1]), f'fleet:{self.key[0]}:{requests[item["key"]]}'))
+                       for item in ordered}
+        if len(set(assignments.values())) != len(ordered):
+            raise TeamInputError('Each worker in a plan needs a separate assignment.')
+        for item in ordered:
+            if 'assignment' in item:
+                with team_case._binding(self.root, self.key[1], item['assignment'], starting=True) as (_, cohort, task, _):
+                    if cohort != self.cohort or 'team_assignment' in task['data'] or 'team_close' in task['data']:
+                        raise TeamInputError('Select unassigned active tasks for the worker plan.')
+        with self.write():
+            if raced := self._batch(request):
+                if (raced['fingerprint'], raced['binding'], raced['actor']) == (fingerprint, self.binding, bound):
+                    return True
+                raise TeamInputError('This batch changed. Inspect the original request.')
+            if (self._settings()[1] != serial or self._permission(route['harness']) != permission
+                    or self._ticket(request) != ticket
+                    or self.db.execute('SELECT 1 FROM fleet_requests WHERE machine=? AND project=? AND request=?',
+                                       (*self.key, request)).fetchone()):
+                raise TeamInputError('Worker settings or the original owner request changed. No worker started.')
+            if ticket:
+                self.db.execute('DELETE FROM fleet_intakes WHERE machine=? AND project=? AND request=?',
+                                (*self.key, request))
+            self.db.execute('INSERT INTO fleet_batches VALUES (?,?,?,?,?,?,?)',
+                            (*self.key, request, self.binding, bound, fingerprint, permission))
+            admission, = self.db.execute('SELECT coalesce(max(admission),0) FROM fleet_jobs').fetchone()
+            for offset, item in enumerate(ordered, 1):
+                key = item['key']
+                sub, assignment = requests[key], assignments[key]
+                deps = json.dumps([assignments[dep] for dep in item.get('depends_on', [])])
+                scope = digest(item['scope'].strip().casefold()) if 'scope' in item else None
+                if self.db.execute('SELECT 1 FROM fleet_jobs WHERE machine=? AND project=? AND assignment=?',
+                                   (*self.key, assignment)).fetchone():
+                    raise TeamInputError('A task already has a Fleet worker. Send a follow-up to the original assignment.')
+                payload = json.dumps({k: item[k] for k in ('title', 'brief', 'assignment') if k in item},
+                                     ensure_ascii=False)
+                pin = sha256(item['brief'].encode()).hexdigest()
+                self.db.execute('INSERT INTO fleet_batch_members VALUES (?,?,?,?,?,?)',
+                                (*self.key, request, sub, key, deps))
+                self.db.execute('INSERT INTO fleet_requests VALUES (?,?,?,?,?,?,?,?)',
+                                (*self.key, sub, assignment, digest([request, key]), args.origin, *self.actor[:2]))
+                self.db.execute('''INSERT INTO fleet_jobs (machine,project,assignment,request,binding,profile,nickname,
+                    scope,payload,brief_sha256,state,route,admission) VALUES (?,?,?,?,?,?,?,?,?,?,'admitted',?,?)''',
+                    (*self.key, assignment, sub, self.binding, self.seat['profile'], self.seat['nickname'],
+                     scope, payload, pin, encoded, admission + offset))
+        return False
+
+    def view_batch(self, request, batch):
+        if batch['binding'] != self.binding or batch['actor'] != digest(self.actor):
+            raise TeamInputError('Inspect the batch from the original leader and project binding.')
+        rows = self.db.execute(f'''SELECT {_COLUMNS} FROM {_QUEUE} WHERE (machine,project,request) IN
+            (SELECT machine,project,request FROM fleet_batch_members WHERE machine=? AND project=? AND batch=?)
+            ORDER BY admission''', (*self.key, request)).fetchall()
+        items = [self._item(row) for row in rows]
+        return dict(status=items[0]['status'] if len(items) == 1 else 'batch', state='batch', request_id=request,
+                    items=items, limit=self.limit(),
+                    pending=any(x['state'] not in ('closed', 'abandoned', 'cancelled') for x in items))
+
+    def _completed_dependencies(self, requests):
+        pins = {dep for request in requests if (member := self._member(request))
+                for dep in json.loads(member['dependencies'])}
+        if not pins:
+            return set()
+        completed = set()
+        with self.app.local(self.root, project_id=self.key[1]) as store:
+            if store.root != self.root or not self.cohort.items() <= store.binding.items():
+                raise TeamInputError('Restore the project binding that accepted this request.')
+            token = store.context_view(active=False, nexus=False)['token']
+            ids = sorted(pins)
+            for offset in range(0, len(ids), MAX_BATCH):
+                group = ids[offset:offset + MAX_BATCH]
+                entries, _ = store.read_for_write(group, token)
+                for rid, row in zip(group, entries, strict=True):
+                    record = row.get('record', {})
+                    data = record.get('data', {})
+                    if (record.get('kind') == 'task' and data.get('state') == 'completed'
+                            and not data.get('pending_work') and not data.get('pending_approvals')):
+                        completed.add(rid)
+        return completed
 
     def submit(self, args, data):
         request = record_uuid(args.request)
@@ -480,14 +702,16 @@ class _Fleet:
                 self.db.execute("UPDATE fleet_jobs SET state=? WHERE id=? AND state='admitted'", (state, job['id']))
 
     def _claim(self):
-        if not self.db.execute(f"SELECT 1 FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? "
-                               "AND leader=? AND generation=? AND profile=? AND nickname=? AND state='queued' LIMIT 1",
-                               (*self.key, self.binding, *self.actor)).fetchone():
+        candidates = self.db.execute(f"SELECT request FROM {_QUEUE} WHERE machine=? AND project=? AND binding=? "
+                                     "AND leader=? AND generation=? AND profile=? AND nickname=? AND state='queued'",
+                                     (*self.key, self.binding, *self.actor)).fetchall()
+        if not candidates:
             return None
+        complete = self._completed_dependencies(row['request'] for row in candidates)
         with self.write():
             held = {r[0] for r in self.db.execute("SELECT assignment FROM workers WHERE machine=? AND project=? "
                                                  "AND state NOT IN ('closed','abandoned')", self.key)}
-            jobs = self.db.execute(f"SELECT id,assignment,scope,binding,state,leader,generation,profile,nickname FROM {_QUEUE} "
+            jobs = self.db.execute(f"SELECT id,assignment,scope,binding,state,leader,generation,profile,nickname,request FROM {_QUEUE} "
                                    "WHERE machine=? AND project=? AND admission IS NOT NULL AND state NOT IN ('closed','abandoned') "
                                    "ORDER BY admission", self.key).fetchall()
             scopes = set()
@@ -499,7 +723,9 @@ class _Fleet:
             if len(held) >= self.limit():
                 return None
             for job in jobs:
-                if job['scope'] in scopes:
+                member = self._member(job['request']) if job['state'] == 'queued' else None
+                if (job['scope'] in scopes or member and
+                        not complete.issuperset(json.loads(member['dependencies']))):
                     continue
                 if job['scope']:
                     # An earlier held admission reserves its scope, not capacity.
@@ -554,6 +780,42 @@ class _Fleet:
         return self.db.execute('SELECT session,number,state FROM workers WHERE machine=? AND project=? AND assignment=?',
                                (*self.key, job['assignment'])).fetchone()
 
+    def _observe_plain(self, job, worker, directory, result):
+        m = team_case.load_case(directory)
+        self._verify(job, worker, m)
+        if result is None and m['state'] in ('launching', 'launched', 'ready'):
+            result = team_launch.status(SimpleNamespace(directory=str(directory), wait_seconds=0))
+            m = team_case.load_case(directory)
+            self._verify(job, worker, m)
+        result = result or {}
+        terminal = result.get('terminal_status')
+        started = m.get('start_acknowledged') is True
+        facts = {k: result[k] for k in ('terminal_state', 'terminal_status', 'terminal_turn', 'finished_ms',
+                                        'exit_code', 'signal') if k in result}
+        if (attention := result.get('reason')) and result.get('status') not in ('ready', 'awaiting_start'):
+            facts['attention'] = attention
+        if m['state'] == 'prepared':
+            state = 'launch_failed'
+        elif not m.get('terminal'):
+            state = 'unknown'
+        elif result.get('terminal_state') == 'finished' or terminal in ('blocked', 'error'):
+            state = 'hold'
+        elif started:
+            state = 'ready' if m['state'] == 'ready' and result.get('status') == 'ready' else 'hold'
+        elif terminal == 'working' and m.get('native_identity') and result.get('waiting_for') == 'native_start':
+            # Herdr can keep turn 0 until the first long turn finishes. Do not
+            # report unconfirmed startup or consider an initial idle a result.
+            state = 'running'
+        elif time.time() < job['started'] + _START_WINDOW:
+            state = 'awaiting_start'
+        else:
+            state = 'hold'
+            facts['attention'] = 'Startup not confirmed. Inspect the original worker; do not relaunch.'
+        facts['start_acknowledged'] = started
+        stamp = json.dumps(facts, sort_keys=True)
+        if state != job['state'] or stamp != job['observed']:
+            self._record(job, state, m, stamp)
+
     def _observe(self, job, result=None):
         worker = self._worker(job)
         if not worker:
@@ -570,12 +832,18 @@ class _Fleet:
                     raise TeamInputError('Inspect the retained legacy disposition before releasing capacity.')
                 manifest = receipt['manifest']
             self._verify(job, worker, manifest)
-            self._record(job, worker['state'], manifest)
+            closed = team_close.disposition(self.db, manifest) if manifest.get('plain_worker') else None
+            if manifest.get('plain_worker') and worker['state'] == 'closed' and not closed:
+                raise TeamInputError('The plain worker’s exact Herdr finish receipt is missing.')
+            self._record(job, worker['state'], manifest, json.dumps(closed) if closed else None)
             return
         if result is None and not self._ours(job):
             return  # A successor may observe closure, never release the original worker.
         if result is None and job['state'] == 'launching' and time.time() - job['started'] < 2:
             return  # Do not contend with an in-flight terminal.run.
+        if self._member(job['request']):
+            self._observe_plain(job, worker, directory, result)
+            return
         native = job['route'] and json.loads(job['route'])['harness'] == 'agy'
         native_start = native and job['state'] == 'awaiting_start'
         # A native permission prompt can defer startup until status changes.
@@ -627,7 +895,7 @@ class _Fleet:
     def _native_activity(self, item):
         """Explain native startup or input holds without inferring task completion."""
         from . import fleet_agy
-        if item['harness'] != 'agy' or item['state'] not in ('awaiting_start', 'hold', 'ready') or not item['directory']:
+        if item.get('plain_worker') or item['harness'] != 'agy' or item['state'] not in ('awaiting_start', 'hold', 'ready') or not item['directory']:
             return
         directory = Path(item['directory'])
         try:
@@ -666,7 +934,11 @@ class _Fleet:
             if job['state'] == 'route_hold':
                 if self._ours(job):
                     try:
-                        fleet_catalog.validate(self.app.home, self.seat, json.loads(job['route']))
+                        route = json.loads(job['route'])
+                        if self._member(job['request']):
+                            fleet_catalog.validate_plain(self.app.home, self.seat, route)
+                        else:
+                            fleet_catalog.validate(self.app.home, self.seat, route)
                     except UNAVAILABLE:
                         continue
                     self._record(job, 'queued')
@@ -707,7 +979,7 @@ class _Fleet:
             outcome = team_close.close_finished(directory, expected)
             if outcome['status'] == 'closed':
                 self._observe(job)
-                return None
+                return outcome if self._member(job['request']) else None
         return outcome
 
     def supervise(self, *, send=False):
@@ -741,7 +1013,8 @@ class _Fleet:
                 result = dict(status='blocked', next_action='Inspect the exact assignment, terminal and holds. Do not send input.')
             if result:
                 item = self._item(job)
-                notices.append({k: item[k] for k in ('assignment_id', 'session_id', 'terminal', 'directory', 'harness')} | result)
+                notices.append({k: item[k] for k in ('assignment_id', 'session_id', 'terminal', 'directory', 'harness',
+                                                     'plain_worker', 'launch_id', 'terminal_created_at') if k in item} | result)
         return notices
 
     def _launch(self, job, wait_seconds):
@@ -749,9 +1022,16 @@ class _Fleet:
         # No queue, allocator or project lock spans staging, Herdr or worker startup.
         data = json.loads(job['payload'])
         route = json.loads(job['route']) if job['route'] else None
+        member = self._member(job['request'])
+        if member and not self._completed_dependencies([job['request']]).issuperset(json.loads(member['dependencies'])):
+            self._record(job, 'queued')
+            return None
         if route:
             try:
-                fleet_catalog.validate(self.app.home, self.seat, route)
+                if member:
+                    fleet_catalog.validate_plain(self.app.home, self.seat, route)
+                else:
+                    fleet_catalog.validate(self.app.home, self.seat, route)
             except (OSError, ValueError):
                 # No external effect occurred, unlike an ambiguous terminal.run.
                 self._record(job, 'route_hold')
@@ -765,7 +1045,8 @@ class _Fleet:
             return team_launch.spawn(SimpleNamespace(cwd=str(self.root), project=self.key[1],
                                      assignment=job['assignment'], machine=self.key[0], nickname=self.seat['nickname'],
                                      profile=self.seat['profile'], slug=None, brief_file=brief.name,
-                                     placement='tab', wait_seconds=wait_seconds, route=route, managed=True))
+                                     placement='tab', wait_seconds=0 if member else wait_seconds, route=route, managed=True,
+                                     plain_worker=bool(member), worker_permissions=member['permissions'] if member else None))
 
     def service(self, *, recover=False, explicit_request=None):
         if recover:
@@ -784,12 +1065,20 @@ class _Fleet:
         if job['binding'] != self.binding:
             raise TeamInputError('Restore the original project binding, machine nickname and profile for this queue.')
         state = job['state']
+        member = self._member(job['request'])
+        directory = team_case.assignment_path(self.root, job['assignment'], job['session']) if job['session'] else None
+        close = None
+        if member and directory and (worker := self._worker(job)) and worker['state'] == 'closed':
+            manifest = team_case.load_case(directory)
+            self._verify(job, worker, manifest)
+            close = team_close.disposition(self.db, manifest)
+            if close:
+                state = 'closed'
         if state not in ('closed', 'abandoned', 'cancelled') and not self._ours(job):
             state = 'handover_hold'
         elif state == 'admitted':
             state = 'queued'
         status = 'hold' if state in _HOLDS and state != 'unknown' else state
-        directory = team_case.assignment_path(self.root, job['assignment'], job['session']) if job['session'] else None
         result = dict(status=status, state=state, request_id=job['request'], assignment_id=job['assignment'],
                       project_id=self.key[1], machine=self.key[0], origin=job['origin'],
                       session_id=job['session'], terminal=job['terminal'],
@@ -797,7 +1086,21 @@ class _Fleet:
                       directory=str(directory) if directory else None,
                       harness='omp',
                       start_acknowledged=state == 'ready')
-        if state in ('awaiting_selection', 'route_hold'):
+        if member:
+            result.update(plain_worker=True, member=member['member'], batch=member['batch'],
+                          depends_on=json.loads(member['dependencies']))
+            if job['observed']:
+                observed = json.loads(job['observed'])
+                if isinstance(observed, dict):
+                    result.update(observed)
+            if close:
+                result.update(close)
+                result.pop('attention', None)
+            if state == 'awaiting_start':
+                result.update(status='starting', startup_deadline_ms=int((job['started'] + _START_WINDOW) * 1000))
+            if state == 'route_hold':
+                result.update(status='hold', next_action='The selected native executable is unavailable. Restore it; Fleet will not switch models.')
+        if state in ('awaiting_selection', 'route_hold') and not member:
             current = self._pending(job['request'])
             if current['state'] != state:
                 return self._item(current)
@@ -824,7 +1127,7 @@ class _Fleet:
         key = (*self.key, self.binding)
         if request is None and assignment is None:
             rows = self.db.execute(f'SELECT {_COLUMNS} {pending} ORDER BY id', key)
-            items = [self._item(row) for row in rows]
+            items = [item for row in rows if (item := self._item(row))['state'] not in ('closed', 'abandoned')]
             if command == 'recover':
                 for item in items:
                     self._native_activity(item)
@@ -835,6 +1138,8 @@ class _Fleet:
             status = {'queue': 'queue', 'recover': 'recovered', 'configure': 'configured'}[command]
             return dict(status=status, items=items, limit=self.limit(), pending=bool(items))
         if request is not None:
+            if batch := self._batch(record_uuid(request)):
+                return self.view_batch(request, batch)
             if ticket := self._ticket(request):
                 return self._intake_item(ticket)
             link = self.db.execute('SELECT assignment,origin FROM fleet_requests WHERE machine=? AND project=? AND request=?',
@@ -868,7 +1173,7 @@ class _Fleet:
 
 
 def _summary(route):
-    return {k: route[k] for k in ('id', 'harness', 'provider', 'account', 'pool', 'model', 'effort')}
+    return {k: route[k] for k in ('id', 'harness', 'provider', 'account', 'pool', 'model', 'effort') if k in route}
 
 
 def _display(offer):
@@ -894,6 +1199,16 @@ def _stamp(directory, *, watch_launch=None):
     return json.dumps(times)
 
 
+def recover_for_watch(seat, *, send=False):
+    """Recover one verified leader's retained work; no new owner request is inferred."""
+    with closing(LocalApplication()) as app, closing(_open(app.home)) as db:
+        fleet = _Fleet(db, app, seat)
+        fleet._recover()
+        notices = fleet.supervise(send=send and seat.get('can_exit') is True)
+        fleet.service()
+        return fleet.view('recover') | {'closeouts': notices}
+
+
 def _run(args):
     data = _input(revise=args.command == 'revise') if args.command in ('dispatch', 'revise') else None
     seat = _leader(args)
@@ -902,6 +1217,11 @@ def _run(args):
         if args.command == 'intake':
             return fleet.intake(args)
         if args.command == 'dispatch':
+            if 'workers' in data or (saved := fleet._settings()[0]) and 'proof' not in saved:
+                plan = data if 'workers' in data else {'workers': [dict(key='work', **data)]}
+                repeated = fleet.submit_batch(args, plan)
+                fleet.service()
+                return fleet.view('dispatch', request=args.request) | {'duplicate_request': repeated}
             repeated = fleet.submit(args, data)
             if not repeated and db.execute("SELECT 1 FROM fleet_jobs WHERE machine=? AND project=? AND request=? "
                                            "AND state='admitted'", (*fleet.key, args.request)).fetchone():
@@ -920,15 +1240,19 @@ def _run(args):
             return result | {'duplicate_request': changed is False}
         if args.command == 'settings':
             return fleet.settings(args)
+        if args.command == 'permissions':
+            return fleet.permissions(args)
         if args.command == 'supervise':
             return dict(status='supervised', closeouts=fleet.supervise())
         if args.command == 'configure':
             fleet.configure(args.limit)
         elif args.command == 'recover':
-            fleet.service(recover=True)
+            fleet._recover()
+            notices = [] if args.launch_only else fleet.supervise(send=args.exit_idle and seat.get('can_exit') is True)
+            fleet.service()
             if not args.launch_only:
-                notices = fleet.supervise(send=args.exit_idle and seat.get('can_exit') is True)
-                return fleet.view('recover') | {'closeouts': notices}
+                from .fleet_watch import pending_notices
+                return fleet.view('recover') | {'closeouts': notices, 'notices': pending_notices(seat)}
         else:
             return fleet.view('queue', request=args.request, assignment=args.assignment)
         return fleet.view(args.command)
@@ -937,8 +1261,9 @@ def _run(args):
 def register(commands):
     for name, description in (
         ('intake', 'reserve a marked request for the native leader, without storing the prompt or launching'),
-        ('dispatch', 'dispatch sanitized JSON {title,brief,assignment?,scope?} from this live leader'),
+        ('dispatch', 'dispatch a sanitized workers plan from this registered leader'),
         ('settings', 'inspect or save the worker selected in the native /fleet dialog'),
+        ('permissions', 'inspect or explicitly set the local AGY permission preset across projects'),
         ('select', 'commit one choice from the active native Fleet picker'),
         ('cancel', 'cancel an unadmitted request in the active native Fleet picker'),
         ('revise', 'append one fresh owner clarification to a pending brief'),
@@ -964,6 +1289,11 @@ def register(commands):
             parser.add_argument('--harness', choices=('omp', 'agy'))
             parser.add_argument('--revision', type=int)
             parser.add_argument('--preset')
+            parser.add_argument('--plain', action='store_true')
+            parser.add_argument('--operator', action='store_true', help='select only from the registered leader’s interactive tty')
+            parser.add_argument('--permissions', choices=('safe', 'auto', 'yolo'))
+        elif name == 'permissions':
+            parser.add_argument('--set', choices=('safe', 'auto', 'yolo'))
         elif name in ('select', 'cancel', 'revise'):
             parser.add_argument('--request', required=True)
             if name == 'revise':

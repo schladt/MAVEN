@@ -79,20 +79,14 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(stored_slug(self.home, q, 'Anything'), colliding)
         self.assertEqual(self.left.lookup(other, self.left.inventory()['token'])['record']['data']['name'], 'Unrelated')
 
-    def test_cli_worker_can_enroll_but_handover_requires_the_exact_holder(self):
+    def test_cli_worker_can_enroll_and_read_configured_routes(self):
         def run(*args):
             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 code = address(args)
                 return code, json.loads(out.getvalue() or err.getvalue())
 
         with patch.dict(os.environ, MAVEN_HOME=str(self.home), MAVEN_ROLE='worker'):
-            old, new = uid(), uid()
-            seat = ('--machine', 'fixture', '--project', self.home_id, '--cwd', self.left.selection['root'])
             self.assertTrue(run('enroll', '--machine', 'fixture', '--nickname', 'lab')[1]['changed'])
-            self.assertEqual(run('register-leader', *seat, '--session', old)[1]['status'], 'registered')
-            self.assertEqual(run('register-leader', *seat, '--session', new)[1]['leader_session_id'], old)
-            self.assertEqual(run('handover', *seat, '--session', uid(), '--to', new)[0], 2)
-            self.assertEqual(run('handover', *seat, '--session', old, '--to', new)[1]['session_id'], new)
             routes = self.root / 'routes.json'
             routes.write_text('{"fixture":"self","remote-core":"LAB"}')
             expected = {'routes': {'fixture': 'self', 'remote-core': 'LAB'}}

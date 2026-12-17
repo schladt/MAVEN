@@ -1,8 +1,10 @@
 """Synthetic machine layout and core receipts only; no real window, project, or terminals."""
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -227,6 +229,52 @@ class PlacementTests(TestCase):
         workers = s['tabs'][1]
         self.assertEqual(result['tab'], workers['id'])
         self.assertEqual([n['content']['terminal'] for n in workers['root']['children']], ['t3', 't2'])
+
+    def test_plain_worker_recovery_reapplies_name_to_exact_reserved_slot(self):
+        m = self.task() | {'plain_worker': True}
+        with patch.object(layout, '_rename_app', return_value=False):
+            with self.assertRaises(CoreError):
+                layout.place(self.lose_reply, m)
+            worker = self.doc['spaces'][0]['tabs'][1]
+            pane, = worker['root']['children']
+            self.assertEqual((worker['name'], pane['title']), (m['name'], m['name']))
+            self.doc['focus'] = 'leader-pane'
+            worker['name'] = 'renamed tab'
+            pane['title'] = 'renamed pane'
+            self.version += 1
+            receipt = layout.place(self.rpc, m)
+            worker = self.doc['spaces'][0]['tabs'][1]
+            pane, = worker['root']['children']
+            self.assertEqual((worker['name'], pane['title']), (m['name'], m['name']))
+            self.assertEqual((receipt['tab'], receipt['pane']), (worker['id'], pane['id']))
+            self.assertEqual(self.doc['focus'], 'leader-pane')
+            self.assertEqual(self.doc['spaces'][0]['tabs'][0]['root']['children'][0], self.leader)
+
+    def test_registration_renames_only_an_existing_exact_pane_and_dedicated_tab(self):
+        name = 'project-mac-leader'
+        local = {'id': 'A', 'machine': None, 'tabs': [{'id': 'tab-A', 'name': 'old',
+                 'terminals': [{'pane': 'leader-pane', 'terminal': 't1', 'name': 'old'}]}]}
+        calls = []
+
+        def app(args, **_):
+            if args[1:] == ['ls']:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({'spaces': [local]}))
+            calls.append((args[2], json.loads(args[3])))
+            return SimpleNamespace(returncode=0, stdout='')
+
+        with patch.object(layout.subprocess, 'run', side_effect=app):
+            self.assertFalse(layout.name_leader(self.rpc, 't1', 101, name))
+            self.assertEqual(calls, [])
+            self.assertTrue(layout.name_leader(self.rpc, 't1', 102, name))
+            self.assertEqual(calls, [('pane.rename', {'pane': 'leader-pane', 'name': name}),
+                                     ('tab.rename', {'id': 'tab-A', 'name': name})])
+            calls.clear()
+            local['tabs'][0]['terminals'][0]['terminal'] = 't9'
+            self.assertTrue(layout.name_leader(self.rpc, 't1', 102, name))
+            self.assertEqual(calls, [])
+            tab, = self.doc['spaces'][0]['tabs']
+            pane, = tab['root']['children']
+            self.assertEqual((pane['content']['terminal'], pane['title'], tab['name']), ('t1', name, name))
 
     def test_ambiguous_missing_or_unsupported_layout_never_mutates_any_space(self):
         self.doc['spaces'][1]['folder'] = self.cwd
