@@ -93,20 +93,31 @@ class WatchTest(unittest.TestCase):
         frame = ('Existing scrollback\n\n  ⟳ Starting Fleet watcher                          29.1s\n'
                  ' π > ◔ GPT-6.2 Sol > 🗑️ FOLDER > S0.02 ▶──1%───╎──┃──500K─◀ ⚙️ 1\n╰─')
         for view in (frame + ' owner draft',
-                     frame.replace('Starting Fleet watcher', 'Waiting for permission'),
+                     frame.replace('⟳ Starting Fleet watcher', '? Waiting for permission'),
                      frame.replace('\n\n  ⟳', '\nPermission required\n  ⟳'),
-                     frame.replace('◀ ⚙️ 1', '◀ Allow?')):
+                     frame.replace('◀ ⚙️ 1', '◀ Allow?'),
+                     frame.replace('◀ ⚙️ 1', ''),
+                     frame.replace('⚙️ 1', '⚙️ 0')):
             self.screen = view
             self.observe(blocked)
             self.assertFalse(self.sent)
-        self.screen = frame
-        self.observe(blocked)
-        self.observe(blocked)
-        wake, = self.sent
-        self.assertFalse(wake['force'])
-        self.assertNotIn('if', wake)
-        self.assertIn(': blocked', wake['text'])
-        self.assertFalse(watch.pending_notices(self.seat))
+        for turn, title, age in ((3, 'Starting Fleet watcher', '29.1s'),
+                                 (4, 'Starting Fleet watcher', '1m27s'),
+                                 (5, 'Build: verify scoped package', '1h 2m 3s')):
+            with self.subTest(title=title, age=age):
+                self.sent.clear()
+                self.screen = frame.replace('Starting Fleet watcher', title).replace('29.1s', age)
+                notice = self.result(terminal_status='blocked', terminal_turn=turn)
+                with patch.dict(self.row, status={'state': 'done', 'kind': 'permission'}):
+                    self.observe(notice)
+                    self.assertFalse(self.sent)
+                self.observe(notice)
+                self.observe(notice)
+                wake, = self.sent
+                self.assertFalse(wake['force'])
+                self.assertNotIn('if', wake)
+                self.assertIn(': blocked', wake['text'])
+                self.assertFalse(watch.pending_notices(self.seat))
 
     def test_definite_refusal_allows_later_idle_delivery_but_lost_reply_does_not(self):
         blocked = self.result(terminal_status='blocked')

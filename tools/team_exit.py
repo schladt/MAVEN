@@ -253,8 +253,8 @@ def _quiet(row):
 
 _AGY_EDITOR_HINT = '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
 _AGY_FOOTER = re.compile(r'\? for shortcuts {2,}(?:auto · )?[^·]+ · (?:none|low|medium|high|xhigh|max)')
-_OMP_BAND = re.compile(r' π > .+ > .+ > .+─+(?:◀ ⚙\ufe0f? [0-9]+)?')
-_OMP_WATCHER = re.compile(r'  ⟳ Starting Fleet watcher {2,}[0-9]+(?:\.[0-9]+)?s')
+_OMP_BAND = re.compile(r' π > .+ > .+ > .+─+(?:◀ ⚙\ufe0f? (?P<jobs>[0-9]+))?')
+_OMP_BACKGROUND_ROW = re.compile(r'  ⟳ \S(?:.*\S)? {2,}[0-9]\S*(?: [0-9]\S*)*')
 
 
 def _plain_prompt(text, cols, *, agy):
@@ -272,11 +272,14 @@ def _plain_prompt(text, cols, *, agy):
     if len(lines) < 3:
         return False
     gap, band, editor = (line.rstrip(' \r') for line in lines[-3:])
-    # A leader can leave the Fleet watcher running in a Bash background job
-    # while the regular native composer is idle. No other activity row or
-    # overlay is evidence of an input target.
-    clean = gap == '' or (len(lines) >= 4 and not lines[-4].strip() and _OMP_WATCHER.fullmatch(gap))
-    return bool(clean and editor == '╰─' and _OMP_BAND.fullmatch(band))
+    if editor != '╰─' or not (native := _OMP_BAND.fullmatch(band)):
+        return False
+    # The native background row and a positive band job count corroborate
+    # each other. Job titles and elapsed-time units are presentation only.
+    return not gap or (
+        len(lines) >= 4 and not lines[-4].strip() and bool((native['jobs'] or '').lstrip('0'))
+        and _OMP_BACKGROUND_ROW.fullmatch(gap) is not None
+    )
 
 
 def _empty_editor(call, m, row):
