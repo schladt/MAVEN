@@ -87,7 +87,8 @@ def _native_config(path):
 
 def _agy_customizations(home, cwd, installation):
     """Preserve native customizations; refuse a conflicting active MAVEN bridge."""
-    from .fleet_agy import _legacy_hooks, configuration
+    from .fleet_agy import _legacy_hooks, _reviewed_server, configuration
+    from .harness import AGY_HOOK_KEY, agy_hooks
 
     dormant = configuration(installation)['mcp_config.json']['mcpServers']['maven']
     parents = (cwd, *cwd.parents)
@@ -99,10 +100,15 @@ def _agy_customizations(home, cwd, installation):
             break
     for scope in scopes:
         servers = _native_config(scope / 'mcp_config.json').get('mcpServers', {})
-        if isinstance(servers, dict) and 'maven' in servers and servers['maven'] != dormant:
+        if not isinstance(servers, dict):
+            raise case.TeamInputError('This Antigravity configuration has a malformed MCP servers table.')
+        if 'maven' in servers and (entry := servers['maven']) != dormant and not _reviewed_server(installation, entry):
             raise case.TeamInputError('This Antigravity configuration exposes a different MAVEN MCP server. '
                                       'Use a native profile and workspace without that server.')
-        legacy = _native_config(scope / 'hooks.json').get('maven-fleet')
+        hooks = _native_config(scope / 'hooks.json')
+        if AGY_HOOK_KEY in hooks and hooks[AGY_HOOK_KEY] != agy_hooks(installation)[AGY_HOOK_KEY]:
+            raise case.TeamInputError('This Antigravity configuration has a different MAVEN leader hook.')
+        legacy = hooks.get('maven-fleet')
         if (isinstance(legacy, dict) and legacy.get('enabled') is not False
                 and legacy != _legacy_hooks(installation)['maven-fleet']):
             raise case.TeamInputError('An active MAVEN Fleet hook is configured in Antigravity. '

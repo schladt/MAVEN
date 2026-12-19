@@ -13,7 +13,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from team_home_fixture import configure_addresses
-from tools import address_cli, address_local, fleet_identity, fleet_presence, fleet_routes, team_case, team_launch
+from tools import address_cli, address_local, fleet_agy_leader, fleet_identity, fleet_presence, fleet_routes, team_case, team_launch
 from tools.address_registry import enroll_machine, stored_slug
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
@@ -58,6 +58,11 @@ class RouteTests(TestCase):
         self.enterContext(patch.object(team_launch, '_process_start', return_value='start'))
         self.enterContext(patch.object(fleet_presence, '_caller_pid', return_value=True))
         self.enterContext(patch.object(fleet_presence, '_native_process', return_value=None))
+        self.agy_births = {}
+        self.enterContext(patch.object(fleet_agy_leader, '_live', side_effect=self.agy_process))
+        self.enterContext(patch.object(fleet_agy_leader, 'process_birth', side_effect=self.agy_births.get))
+        self.enterContext(patch.object(fleet_agy_leader, '_caller_pid', return_value=True))
+        self.enterContext(patch.object(fleet_agy_leader, '_hook_parent', return_value=True))
         self.parser = argparse.ArgumentParser()
         fleet_routes.register(self.parser.add_subparsers(dest='command'))
 
@@ -67,6 +72,28 @@ class RouteTests(TestCase):
                                 terminal=address, cwd=str(root), requests=[uid(50)], session_file=str(root / 'session'))
         self.rows[address] = dict(address=address, state='live', created_ms=n, cwd=str(root), pid=pid,
                                   foreground=dict(pid=pid, cwd=str(root)), status={'state': 'idle'})
+
+    def agy_process(self, call, terminal):
+        row = call('terminal.get', terminal=terminal)
+        pid = row['foreground']['pid']
+        birth = self.agy_births.get(pid)
+        if not birth:
+            raise ValueError('The fixture PID is no longer live')
+        return dict(machine_id='local', cwd=row['cwd'], terminal=terminal, created_ms=row['created_ms'],
+                    pid=pid, start='start', birth=birth, executable='/fixture/agy')
+
+    def agy_hook(self, n, session):
+        row = self.rows['t' + str(n)]
+        pid = row['foreground']['pid']
+        self.agy_births.setdefault(pid, f'birth-{pid}')
+        transcript = (self.base / '.gemini/antigravity-cli/brain' / session /
+                      '.system_generated/logs/transcript.jsonl')
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.touch(mode=0o600)
+        with patch.dict(os.environ, HC_TERMINAL_ID=row['address']):
+            fleet_agy_leader.hook(dict(hookEventName='SessionStart', conversationId=session, rootConversationId=session,
+                                       transcriptPath=str(transcript), cwd=row['cwd'], workspacePaths=[row['cwd']]))
+        return transcript
 
     def rpc(self, op, **params):
         if op == 'server.status':
@@ -278,6 +305,9 @@ class RouteTests(TestCase):
         del self.proofs[12]
         with patch.object(fleet_presence, '_native_process', side_effect=lambda pid: '/fixture/omp' if pid == 11 else '/fixture/agy'):
             self.assertEqual(self.register_address('register-leader', 1, uid(101))[0], 0)
+            self.assertEqual(self.register_address('register-leader', 2, uid(102))[0], 2)
+            transcript = self.agy_hook(2, uid(102))
+            self.assertEqual(self.register_address('register-leader', 2, uid(105))[0], 2)
             code, leader = self.register_address('register-leader', 2, uid(102))
             self.assertEqual((code, leader['name'], leader['pane_named']), (0, 'books-src-leader', True))
             original = fleet_routes.current_leader()
@@ -288,7 +318,9 @@ class RouteTests(TestCase):
                 self.assertEqual((authenticated['instance'], authenticated['requests']), (original['instance'], [uid(50)]))
             del self.proofs[11]
             self.assertEqual(self.cli('send', '--to', 'books-src-leader', '--request', uid(75))['status'], 'sent')
-            self.assertEqual(self.cli('find', '--to', 'books-src-leader')['target']['session_id'], uid(102))
+            found = self.cli('find', '--to', 'books-src-leader')
+            self.assertEqual(found['target']['session_id'], uid(102))
+            self.assertNotIn(str(transcript), json.dumps(found))
             self.rows['t2']['created_ms'] += 1
             self.assertEqual(self.cli('find', '--to', 'books-src-leader')['status'], 'unavailable')
             self.assertEqual(self.register_address('register-leader', 2, uid(102))[0], 2)
@@ -310,15 +342,57 @@ class RouteTests(TestCase):
                     with self.assertRaises(ValueError):
                         fleet_presence.endpoint(self.rpc, 'local', 't1')
 
+    def test_discovery_ignores_plain_and_unregistered_agy_but_flags_missing_enrolled_proof(self):
+        root = self.base / 'Books'
+        self.terminal(4, root, uid(104))
+        self.terminal(5, root, uid(105), role='worker')
+        del self.proofs[12], self.proofs[14], self.proofs[15]
+        self.rows['t5']['labels'] = {'maven_assignment': uid(91)}
+        self.agy_births[14] = 'ordinary-agy'
+        self.agy_hook(2, uid(102))
+        with patch.object(fleet_presence, '_native_process', side_effect=lambda pid: '/fixture/agy' if pid != 11 else None):
+            self.assertEqual(self.register_address('register-leader', 2, uid(102))[0], 0)
+            directory, name = fleet_agy_leader._location(self.home, self.agy_process(self.rpc, 't2'))
+            (directory / name).unlink()
+            result = fleet_presence.leaders(self.rpc, 'local')
+            self.assertEqual(result['unverified'], ['t2'])
+            self.assertEqual([entry['terminal'] for entry in result['leaders']], ['t1'])
+
+    def test_agy_restart_requires_its_conversation_and_a_gone_previous_birth(self):
+        root = self.base / 'Books'
+        self.terminal(4, root, uid(102))
+        del self.proofs[12], self.proofs[14]
+        self.agy_hook(2, uid(102))
+        with patch.object(fleet_presence, '_native_process', return_value='/fixture/agy'):
+            self.assertEqual(self.register_address('register-leader', 2, uid(102))[0], 0)
+            with patch.dict(os.environ, HC_TERMINAL_ID='t2'):
+                original = fleet_routes.current_leader()
+            self.agy_hook(4, uid(102))
+            with patch.dict(os.environ, HC_TERMINAL_ID='t4'):
+                with self.assertRaises(ValueError):
+                    fleet_routes.current_leader()  # Same native UUID, but the original process remains live.
+                del self.agy_births[12]
+                self.agy_hook(4, uid(104))
+                with self.assertRaises(ValueError):
+                    fleet_routes.current_leader()  # A different active conversation cannot claim the old seat.
+                self.agy_hook(4, uid(102))
+                new = fleet_routes.current_leader()
+                self.assertEqual((new['session_id'], new['terminal'], new['generation']),
+                                 (original['session_id'], 't4', original['generation']))
+                self.assertNotEqual(new['instance'], original['instance'])
+            self.assertEqual(self.cli('find', '--to', 'books-src-leader')['target']['terminal'], 't4')
+
     def test_native_handover_pins_successor_not_old_terminal(self):
         self.terminal(4, self.base / 'Books', uid(104))
         del self.proofs[12], self.proofs[14]
+        self.agy_hook(2, uid(102))
+        self.agy_hook(4, uid(104))
         with patch.object(fleet_presence, '_native_process', return_value='/fixture/agy'):
             self.assertEqual(self.register_address('register-leader', 2, uid(102))[0], 0)
             occupied = self.register_address('register-leader', 4, uid(104))[1]
             self.assertEqual((occupied['status'], occupied['leader_session_id']), ('occupied', uid(102)))
             self.assertEqual(self.register_address('handover', 4, uid(105), '--to', uid(104))[0], 2)
-            with patch.object(fleet_presence, '_caller_pid', return_value=False):
+            with patch.object(fleet_agy_leader, '_caller_pid', return_value=False):
                 self.assertEqual(self.register_address('handover', 4, uid(102), '--to', uid(104))[0], 2)
             self.assertEqual(self.cli('find', '--to', 'books-src-leader')['target']['terminal'], 't2')
             self.assertEqual(self.register_address('handover', 4, uid(102), '--to', uid(104))[0], 0)
@@ -407,6 +481,29 @@ class RouteTests(TestCase):
         sent, = self.sent
         self.assertEqual(sent['terminal'], 't5')
         self.assertNotIn('if', sent)
+        self.assertFalse(sent.get('force'))
+
+    def test_plain_narrow_agy_done_followup_holds_drafts_and_stale_turns(self):
+        directory, manifest = self.worker(plain=True, agy=True)
+        request = dict(directory=directory, machine='local', session_id=manifest['session_id'],
+                       message='Inspect synthetic totals.')
+        row = self.rows['t5']
+        row.update(status={'app': 'antigravity', 'state': 'done'}, screen='exact', cols=58)
+        border = '─' * row['cols']
+        empty = '\n'.join((border, '> Auto mode: edits & safe commands auto-approved (shi...',
+                           border, '? for shortcuts                 auto · Gemini Neon · high'))
+        self.screen = dict(how='screen', complete=True, text=empty.replace(' (shi...', ' draft...'))
+        self.assertEqual(fleet_routes.send_followup(**request, request_id=uid(80))['status'], 'blocked')
+        self.screen['text'] = empty
+        with patch.dict(row, status={'state': 'done', 'kind': 'permission'}):
+            self.assertEqual(fleet_routes.send_followup(**request, request_id=uid(81))['status'], 'blocked')
+        self.on_read = lambda: row.update(turn=row['turn'] + 1)
+        self.assertEqual(fleet_routes.send_followup(**request, request_id=uid(82))['status'], 'blocked')
+        self.assertFalse(self.sent)
+        self.on_read = None
+        self.assertEqual(fleet_routes.send_followup(**request, request_id=uid(83))['status'], 'sent')
+        sent, = self.sent
+        self.assertEqual(sent['terminal'], 't5')
         self.assertFalse(sent.get('force'))
 
     def test_plain_followup_timeout_does_not_switch_transport(self):

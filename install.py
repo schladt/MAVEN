@@ -31,7 +31,7 @@ from tools.project import instance_home
 from tools.recovery import DEFAULT_NEXT_ACTION
 from tools.interaction import Field, OperationPaused, checkpoint, current, message, require, stage
 from tools.harness import (
-    FLEET_BIN, HARNESS_PATHS as INTEGRATIONS, SKILL_FILES, apply_reviewed_integration, integration_plan,
+    FLEET_BIN, HARNESS_PATHS as INTEGRATIONS, SKILL_FILES, agy_skill_roots, apply_reviewed_integration, integration_plan,
     installed_targets, recorded_integration_plan, skill_cutover_plan, retire_skills, validate_default_profiles,
     launcher_permission_plan, repair_launcher_permissions,
 )
@@ -102,8 +102,8 @@ def _team_cli_notice() -> str:
         notice += (f' Team worker lifecycle unavailable: missing from PATH: {", ".join(missing)}. '
                    'Ordinary MAVEN installation, updates and memory do not require these tools. '
                    'To use team workers, make the missing executables available on PATH in the terminal running MAVEN.')
-    return (notice + ' No machines or servers checked. The optional agy worker bridge is packaged, '
-            'not configured; personal agy settings are unchanged. Machine enrollment is optional: before saving a '
+    return (notice + ' No machines or servers checked. Antigravity integration is optional and reviewed '
+            'separately from ordinary software installation. Machine enrollment is optional: before saving a '
             'machine-directory entry, confirm the stable machine ID and its unique nickname with the owner.')
 
 
@@ -252,7 +252,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', type=Path, help='Private instance home (default MAVEN_HOME or ~/.maven)')
     parser.add_argument('--harness', choices=tuple(HARNESS_PATHS), action='append', default=[],
-                        help='Review stdio MCP, workspace guidance, skills and the OMP fleet extension; repeatable')
+                        help='Review MCP, guidance, skills, and OMP or Antigravity Fleet integration; repeatable')
     parser.add_argument('--legacy-case', type=Path, action='append', default=[], metavar='DIRECTORY',
                         help='Verify stopped sessions of a retained maven-team case before upgrade; repeat for each case')
     parser.add_argument('--skill-dir', type=Path, action='append', default=[],
@@ -263,6 +263,8 @@ def main(argv=None) -> int:
                         help='Explicit custom-profile MCP config file; pair with --harness-context; --skill-dir selects skills')
     parser.add_argument('--harness-context', action='append', default=[], metavar='NAME=PATH',
                         help='Explicit custom-profile startup context file')
+    parser.add_argument('--agy-hooks', type=Path,
+                        help='Exact hooks.json for an explicit custom Antigravity profile')
     parser.add_argument('--refresh-integrations', action='store_true',
                         help='With --local-only, review all previously recorded harness profiles and skill roots')
     # Old local-update handoffs included the recorded adapter destination. Accept
@@ -285,7 +287,7 @@ def main(argv=None) -> int:
         parser.error('--approve-harness-review applies only to --local-only')
     if args.refresh_integrations and (not args.local_only or args.harness or args.skill_dir or args.stage_harnesses
                                       or args.harness_config or args.harness_context or args.harness_adapter
-                                      or args.claude_statusline or args.claude_settings):
+                                      or args.claude_statusline or args.claude_settings or args.agy_hooks):
         parser.error('--refresh-integrations requires --local-only and no explicit harness targets')
     if args.claude_settings and not args.claude_statusline:
         parser.error('--claude-settings requires --claude-statusline')
@@ -794,17 +796,29 @@ def _install(args, handoff=None):
                              'use --refresh-integrations to review the complete inventory.')
         if getattr(args, 'claude_settings', None) and 'claude' not in configs:
             raise ValueError('--claude-settings requires an explicit paired Claude profile.')
+        agy_hooks_path = getattr(args, 'agy_hooks', None)
+        if agy_hooks_path is not None:
+            if 'agy' not in configs:
+                raise ValueError('--agy-hooks requires an explicit paired Antigravity profile.')
+            agy_hooks_path = agy_hooks_path.expanduser()
+            if not agy_hooks_path.is_absolute() or '..' in agy_hooks_path.parts or agy_hooks_path.name != 'hooks.json':
+                raise ValueError('--agy-hooks requires an absolute literal path to hooks.json.')
         if staging and configs:
             raise ValueError('Choose either an inactive staging home or explicit custom destination paths, not both.')
         custom = {name: (path, contexts[name]) for name, path in configs.items()}
         if not staging:
             validate_default_profiles(name for name in args.harness if name not in custom)
-        roots = (list(recorded['skill_roots']) if refresh else
-                 [integration_home / HARNESS_PATHS[name] for name in args.harness if name not in custom]
-                 + [path.expanduser().absolute() for path in args.skill_dir])
+        roots = list(dict.fromkeys(recorded['skill_roots'] if refresh else
+                     [integration_home / HARNESS_PATHS[name] for name in args.harness if name not in custom]
+                     + [path.expanduser().absolute() for path in args.skill_dir]))
         if staging and any('..' in root.parts or not root.is_relative_to(integration_home) for root in roots):
             raise ValueError('With --stage-harnesses, every --skill-dir must be inside the inactive staging home.')
         selected_harnesses = sorted({name for name, _, _ in recorded['profiles']}) if refresh else list(args.harness)
+        agy_profiles = ([(config, context) for name, config, context in recorded['profiles'] if name == 'agy']
+                        if refresh else [custom.get('agy', tuple(integration_home / path
+                                                                 for path in INTEGRATIONS['agy'][:2]))]
+                        if 'agy' in selected_harnesses else [])
+        agy_discovery = list(dict.fromkeys(root for pair in agy_profiles for root in agy_skill_roots(*pair)))
         deferred = False
         require_stopped = bool(roots and not args.harness_stopped and not (staging and not args.skill_dir))
         if require_stopped and current() is None:
@@ -834,7 +848,8 @@ def _install(args, handoff=None):
                     return recorded_integration_plan(home, targets, ca_bundle=ca_bundle)
                 return integration_plan(home, selected_harnesses, user_home=integration_home, ca_bundle=ca_bundle,
                                         paths=custom, statusline=getattr(args, 'claude_statusline', False),
-                                        claude_settings=getattr(args, 'claude_settings', None))
+                                        claude_settings=getattr(args, 'claude_settings', None),
+                                        agy_hooks_path=agy_hooks_path)
             integrations = plan_integrations()
         except ValueError as exc:
             if current() is None:
@@ -858,6 +873,8 @@ def _install(args, handoff=None):
                 f'Next: {"local tools only; no AWS/project setup" if args.local_only else "installed maven-setup for explicit cloud selection"}',
                 'Shell profiles: unchanged',
                 'Skill roots:\n' + ('\n'.join(map(str, roots)) or '(none)'),
+                *(['Antigravity skill discovery roots (no private skills scanned or copied):\n' +
+                   '\n'.join(map(str, agy_discovery))] if agy_discovery else []),
                 *([skipped_notice] if skipped_notice else []),
                 'Original unfinished file intents to reconcile:\n' + json.dumps(pending_skills, indent=2),
                 'Preserved skill conflicts:\n' + ('\n'.join(
@@ -869,12 +886,16 @@ def _install(args, handoff=None):
                     str(path) for path, _ in retired_skills) or '(none)'),
                 f'Integration mode: {"inactive staging" if staging else "live"}',
                 'Retained legacy worker cases (no evidence changed):\n' + ('\n'.join(stopped_cases) or '(none)'),
-                'MCP, workspace guidance, skills and the standard OMP fleet extension for bound projects. '
+                'MCP, workspace guidance, public skills, the standard OMP Fleet extension and the named '
+                'Antigravity leader hook are reviewed for the selected harnesses. '
                 'No legacy turn or lifecycle hooks will be installed.',
                 'Exact MAVEN integration content (unrelated configuration preserved):\n' + ('\n'.join(
                     (f'Conflict, not changed: {change.receipt["conflict"]}' if change.receipt.get('conflict')
                      else change.retirement_review() if change.receipt.get('retired')
-                     else f'{change.path}\n{change.receipt["value"]}') for change in integrations
+                     else f'{change.path} | {change.receipt["key"]}\n{change.receipt["value"]}'
+                          + ('\nReplace the exact legacy AGY MCP bridge (restored on selective uninstall): '
+                             + str(change.receipt['restore_mcp']) if 'restore_mcp' in change.receipt
+                             and change.before != change.after else '')) for change in integrations
                     if change.receipt is not None) or '(none)'),
             ])
         if current() is None and review_files:
@@ -902,6 +923,8 @@ def _install(args, handoff=None):
                 summary += '\nKeep stopped legacy worker cases:\n' + '\n'.join(stopped_cases)
             if any(c.receipt.get('target') == 'extension' and not c.receipt.get('conflict') for c in integrations):
                 summary += '\nInstall or refresh the MAVEN fleet extension for bound OMP projects (see exact local changes).'
+            if any(c.receipt.get('target') == 'native-hook' and not c.receipt.get('conflict') for c in integrations):
+                summary += '\nInstall or refresh the named Antigravity leader hook (see exact local changes).'
             if deferred:
                 summary += '\nHarness integration has a local conflict and will be skipped; its existing files are preserved.'
             if skipped_notice:

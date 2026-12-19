@@ -15,6 +15,8 @@ from .fleet_agy_runtime import require
 
 
 _LEGACY_EVENTS = ('SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop')
+_LEGACY_MARKS = ('MAVEN_AGY_LAUNCH', 'MAVEN_AGY_SUPERVISOR', 'MAVEN_AGY_TOKEN', 'MAVEN_TEAM_DIRECTORY',
+                 'MAVEN_MCP_TEAM_DIRECTORY', 'MAVEN_MCP_TERMINAL_ID')
 _CONTEXT_ALLOW = 'mcp(maven/maven_context)'
 SETTINGS = {'enableTerminalSandbox': True, 'toolPermission': 'proceed-in-sandbox', 'artifactReviewPolicy': 'asks-for-review',
             'allowNonWorkspaceAccess': False, 'useG1Credits': False, 'modelProvider': ''}
@@ -29,6 +31,22 @@ def configuration(home):
     python, *args = _adapter(home)
     mcp = {'command': python, 'args': [*args, 'mcp'], 'tools': {'maven_context': {'eager': True}}}
     return {'mcp_config.json': {'mcpServers': {'maven': mcp}}}
+
+
+def _reviewed_server(home, entry):
+    """The reviewed shared adapter is also safe for token-bound legacy workers."""
+    from .harness import agy_server
+
+    env = entry.get('env') if isinstance(entry, dict) else None
+    if not isinstance(env, dict) or env.get('MAVEN_HOME') != str(home):
+        return False
+    ca = {'AWS_CA_BUNDLE', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE'}
+    if env.keys() != {'MAVEN_HOME'}:
+        bundle = env.get('AWS_CA_BUNDLE')
+        if (env.keys() != {'MAVEN_HOME', *ca} or not isinstance(bundle, str) or not Path(bundle).is_absolute()
+                or any(env[k] != bundle for k in ca)):
+            return False
+    return entry == agy_server(home, env)
 
 
 def _legacy_hooks(home):
@@ -60,18 +78,27 @@ def native_home():
     return home
 
 
-def _native_json(path, limit):
-    # Native directories can be 0755. Keep the files private without changing
-    # directory permissions or treating an empty first-run file as installed.
+def _native_json(path, limit, *, reviewed=None):
+    # Only exact reviewed wiring may retain native nonprivate read permissions.
+    # All other legacy files still use the original private-file contract.
     from .team_case import _regular
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
         st = os.fstat(stream.fileno())
         if not st.st_size and stat.S_ISREG(st.st_mode):
             raise ValueError('Empty agy configuration. Use tools.fleet_agy config to display the shared bridge.')
-        _regular(st)
+        native_mode = reviewed is not None and stat.S_IMODE(st.st_mode) != 0o600
+        if native_mode:
+            require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
+                    and st.st_mode & stat.S_IRUSR and not st.st_mode & 0o7133,
+                    'Preserve existing agy configuration with unsafe permissions.')
+        else:
+            _regular(st)
         data = stream.read(limit + 1)
     require(len(data) <= limit, 'Native agy configuration exceeds the read limit.')
-    return wire.decode(data)
+    value = wire.decode(data)
+    if native_mode:
+        require(reviewed(value), 'Preserve existing agy configuration that is not the exact reviewed wiring.')
+    return value
 
 
 def _profile(m):
@@ -97,13 +124,27 @@ def _wiring(m):
     workspace = Path(m['cwd']) / '.agents'
     require(not os.path.lexists(workspace) or not workspace.is_symlink() and workspace.is_dir(),
             'Preserve the redirected or malformed agy workspace configuration and defer this route.')
+    from .harness import agy_hooks
+
+    home = m['home']
     filename = 'mcp_config.json'
-    require(_native_json(config / filename, 65536) == configuration(m['home'])[filename],
+
+    def reviewed_mcp(value):
+        servers = value.get('mcpServers')
+        return (value.keys() == {'mcpServers'} and isinstance(servers, dict) and servers.keys() == {'maven'}
+                and _reviewed_server(home, servers['maven']))
+
+    mcp = _native_json(config / filename, 65536, reviewed=reviewed_mcp)
+    require(mcp == configuration(home)[filename] or reviewed_mcp(mcp),
             'The shared agy Fleet bridge does not match. Preserve existing configuration and defer this route.')
     hooks = config / 'hooks.json'
     if os.path.lexists(hooks):
-        require(_native_json(hooks, 65536) in ({}, _legacy_hooks(m['home'])),
-                'Preserve existing agy hooks; only the retired Fleet bridge is recognized.')
+        legacy, leader = _legacy_hooks(home), agy_hooks(home)
+        def reviewed_hooks(value):
+            return value in (leader, legacy | leader)
+        configured = _native_json(hooks, 65536, reviewed=reviewed_hooks)
+        require(configured in ({}, legacy) or reviewed_hooks(configured),
+                'Preserve existing agy hooks; only the retired Fleet bridge and reviewed leader hooks are recognized.')
     for path in (workspace/'mcp_config.json', workspace/'hooks.json', workspace/'plugins', config/'plugins'):
         require(not os.path.lexists(path) or (path.name == 'plugins' and path.is_dir()
                                               and not path.is_symlink() and not any(path.iterdir())),
@@ -370,9 +411,7 @@ def main():
     # Unbound personal and plain worker sessions get an empty MCP server.
     # A deny-only worker role is not a launch grant. Partial legacy markers
     # still go through the exact legacy checks, not this unbound path.
-    if op == 'mcp' and not any(k in os.environ for k in ('MAVEN_AGY_LAUNCH', 'MAVEN_AGY_SUPERVISOR',
-                                                       'MAVEN_AGY_TOKEN', 'MAVEN_TEAM_DIRECTORY',
-                                                       'MAVEN_MCP_TEAM_DIRECTORY', 'MAVEN_MCP_TERMINAL_ID')):
+    if op == 'mcp' and not any(k in os.environ for k in _LEGACY_MARKS):
         from mcp.server import MCPServer
         MCPServer('MAVEN Fleet', log_level='WARNING').run(transport='stdio')
         return

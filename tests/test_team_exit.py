@@ -240,6 +240,29 @@ class ExitTests(fixture.CaseFixture):
         self.assertEqual((result['status'], result['finished_ms'], result['exit_code']), ('finished', 123, 0))
         self.assertEqual(self.sent, [['/', 'e', 'x', 'i', 't', 'enter']])
 
+    def test_plain_narrow_agy_auto_exit_requires_exact_mode_hint_and_live_terminal(self):
+        self.plain_worker('agy')
+        self.row.update(cols=58, status={'app': 'antigravity', 'state': 'done'})
+        border = '─' * self.row['cols']
+        hint = '> Auto mode: edits & safe commands auto-approved (shi...'
+        footer = '? for shortcuts                 auto · Gemini Neon · high'
+        empty = '\n'.join((border, hint, border, footer))
+        for screen in (empty.replace(' (shi...', ' (sh...'), empty.replace(' (shi...', ' draft...'),
+                       empty.replace('auto · ', ''), empty + '\nApprove this action?'):
+            with self.subTest(screen=screen):
+                self.visible = screen
+                self.assertEqual(self.supervise(send=True)['status'], 'manual_exit_required')
+        self.visible = empty
+        for change in ({'status': {'state': 'done', 'kind': 'permission'}}, {'created_ms': 999}, {'cols': 57}):
+            with self.subTest(change=change), patch.dict(self.row, change):
+                result = self.supervise(send=True)
+                self.assertIn(result['status'], ('blocked', 'manual_exit_required'))
+        self.assertFalse(self.sent)
+        self.assertNotIn('exit_attempt', case.load_case(self.d))
+        self.finish_on_keys = True
+        self.assertEqual(self.supervise(send=True)['status'], 'finished')
+        self.assertEqual(self.sent, [[*'/exit', 'enter']])
+
     def test_plain_omp_automatic_exit_requires_empty_status_band_editor(self):
         self.plain_worker()
         editor = 'Finished answer\n\n π > ◔ GPT-6.2 Sol > Folder > S0.01 ▶─0.8%──╎──┃──500K─\n╰─'

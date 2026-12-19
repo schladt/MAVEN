@@ -10,8 +10,8 @@ from uuid import uuid4
 
 from fleet_install_fixture import install_fleet_launcher
 from tools.harness import (
-    FLEET_PATH, HARNESS_PATHS, LIFECYCLE_PATHS, TURN_PATHS, apply_integration, apply_reviewed_integration,
-    integration_plan, validate_default_profiles,
+    AGY_HOOKS, AGY_HOOK_KEY, FLEET_PATH, HARNESS_PATHS, LIFECYCLE_PATHS, TURN_PATHS,
+    apply_integration, apply_reviewed_integration, integration_plan, validate_default_profiles,
 )
 from tools.uninstall.common import read_private
 from tools.uninstall.local import MANIFEST, record_installation
@@ -143,7 +143,7 @@ class HarnessIntegrationTests(unittest.TestCase):
         self.assertEqual([c.path for c in changes if c.receipt.get('conflict')], [codex])
         self.assertEqual(codex.read_bytes(), before)
         self.assertEqual(tomllib.loads(codex.read_text())['mcp_servers']['maven']['env']['AWS_CA_BUNDLE'], str(first))
-        for name in ('omp', 'claude', 'gemini', 'copilot'):
+        for name in ('omp', 'claude', 'gemini', 'copilot', 'agy'):
             server = json.loads((self.user / HARNESS_PATHS[name][0]).read_text())['mcpServers']['maven']
             self.assertEqual(server['env']['AWS_CA_BUNDLE'], str(second))
             if name == 'omp':
@@ -153,7 +153,7 @@ class HarnessIntegrationTests(unittest.TestCase):
                 self.assertNotIn('/fixture/assignment', json.dumps(server))
                 self.assertNotIn('t123', json.dumps(server))
 
-    def test_staged_install_and_machine_removal_for_all_five_clients(self):
+    def test_staged_install_and_machine_removal_for_all_harnesses(self):
         from tools.uninstall import local
         stage = self.user / 'inactive'
         changes = integration_plan(self.home, HARNESS_PATHS, user_home=stage)
@@ -164,11 +164,21 @@ class HarnessIntegrationTests(unittest.TestCase):
         for name, (_, context, _) in HARNESS_PATHS.items():
             with self.subTest(harness=name):
                 self.assertIn('Every turn', (stage / context).read_text())
-                target = stage / TURN_PATHS[name]
-                if name == 'gemini':
-                    self.assertNotIn('hooks', json.loads(target.read_text()))
+                if name == 'agy':
+                    document = json.loads((stage / AGY_HOOKS).read_text())
+                    handler = document[AGY_HOOK_KEY]
+                    self.assertEqual(set(handler), {'SessionStart', 'PreInvocation'})
+                    for registrations in handler.values():
+                        entry, = registrations
+                        self.assertEqual(shlex.split(entry['command']), [
+                            'exec', str(self.home / 'venv/bin/python'), '-I', '-m', 'tools.fleet_agy_leader', 'hook'])
+                        self.assertEqual(entry['timeout'], 15)
                 else:
-                    self.assertFalse(target.exists())
+                    target = stage / TURN_PATHS[name]
+                    if name == 'gemini':
+                        self.assertNotIn('hooks', json.loads(target.read_text()))
+                    else:
+                        self.assertFalse(target.exists())
         extension, = [c for c in changes if c.receipt['target'] == 'extension']
         self.assertEqual(extension.path, stage / FLEET_PATH)
         self.assertIn(json.dumps(str(self.fleet)), extension.path.read_text())
@@ -182,6 +192,113 @@ class HarnessIntegrationTests(unittest.TestCase):
         for c in changes:
             self.assertFalse(c.path.exists(), c.path)
         self.assertFalse(any((self.user / path[0]).exists() for path in HARNESS_PATHS.values()))
+
+    def test_legacy_agy_bridge_upgrade_is_exact_and_restores_unowned_predecessor(self):
+        from tools.fleet_agy import _legacy_hooks, configuration
+        from tools.harness import installed_targets, recorded_integration_plan, remove_integration
+
+        config = self.user / HARNESS_PATHS['agy'][0]
+        hooks = self.user / AGY_HOOKS
+        config.parent.mkdir(parents=True)
+        old = configuration(self.home)['mcp_config.json']['mcpServers']['maven']
+        document = {'mcpServers': {'maven': {**old, 'args': [*old['args'], '--owner-edit']},
+                                   'other': {'command': '/owner/tool'}}, 'owner': 'keep'}
+        config.write_text(json.dumps(document))
+        settings = {**_legacy_hooks(self.home), 'owner-custom': {'Stop': [{'command': '/owner/hook'}]}}
+        hooks.write_text(json.dumps(settings))
+        config.chmod(0o640)
+        hooks.chmod(0o640)
+        before = config.read_bytes(), hooks.read_bytes()
+        changes = self.apply(['agy'])
+        self.assertEqual({c.path for c in changes if c.receipt.get('conflict')}, {config, hooks})
+        self.assertEqual((config.read_bytes(), hooks.read_bytes()), before)
+
+        document['mcpServers']['maven'] = old
+        config.write_text(json.dumps(document))
+        self.apply(['agy'])
+        new = json.loads(config.read_text())['mcpServers']['maven']
+        self.assertEqual(new['args'], ['-I', '-m', 'tools.fleet_agy_leader', 'mcp'])
+        self.assertEqual(new['tools'], old['tools'])
+        self.assertEqual(new['env'], {'MAVEN_HOME': str(self.home)})
+        updated_hooks = json.loads(hooks.read_text())
+        self.assertIn(AGY_HOOK_KEY, updated_hooks)
+        self.assertEqual({key: updated_hooks[key] for key in settings}, settings)
+        self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(hooks.stat().st_mode & 0o777, 0o640)
+
+        targets = installed_targets(self.home)
+        for change in recorded_integration_plan(self.home, targets, ca_bundle=self.user / 'ca.pem'):
+            apply_reviewed_integration(self.home, self.source, change)
+        for receipt in read_private(self.home / MANIFEST)['integrations']:
+            remove_integration(receipt)
+        self.assertEqual(json.loads(config.read_text()), document)
+        self.assertEqual(json.loads(hooks.read_text()), settings)
+
+    def test_agy_recorded_hook_refresh_and_uninstall_preserve_drift(self):
+        from tools.harness import installed_targets, recorded_integration_plan
+        from tools.uninstall.local import plan_machine
+        from tools.update import local_report
+
+        stage = self.user / 'stage'
+        config = stage / HARNESS_PATHS['agy'][0]
+        context = stage / HARNESS_PATHS['agy'][1]
+        custom = (self.user / 'custom/server.json', self.user / 'custom/context.md')
+        custom_hook = self.user / 'custom/native/hooks.json'
+        self.apply(['agy'], paths={'agy': custom}, agy_hooks_path=custom_hook)
+        for change in integration_plan(self.home, ['agy'], user_home=stage):
+            apply_reviewed_integration(self.home, self.source, change)
+        staged_hook = stage / AGY_HOOKS
+        target = json.loads(custom_hook.read_text())
+        target[AGY_HOOK_KEY]['enabled'] = False
+        custom_hook.write_text(json.dumps(target))
+        staged_hook.unlink()
+        targets = installed_targets(self.home)
+        self.assertEqual(targets['unresolved'], [])
+        self.assertEqual(targets['adapters'][('agy', config, context)], staged_hook)
+        self.assertEqual(targets['adapters'][('agy', *custom)], custom_hook)
+        with patch('tools.update._git', return_value={}):
+            report = local_report(self.home, self.source)
+        self.assertIn(str(staged_hook), report['integration_changes'])
+        self.assertIn(str(stage / '.agents/skills'), next(
+            item['recognized_skill_roots'] for item in report['agy_profiles'] if item['config'] == str(config)))
+        self.assertEqual([item['target'] for item in report['preserved']
+                          if item.get('component') == 'native-hook'], [str(custom_hook)])
+        for change in recorded_integration_plan(self.home, targets):
+            apply_reviewed_integration(self.home, self.source, change)
+        self.assertIn(AGY_HOOK_KEY, json.loads(staged_hook.read_text()))
+        self.assertEqual(json.loads(custom_hook.read_text()), target)
+        self.assertFalse((self.user / AGY_HOOKS).exists())
+        removal = plan_machine(self.home, offline=True)
+        self.assertTrue(any(entry['path'] == str(custom_hook) for entry in removal['retained']))
+        self.assertFalse(any(action['target'] == str(custom_hook) for action in removal['actions']))
+
+    def test_guided_agy_review_preserves_private_skill_and_unowned_identical_hook(self):
+        from tools.harness import agy_hooks
+        from tools.tui.harness import configure_harnesses
+        from tools.uninstall.local import plan_machine
+
+        (self.home / 'venv/bin/maven-mcp').touch(mode=0o755)
+        config, context, public = (self.user / name for name in HARNESS_PATHS['agy'])
+        private = self.user / '.gemini/config/skills/private/SKILL.md'
+        private.parent.mkdir(parents=True)
+        private.write_text('private skill body')
+        hooks = self.user / AGY_HOOKS
+        hooks.write_text(json.dumps(agy_hooks(self.home)))
+        ui = Mock()
+        ui.form.return_value = {'agy': True}
+        ui.review.return_value = True
+        result = configure_harnesses(ui, self.home)
+        self.assertEqual(result['status'], 'written', result)
+        self.assertEqual(result['selected'], ['agy'])
+        self.assertTrue(config.is_file())
+        self.assertTrue(context.is_file())
+        self.assertEqual(list(public.rglob('SKILL.md')), [public / 'maven/SKILL.md'])
+        self.assertEqual(private.read_text(), 'private skill body')
+        details = ui.review.call_args.kwargs['details']
+        self.assertIn(str(private.parents[1]), details)
+        self.assertNotIn('private skill body', details)
+        removal = plan_machine(self.home, offline=True)
+        self.assertFalse(any(action['target'] == str(hooks) for action in removal['actions']))
 
     def test_fleet_refresh_uses_checkout_bytes_and_preserves_an_owner_edit_on_removal(self):
         from tools.harness import installed_targets, recorded_integration_plan
@@ -331,9 +448,11 @@ class HarnessIntegrationTests(unittest.TestCase):
         roots = [inactive / p[2] for p in HARNESS_PATHS.values()]
         record_installation(self.home, self.source, [runtime], [], skill_roots=roots)
         hooks = {}
-        for name in HARNESS_PATHS:
+        for name in TURN_PATHS:
             target, receipt = self.previous_turn(name, base=inactive)
             hooks[target] = receipt['value']
+        for change in integration_plan(self.home, ['agy'], user_home=inactive, guidance='old guidance'):
+            apply_reviewed_integration(self.home, self.source, change)
         manifest = (self.home / MANIFEST).read_bytes()
         runtime_ino = runtime.stat().st_ino
         options = ['--local-only', '--home', str(self.home), '--refresh-integrations']
@@ -369,6 +488,8 @@ class HarnessIntegrationTests(unittest.TestCase):
             self.assertFalse((self.user / config).exists())
             if name == 'gemini':
                 self.assertNotIn('hooks', json.loads((inactive / config).read_text()))
+            elif name == 'agy':
+                self.assertIn(AGY_HOOK_KEY, json.loads((inactive / AGY_HOOKS).read_text()))
             else:
                 self.assertFalse((inactive / TURN_PATHS[name]).exists())
 
@@ -434,12 +555,12 @@ class HarnessIntegrationTests(unittest.TestCase):
 
     def test_cutover_removes_exact_owned_hooks_and_keeps_owner_entries(self):
         # Several clients host lifecycle, turn, MCP and/or status line in one file.
-        for name in HARNESS_PATHS:
+        for name in TURN_PATHS:
             self.legacy(name)
             self.previous_turn(name)
         changes = self.apply(HARNESS_PATHS, statusline=True)
         self.assertFalse(any(change.receipt.get('conflict') for change in changes))
-        self.assertEqual(sum(bool(c.receipt.get('retired')) for c in changes), 2 * len(HARNESS_PATHS))
+        self.assertEqual(sum(bool(c.receipt.get('retired')) for c in changes), len(TURN_PATHS) + len(LIFECYCLE_PATHS))
         manifest = read_private(self.home / MANIFEST)
         self.assertFalse(any(r['key'] in ('maven-turn', 'maven-lifecycle') for r in manifest['integrations']))
         for name in ('omp', 'copilot'):

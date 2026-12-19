@@ -70,6 +70,7 @@ def _host(call, observer, stable, route, terminal=None):
             and isinstance(result['leaders'], list) and isinstance(result['unverified'], list))
     for entry in result['leaders']:
         require(isinstance(entry, dict) and entry['machine_id'] == stable and entry['role'] == 'leader'
+                and ('harness' not in entry or entry['harness'] in ('omp', 'agy'))
                 and re.fullmatch(r't[0-9a-z]+', entry['terminal']) and launch._profile(entry['profile'])
                 and all(type(entry[k]) is int and entry[k] >= 0 for k in ('created_ms', 'pid', 'generation'))
                 and all(record_uuid(entry[k]) for k in ('project_id', 'session_id', 'instance'))
@@ -83,7 +84,8 @@ def _pin(entry):
 
 
 def _public(entry, machines, slugs):
-    return {k: entry[k] for k in ('project_id', 'machine_id', 'session_id', 'label', 'profile', 'terminal', 'created_ms')} | {
+    return {k: entry[k] for k in ('project_id', 'machine_id', 'session_id', 'label', 'profile', 'terminal',
+                                 'created_ms', 'generation', 'harness') if k in entry} | {
         'nickname': machines[entry['machine_id']]['nickname'], 'slug': slugs.get(entry['project_id']), 'pin': _pin(entry)}
 
 
@@ -233,6 +235,14 @@ def _herdr(call, target, address, prompt, *, request=None, directory=None):
         if activity['status'] != state or type(row.get('turn')) is not int or row['turn'] != activity['turn']:
             return 'blocked'
         if state == 'done' and not _quiet_done(call, target, directory, row):
+            return 'blocked'
+    if target['role'] == 'leader' and target.get('harness') == 'agy' and state == 'done':
+        from .team_exit import _empty_editor
+        if ('terminal.read' not in getattr(call, 'methods', ()) or type(row.get('turn')) is not int
+                or not _empty_editor(call, {'terminal': address, 'route': {'harness': 'agy'}}, row)):
+            return 'blocked'
+        fresh = call('terminal.get', terminal=address)
+        if any(fresh.get(key) != row.get(key) for key in ('address', 'state', 'created_ms', 'foreground', 'status', 'turn')):
             return 'blocked'
     if '/' in address:
         _connected(call, address.split('/')[0], target['machine_id'])

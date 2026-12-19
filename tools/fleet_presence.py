@@ -7,13 +7,14 @@ import sqlite3
 import subprocess
 from uuid import UUID, uuid5
 
-from . import address_local, fleet_identity, team_case as case, team_launch as launch, team_work
+from . import address_local, fleet_agy_leader, fleet_identity, team_case as case, team_launch as launch, team_work
 from .address_names import machine_id, validate_callsign
 from .address_registry import MACHINES, SLUG_MAP, _registry
 from .fleet_agy_runtime import executable as process_executable
 from .mcp.context import _enrollment
 from .memory.boundary import BoundaryError
 from .project import instance_home
+from .reconcile import select_project
 from .reconcile_records import digest, record_uuid
 from .team_revival import _caller_pid
 from .turn_memory import LocalApplication
@@ -84,26 +85,52 @@ def _profile():
 
 
 def _caller(identity):
-    require(identity['terminal'] == os.environ.get('HC_TERMINAL_ID')
-            and identity['profile'] == _profile())
-    if 'MAVEN_FLEET_PID' in os.environ or 'MAVEN_FLEET_INSTANCE' in os.environ:
-        require(str(identity['pid']) == os.environ.get('MAVEN_FLEET_PID')
-                and identity['instance'] == os.environ.get('MAVEN_FLEET_INSTANCE'))
+    require(identity['terminal'] == os.environ.get('HC_TERMINAL_ID'))
+    if identity.get('harness') != 'agy':
+        require(identity['profile'] == _profile())
+        if 'MAVEN_FLEET_PID' in os.environ or 'MAVEN_FLEET_INSTANCE' in os.environ:
+            require(str(identity['pid']) == os.environ.get('MAVEN_FLEET_PID')
+                    and identity['instance'] == os.environ.get('MAVEN_FLEET_INSTANCE'))
 
 
-def _leader_process(call, terminal, *, caller=False, registering=False):
+def native_agy_caller(call, cwd=None):
+    """Verify the actual invoking AGY root conversation without requiring a seat."""
+    proof = fleet_agy_leader.proof(call, os.environ.get('HC_TERMINAL_ID'), caller=True)
+    require(cwd is None or launch.same_cwd(cwd, proof['cwd']))
+    return proof
+
+
+def _leader_process(call, stable, terminal, *, caller=False, registering=False):
     require(isinstance(terminal, str) and re.fullmatch(r't[0-9a-z]+', terminal))
     row = call('terminal.get', terminal=terminal)
     pid, where = process(row, terminal)
-    if caller:
-        require(_caller_pid(pid) and not (row.get('labels') or {}).get('maven_assignment'))
+    if (row.get('labels') or {}).get('maven_assignment'):
+        require(not caller)
+        return None, None, None
     executable = _native_process(pid)
-    try:
-        native = fleet_identity.observe(pid)
-    except ValueError:
-        if not executable or (caller and (os.environ.get('MAVEN_FLEET_PID') or os.environ.get('MAVEN_FLEET_INSTANCE'))):
-            raise
-        native = None  # A registered native pin can still prove identity, never owner-input authority.
+    if executable and Path(executable).name == 'agy':
+        try:
+            proof = fleet_agy_leader.proof(call, terminal, caller=caller)
+        except fleet_agy_leader.MissingProof:
+            if caller:
+                raise
+            home = instance_home()
+            selected = select_project(where, home) if isinstance(where, str) and Path(where).is_absolute() else None
+            seat = selected and _registered(home, stable, selected['project_id'], proof=True)
+            if seat and seat[2] and seat[2]['terminal'] == terminal:
+                raise  # Do not hide missing proof at an enrolled terminal.
+            return None, None, None
+        require((proof['pid'], proof['created_ms'], proof['executable']) == (pid, row['created_ms'], executable))
+        native = proof | dict(harness='agy', profile='default', role='leader', requests=[])
+    else:
+        if caller:
+            require(_caller_pid(pid))
+        try:
+            native = fleet_identity.observe(pid)
+        except ValueError:
+            if not executable or (caller and (os.environ.get('MAVEN_FLEET_PID') or os.environ.get('MAVEN_FLEET_INSTANCE'))):
+                raise
+            native = None  # A registered native pin can still prove identity, never owner-input authority.
     if registering:
         require(executable and (native is None or native['role'] == 'leader'))
     if (native is not None and native['role'] != 'leader') or (not executable and native is None):
@@ -114,6 +141,8 @@ def _leader_process(call, terminal, *, caller=False, registering=False):
     require(start)
     if native:
         require(native['terminal'] == terminal and launch.same_cwd(native['cwd'], cwd))
+        if native.get('harness') == 'agy':
+            require(native['start'] == start)
     with closing(LocalApplication()) as app, app.local(cwd) as store:
         require(store.root == Path(cwd))
         project = store.project_id
@@ -127,9 +156,18 @@ def _leader_process(call, terminal, *, caller=False, registering=False):
     return observed, executable, native
 
 
-def _leader_pin(observed, executable):
-    return {k: observed[k] for k in ('cwd', 'terminal', 'created_ms', 'pid', 'start', 'binding', 'profile')} | {
+def _leader_pin(observed, executable, native):
+    pin = {k: observed[k] for k in ('cwd', 'terminal', 'created_ms', 'pid', 'start', 'binding', 'profile')} | {
         'executable': executable}
+    if native and native.get('harness') == 'agy':
+        pin.update(agy_birth=native['birth'], agy_instance=native['instance'], agy_home=native['native_home'])
+    return pin
+
+
+def _leader_gone(pin):
+    if 'agy_birth' in pin:
+        return fleet_agy_leader.process_birth(pin['pid']) != pin['agy_birth']
+    return launch._process_start(pin['pid']) != pin['start']
 
 
 def registration_proof(call, stable, cwd, project, session):
@@ -137,16 +175,16 @@ def registration_proof(call, stable, cwd, project, session):
     require(core_id(call) == stable and os.environ.get('MAVEN_ROLE') in (None, '', 'leader')
             and not os.environ.get('MAVEN_TEAM_DIRECTORY') and not os.environ.get('MAVEN_MCP_TEAM_DIRECTORY'))
     terminal = os.environ.get('HC_TERMINAL_ID')
-    observed, executable, native = _leader_process(call, terminal, caller=True, registering=True)
+    observed, executable, native = _leader_process(call, stable, terminal, caller=True, registering=True)
     require(observed and observed['project_id'] == project and launch.same_cwd(cwd, observed['cwd']))
     session = record_uuid(session)
     require(not native or native['session_id'] == session)
     _caller(native or {**observed, 'instance': None})
-    return _leader_pin(observed, executable), observed['label']
+    return _leader_pin(observed, executable, native), observed['label']
 
 
 def endpoint(call, stable, terminal, *, caller=False):
-    observed, executable, native = _leader_process(call, terminal, caller=caller)
+    observed, executable, native = _leader_process(call, stable, terminal, caller=caller)
     if not observed:
         return None
     seat = _registered(instance_home(), stable, observed['project_id'], proof=True)
@@ -154,21 +192,26 @@ def endpoint(call, stable, terminal, *, caller=False):
         return None
     session, generation, pin = seat
     require(not native or native['session_id'] == session)
+    agy = native is not None and native.get('harness') == 'agy'
+    if agy:
+        require(native['machine_id'] == stable)
     if pin is None:
-        if not native:
-            return None  # Legacy registrations require their native session challenge.
+        if not native or agy:
+            return None  # Native AGY seats need an explicit registration with the hook proof.
         instance = native['instance']
     else:
         if terminal != pin['terminal'] and not (caller and native):
             return None
         observed['profile'] = observed['profile'] or pin['profile']
         require(executable)
-        current = _leader_pin(observed, executable)
+        current = _leader_pin(observed, executable, native)
         if pin != current:
-            # An OMP reconnect can prove its original native UUID. Only that
-            # session may rebind after the previous PID incarnation is gone.
+            # Only the original native conversation can rebind, and only when
+            # its pinned process incarnation is gone. A legacy unproven AGY
+            # pin cannot authorize a refresh of the same UUID.
             require(caller and native and all(pin[k] == current[k] for k in ('binding', 'cwd', 'executable', 'profile'))
-                    and launch._process_start(pin['pid']) != pin['start'])
+                    and (not agy or pin.get('agy_home') == current['agy_home'])
+                    and _leader_gone(pin))
             _caller(native)
             address_local.refresh_leader_proof(instance_home(), stable, observed['project_id'], session, generation,
                                                previous=pin, current=current)
@@ -180,7 +223,7 @@ def endpoint(call, stable, terminal, *, caller=False):
                              instance=instance, harness=harness)
     if caller:
         _caller(native or result)
-        if native:
+        if native and not agy:
             can_exit = native.get('can_exit') is True
         else:
             from .team_exit import _empty_editor, _quiet

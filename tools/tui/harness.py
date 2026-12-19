@@ -7,7 +7,8 @@ from pathlib import Path
 
 from maven_resources import resource_path
 from tools.harness import (
-    HARNESS_PATHS, SKILL_FILES, _read, apply_reviewed_integration, integration_plan, installed_targets,
+    AGY_HOOKS, HARNESS_PATHS, SKILL_FILES, _read, agy_skill_roots, apply_reviewed_integration,
+    integration_plan, installed_targets,
     skill_cutover_plan, retire_skills, validate_default_profiles,
     launcher_permission_plan, repair_launcher_permissions,
 )
@@ -20,7 +21,7 @@ from tools.update import install_skill_bundle, pending_owned_skills
 
 
 NAMES = {'omp': 'OMP', 'claude': 'Claude Code', 'codex': 'Codex',
-         'copilot': 'Copilot', 'gemini': 'Gemini'}
+         'copilot': 'Copilot', 'gemini': 'Gemini', 'agy': 'Antigravity CLI'}
 STATUSLINE_LABEL = "Show the active MAVEN project in Claude Code's status line"
 
 
@@ -102,11 +103,20 @@ def configure_harnesses(ui, home, *, ca_bundle=None, context=''):
     recorded = installed_targets(home)
     destinations = recorded['paths']
     statusline = False
+
+    def profile_help(name):
+        config_path, context_path, skill_path = HARNESS_PATHS[name]
+        pair = destinations.get(name, (user_home / config_path, user_home / context_path))
+        skills = ', '.join(map(str, recorded['skill_roots'])) if name in destinations else user_home / skill_path
+        help_text = f'MCP: {pair[0]}\nStartup guidance: {pair[1]}\nPublic skills: {skills}'
+        if name == 'agy':
+            site = (recorded['adapters'].get((name, *pair)) if name in destinations else user_home / AGY_HOOKS)
+            help_text += f'\nNamed leader hook: {site or "see exact review"}'
+        return help_text
+
     while True:
-        fields = [Field(name, label, name in result['selected'], kind='bool', help=(
-            f'MCP: {destinations.get(name, (user_home / HARNESS_PATHS[name][0],))[0]}\n'
-            f'Startup guidance: {destinations.get(name, (None, user_home / HARNESS_PATHS[name][1]))[1]}\n'
-            f'Skills: {", ".join(map(str, recorded["skill_roots"])) if name in destinations else user_home / HARNESS_PATHS[name][2]}')) for name, label in NAMES.items()]
+        fields = [Field(name, label, name in result['selected'], kind='bool', help=profile_help(name))
+                  for name, label in NAMES.items()]
         fields.append(Field('statusline', STATUSLINE_LABEL, statusline, kind='bool', required=False, help=(
             'Applies only when Claude Code is selected. Adds an owned statusLine command to '
             f'{user_home / ".claude/settings.json"}; an existing different status line is preserved.')))
@@ -115,11 +125,12 @@ def configure_harnesses(ui, home, *, ca_bundle=None, context=''):
                                       'Recorded destinations are retained; new selections use default profiles. Differing MAVEN '
                                       'entries and unrelated files will be preserved. Exact installer-owned obsolete '
                                       'hooks are retired. The standard OMP profile includes the MAVEN fleet '
-                                      'extension for bound projects. No credentials are copied.'),
+                                      'extension for bound projects. Antigravity adds one named leader hook; '
+                                      'ordinary workers keep using their existing setup. No credentials are copied.'),
                          submit='Review selected / Skip', back=True)
         if values is None:
             return result
-        selected = [name for name in NAMES if values[name]]
+        selected = [name for name in NAMES if values.get(name)]
         result['selected'] = selected
         statusline = bool(values.get('statusline')) and 'claude' in selected
         if not selected:
@@ -199,6 +210,12 @@ def configure_harnesses(ui, home, *, ca_bundle=None, context=''):
             result.update(status='unchanged', reason='Identical local harness files preserved; no writes were needed.')
             return result
         details = []
+        if 'agy' in available:
+            roots_seen = agy_skill_roots(*destinations.get('agy', tuple(
+                user_home / path for path in HARNESS_PATHS['agy'][:2])))
+            if roots_seen:
+                details.append('Antigravity skill discovery roots (no private skills scanned or copied):\n' +
+                               '\n'.join(map(str, roots_seen)))
         visible.extend('Conflict, preserved: ' + item['target'] + ' — ' + item['reason'] for item in conflicts)
         for pending in pending_skills:
             visible.append((pending.get('disposition') or 'Resume exact journaled local file installation')
@@ -222,8 +239,11 @@ def configure_harnesses(ui, home, *, ca_bundle=None, context=''):
                 continue
             action = 'Preserve identical content' if change.before == change.after else 'Write MAVEN content'
             visible.append(f'{action} ({change.receipt["target"]}): {change.path}')
-            details.append(f'{change.path}\nExact MAVEN entry/block:\n' +
+            details.append(f'{change.path}\nExact MAVEN entry/block ({change.receipt["key"]}):\n' +
                            json.dumps(change.receipt['value'], indent=2, ensure_ascii=False))
+            if 'restore_mcp' in change.receipt and change.before != change.after:
+                visible.append('Replace the exact legacy Antigravity MCP bridge; selective uninstall restores it.')
+                details.append('Exact previous bridge:\n' + json.dumps(change.receipt['restore_mcp'], indent=2))
         for target, body, expected in skills:
             visible.append(('Update installer-owned skill: ' if expected else 'Create shipped skill: ') + str(target))
             details.append(f'{target}\n{body.decode()}')

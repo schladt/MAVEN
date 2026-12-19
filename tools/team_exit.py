@@ -252,7 +252,8 @@ def _quiet(row):
 
 
 _AGY_EDITOR_HINT = '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
-_AGY_FOOTER = re.compile(r'\? for shortcuts {2,}(?:auto · )?[^·]+ · (?:none|low|medium|high|xhigh|max)')
+_AGY_NARROW_HINT = '> Auto mode: edits & safe commands auto-approved (shi...'
+_AGY_FOOTER = re.compile(r'\? for shortcuts {2,}(?P<auto>auto · )?[^·]+ · (?:none|low|medium|high|xhigh|max)')
 _OMP_BAND = re.compile(r' π > .+ > .+ > .+─+(?:◀ ⚙\ufe0f? (?P<jobs>[0-9]+))?')
 _OMP_BACKGROUND_ROW = re.compile(r'  ⟳ \S(?:.*\S)? {2,}[0-9]\S*(?: [0-9]\S*)*')
 
@@ -265,8 +266,16 @@ def _plain_prompt(text, cols, *, agy):
         if len(lines) < 4:
             return False
         top, editor, bottom, footer = (line.rstrip(' \r') for line in lines[-4:])
-        return (len(top) == cols and len(top) >= 4 and not top.strip('─') and bottom == top
-                and editor in ('>', _AGY_EDITOR_HINT) and _AGY_FOOTER.fullmatch(footer) is not None)
+        if len(top) != cols or len(top) < 4 or top.strip('─') or bottom != top:
+            return False
+        native = _AGY_FOOTER.fullmatch(footer)
+        if not native:
+            return False
+        # The observed narrow auto-mode placeholder has one exact spelling.
+        # Never treat arbitrary clipped text (which can be a draft) as empty.
+        return (editor in ('>', _AGY_EDITOR_HINT)
+                or editor == _AGY_NARROW_HINT and native['auto'] is not None
+                and max(len(editor), len(footer)) <= len(top) < len(_AGY_EDITOR_HINT))
     # OMP's default status-band composer paints the gutter only on the first
     # editor row; any subsequent visible text follows it, not the status band.
     if len(lines) < 3:

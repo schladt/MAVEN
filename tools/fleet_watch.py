@@ -36,6 +36,15 @@ def _load(directory):
         return {}
 
 
+def watching(seat):
+    """Observe the watcher lease without creating a state directory or starting work."""
+    try:
+        with _exclusive(_directory(seat)) as available:
+            return not available
+    except FileNotFoundError:
+        return False
+
+
 def pending_notices(seat):
     """Safe projection for manual recovery, including uncertain delivery (never replay it)."""
     try:

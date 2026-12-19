@@ -496,7 +496,7 @@ with using(object()):
             self.assertFalse((user / '.omp').exists())
             config = staged / HARNESS_PATHS['omp'][0]
             self.assertEqual(json.loads(_read(config))['mcpServers']['maven']['args'][-1], str(launcher))
-            from tools.harness import SKILL_FILES, TURN_PATHS, remove_integrations
+            from tools.harness import AGY_HOOKS, AGY_HOOK_KEY, SKILL_FILES, TURN_PATHS, remove_integrations
             for name, (_, _, skill_root) in HARNESS_PATHS.items():
                 root = staged / skill_root
                 self.assertEqual(list(root.rglob('SKILL.md')), [root / 'maven/SKILL.md'])
@@ -505,14 +505,42 @@ with using(object()):
                     self.assertEqual(skill.stat().st_mode & 0o777, 0o600)
                     self.assertIsNotNone(_read(skill))
                     self.assertEqual(receipt['owned'][str(skill)], inventory(skill))
-                if name == 'gemini':  # MCP shares Gemini settings.json; never install hooks there.
-                    self.assertNotIn('hooks', json.loads(_read(staged / TURN_PATHS[name])))
+                if name == 'agy':
+                    self.assertIn(str(staged / '.gemini/skills'), review.getvalue())
+                    self.assertIn(str(staged / '.agents/skills'), review.getvalue())
+                    hook = json.loads(_read(staged / AGY_HOOKS))[AGY_HOOK_KEY]
+                    self.assertEqual(set(hook), {'SessionStart', 'PreInvocation'})
+                    self.assertFalse((user / AGY_HOOKS).exists())
                 else:
-                    self.assertFalse((staged / TURN_PATHS[name]).exists())
-                self.assertFalse((user / TURN_PATHS[name]).exists())
+                    if name == 'gemini':  # MCP shares Gemini settings.json; never install hooks there.
+                        self.assertNotIn('hooks', json.loads(_read(staged / TURN_PATHS[name])))
+                    else:
+                        self.assertFalse((staged / TURN_PATHS[name]).exists())
+                    self.assertFalse((user / TURN_PATHS[name]).exists())
             for path in {item['path'] for item in receipt['integrations']}:
                 remove_integrations([item for item in receipt['integrations'] if item['path'] == path])
                 self.assertFalse(Path(path).exists())
+
+    def test_custom_agy_hook_target_is_explicit_in_headless_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            user = Path(directory).resolve()
+            home, profile = user / 'instance', user / 'custom'
+            config, context, hooks = profile / 'server.json', profile / 'guide.md', profile / 'native/hooks.json'
+            options = ['--local-only', '--home', str(home), '--harness', 'agy',
+                       '--harness-config', f'agy={config}', '--harness-context', f'agy={context}',
+                       '--skill-dir', str(profile / 'skills')]
+            with patch.object(Path, 'home', return_value=user), patch.object(install, '_prerequisites'), \
+                    patch.object(install, '_install_command') as pip, redirect_stdout(io.StringIO()) as missing:
+                self.assertEqual(install.main(options), 1)
+                self.assertIn('supply --agy-hooks', missing.getvalue())
+                with redirect_stdout(io.StringIO()) as review:
+                    self.assertEqual(install.main([*options, '--agy-hooks', str(hooks)]), 1)
+                self.assertIn(f'{hooks} | maven-leader', review.getvalue())
+                self.assertNotIn('supply --agy-hooks', review.getvalue())
+                self.assertNotIn(str(user / '.gemini/config/hooks.json'), review.getvalue())
+                self.assertFalse(home.exists())
+                self.assertFalse(profile.exists())
+                pip.assert_not_called()
 
     def test_harness_install_and_selective_removal_preserve_unrelated_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -566,6 +594,10 @@ with using(object()):
                 if name == 'omp':
                     self.assertEqual(server['command'], '/usr/bin/env')
                     self.assertEqual(server['args'][-1], executable)
+                elif name == 'agy':
+                    self.assertEqual(server['command'], str(root / 'instance with spaces/venv/bin/python'))
+                    self.assertEqual(server['args'], ['-I', '-m', 'tools.fleet_agy_leader', 'mcp'])
+                    self.assertNotIn('HOME', server['env'])
                 else:
                     self.assertEqual(server['command'], executable)
                     self.assertEqual(server['args'], [])

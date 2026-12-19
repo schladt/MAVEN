@@ -611,6 +611,20 @@ class FleetDispatchTests(TestCase):
             self.dispatch(request, origin='owner')
         self.spawn.assert_not_called()
 
+    def test_native_pairings_apply_one_project_binding_guard_before_settings_or_launch(self):
+        self.plain_settings()
+        original = self.seat['binding']
+        for harness in ('omp', 'agy'):
+            with self.subTest(leader=harness), patch.dict(self.seat, harness=harness, binding='0' * 64):
+                with self.assertRaisesRegex(team_case.TeamInputError, 'exact project root and binding'):
+                    self.call('settings')
+                with self.assertRaisesRegex(team_case.TeamInputError, 'exact project root and binding'):
+                    self.call('dispatch', '--request', uid(), '--origin', 'explicit',
+                              data={'workers': [dict(key='check', title='Verify fixture', brief='Inspect fixture.')]})
+        self.assertEqual(self.seat['binding'], original)
+        self.assertFalse(self.call('queue')['pending'])
+        self.spawn.assert_not_called()
+
     def test_durable_request_conflict_and_followup_preserve_one_assignment(self):
         request, followup = uid(), uid()
         self.seat['requests'].append(request)

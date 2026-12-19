@@ -196,7 +196,7 @@ def _git(checkout: Path) -> dict:
 
 def local_report(home: Path, checkout: Path) -> dict:
     """Compare the installed software and installer-owned harness skills with the checkout."""
-    from tools.harness import installed_targets, recorded_integration_plan, skill_bodies, skill_cutover_plan
+    from tools.harness import agy_skill_roots, installed_targets, recorded_integration_plan, skill_bodies, skill_cutover_plan
     home, checkout = Path(home), Path(checkout)
     if not (checkout / 'install.py').is_file() or not (checkout / 'pyproject.toml').is_file():
         raise ValueError(f'Not a MAVEN checkout (install.py and pyproject.toml required): {checkout}')
@@ -249,6 +249,11 @@ def local_report(home: Path, checkout: Path) -> dict:
             'integrity_failures': integrity_failures,
             'skills': {'stale': stale, 'missing': missing, 'retire': [str(path) for path, _ in retired]},
             'harnesses': harnesses, 'integration_changes': changed_integrations, 'preserved': conflicts,
+            'agy_profiles': [
+                {'config': str(config), 'context': str(context),
+                 'hooks': str(hooks) if (hooks := targets['adapters'].get((name, config, context))) else None,
+                 'recognized_skill_roots': list(map(str, agy_skill_roots(config, context)))}
+                for name, config, context in targets['profiles'] if name == 'agy'],
             'integration_inventory': [
                 {'harness': c.receipt.get('harness'), 'component': c.receipt.get('target'), 'target': str(c.path),
                  'status': ('conflict' if c.receipt.get('conflict') else 'retire' if c.receipt.get('retired') else

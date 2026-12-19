@@ -25,6 +25,7 @@ HARNESS_PATHS = {
     'codex': ('.codex/config.toml', '.codex/AGENTS.md', '.agents/skills'),
     'copilot': ('.copilot/mcp-config.json', '.copilot/copilot-instructions.md', '.copilot/skills'),
     'gemini': ('.gemini/settings.json', '.gemini/GEMINI.md', '.gemini/skills'),
+    'agy': ('.gemini/config/mcp_config.json', '.gemini/AGENTS.md', '.agents/skills'),
 }
 SKILL_FILES = ('maven/SKILL.md', 'maven/references/project.md', 'maven/references/reconcile.md',
                'maven/references/secrets.md', 'maven/references/update.md',
@@ -37,6 +38,8 @@ _SKILL_SUFFIXES = tuple(Path(name) for name in SKILL_FILES) + tuple(
 FLEET_PATH = '.omp/agent/extensions/maven-fleet.js'
 FLEET_BIN = 'venv/bin/maven-fleet'
 CLAUDE_SETTINGS = '.claude/settings.json'
+AGY_HOOKS = '.gemini/config/hooks.json'
+AGY_HOOK_KEY = 'maven-leader'
 LIFECYCLE_PATHS = {
     'omp': '.omp/agent/extensions/maven-lifecycle.js',
     'claude': CLAUDE_SETTINGS,
@@ -82,11 +85,48 @@ def validate_default_profiles(harnesses) -> None:
         'codex': ('CODEX_HOME',),
         'copilot': ('COPILOT_HOME',),
         'gemini': ('GEMINI_CLI_HOME',),
+        'agy': (),
     }
     for name in harnesses:
         if any(os.environ.get(key) for key in overrides[name]):
             raise ValueError(f'{name} configuration override is set; select its explicit '
                              '--harness-config, --harness-context and --skill-dir, or stage first.')
+
+
+def _agy_command(home, mode):
+    return [str(Path(home) / 'venv/bin/python'), '-I', '-m', 'tools.fleet_agy_leader', mode]
+
+
+def agy_server(home, environment=None):
+    """Render the native server; inherit Antigravity's HOME for profile selection."""
+    command, *args = _agy_command(home, 'mcp')
+    return {'command': command, 'args': args, 'tools': {'maven_context': {'eager': True}},
+            'env': dict(environment) if environment is not None else {'MAVEN_HOME': str(home)}}
+
+
+def agy_hooks(home):
+    """Render only MAVEN's top-level named native hook, not a replacement document."""
+    command = 'exec ' + shlex.join(_agy_command(home, 'hook'))
+    return {AGY_HOOK_KEY: {event: [{'type': 'command', 'command': command, 'timeout': 15}]
+                          for event in ('SessionStart', 'PreInvocation')}}
+
+
+def _agy_profile_base(config, context):
+    suffix = Path(HARNESS_PATHS['agy'][0]).parts
+    if config.parts[-len(suffix):] == suffix:
+        base = config.parents[len(suffix) - 1]
+        if context == base / HARNESS_PATHS['agy'][1]:
+            return base
+    return None
+
+
+def agy_skill_roots(config, context):
+    """Report native skill discovery paths without scanning or copying their contents."""
+    base = _agy_profile_base(config, context)
+    if base is None:
+        return []
+    return [base / name for name in ('.gemini/antigravity-cli/skills', '.gemini/skills',
+                                     '.gemini/config/skills', HARNESS_PATHS['agy'][2])]
 
 
 def skill_root(target: Path) -> Path | None:
@@ -518,23 +558,30 @@ def installed_targets(home: Path) -> dict:
         valid_profile = (harness in HARNESS_PATHS and isinstance(profile, list) and len(profile) == 2
                          and all(isinstance(p, str) and Path(p).is_absolute() and '..' not in Path(p).parts
                                  for p in profile))
-        if valid_profile and (role == 'adapter' or role == 'config' and str(path) == profile[0]
+        native_hook = (valid_profile and harness == 'agy' and role == 'native-hook'
+                       and path.is_absolute() and '..' not in path.parts and path.name == 'hooks.json'
+                       and item['format'] == 'json-setting' and item['key'] == AGY_HOOK_KEY)
+        if valid_profile and (role == 'adapter' or native_hook or role == 'config' and str(path) == profile[0]
                               or role == 'context' and str(path) == profile[1]):
             config, context = map(Path, profile)
             known_profiles.add((harness, config, context))
             slots = destinations.setdefault(harness, {'config': set(), 'context': set()})
             slots['config'].add(config)
             slots['context'].add(context)
-            target = path if role == 'adapter' else Path(item['adapter_path']) if item.get('adapter_path') else None
+            target = path if role == 'adapter' or native_hook else Path(item['adapter_path']) if item.get('adapter_path') else None
             if target is not None:
                 adapter_sites.setdefault((harness, config, context), set()).add(target)
+        if item.get('key') == AGY_HOOK_KEY:
+            if not native_hook:
+                unresolved.append(str(path))
+            continue
         if item.get('key') == 'maven-fleet':
             if not (valid_profile and harness == 'omp' and role == 'extension' and item['format'] == 'file'
                     and path == _fleet_path(*map(Path, profile))):
                 unresolved.append(str(path))
             continue
         if item.get('key') == 'maven-turn':
-            if valid_profile and role == 'adapter':
+            if valid_profile and role == 'adapter' and harness in TURN_PATHS:
                 retired.append((harness, item))
             else:
                 unresolved.append(str(path))
@@ -544,7 +591,7 @@ def installed_targets(home: Path) -> dict:
                 matches = [name for name, suffix in LIFECYCLE_PATHS.items()
                            if path.parts[-len(Path(suffix).parts):] == Path(suffix).parts]
                 harness = matches[0] if len(matches) == 1 else None
-            if harness is not None:
+            if harness in LIFECYCLE_PATHS:
                 retired.append((harness, item))
             else:
                 unresolved.append(str(path))
@@ -613,7 +660,8 @@ def _conflict(path, error, harness, target, key='maven'):
 def integration_plan(home: Path, harnesses, *, user_home: Path | None = None,
                      ca_bundle: Path | None = None, paths=None, statusline: bool = False,
                      guidance: str | None = None, claude_settings: Path | None = None, recorded=None,
-                     fleet_template: Path | None = None, verify_launcher=False) -> list[Change]:
+                     fleet_template: Path | None = None, verify_launcher=False,
+                     agy_hooks_path: Path | None = None) -> list[Change]:
     """Plan independent harness targets; conflicts never suppress safe optional targets."""
     home = Path(home).expanduser().absolute()
     user_home = (user_home or Path.home()).expanduser().absolute()
@@ -652,6 +700,22 @@ def integration_plan(home: Path, harnesses, *, user_home: Path | None = None,
     fleet = _fleet_path(*profiles['omp']) if 'omp' in profiles else None
     if fleet is not None:
         destinations.append(fleet)
+    agy_site = None
+    agy_error = None
+    if 'agy' in profiles:
+        pair = profiles['agy']
+        native_base = _agy_profile_base(*pair)
+        pin = ('agy', *pair)
+        pinned = recorded['adapters'].get(pin)
+        agy_site = Path(agy_hooks_path) if agy_hooks_path is not None else (
+            pinned or (native_base / AGY_HOOKS if native_base is not None else None))
+        if pin in recorded['adapters'] and (pinned is None or agy_site != pinned):
+            agy_error = 'AGY hook target differs from recorded ownership; preserve the recorded profile.'
+        elif (agy_site is None or not agy_site.is_absolute() or '..' in agy_site.parts
+              or agy_site.name != 'hooks.json'):
+            agy_error = 'Custom AGY profile: supply --agy-hooks /absolute/path/to/hooks.json.'
+        if agy_site is not None:
+            destinations.append(agy_site)
     for harness, (config, context) in profiles.items():
         for role, path in (('config', config), ('context', context)):
             try:
@@ -686,6 +750,21 @@ def integration_plan(home: Path, harnesses, *, user_home: Path | None = None,
             changes.append(_fleet_change(home, fleet, profiles['omp'], receipts, fleet_template))
         except (OSError, ValueError) as error:
             changes.append(_conflict(fleet, error, 'omp', 'extension', 'maven-fleet'))
+    if 'agy' in profiles:
+        pair = profiles['agy']
+        try:
+            if agy_error:
+                raise ValueError(agy_error)
+            if destinations.count(agy_site) != 1:
+                raise ValueError('AGY hook file overlaps a configuration or context file.')
+            if any(c.path == pair[0] and c.receipt.get('conflict') for c in changes):
+                raise ValueError('Resolve the AGY MAVEN server conflict before installing the native hook.')
+            change = _agy_hook_change(home, agy_site, pair, receipts)
+            if change.before != change.after:
+                _require_unshared(home, agy_site)
+            changes.append(change)
+        except (OSError, ValueError) as error:
+            changes.append(_conflict(agy_site or pair[0], error, 'agy', 'native-hook', AGY_HOOK_KEY))
     if statusline:
         if 'claude' not in harnesses:
             raise ValueError('The MAVEN status line is a Claude Code option; select the claude harness.')
@@ -703,7 +782,7 @@ def integration_plan(home: Path, harnesses, *, user_home: Path | None = None,
                 raise ValueError('Custom Claude profile: supply --claude-settings /absolute/path/to/settings.json.')
             change = _statusline_change(home, target)
             if target in destinations:
-                raise ValueError('Status line target overlaps a configuration or context file.')
+                raise ValueError('Status line target overlaps a configuration, context or hook file.')
             if change.before != change.after:
                 _require_unshared(home, target)
             change.receipt.update(harness='claude', target='statusline', profile=list(map(str, pair)))
@@ -722,6 +801,8 @@ def integration_plan(home: Path, harnesses, *, user_home: Path | None = None,
             if receipt['profile'] != list(map(str, pair)):
                 continue
         else:
+            if harness not in LIFECYCLE_PATHS:
+                continue
             base = baselines[harness]
             site = recorded['adapters'].get((harness, *pair))
             if not (base and target == base / LIFECYCLE_PATHS[harness] or site and
@@ -733,6 +814,8 @@ def integration_plan(home: Path, harnesses, *, user_home: Path | None = None,
         if not item.get('conflict') and item.get('target') in ('config', 'context'):
             name = item['harness']
             item['profile'] = list(map(str, profiles[name]))
+            if name == 'agy' and agy_site is not None and not agy_error and destinations.count(agy_site) == 1:
+                item['adapter_path'] = str(agy_site)
     return changes
 
 
@@ -784,10 +867,9 @@ def recorded_integration_plan(home, targets, *, ca_bundle=None, guidance=None, f
         pair = (config, context)
         planned = integration_plan(home, [name], paths={name: pair}, ca_bundle=ca_bundle,
                                    guidance=guidance, recorded=profiles_only, fleet_template=fleet_template)
-        for change in planned:
-            if change.path in used:
-                overlap.add(change.path)
-            used.add(change.path)
+        planned_paths = {change.path for change in planned}
+        overlap.update(used & planned_paths)
+        used.update(planned_paths)
         changes.extend(planned)
     if overlap:
         changes = [_conflict(c.path, 'Overlapping recorded profiles; target preserved.', c.receipt['harness'],
@@ -854,7 +936,9 @@ def _require_unshared(home, path):
 
 def _mcp_change(home, harness, path, ca_bundle, receipts):
     """Carry only the previously reviewed corporate CA, never ambient credentials."""
-    environment = {'MAVEN_HOME': str(home), 'HOME': str(Path.home())}
+    environment = {'MAVEN_HOME': str(home)}
+    if harness != 'agy':
+        environment['HOME'] = str(Path.home())
     ca_keys = ('AWS_CA_BUNDLE', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE')
     text = receipts.get((str(path), 'text-block', 'maven'))
     entry = receipts.get((str(path), 'json-entry', 'maven'))
@@ -889,6 +973,8 @@ def _mcp_change(home, harness, path, ca_bundle, receipts):
         server = {**launcher, 'args': [role, *selectors, entrypoint]}
     elif harness == 'copilot':
         server.update(type='local', tools=['*'])
+    elif harness == 'agy':
+        server = agy_server(home, environment)
     if harness == 'codex':
         body = '[mcp_servers.maven]\ncommand = ' + json.dumps(server['command'], ensure_ascii=False)
         body += '\nargs = []\nenv = { ' + ', '.join(
@@ -898,19 +984,53 @@ def _mcp_change(home, harness, path, ca_bundle, receipts):
     value = _json(before)
     created_container = 'mcpServers' not in value
     servers = value.setdefault('mcpServers', {})
-    if entry and servers.get('maven') != entry['value']:
-        raise ValueError(f'Installer-owned MAVEN MCP entry missing or modified; preserved: {path}')
+    current = servers.get('maven')
     receipt = {'path': str(path), 'format': 'json-entry', 'key': 'maven',
                'value': server, 'created': before is None, 'created_container': created_container}
+    legacy = False
+    if harness == 'agy' and 'maven' in servers:
+        from tools.fleet_agy import configuration
+        legacy = current == configuration(home)['mcp_config.json']['mcpServers']['maven']
+    if entry and current != entry['value'] and not (legacy and entry.get('restore_mcp') == current):
+        raise ValueError(f'Installer-owned MAVEN MCP entry missing or modified; preserved: {path}')
     if 'maven' in servers:
-        if servers['maven'] == server:
+        if current == server:
             return Change(path, before, before, {**receipt, 'owned': False})
-        if not (entry and entry.get('owned', True) and any(
-                entry['value'] == {**known, 'env': previous_env} for known in (server, *predecessors))):
+        if legacy:
+            if not entry:
+                # The unowned predecessor was installed separately. Restore it
+                # on selective uninstall, but only while the new value is exact.
+                receipt['restore_mcp'] = current
+        elif not (entry and any(entry['value'] == {**known, 'env': previous_env}
+                                for known in (server, *predecessors))):
             raise ValueError(f'Existing MAVEN MCP entry differs; preserved: {path}')
-        receipt.update(created=entry.get('created', False), created_container=entry.get('created_container', False))
+        if entry:
+            receipt.update(created=entry.get('created', False), created_container=entry.get('created_container', False))
+            if 'restore_mcp' in entry:
+                receipt['restore_mcp'] = entry['restore_mcp']
     servers['maven'] = server
     return Change(path, before, _encode(value), receipt)
+
+
+def _agy_hook_change(home, path, pair, receipts):
+    before = _read(path)
+    document = _json(before)
+    hook = agy_hooks(home)[AGY_HOOK_KEY]
+    prior = receipts.get((str(path), 'json-setting', AGY_HOOK_KEY))
+    current = document.get(AGY_HOOK_KEY)
+    if prior and (prior.get('profile') != list(map(str, pair))
+                  or AGY_HOOK_KEY in document and current != prior['value']):
+        raise ValueError(f'Installer-owned AGY hook moved profiles or was modified; preserved: {path}')
+    receipt = {'path': str(path), 'format': 'json-setting', 'key': AGY_HOOK_KEY, 'value': hook,
+               'created': prior['created'] if prior else before is None,
+               'harness': 'agy', 'target': 'native-hook', 'profile': list(map(str, pair))}
+    if AGY_HOOK_KEY in document:
+        if current == hook:
+            return Change(path, before, before, {**receipt, 'owned': bool(prior)})
+        if not prior:
+            raise ValueError(f'Existing unowned AGY {AGY_HOOK_KEY} hook preserved: {path}')
+    document[AGY_HOOK_KEY] = hook
+    return Change(path, before, _encode(document), receipt)
 
 
 def _statusline_change(home: Path, path: Path) -> Change:
@@ -1040,7 +1160,14 @@ def _removal_bytes(receipt, before):
         entries = document.get('mcpServers', {}) if receipt['format'] == 'json-entry' else document
         if receipt['key'] not in entries:
             return None
-        if entries[receipt['key']] != receipt['value']:
+        current = entries[receipt['key']]
+        if 'restore_mcp' in receipt:
+            if current == receipt['restore_mcp']:
+                return None
+            if current == receipt['value']:
+                entries[receipt['key']] = receipt['restore_mcp']
+                return _encode(document)
+        if current != receipt['value']:
             label = 'MCP' if receipt['format'] == 'json-entry' else receipt['key']
             raise ValueError(f'Modified MAVEN {label} entry preserved: {path}')
         del entries[receipt['key']]

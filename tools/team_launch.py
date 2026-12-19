@@ -580,6 +580,8 @@ def _launch_leader(call, m, *, spawning=False, managed=False):
             or staged and (staged['session_id'], staged.get('generation', 0)) != seat):
         raise TeamInputError('Use the original registered leader and seat generation. Do not start a replacement worker.')
     leader = endpoint(call, machine, os.environ.get('HC_TERMINAL_ID'), caller=True)
+    if spawning and not managed and leader and leader.get('harness') == 'agy':
+        raise TeamInputError('Stage and approve a native AGY leader plan, then dispatch it; do not use legacy spawn.')
     if (not leader or (leader['session_id'], leader['generation']) != seat or leader['project_id'] != project
             or leader['cwd'] != m['cwd'] or original and leader['profile'] != m['profile']
             or not original and staged and leader['profile'] != staged['profile']):

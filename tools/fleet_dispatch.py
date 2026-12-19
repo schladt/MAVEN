@@ -114,6 +114,13 @@ def _input(*, revise=False):
 def _leader(args):
     if team_policy.is_worker() or os.environ.get('MAVEN_TEAM_DIRECTORY') or os.environ.get('MAVEN_MCP_TEAM_DIRECTORY'):
         raise TeamInputError('Dispatch from the registered project leader, not a worker.')
+    if getattr(args, 'owner', False):
+        from .fleet_leader import owner_seat
+        if not args.terminal or getattr(args, 'operator', False) or args.command == 'settings' and not args.plain:
+            raise TeamInputError('Use --owner with the exact AGY --terminal and native --plain settings.')
+        return owner_seat(args)
+    if getattr(args, 'terminal', None):
+        raise TeamInputError('Use --terminal only with explicit local owner settings.')
     seat = fleet_routes.current_leader()
     if (seat['role'] != 'leader' or record_uuid(args.session) != seat['session_id']
             or str(team_case._canonical(args.cwd)) != seat['cwd']
@@ -122,6 +129,9 @@ def _leader(args):
     if (args.command in ('intake', 'revise') or args.command == 'dispatch' and args.origin == 'owner') and args.request not in seat['requests']:
         raise TeamInputError('Use the request ID of the current owner input in this leader.')
     operator = getattr(args, 'operator', False)
+    if seat.get('harness') == 'agy' and (args.command == 'settings' and args.preset is not None
+                                        or args.command == 'permissions' and args.set):
+        raise TeamInputError('Change native AGY worker settings from the private owner UI or shell with --owner.')
     if operator or args.command == 'permissions' and args.set:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             raise TeamInputError('Change worker permissions or the saved choice from the registered leader’s interactive terminal.')
@@ -1211,13 +1221,26 @@ def recover_for_watch(seat, *, send=False):
 
 
 def _run(args):
-    data = _input(revise=args.command == 'revise') if args.command in ('dispatch', 'revise') else None
+    approved = getattr(args, 'approved_plan', False)
+    data = _input(revise=args.command == 'revise') if args.command in ('dispatch', 'revise', 'stage-plan') and not approved else None
     seat = _leader(args)
     with closing(LocalApplication()) as app, closing(_open(app.home)) as db:
         fleet = _Fleet(db, app, seat)
         if args.command == 'intake':
             return fleet.intake(args)
+        if args.command == 'stage-plan':
+            from .fleet_intent import stage
+            if 'workers' not in data:
+                raise TeamInputError('Stage one complete sanitized workers plan.')
+            return stage(fleet, args.request, data)
         if args.command == 'dispatch':
+            if seat.get('harness') == 'agy':
+                if not approved or args.origin != 'explicit' or args.configured is not None:
+                    raise TeamInputError('Stage the native plan and obtain explicit owner approval before dispatch.')
+                from .fleet_intent import approved_plan
+                data, args.configured = approved_plan(fleet, args.request)
+            elif approved:
+                raise TeamInputError('Only the verified native AGY leader may dispatch this approved plan.')
             if 'workers' in data or (saved := fleet._settings()[0]) and 'proof' not in saved:
                 plan = data if 'workers' in data else {'workers': [dict(key='work', **data)]}
                 repeated = fleet.submit_batch(args, plan)
@@ -1263,6 +1286,7 @@ def register(commands):
     for name, description in (
         ('intake', 'reserve a marked request for the native leader, without storing the prompt or launching'),
         ('dispatch', 'dispatch a sanitized workers plan from this registered leader'),
+        ('stage-plan', 'stage a native AGY leader plan for private owner review; never dispatch'),
         ('settings', 'inspect or save the worker selected in the native /fleet dialog'),
         ('permissions', 'inspect or explicitly set the local AGY permission preset across projects'),
         ('select', 'commit one choice from the active native Fleet picker'),
@@ -1282,11 +1306,15 @@ def register(commands):
             source = parser.add_mutually_exclusive_group(required=True)
             source.add_argument('--prompt-digest')
             source.add_argument('--assignment')
-        elif name == 'dispatch':
+        elif name in ('dispatch', 'stage-plan'):
             parser.add_argument('--request', required=True, help='stable UUID for this request')
-            parser.add_argument('--origin', choices=('explicit', 'owner'), default='explicit')
-            parser.add_argument('--configured', type=int, help='require this exact saved worker revision')
+            if name == 'dispatch':
+                parser.add_argument('--origin', choices=('explicit', 'owner'), default='explicit')
+                parser.add_argument('--configured', type=int, help='require this exact saved worker revision')
+                parser.add_argument('--approved-plan', action='store_true', help='use the exact approved AGY plan, not stdin')
         elif name == 'settings':
+            parser.add_argument('--owner', action='store_true', help='explicit choice from a local owner shell or dashboard')
+            parser.add_argument('--terminal', help='exact local AGY leader terminal for --owner')
             parser.add_argument('--harness', choices=('omp', 'agy'))
             parser.add_argument('--revision', type=int)
             parser.add_argument('--preset')
@@ -1294,6 +1322,8 @@ def register(commands):
             parser.add_argument('--operator', action='store_true', help='select only from the registered leader’s interactive tty')
             parser.add_argument('--permissions', choices=('safe', 'auto', 'yolo'))
         elif name == 'permissions':
+            parser.add_argument('--owner', action='store_true', help='explicit choice from a local owner shell or dashboard')
+            parser.add_argument('--terminal', help='exact local AGY leader terminal for --owner')
             parser.add_argument('--set', choices=('safe', 'auto', 'yolo'))
         elif name in ('select', 'cancel', 'revise'):
             parser.add_argument('--request', required=True)

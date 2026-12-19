@@ -8,7 +8,7 @@ so client PATH differences cannot select another installation. Do not put creden
 in MCP configuration. Preserve unrelated entries and use the selected profile/custom
 destination. No public endpoint, listening port or mandatory OMP plugin is needed.
 
-All five clients use one standing instruction and the same [MAVEN skill](../maven_resources/templates/skills/maven/SKILL.md) for ordinary memory. [MAVEN Fleet](../maven_resources/templates/skills/maven/references/team.md) requires the reviewed omp extension and Herdr. Only a registered interactive leader routes owner work; ordinary memory remains available without either. Restart omp after a reviewed upgrade. Use `/fleet` to refresh a newly registered seat. The local proof socket answers identity challenges only; it cannot accept commands. Agent notices must be labelled: terminal typing alone does not prove a person's identity or approval.
+All six clients use one standing instruction and the same [MAVEN skill](../maven_resources/templates/skills/maven/SKILL.md) for ordinary memory. [MAVEN Fleet](../maven_resources/templates/skills/maven/references/team.md) supports native OMP and Antigravity CLI leaders in Herdr. Only a registered interactive leader routes owner work; ordinary memory remains available without registering. Restart or resume the affected native client after a reviewed upgrade. Agent notices are labelled: terminal typing alone does not prove a person's identity or approval.
 
 | Client | MCP config | Standing instruction |
 | --- | --- | --- |
@@ -17,6 +17,7 @@ All five clients use one standing instruction and the same [MAVEN skill](../mave
 | Codex | `~/.codex/config.toml` | `AGENTS.override.md` or `AGENTS.md` |
 | Copilot CLI | `~/.copilot/mcp-config.json` | `copilot-instructions.md` |
 | Gemini CLI | `~/.gemini/settings.json` | `GEMINI.md` or selected custom context |
+| Antigravity CLI (`agy`) | `~/.gemini/config/mcp_config.json` | `~/.gemini/AGENTS.md` |
 
 The agent loads local context once, reuses it, saves qualifying changes before replying and reports the result on one line in the answer. No fresh MAVEN call is needed on a retained, unchanged turn. A resumed conversation without that context must load it again. Preferences can be stale until refresh; writes still require the current local token. This is guidance, not an audit of file activity or a guarantee that a model follows instructions.
 
@@ -39,12 +40,25 @@ The standard OMP profile includes `~/.omp/agent/extensions/maven-fleet.js`. The 
 does not guess an extension directory for a custom profile. The OMP server uses the
 selected installation's executable and expands the role, assignment directory and Herdr
 terminal for each launch, so a worker does not borrow a leader's MCP connection. Keep
-the generated arguments intact. The [agy worker bridge](fleet-agy.md) ships in the same
-installation but requires separate owner configuration; selecting Gemini CLI does not
-configure agy. Fleet requires `hc`, `herdr-app` and `omp` on the appropriate host;
-an agy worker uses `agy` instead of `omp` there. Ordinary memory needs none of these.
+the generated arguments intact. `--harness agy` reviews the native MCP, standing
+guidance and exact `maven-leader` hook in `~/.gemini/config/hooks.json`; selecting
+Gemini CLI does not configure Antigravity. Use `--agy-hooks ABSOLUTE_PATH` for a
+custom layout if it cannot be derived. Keep native permissions and AGY workspace
+trust unchanged. AGY CLI 1.5.22 or later is required for native root conversation
+proof. Both leaders use the same Herdr queue, watcher and exit safeguards. The
+[legacy AGY worker bridge](fleet-agy.md) remains for historical cases only.
+Ordinary memory needs no Herdr or Fleet registration.
 To change corporate trust for a recorded integration, supply `--ca-bundle` during the
 reviewed update. An AWS-only override is not a general harness trust setting.
+
+The AGY public skill uses `~/.agents/skills` by default. Keep existing private
+skills in their approved native discovery roots; the public installer neither
+copies nor synchronizes them. Inspect `/skills` in AGY to confirm what it loads.
+`maven-fleet integration-status [--harness omp|agy]` checks recorded ownership,
+expected bytes, launcher integrity and skill discovery paths offline. A second
+public `maven` skill in another known AGY root requires review, not automatic
+cleanup. The command does not launch either client, check cloud/catalog versions,
+or prove that the active client reloaded its configuration.
 
 Codex integration uses an existing nonempty `AGENTS.override.md` when present,
 otherwise `AGENTS.md`. If Gemini's custom `context.fileName` excludes `GEMINI.md`,
