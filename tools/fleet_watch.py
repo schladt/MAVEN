@@ -126,12 +126,15 @@ def _quiet_input(call, seat):
             or not team_launch.same_cwd(cwd, seat['cwd']) or team_launch._process_start(pid) != seat['start']
             or word not in ('idle', 'done') or state.get('kind') or 'terminal.send' not in call.methods):
         return None
-    # Herdr offers an atomic status guard for `idle`, not `done`. Native
-    # interactive turns normally settle at `done`; require a positive empty
-    # composer and recheck this turn. Unforced send protects drafts/dialogs.
-    if word == 'done' and (type(row.get('turn')) is not int or 'terminal.read' not in call.methods
-                           or not team_exit._empty_editor(call, {'terminal': address, 'route': {
-                               'harness': seat.get('harness', 'omp')}}, row)):
+    # A freshly verified OMP leader can attest to the editor directly, even
+    # with inline suggestions and widgets. A negative answer always wins.
+    if word == 'done' and type(row.get('turn')) is not int:
+        return None
+    if 'can_receive' in seat:
+        if seat['can_receive'] is not True:
+            return None
+    elif word == 'done' and ('terminal.read' not in call.methods or not team_exit._empty_editor(
+            call, {'terminal': address, 'route': {'harness': seat.get('harness', 'omp')}}, row)):
         return None
     return word, row.get('turn')
 
@@ -142,7 +145,8 @@ def _deliver(directory, seat, receipts):
     if not pending:
         return
     with team_launch._core(seat['machine_id']) as call:
-        if _verify(call, seat)['can_exit'] is not True or not (quiet := _quiet_input(call, seat)):
+        fresh = _verify(call, seat)
+        if fresh['can_exit'] is not True or not (quiet := _quiet_input(call, fresh)):
             return
         address = seat['terminal']
         body = ('Verified Fleet worker changes: ' + ', '.join(f'{assignment}: {receipts[assignment]["status"]}'
@@ -155,7 +159,8 @@ def _deliver(directory, seat, receipts):
             receipts[assignment]['delivery'] = 'unknown'
         team_case.private_write(directory, _FILE, receipts)
         try:
-            if _verify(call, seat)['can_exit'] is not True or _quiet_input(call, seat) != quiet:
+            fresh = _verify(call, seat)
+            if fresh['can_exit'] is not True or _quiet_input(call, fresh) != quiet:
                 delivery = 'pending'
             else:
                 guard = {'if': 'idle'} if quiet[0] == 'idle' else {}

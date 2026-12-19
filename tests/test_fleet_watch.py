@@ -87,6 +87,20 @@ class WatchTest(unittest.TestCase):
         self.assertIn(self.assignment, prompt['text'])
         self.assertEqual(watch.pending_notices(self.seat), [])
 
+    def test_leader_widgets_are_not_input_and_a_new_draft_stops_delivery(self):
+        self.screen = '                         MAVEN: Show my personal dashboard\n π > model > project > cost ───\n╰─\n⇄ peer-1 peer-2 +35'
+        self.seat.update(harness='omp', can_receive=True)
+        blocked = self.result(terminal_status='blocked')
+        for state in ('idle', 'done'):
+            self.row['status']['state'] = state
+            with patch.object(watch.fleet_presence, 'sender', side_effect=[
+                    self.seat.copy(), self.seat | {'can_receive': False}]):
+                self.observe(blocked)
+            self.assertFalse(self.sent)
+        self.observe(blocked)
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(self.sent[0]['force'])
+
     def test_real_wake_from_native_done_uses_exact_empty_composer_and_never_forces(self):
         self.row['status']['state'] = 'done'
         blocked = self.result(terminal_status='blocked')

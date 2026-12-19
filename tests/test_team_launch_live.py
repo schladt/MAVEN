@@ -261,6 +261,12 @@ class LiveSmoke(unittest.TestCase):
                               cwd=str(project), name='fixture-leader', labels=labels, no_notify=True)
                 address = row['address']
                 self.addCleanup(end_owned, address, labels)
+                from tools import fleet_presence, fleet_watch
+                def readiness():
+                    with launch._core(machine) as rpc:
+                        current = fleet_presence.endpoint(rpc, machine, address)
+                        self.assertEqual(current['session_id'], leader)
+                        return current['can_receive'], fleet_watch._quiet_input(rpc, current)
                 prime_editor(leader, address)
                 from tools.team_revival import editor_keys
                 with launch._core(machine) as rpc:
@@ -276,6 +282,7 @@ class LiveSmoke(unittest.TestCase):
                 self.assertIn('Synthetic review', screen, screen)
                 self.assertNotIn(request, screen)
                 self.assertIn('Cancel assignment', screen, screen)
+                self.assertEqual(readiness(), (False, None))
                 with launch._core(machine) as rpc:
                     rpc('terminal.keys', terminal=address, keys=['escape'])
                 hc_run('wait',address,'--timeout','4',check=False)
@@ -353,6 +360,13 @@ class LiveSmoke(unittest.TestCase):
                 print('Native agy picker saved the discovered partner model and selected effort.')
                 keys(*editor_keys('synthetic routing question'))
                 rendered(f'Offline fixture turn finished {address}.')
+                hc_run('wait', address, '--timeout', '4')
+                ready, quiet = readiness()
+                self.assertTrue(ready)
+                self.assertIn(quiet[0], ('idle', 'done'))
+                keys(*editor_keys('unsent leader draft')[:-1])
+                rendered('unsent leader draft')
+                self.assertEqual(readiness(), (False, None))
                 self.assertEqual([i['request_id'] for i in queue.view('queue')['items']], [request])
                 print('Native settings: Esc cancelled both dialogs; unmarked question stayed local.')
                 # The offline leader never emits a tool call. A marked turn

@@ -221,6 +221,8 @@ def endpoint(call, stable, terminal, *, caller=False):
     harness = 'agy' if executable and Path(executable).name == 'agy' else 'omp'
     result = observed | dict(session_id=session, machine_id=stable, role='leader', generation=generation,
                              instance=instance, harness=harness)
+    if native and not agy and 'can_receive' in native:
+        result['can_receive'] = native['can_receive'] is True
     if caller:
         _caller(native or result)
         if native and not agy:

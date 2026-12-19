@@ -127,7 +127,11 @@ export default function fleet(pi) {
     if (!file) return null;
     const doc = {pid:process.pid, instance:a.instance, session_id:a.session, session_file:file, terminal,
       profile, cwd:a.ctx.cwd, role:a.role, requests:[...a.requests.keys()], choices:a.choices};
-    if (a.role === 'leader') doc.can_exit = canExit(a);
+    if (a.role === 'leader') {
+      doc.can_exit = canExit(a);
+      // Report readiness, never draft contents. Hints and peer widgets aren't input.
+      doc.can_receive = doc.can_exit && a.ctx.hasPendingMessages?.() === false && a.ctx.ui?.getEditorText?.() === '';
+    }
     if (a.role === 'worker') {
       // Read at challenge time: /model can change both fields after session_start.
       const model = a.ctx.models ? a.ctx.models.current() : a.ctx.model;
