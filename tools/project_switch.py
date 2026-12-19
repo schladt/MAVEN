@@ -1,7 +1,6 @@
 """Reviewed folder rebinding: preserve the entire old .maven before changing identity."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -9,7 +8,7 @@ import stat
 import subprocess
 
 from tools.coordination import ensure_available, project_binding_lock
-from tools.home import load_home, validate_root
+from tools.nexus import NEXUS_FILE, load_nexus, nexus_path, raw_nexus, validate_root
 from tools.project import _uuid, _validate, load_project, save_project_name
 from tools.setup_common import SetupPending, private_directory, read_private, save_json
 
@@ -72,18 +71,11 @@ def _preservation_safe(archive):
                                'MAVEN never edits an unrelated parent repository.')
 
 
-def _home_record(home):
-    record = load_home(home)
+def _nexus_record(home):
+    record = load_nexus(home)
     if record and 'invalid' in record:
-        raise SetupPending('Repair the existing Home selection before reviewing a folder switch.')
+        raise SetupPending('Repair the existing Nexus selection before reviewing a folder switch.')
     return record
-
-
-def _raw_home(home):
-    path = Path(home) / 'home.json'
-    if path.is_symlink():
-        raise SetupPending('Home selection must not be a symlink.')
-    return read_private(path) if path.exists() else None
 
 
 def _cloud(home, project_id, values):
@@ -129,7 +121,7 @@ def _idle(root):
 
 
 
-def prepare_switch(home, root, project_id, operation_id, binding, *, home_selection=None):
+def prepare_switch(home, root, project_id, operation_id, binding):
     """Pin the exact identity, preservation path and cloud destination."""
     home, root = Path(home), _root(root)
     _uuid(project_id)
@@ -142,22 +134,19 @@ def prepare_switch(home, root, project_id, operation_id, binding, *, home_select
                                  **{key: binding['connection'][key] for key in ('instance_id', 'recovery_epoch')}}, root)
         if project == destination:
             raise SetupPending('Folder already selects this project; no switch is needed.')
-        old_home = _home_record(home)
+        old_home = _nexus_record(home)
         archive = root.parent / ('.maven-preserved-' + operation_id)
         _preservation_safe(archive)
         if archive.exists() or archive.is_symlink():
             raise SetupPending('Preservation path already exists; do not reuse another operation archive.')
         instance_id = binding['connection']['instance_id']
-        update_home = home_selection is not None or bool(old_home and old_home['root'] == str(root))
-        if update_home:
-            validate_root(home, root)
+        if old_home and old_home['root'] == str(root):
+            raise SetupPending('Nexus is reserved; this workspace cannot be switched to a different project.')
         return {'operation_id': operation_id, 'root': str(root), 'instance_id': instance_id,
                 'old_project': project, 'new_project': destination,
                 'old_directory': _directory(root / '.maven'), 'preservation_path': str(archive),
                 'destination': _cloud(home, project_id, binding['environment']),
-                'previous_home': old_home, 'update_home': update_home,
-                'home_enabled_at': datetime.now(timezone.utc).isoformat() if update_home else None,
-                'home_label': home_selection['label'] if home_selection else (old_home or {}).get('label'),
+                'previous_home': old_home, 'update_home': False,
                 'unchanged': 'Old cloud project and memory, Git settings, and project files. The entire old .maven directory, including any unsynced local records, is preserved at the reviewed private path.'}
 
 
@@ -191,8 +180,8 @@ def apply_switch(home, candidate, binding, source):
             _idle(root)
             if (load_project(root) != candidate['old_project']
                     or _directory(root / '.maven') != candidate['old_directory']
-                    or _home_record(home) != candidate['previous_home']):
-                raise SetupPending('Reviewed folder or Home selection changed; approval is invalid.')
+                    or _nexus_record(home) != candidate['previous_home']):
+                raise SetupPending('Reviewed folder or Nexus selection changed; approval is invalid.')
             if archive.exists() or archive.is_symlink():
                 raise SetupPending('Reviewed preservation path is no longer empty.')
         destination = _cloud(home, candidate['new_project']['project_id'], binding['environment'])
@@ -200,14 +189,16 @@ def apply_switch(home, candidate, binding, source):
             raise SetupPending('Destination cloud project changed after review; approval is invalid.')
         new_home = None
         if candidate['update_home']:
+            if journal is None:
+                raise SetupPending('An unapplied legacy Nexus switch requires a fresh review; no changes were made.')
             validate_root(home, root)
             new_home = {'schema': 1, 'root': str(root), 'project_id': candidate['new_project']['project_id'],
                         'instance_id': candidate['instance_id'], 'label': candidate['home_label'],
                         'recovery_epoch': candidate['new_project']['recovery_epoch'],
                         'enabled_at': candidate['home_enabled_at'], 'consent': source}
-        current_home = _raw_home(home)
+        current_home = raw_nexus(home)
         if current_home != candidate['previous_home'] and current_home != new_home:
-            raise SetupPending('Home selection changed during switch; preserve and recover the original operation.')
+            raise SetupPending('Nexus selection changed during switch; preserve and recover the original operation.')
         if journal and journal.get('phase') == 'completed':
             if (load_project(root) != candidate['new_project']
                     or (new_home is not None and current_home != new_home)):
@@ -253,10 +244,10 @@ def apply_switch(home, candidate, binding, source):
             raise SetupPending('Active replacement differs from the pinned switch receipt.')
         save_project_name(root, candidate['new_project'], destination['data'].get('name'))
         if new_home is not None:
-            save_json(home / 'home.json', new_home)
+            save_json(nexus_path(home) or home / NEXUS_FILE, new_home)
         result = {'status': 'ready', 'project': candidate['new_project'], 'preservation_path': str(archive),
                   'previous_project_id': candidate['old_project']['project_id'], 'cloud_changed': False,
-                  'home_updated': new_home is not None,
+                  'nexus_updated': new_home is not None,
                   'next': 'Read the selected project’s local orientation.'}
         journal.update(phase='completed', result=result)
         save_json(journal_path, journal)

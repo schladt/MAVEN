@@ -316,7 +316,7 @@ def init_case(cwd, project_id, assignment_id, machine, nick, profile, *, brief, 
     try:
         slug = stored_slug(Path(home), project_id, label)
     except StaleView:
-        # A concurrent first assignment may have won the Home slug CAS.
+        # A concurrent first assignment may have won the Nexus slug CAS.
         # Re-read the committed mapping only after a definite rejection.
         slug = stored_slug(Path(home), project_id, label)
     if asserted_slug is not None and asserted_slug not in (slug, label):

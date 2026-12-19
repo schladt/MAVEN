@@ -702,18 +702,22 @@ def _sweep_preserved(home, instance_id, targets, bundle_check, receive_project=N
     return count
 
 
-def _sweep_home(home, instance_id, targets):
-    path = home / 'home.json'
-    if not _exists(path):
-        return 0
-    selected = _json(path)
-    if (selected.get('schema') == 1 and selected.get('instance_id') == instance_id
-            and {'kind': 'project', 'id': selected.get('project_id')} in targets):
-        clean = {**selected, 'label': 'Redacted', 'consent': {'origin': 'redaction', 'excerpt': 'Project retired'}}
-        if clean != selected:
-            _changed(path, clean)
-            return 1
-    return 0
+def _sweep_nexus(home, instance_id, targets):
+    changed = 0
+    for path in _nexus_pointers(home):
+        selected = _json(path)
+        if (selected.get('schema') == 1 and selected.get('instance_id') == instance_id
+                and {'kind': 'project', 'id': selected.get('project_id')} in targets):
+            clean = {**selected, 'label': 'Redacted', 'consent': {'origin': 'redaction', 'excerpt': 'Project retired'}}
+            if clean != selected:
+                _changed(path, clean)
+                changed += 1
+    return changed
+
+
+def _nexus_pointers(home):
+    from tools.nexus import LEGACY_NEXUS_FILE, NEXUS_FILE
+    return [home / name for name in (NEXUS_FILE, LEGACY_NEXUS_FILE) if _exists(home / name)]
 
 
 def sweep_reviewed(home, instance_id, targets, *, current_operation, bundle_check=None):
@@ -732,8 +736,7 @@ def sweep_reviewed(home, instance_id, targets, *, current_operation, bundle_chec
             if state.get('schema') != 1 or not isinstance(state.get('sessions'), dict):
                 _unsafe()
             roots.update(r['root'] for r in state['sessions'].values() if isinstance(r, dict) and isinstance(r.get('root'), str))
-        selection = home / 'home.json'
-        if _exists(selection):
+        for selection in _nexus_pointers(home):
             selected = _json(selection)
             if selected.get('instance_id') == instance_id:
                 roots.add(selected['root'])
@@ -756,5 +759,5 @@ def sweep_reviewed(home, instance_id, targets, *, current_operation, bundle_chec
                 count += _sweep_root(root, store.project_id, targets, bundle_check)
                 checked += 1
         count += _sweep_preserved(home, instance_id, targets, bundle_check)
-        count += _sweep_home(home, instance_id, targets)
+        count += _sweep_nexus(home, instance_id, targets)
         return {'known_roots_checked': checked, 'artifacts_changed': count, 'offline_copies': 'unverified'}

@@ -21,6 +21,9 @@ def _fields(record):
 
 
 def prepare_create(home, root, name, operation_id, binding):
+    from tools.nexus import NEXUS_LABEL
+    if name.strip().casefold() == NEXUS_LABEL.casefold():
+        raise SetupPending('Nexus is reserved. Use the reviewed Nexus setup instead.')
     _root(root)
     # Creation is universal: the current folder may refer to an unavailable project.
     verify_connection(Path(home) / '.env', values=binding['environment'])
@@ -38,7 +41,7 @@ def prepare_create(home, root, name, operation_id, binding):
             'region': binding['connection']['region'], 'account': expected_account(binding['environment']),
             'request': request,
             'local_binding_changed': False,
-            'unchanged': 'Current root association, project config, Home and runtime remain unchanged. '
+            'unchanged': 'Current root association, project config, Nexus and runtime remain unchanged. '
                          'Associating this project requires a separately reviewed switch.'}
 
 

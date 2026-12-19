@@ -41,7 +41,7 @@ class TeamCLITests(TestCase):
         store = Mock(project_id=PROJECT)
         home = {**client.config, 'project_id': PROJECT}
         with patch.object(handoff_cli, 'configured_client', return_value=client), \
-                patch.object(handoff_cli, 'load_home', return_value=home), patch.object(handoff_cli, 'CloudStore', return_value=store):
+                patch.object(handoff_cli, 'load_nexus', return_value=home), patch.object(handoff_cli, 'CloudStore', return_value=store):
             for argv, reply, expected in [
                 (['directory'], {'projects': [{'project_id': PROJECT}], 'directory_token': 't', 'next_after_id': None},
                  {'default_project_id': PROJECT, 'projects': [{'project_id': PROJECT}]}),

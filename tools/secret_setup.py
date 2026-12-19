@@ -677,7 +677,7 @@ def advance(controller, state, wizard):
             choices.append(('Create a separately retained secrets store', 'create'))
         controller._question(state, 'secrets_source', 'Required secrets store / integration Repair', [
             Field('mode', 'Source', 'saved' if configured(wizard.values) else 'manual', kind='select', choices=tuple(choices))],
-            'secrets_select', description='The store is required before readiness. Missing existing values require repair, not automatic adoption. Import only portable integration locators; never login caches or host profiles. Cloud lookup is optional and never requires Home.')
+            'secrets_select', description='The store is required before readiness. Missing existing values require repair, not automatic adoption. Import only portable integration locators; never login caches or host profiles. Cloud lookup is optional and never requires Nexus.')
     elif step == 'secrets_select':
         mode = state['answers']['secrets_source']['mode']
         if mode == 'saved':

@@ -485,7 +485,7 @@ class SecretCatalogTests(unittest.TestCase):
         self.store = SecretStore(VALUES, self.session)
         self.cloud = CatalogCloud()
         environment = patch('tools.secret_catalog.ensure_store', return_value=VALUES)
-        home = patch('tools.secret_catalog.load_home', return_value={
+        home = patch('tools.secret_catalog.load_nexus', return_value={
             'project_id': HOME_ID, 'instance_id': INSTANCE_ID, 'recovery_epoch': EPOCH})
         environment.start()
         home.start()
@@ -501,12 +501,12 @@ class SecretCatalogTests(unittest.TestCase):
         pending = self.create()
         new_epoch = str(uuid.uuid4())
         binding = {'project_id': HOME_ID, 'instance_id': INSTANCE_ID, 'recovery_epoch': new_epoch}
-        with patch('tools.secret_catalog.load_home', return_value=binding):
+        with patch('tools.secret_catalog.load_nexus', return_value=binding):
             with self.assertRaisesRegex(StoreError, 'recovery epoch'):
                 SecretCatalog(self.home, client=self.cloud, store=self.store)
             with patch('tools.secret_catalog.ensure_store', return_value={**VALUES, 'MAVEN_MEMORY_RECOVERY_EPOCH': new_epoch}):
                 restored = SecretCatalog(self.home, client=self.cloud, store=self.store)
-                with self.assertRaisesRegex(StoreError, 'different Home, instance or store'):
+                with self.assertRaisesRegex(StoreError, 'different Nexus, instance or store'):
                     restored.retry_catalog(pending['operation_id'])
         self.assertFalse(self.cloud.records)
 

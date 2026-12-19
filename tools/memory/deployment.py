@@ -24,6 +24,7 @@ _RUNTIME_FILES = {
     "tools.reconcile_records": "tools/reconcile_records.py",
     "tools.memory.reconcile_transport": "tools/memory/reconcile_transport.py",
     "tools.memory.handoff": "tools/memory/handoff.py",
+    "tools.memory.portfolio": "tools/memory/portfolio.py",
     "tools.memory.redaction_ledger": "tools/memory/redaction_ledger.py",
     "tools.memory.erase_fence": "tools/memory/erase_fence.py",
     "tools.memory.validation": "tools/memory/validation.py",
@@ -68,6 +69,13 @@ _LOCAL_REVIEW_FILES = (
     "tools/reconcile_handoff.py",
     "tools/reconcile_routing.py",
     "tools/reconcile_local.py",
+    "tools/portfolio.py",
+    "tools/portfolio_cli.py",
+    "tools/portfolio_detach.py",
+    "tools/portfolio_records.py",
+    "tools/portfolio_registry.py",
+    "tools/portfolio_sync.py",
+    "tools/portfolio_workspace.py",
     "tools/workspace.py",
 )
 

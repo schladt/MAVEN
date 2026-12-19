@@ -1,4 +1,4 @@
-"""Owner-approved Home secret procedures; no credentials enter tool arguments/results.
+"""Owner-approved Nexus secret procedures; no credentials enter tool arguments/results.
 
 Definitions and grants are published instruction pages, never ordinary memory settings.
 All execution authorization is fetched/consumed in the cloud immediately before reading
@@ -179,10 +179,10 @@ def run_adapter(definition, invocation, secret):
 
 
 class SecretAdapters:
-    """Controller for explicit Home binding, approved publication and local execution.
+    """Controller for explicit Nexus binding, approved publication and local execution.
 
     client: daily MemoryClient; approval_client: separately authorized approval role.
-    catalog: SecretCatalog for this Home; store: SecretStore for the selected instance.
+    catalog: SecretCatalog for this Nexus; store: SecretStore for the selected instance.
     No local policy cache is accepted. Sources are actual owner excerpts supplied by the
     caller, never synthesized by this controller. review() must be displayed verbatim.
     """

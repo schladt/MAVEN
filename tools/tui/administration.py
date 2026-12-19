@@ -451,7 +451,7 @@ def _private_locator():
 
 
 def main(argv=None):
-    """Begin a reviewed Home or redaction operation, or resume its exact administration UUID."""
+    """Begin a reviewed Nexus or redaction operation, or resume its exact administration UUID."""
     from tools.recovery import DEFAULT_NEXT_ACTION
     try:
         return _run_cli(argv)
@@ -468,7 +468,7 @@ def _run_cli(argv):
     parser.add_argument('--home', type=Path, default=Path(os.environ.get('MAVEN_HOME', str(Path.home() / '.maven'))))
     from tools.administration import _REDACTION_ACTIONS
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--action', choices=('enable', 'disable'))
+    selection.add_argument('--action', choices=('enable', 'disable', 'migrate'))
     selection.add_argument('--cleanup', choices=_REDACTION_ACTIONS, help='Reviewed redaction administration')
     selection.add_argument('--operation', help='Resume the exact persisted administration operation UUID')
     parser.add_argument('--job-id', help='Original durable job UUID for --cleanup retry_objects')
@@ -519,7 +519,7 @@ def _run_cli(argv):
         parameters['targets'] = args.target
     if args.cleanup in ('redact', 'purge_provider') and not args.target:
         parser.error('Select exact typed UUID(s) with --target or use --private-selector.')
-    kind = 'cleanup' if args.cleanup else 'home'
+    kind = 'cleanup' if args.cleanup else 'nexus'
     return run_workflow('MAVEN administration', ['Select', 'Review', 'Apply'],
                         lambda ui: present(ui, home, operation_id=args.operation, kind=kind,
                                            parameters=parameters, controller=controller))

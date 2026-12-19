@@ -12,7 +12,7 @@ from tools.project import instance_home
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     ops = parser.add_subparsers(dest='op', required=True)
-    slug = ops.add_parser('slug', help='preview an abbreviation, or explicitly persist it in configured Home')
+    slug = ops.add_parser('slug', help='preview an abbreviation, or explicitly persist it in configured Nexus')
     slug.add_argument('--project', required=True, help='canonical project UUID')
     slug.add_argument('--label', required=True)
     action = slug.add_mutually_exclusive_group()
@@ -23,7 +23,7 @@ def main(argv=None):
     name.add_argument('--machine', required=True, help='machine nickname')
     name.add_argument('--worker', type=int, help='worker number 1–999 (omit for leader)')
     name.add_argument('--granted', help='check the observed callsign, not just the expected one')
-    enroll = ops.add_parser('enroll', help='save an explicitly confirmed machine ID and nickname in local Home')
+    enroll = ops.add_parser('enroll', help='save an explicitly confirmed machine ID and nickname in local Nexus')
     enroll.add_argument('--machine', required=True, help='stable Herdr core ID, not hostname')
     enroll.add_argument('--nickname', required=True)
     routes = ops.add_parser('routes', help='read observer-local routes, or explicitly replace them from a JSON object')
@@ -103,7 +103,7 @@ def main(argv=None):
             result = lookup(snapshot)
     except UNAVAILABLE as exc:
         print(json.dumps({'status': 'blocked', 'reason': str(exc), 'next_action':
-                          'Correct the supplied address, Home binding or observation snapshot, then retry.'}), file=sys.stderr)
+                          'Correct the supplied address, Nexus binding or observation snapshot, then retry.'}), file=sys.stderr)
         return 2
     print(json.dumps(result, separators=(',', ':')))
     return 0

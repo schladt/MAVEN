@@ -428,7 +428,7 @@ class LocalStore:
             return {"source": "local", "project_id": self.project_id, "token": token, **self._orientation(db)}
 
     def context_view(self, *, active: bool, nexus: bool) -> dict:
-        """Read a scoped snapshot, without history or unrelated Home records."""
+        """Read a scoped snapshot, without history or unrelated Nexus records."""
         with self._transaction() as (db, token):
             if not (active or nexus):
                 return {"preferences": [], "token": token}
@@ -453,7 +453,7 @@ class LocalStore:
                     continue
                 data = record["data"]
                 references.append({"id": record["id"], "name": data["name"], "read_when": data["read_when"],
-                                   "origin": "home" if nexus else "project"})
+                                   "origin": "nexus" if nexus else "project"})
             view["references"] = references
 
             rows = db.execute(

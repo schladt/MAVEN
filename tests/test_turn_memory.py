@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from tools.home import save_home
+from tools.nexus import save_nexus
 from tools.memory.boundary import save_private
 from tools.project import ProjectError
 from tools.project_switch import barrier_path
@@ -49,8 +49,8 @@ class TurnMemoryTests(unittest.TestCase):
         return LocalStore(root, key)
 
     def choose_home(self, store, **identity):
-        save_home(self.home, root=store.root, project_id=store.project_id, **(self.ident | identity),
-                  label='Nexus', consent={'origin': 'owner', 'excerpt': 'Use Nexus as Home.'})
+        save_nexus(self.home, root=store.root, project_id=store.project_id, **(self.ident | identity),
+                  consent={'origin': 'owner', 'excerpt': 'Use Nexus as Home.'})
 
     def seed(self, store, kind, data, record_id=None):
         # Model existing v1 records on disk independently of the v2 authoring boundary.
@@ -62,14 +62,14 @@ class TurnMemoryTests(unittest.TestCase):
 
     def write(self, view, *, cwd=None, kind='risk', data=None, **options):
         return capture(self.app, cwd or self.project.root, **({'project_id': view['project_id'],
-                       'use_home': view['use_home'], 'expected_token': view['token'], **options}),
+                       'use_nexus': view['use_nexus'], 'expected_token': view['token'], **options}),
                        kind=kind, data={'state': 'open', 'title': 'Fixture risk'} if data is None else data, reason='Observed')
 
     def test_profile_requires_configured_home_not_a_matching_project_uuid(self):
         from tools.reconcile_records import profile_id
         clone = self.bind(self.base / 'other-copy-of-home', self.nexus.project_id)
         view = consult(self.app, clone.root)
-        with self.assertRaisesRegex(ValueError, 'configured Home'):
+        with self.assertRaisesRegex(ValueError, 'configured Nexus'):
             self.write(view['active'], cwd=clone.root, kind='profile', data={'body': 'Unrelated copy.'})
         with self.assertRaisesRegex(ValueError, 'reserved'):
             self.write(view['nexus'], cwd=clone.root, kind='profile', record_id=uid(), data={'body': 'Wrong ID.'})
@@ -225,7 +225,7 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(len(self.project.lookup(created['id'], inventory['token'])['history']), 1)
 
     def guard(self, view, *ids):
-        return read_for_write(self.app, self.project.root, project_id=view['project_id'], use_home=view['use_home'],
+        return read_for_write(self.app, self.project.root, project_id=view['project_id'], use_nexus=view['use_nexus'],
                               expected_token=view['token'], ids=list(ids))['write_guard']
 
     def test_guard_cannot_be_retargeted_rebound_or_obtained_from_a_stale_view(self):
@@ -288,7 +288,7 @@ class TurnMemoryTests(unittest.TestCase):
         with self.assertRaises(StaleView):
             self.write(view, record_id=key, write_guard=guard)
         with self.assertRaises(StaleView):
-            capture(self.app, self.project.root, project_id=view['project_id'], use_home=False,
+            capture(self.app, self.project.root, project_id=view['project_id'], use_nexus=False,
                     expected_token=view['token'], write_guard=guard, record_id=key, erase=True, reason='Exact erasure')
         self.assertEqual(self.project.lookup(key, current), merged)
 
@@ -320,7 +320,7 @@ class TurnMemoryTests(unittest.TestCase):
         view = consult(self.app, self.project.root)
 
         def erase(side, **options):
-            return capture(self.app, self.project.root, **({'project_id': side['project_id'], 'use_home': side['use_home'],
+            return capture(self.app, self.project.root, **({'project_id': side['project_id'], 'use_nexus': side['use_nexus'],
                            'expected_token': side['token'], 'reason': 'Owner selected the exact record', 'erase': True,
                            **options}))
 
@@ -364,7 +364,7 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(result['nexus']['preferences'][0]['summary'], 'Use the configured copy only')
         self.assertNotEqual(result['nexus']['token'], result['active']['token'])
         with self.assertRaises(StaleView):
-            self.write(result['active'], cwd=checkout.root, use_home=True, kind='preference',
+            self.write(result['active'], cwd=checkout.root, use_nexus=True, kind='preference',
                        data=preference('nexus', 'Wrong checkout token'))
 
     def test_instance_environment_is_still_authoritative_offline(self):
@@ -405,11 +405,12 @@ class TurnMemoryTests(unittest.TestCase):
         self.seed(self.project, 'brief', {'purpose': 'Project available'})
         for condition in ('missing', 'invalid', 'damaged store', 'other epoch'):
             with self.subTest(condition=condition):
+                (self.home / 'nexus.json').unlink(missing_ok=True)
                 self.choose_home(self.nexus)
                 if condition == 'missing':
-                    (self.home / 'home.json').unlink()
+                    (self.home / 'nexus.json').unlink()
                 elif condition == 'invalid':
-                    (self.home / 'home.json').write_text('{')
+                    (self.home / 'nexus.json').write_text('{')
                 elif condition == 'damaged store':
                     self.nexus.inventory()
                     self.nexus.path.chmod(0o644)
@@ -417,6 +418,7 @@ class TurnMemoryTests(unittest.TestCase):
                     self.nexus.path.chmod(0o600)
                     foreign = {'recovery_epoch': uid()}
                     self.bind(self.nexus.root, self.nexus.project_id, **foreign)
+                    (self.home / 'nexus.json').unlink()
                     self.choose_home(self.nexus, **foreign)
                 result = consult(self.app, self.project.root)
                 self.assertEqual((result['status'], result['error']), ('partial', 'nexus_unavailable'))

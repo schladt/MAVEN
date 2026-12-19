@@ -1,18 +1,16 @@
-"""Review and submit owner-approved project handoffs without opening the destination folder."""
+"""Inspect and drain retained project handoffs without creating new work."""
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
 from uuid import UUID
 
-from tools.home import load_home
+from tools.nexus import load_nexus
 from tools.memory.client import MemoryClientError
 from tools.memory.environment import configured_client
 from tools.memory.reconcile_cloud import CloudStore
 from tools.project import ProjectError, default_environment
-from tools.uninstall.common import UninstallError, read_private
 
 
 def _uuid(text):
@@ -70,22 +68,10 @@ def request(store, args, default):
     if args.op == 'pending':
         return {'project_id': store.project_id, 'items': _pages(store, 'pending', 'items')}
     body = {'id': args.id}
-    if args.op == 'enqueue':
-        from tools.memory.handoff import create_id
-        payload = body['payload'] = read_private(args.payload)
-        if not isinstance(payload, dict) or not isinstance(payload.get('actions'), list):
-            raise MemoryClientError('invalid_request')
-        for index, action in enumerate(payload['actions']):
-            if isinstance(action, dict) and action.get('op') == 'create' and 'id' not in action:
-                if action.get('kind') not in ('task', 'entity') or not isinstance(action.get('data'), dict):
-                    raise MemoryClientError('invalid_request')
-                if action['kind'] == 'entity' and not {'source', 'id', 'thread_id'} <= action['data'].keys():
-                    raise MemoryClientError('invalid_request', detail='A comms-pointer requires source, id and thread_id.')
-                action['id'] = create_id(store.project_id, args.id, index, action['kind'], action['data'])
-    elif args.op != 'status':
+    if args.op not in ('status', 'cancel', 'reject'):
+        raise MemoryClientError('invalid_request', detail='Legacy handoffs are drain-only. Use the original receipt.')
+    if args.op != 'status':
         body['digest'] = args.digest
-        if args.op == 'reroute':
-            body['destination_project_id'] = args.to
     return store.handoff(args.op, **body)
 
 
@@ -93,24 +79,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     ops = parser.add_subparsers(dest='op', required=True)
     ops.add_parser('directory', help='list active cloud projects and their derived rules')
-    for name in ('enqueue', 'pending', 'status', 'cancel', 'reject', 'reroute'):
+    for name in ('pending', 'status', 'cancel', 'reject'):
         cmd = ops.add_parser(name)
         cmd.add_argument('--project', type=_uuid, required=True, help='destination UUID, not a local path')
         if name != 'pending':
             cmd.add_argument('--id', type=_uuid, required=True, help='stable approved handoff UUID')
-        if name == 'enqueue':
-            cmd.add_argument('--payload', required=True, type=Path, help='0600 JSON file containing the approved actions')
-        if name in ('cancel', 'reject', 'reroute'):
-            cmd.add_argument('--digest', required=True, help='digest returned on submission or status')
-        if name == 'reroute':
-            cmd.add_argument('--to', required=True, type=_uuid)
+        if name in ('cancel', 'reject'):
+            cmd.add_argument('--digest', required=True, help='digest from the existing item status')
     args = parser.parse_args(argv)
     client = None
     try:
         env = default_environment()
         default = None
         if args.op == 'directory':
-            home = load_home(env.parent)
+            home = load_nexus(env.parent)
             if not home or 'invalid' in home:
                 raise MemoryClientError('nexus_project_unavailable')
             default = home['project_id']
@@ -118,14 +100,14 @@ def main(argv=None):
         if default and (home['instance_id'], home['recovery_epoch']) != (client.config['instance_id'], client.config['recovery_epoch']):
             raise MemoryClientError('context_stale')
         result = request(CloudStore(client, getattr(args, 'project', default)), args, default)
-    except (MemoryClientError, OSError, UninstallError, ProjectError) as exc:
+    except (MemoryClientError, OSError, ProjectError) as exc:
         code = getattr(exc, 'code', 'invalid_binding' if isinstance(exc, ProjectError) else 'private_input_unavailable')
         if code == 'nexus_project_unavailable':
-            recovery = 'Check the configured Home binding and the visibility of that project in this MAVEN instance.'
+            recovery = 'Check the configured Nexus binding and the visibility of that project in this MAVEN instance.'
         elif code in ('invalid_request', 'private_input_unavailable'):
-            recovery = 'Check the action fields and use a single-link owner-only 0600 JSON input file. ' + (getattr(exc, 'detail', None) or '')
-        elif args.op in ('enqueue', 'reroute', 'reject', 'cancel'):
-            recovery = 'Inspect status by original destination and handoff ID before retrying. Use the original approved payload; do not invent a new item ID.'
+            recovery = 'Check the existing destination and retained handoff ID. ' + (getattr(exc, 'detail', None) or '')
+        elif args.op in ('reject', 'cancel'):
+            recovery = 'Inspect status by original destination and handoff ID before retrying. Use the original receipt; do not invent a new item ID.'
         else:
             recovery = 'Check MAVEN sign-in, instance binding and handoff service version, then repeat this read.'
         print(json.dumps({'status': 'blocked', 'error': code, 'next_action': recovery}), file=sys.stderr)

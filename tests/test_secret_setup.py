@@ -414,7 +414,7 @@ class SecretSetupTests(unittest.TestCase):
         self.assertEqual(provenance['revision'], 4)
         client.invoke.assert_called_once_with('/v1/memory/read', {'record_id': identifier})
         client.close.assert_called_once()
-        self.assertFalse((self.home / 'home.json').exists())
+        self.assertFalse((self.home / 'nexus.json').exists())
 
     def unbound(self, *documents, names=None):
         """Remove this host's locators; the account's store describes itself with each document."""

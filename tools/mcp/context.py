@@ -127,7 +127,7 @@ def expected_identity(home, cwd, context, session_id):
     try:
         root = Path(active['root'])
         if not Path(cwd).resolve(strict=True).is_relative_to(root):
-            return None  # An unbound cwd reading fallback Home is not enrolled in Home.
+            return None  # An unbound cwd reading fallback Nexus is not enrolled in Nexus.
         if hint:
             directory = Path(hint)
             if role != 'worker' or directory.parent.parent != root / '.maven' / 'team':

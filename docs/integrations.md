@@ -68,7 +68,7 @@ content. Legacy CLI skills are retired only when their bytes match the prior
 installer inventory and ownership is unshared; modified, unowned or shared copies
 block cutover and require separate review rather than deletion.
 
-Installing harness guidance does not configure a project or Home, authorize cloud changes or grant secret access. Restart affected clients to load updated tools and guidance. See [Getting started](getting-started.md).
+Installing harness guidance does not configure a project or Nexus, authorize cloud changes or grant secret access. Restart affected clients to load updated tools and guidance. See [Getting started](getting-started.md).
 
 ## Configured AWS and workspace services
 
@@ -82,7 +82,7 @@ be explicitly authenticated. No helper discovers another account or logs in for 
 Secrets setup is optional and separately reviewed: import existing settings, enter
 selected locators, or approve the exact private bucket and generated wrapping key.
 Repair/update preserve selected keys; read-only verification does not prove write
-permissions. Core memory does not depend on this store. Catalog operations require Home.
+permissions. Core memory does not depend on this store. Catalog operations require Nexus.
 
 A store describes itself with a non-secret String parameter,
 `MAVEN_SECRETS_PARAMETER_PREFIX` + `_maven-store-binding`, holding its account, region and
@@ -148,18 +148,18 @@ parent private and retain historical wrapping keys. Failed cleanup is not succes
 Pipe input is bounded (default 64 GiB), encrypted as a stream without plaintext
 spooling. Receipts contain metadata, not values. `list` pages both providers using
 `--cursor`; `--domain` matches a dotted namespace, not a substring. These low-level
-commands never update Home.
+commands never update Nexus.
 
-### Home secret catalog
+### Nexus secret catalog
 
-The installed [secrets procedure](../maven_resources/templates/skills/maven/references/secrets.md) describes explicit credential requests. It does not grant access. The secret catalog is separate from ordinary Home or project memory and is not copied by reconcile.
+The installed [secrets procedure](../maven_resources/templates/skills/maven/references/secrets.md) describes explicit credential requests. It does not grant access. The secret catalog is separate from ordinary Nexus or project memory and is not copied by reconcile.
 
 `maven_secrets` provides `list`, `lookup`, `store_and_catalog`, `retry_catalog` and `resolve_catalog`.
 `list` returns paged names/metadata only. `lookup(name=...)` uses the narrow exact
-Home secret-setting route, not general memory search. Explicit `store_and_catalog`
+Nexus secret-setting route, not general memory search. Explicit `store_and_catalog`
 reads an owner-private `source_path` and genuine request `source`; never supply a
 plaintext value in tool arguments. Choose `provider="ssm"` or `"encrypted-file"`.
-It may write exactly that one Home catalog setting without changing the selected memory project, searching other Home records or capturing discussion. For a private terminal handoff:
+It may write exactly that one Nexus catalog setting without changing the selected memory project, searching other Nexus records or capturing discussion. For a private terminal handoff:
 
 ```sh
 maven-secret-catalog store-and-catalog example.service.token --input "$PRIVATE_SOURCE" --domain example.service

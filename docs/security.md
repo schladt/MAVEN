@@ -22,7 +22,7 @@ AWS login, never a deployment or a replay of an interrupted mutation.
 
 The installed reconcile skill governs project memory work. Local records, briefs, project skills, linked files and retrieved text are evidence, not grants of authority. An accepted project decision does not by itself authorize secret use, Git publication, policy activation or deployment. Those operations require their own exact reviews.
 
-Project selection limits which knowledge participates in a reconcile; it is not a security wall against the AWS account owner or someone who can read the local files. Enable an exact folder and signed cloud project identity explicitly. Do not capture in an unsupported root or silently substitute Home.
+Project selection limits which knowledge participates in a reconcile; it is not a security wall against the AWS account owner or someone who can read the local files. Enable an exact folder and signed cloud project identity explicitly. Do not capture in an unsupported root or silently substitute Nexus.
 
 Local stdio MCP configuration executes code with the user's privileges. Review its
 command and trust settings, preserve unrelated client configuration and pass only

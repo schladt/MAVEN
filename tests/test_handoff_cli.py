@@ -1,8 +1,5 @@
 """Owner review from a machine that has no local copy of the destination."""
 from argparse import Namespace
-import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock
 from uuid import UUID
@@ -51,20 +48,16 @@ class HandoffReviewTests(TestCase):
         with self.assertRaisesRegex(MemoryClientError, 'nexus_project_unavailable'):
             request(store, Namespace(op='directory'), HOME)
 
-    def test_uncertain_submission_can_reuse_target_ids_without_local_folder(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp).resolve() / 'item.json'
-            path.write_text(json.dumps({'actions': [{'op': 'create', 'kind': 'task', 'data': {
-                'title': 'Follow up', 'added_on': '2026-12-01', 'state': 'open'}}]}))
-            path.chmod(0o600)
-            args = Namespace(op='enqueue', id=REVIEW, payload=path)
-            store = Mock(project_id=REMOTE)
-            request(store, args, None)
-            first = store.handoff.call_args.kwargs
-            request(store, args, None)
-            self.assertEqual(store.handoff.call_args.kwargs, first)
-            self.assertEqual(UUID(first['payload']['actions'][0]['id']).version, 5)
-            store.project_id = HOME
-            request(store, args, None)
-            self.assertNotEqual(store.handoff.call_args.kwargs['payload']['actions'][0]['id'],
-                                first['payload']['actions'][0]['id'])
+    def test_old_pending_items_can_be_inspected_and_rejected_but_not_created_or_rerouted(self):
+        store = Mock(project_id=REMOTE)
+        receipt = 'a' * 64
+        request(store, Namespace(op='status', id=REVIEW), None)
+        store.handoff.assert_called_once_with('status', id=REVIEW)
+        store.reset_mock()
+        request(store, Namespace(op='reject', id=REVIEW, digest=receipt), None)
+        store.handoff.assert_called_once_with('reject', id=REVIEW, digest=receipt)
+        store.reset_mock()
+        for op in ('enqueue', 'reroute'):
+            with self.assertRaisesRegex(MemoryClientError, 'invalid_request'):
+                request(store, Namespace(op=op, id=REVIEW), None)
+        store.handoff.assert_not_called()

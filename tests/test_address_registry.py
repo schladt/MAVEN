@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from tools.address_cli import main as address
 from tools.address_registry import MACHINES, SLUG_MAP, enroll_machine, registry_id, stored_slug
-from tools.home import save_home
+from tools.nexus import save_nexus
 from tools.memory.boundary import save_private
 from tools.reconcile import apply_review, local_write, select_project
 from tools.reconcile_local import LocalStore
@@ -27,10 +27,10 @@ def bind_home(folder, home_id, cohort):
     installation.mkdir(parents=True, mode=0o700)
     nexus.mkdir(mode=0o700)
     save_private(nexus, '.maven/project.json', {'schema': 2, 'root': str(nexus), 'project_id': home_id, **cohort})
-    save_home(installation, root=nexus, project_id=home_id, **cohort, label='Fixture Home',
+    save_nexus(installation, root=nexus, project_id=home_id, **cohort,
               consent={'origin': 'owner', 'excerpt': 'Use fixture Home.'})
     store = LocalStore(nexus, home_id)
-    store.selection = select_project(installation, installation, use_home=True)
+    store.selection = select_project(installation, installation, use_nexus=True)
     return installation, store
 
 
@@ -46,7 +46,7 @@ class RegistryTests(unittest.TestCase):
     def test_missing_binding_never_uses_another_home(self):
         unconfigured = self.root / 'unconfigured'
         unconfigured.mkdir()
-        with self.assertRaisesRegex(ValueError, 'Home is not configured'):
+        with self.assertRaisesRegex(ValueError, 'Nexus is not configured'):
             stored_slug(unconfigured, uid(), 'Alpha')
         self.assertFalse(self.left.inventory(entity_type=SLUG_MAP)['items'])
 

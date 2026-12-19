@@ -16,6 +16,9 @@ def validate_request(route, request):
     if action == 'handoff':
         from .handoff import validate_request as validate_handoff
         return validate_handoff(request)
+    if action == 'portfolio':
+        from .portfolio import validate_request as validate_portfolio
+        return validate_portfolio(request)
     required = {'instance_id', 'recovery_epoch'}
     optional = set()
     if action != 'status':
@@ -76,9 +79,33 @@ def validate_request(route, request):
             ids.add(rid)
 
 
-def perform(store, route, request, expected):
+def perform(store, route, request, expected, *, actor=None):
     from .store import route_result
     action = route.rsplit('/', 1)[-1]
+
+    if action == 'portfolio':
+        from .portfolio import normalize_workspace_path
+        from .validation import PORTFOLIO_READ_OPS
+
+        def portfolio(body, tx=None):
+            raw = store.db.json_scalar('maven.portfolio_request(CAST(:request AS jsonb), :actor)',
+                                       {'request': canonical(body), 'actor': actor or ''}, tx,
+                                       overflow_status='snapshot_incomplete')
+            value, generation = store.envelope(raw, expected)
+            return route_result(value.get('result')), generation
+
+        body = dict(request)
+        if body['op'] == 'attach':
+            normalized = normalize_workspace_path(body['path'])
+            body['path'] = normalized
+            body['normalized_path'] = normalized
+        if body['op'] in PORTFOLIO_READ_OPS:
+            return portfolio(body)
+        with store.db.transaction(timeouts=False) as tx:
+            value, generation = portfolio(body, tx)
+            if store.control() != expected:
+                raise MemoryError('context_stale')
+        return value, generation
 
     if action == 'handoff':
         from .handoff import rerouted

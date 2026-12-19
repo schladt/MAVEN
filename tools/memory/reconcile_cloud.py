@@ -3,7 +3,7 @@ from datetime import datetime
 from tools.reconcile_records import KINDS, MAX_BATCH, V2_KINDS, digest, record_uuid, redaction_target, validate_project_envelope
 from .client import MemoryClientError
 from .reconcile_transport import INVENTORY_LIMIT, TAXONOMY_VERSION, TOKEN
-from .validation import HANDOFF_READ_OPS, MemoryError, handoff_mutation, validate
+from .validation import HANDOFF_READ_OPS, MemoryError, PORTFOLIO_READ_OPS, handoff_mutation, portfolio_mutation, validate
 
 
 _INVENTORY_KINDS = KINDS | V2_KINDS
@@ -12,7 +12,7 @@ _INVENTORY_KINDS = KINDS | V2_KINDS
 def _request(client, action, body):
     route = '/v1/reconcile/' + action
     request = {**body, 'instance_id': client.config['instance_id'], 'recovery_epoch': client.config['recovery_epoch']}
-    uncertain = action == 'apply' or handoff_mutation(route, request)
+    uncertain = action == 'apply' or handoff_mutation(route, request) or portfolio_mutation(route, request)
     try:
         validate(route, request)
     except MemoryError as exc:
@@ -34,6 +34,24 @@ def status(client):
                   'capability': 'project_reconcile_v1'}:
         raise MemoryClientError('context_stale')
     return result
+
+
+def portfolio(client, nexus_id, op, **kwargs):
+    """Call the owner's durable portfolio registry authenticated through Nexus."""
+    from .portfolio import validate_response
+    if {'nexus_id', 'instance_id', 'recovery_epoch', 'op'} & kwargs.keys():
+        raise MemoryClientError('invalid_request')
+    try:
+        nid = record_uuid(nexus_id)
+    except ValueError:
+        raise MemoryClientError('invalid_request', detail='nexus_id must be a lowercase canonical UUID') from None
+    data = _request(client, 'portfolio', {'nexus_id': nid, 'op': op, **kwargs})
+    try:
+        if validate_response(op, kwargs, data):
+            return data
+    except (MemoryError, TypeError, ValueError):
+        pass
+    raise MemoryClientError('snapshot_incomplete' if op in PORTFOLIO_READ_OPS else 'outcome_unknown')
 
 
 def _token(value):

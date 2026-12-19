@@ -21,6 +21,7 @@ class CoordinationBusy(CoordinationError):
 
 
 LOCK_TIMEOUT = 10.0
+PORTFOLIO_DETACH = '.maven/portfolio-detach.json'
 _timing = ContextVar('fleet_lock_timing', default=None)
 
 
@@ -104,8 +105,32 @@ def project_binding_lock(home, root, *, shared=True):
         yield
 
 
-def ensure_available(home, root, *, switch_operation=None):
-    """Reject access across an interrupted switch or reviewed removal barrier."""
+def portfolio_detach_state(root):
+    """No receipt is the normal case; malformed or redirected evidence fails closed."""
+    path = Path(root) / PORTFOLIO_DETACH
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    from tools.uninstall.common import read_private as read_receipt
+    receipt = read_receipt(path)
+    if (not isinstance(receipt, dict) or receipt.get('schema') != 1 or receipt.get('root') != str(root)
+            or receipt.get('state') not in ('submitting', 'detached', 'refused', 'restored')):
+        raise CoordinationError('Invalid portfolio detach receipt; preserve it and inspect the original workspace.')
+    return receipt
+
+
+def require_portfolio_attachment(root):
+    receipt = portfolio_detach_state(root)
+    if receipt is not None and receipt['state'] in ('submitting', 'detached'):
+        raise CoordinationError('Portfolio workspace detached or awaiting confirmation. '
+                                'Resume the original detach or explicitly reattach before opening its local memory.')
+
+
+def ensure_available(home, root, *, switch_operation=None, portfolio_recovery=False):
+    """Reject access across a detach, interrupted switch or reviewed removal barrier."""
+    if not portfolio_recovery:
+        require_portfolio_attachment(root)
     home = Path(home)
     from tools.project_switch import barrier_path
     barrier = barrier_path(home, root)

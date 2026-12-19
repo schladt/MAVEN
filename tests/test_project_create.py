@@ -26,7 +26,7 @@ class ProjectCreateTests(unittest.TestCase):
                   'root': str(self.root), 'git_enabled': False, 'remote': None,
                   'accepted_url': None, 'branch': None, 'checks': []})
         save_json(self.root / '.maven/runtime/evidence.json', {'unfinished': True})
-        save_json(self.home / 'home.json', {'root': str(self.root), 'project_id': self.old_id})
+        save_json(self.home / 'nexus.json', {'root': str(self.root), 'project_id': self.old_id})
         self.original = {path: path.read_bytes() for path in self.base.rglob('*') if path.is_file()}
         self.binding = {'connection': {'instance_id': self.instance_id, 'recovery_epoch': str(uuid4()),
                                        'region': 'us-east-1', 'endpoint': 'https://example.invalid'},

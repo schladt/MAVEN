@@ -30,7 +30,7 @@ from tools.turn_memory import LocalApplication, capture_destination
 
 MAX_BYTES = 64 * 1024
 _IDS = ('project_id', 'assignment_id', 'session_id', 'proposal_id', 'record_id')
-_FIELDS = {'schema', *_IDS, 'use_home', 'expected_token', 'reason', 'kind', 'data'}
+_FIELDS = {'schema', *_IDS, 'use_nexus', 'expected_token', 'reason', 'kind', 'data'}
 _SHA = re.compile('[0-9a-f]{64}')
 _LEGACY_RECOVERY = ('This v1 proposal has no target-version evidence and its original token is stale. '
                     'Keep the original file and report. For an explicitly reviewed create only, apply these same '
@@ -48,9 +48,10 @@ def _document(raw):
         raise InvalidProposal('Proposal exceeds 64 KiB.')
     try:
         doc = decode_json(raw.decode('utf-8'))
+        fields = _FIELDS if isinstance(doc, dict) and 'use_home' not in doc else (_FIELDS - {'use_nexus'}) | {'use_home'}
         if (not isinstance(doc, dict) or type(doc.get('schema')) is not int or doc['schema'] not in (1, 2)
-                or doc.keys() != (_FIELDS if doc['schema'] == 1 else _FIELDS | {'expected_target'})
-                or type(doc['use_home']) is not bool):
+                or doc.keys() != (fields if doc['schema'] == 1 else fields | {'expected_target'})
+                or type(_nexus(doc)) is not bool):
             raise InvalidProposal('Expected an exact proposal document; see prepare --help.')
         if doc['schema'] == 2:
             target = doc['expected_target']
@@ -129,13 +130,17 @@ def _check_session(doc, scope):
         raise InvalidProposal('Document does not belong to the selected assignment and session.')
 
 
+def _nexus(doc):
+    return doc.get('use_nexus', doc.get('use_home'))
+
+
 def _report(doc, pin, status):
-    return {**{key: doc[key] for key in _IDS}, 'kind': doc['kind'], 'use_home': doc['use_home'],
+    return {**{key: doc[key] for key in _IDS}, 'kind': doc['kind'], 'use_nexus': _nexus(doc),
             'sha256': pin, 'status': status, 'cloud_checked': False}
 
 
 def _destination(doc):
-    return {k: doc[k] for k in ('project_id', 'use_home', 'kind', 'data', 'record_id', 'reason')}
+    return {k: doc[k] for k in ('project_id', 'kind', 'data', 'record_id', 'reason')} | {'use_nexus': _nexus(doc)}
 
 
 def _observe(doc, cwd):
@@ -167,6 +172,8 @@ def prepare(raw, cwd):
         try:
             previous = _read_file(fd, name)
         except FileNotFoundError:
+            if 'use_home' in doc:
+                raise InvalidProposal('New drafts use use_nexus; retained proposals keep their original bytes.')
             doc = {**doc, 'schema': 2, 'expected_target': _observe(doc, cwd)}
             payload = (canonical(doc) + '\n').encode('utf-8')
             if len(payload) > MAX_BYTES:
@@ -289,7 +296,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='op', required=True)
     prep = commands.add_parser('prepare', help='pin the observed target and privately persist one sanitized draft',
                                description='Required stdin JSON keys: schema (1), project_id, assignment_id, session_id, '
-                                           'proposal_id, record_id (canonical UUIDs), use_home (boolean), expected_token '
+                                           'proposal_id, record_id (canonical UUIDs), use_nexus (boolean), expected_token '
                                            '(observed destination context token), reason, kind and data. Limit: 64 KiB.')
     prep.add_argument('--cwd', default=None, help='absolute workspace for the retained token (default: current directory)')
     for op, help_text in [('validate', 'validate a private document and return its pin; never returns a body'),

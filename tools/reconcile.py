@@ -18,18 +18,20 @@ from tools.reconcile_local import StaleView
 from tools.team_policy import require_reconcile_leader
 
 
-def select_project(cwd: str | Path, home: Path, *, use_home=False) -> dict | None:
-    from tools.home import load_home
+def select_project(cwd: str | Path, home: Path, *, use_nexus=False) -> dict | None:
+    from tools.coordination import require_portfolio_attachment
+    from tools.nexus import NEXUS_LABEL, load_nexus
 
     folder = Path(cwd).expanduser()
     if not folder.is_absolute() or not folder.is_dir():
         raise ProjectError('supply an absolute workspace directory')
     folder = folder.resolve()
-    selected = load_home(home) if (home / 'home.json').exists() or (home / 'home.json').is_symlink() else None
-    if use_home:
+    selected = load_nexus(home)
+    if use_nexus:
         if not selected or 'invalid' in selected:
-            raise ProjectError('Home is not configured for this installation')
+            raise ProjectError('Nexus is not configured for this installation')
         root = Path(selected['root'])
+        require_portfolio_attachment(root)
     else:
         from tools.project_switch import barrier_path
         switching = home / 'runtime/project-switches'
@@ -44,11 +46,12 @@ def select_project(cwd: str | Path, home: Path, *, use_home=False) -> dict | Non
                 continue
             if not stat.S_ISDIR(mode):
                 raise ProjectError('project configuration directory is unsafe or a symlink')
+            require_portfolio_attachment(candidate)
             try:
                 binding_mode = binding.lstat().st_mode
             except FileNotFoundError:
                 # A removed binding beside an existing record store is not an
-                # untracked folder. Do not redirect its writes to an ancestor/Home.
+                # untracked folder. Do not redirect its writes to an ancestor/Nexus.
                 orphan = binding.parent / 'reconcile'
                 if orphan.exists() or orphan.is_symlink():
                     raise ProjectError('local memory is missing its project binding')
@@ -62,12 +65,12 @@ def select_project(cwd: str | Path, home: Path, *, use_home=False) -> dict | Non
     project = load_project(root)
     if project['schema'] != 2:
         raise ProjectError('legacy binding; review a project switch before using sessionless memory')
-    is_home = bool(selected and selected.get('root') == str(root) and
+    is_nexus = bool(selected and selected.get('root') == str(root) and
                    all(selected.get(key) == project[key] for key in ('project_id', 'instance_id', 'recovery_epoch')))
-    if use_home and not is_home:
-        raise ProjectError('configured Home binding changed')
-    return {'root': str(root), 'project_id': project['project_id'], 'mode': 'home' if is_home else 'project',
-            'label': selected['label'] if is_home else project_label(root, project)}
+    if use_nexus and not is_nexus:
+        raise ProjectError('configured Nexus binding changed')
+    return {'root': str(root), 'project_id': project['project_id'], 'mode': 'nexus' if is_nexus else 'project',
+            'label': NEXUS_LABEL if is_nexus else project_label(root, project)}
 
 
 def _by_id(inventory):
@@ -93,17 +96,17 @@ def local_write(store, expected_token, kind, data, reason, *, record_id=None, er
     if not erase:
         validate_current_data(kind, data)
     if kind == 'profile':
-        if getattr(store, 'selection', {}).get('mode') != 'home':
-            raise TaxonomyError('profile may only be written to the configured Home')
+        if getattr(store, 'selection', {}).get('mode') != 'nexus':
+            raise TaxonomyError('profile may only be written to the configured Nexus')
         reserved = profile_id(store.project_id)
         if record_id is not None and record_id != reserved:
-            raise TaxonomyError('profile requires its reserved Home record ID')
+            raise TaxonomyError('profile requires its reserved Nexus record ID')
         record_id = reserved
     typ = registry_type(kind, data)
     create_registry = typ and record_id is None
     if typ:
-        if getattr(store, 'selection', {}).get('mode') != 'home':
-            raise TaxonomyError('address registries may only be authored in the configured Home')
+        if getattr(store, 'selection', {}).get('mode') != 'nexus':
+            raise TaxonomyError('address registries may only be authored in the configured Nexus')
         if create_registry:
             record_id = registry_id(store.project_id, typ)
     if kind == 'brief' and not record_id:
@@ -295,8 +298,8 @@ def _resolve(local, cloud, choices, a, b, local_token, cloud_token):
                                             'Use maven-taxonomy to convert it locally before reconciling.') from None
             if take == 'merge':
                 validate_current_data(choice['kind'], choice['data'])
-                if choice['kind'] == 'profile' and getattr(local, 'selection', {}).get('mode') != 'home':
-                    raise TaxonomyError('profile may only be authored in the configured Home')
+                if choice['kind'] == 'profile' and getattr(local, 'selection', {}).get('mode') != 'nexus':
+                    raise TaxonomyError('profile may only be authored in the configured Nexus')
                 matches = [p for p in parents if p['record']['kind'] == choice['kind']
                            and digest(p['record']['data']) == digest(choice['data'])]
                 source = next((p for p in matches if _covers(p, parents)), matches[0] if matches else None)
@@ -313,8 +316,8 @@ def _resolve(local, cloud, choices, a, b, local_token, cloud_token):
         record = entry['record']
         typ = validate_registry_record(record, local.project_id)
         if typ:
-            if getattr(local, 'selection', {}).get('mode') != 'home':
-                raise TaxonomyError('address registries may only be reconciled in the configured Home')
+            if getattr(local, 'selection', {}).get('mode') != 'nexus':
+                raise TaxonomyError('address registries may only be reconciled in the configured Nexus')
         # Keep every tip's current assignments: two divergent branches both
         # count; an ancestor must not veto its descendant's explicit rename.
         for parent in parents:

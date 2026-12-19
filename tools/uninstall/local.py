@@ -23,8 +23,8 @@ from .common import (UninstallError, canonical, checked_path, digest, file_diges
 
 MANIFEST = 'installation.json'
 REGISTRY = '.maven-installations/installations.json'
-# tools.home owns these names; the recovery runner snapshot stays stdlib-only.
-HOME_POINTER = 'home.json'
+# The retained uninstall runner is stdlib-only; include the pre-cutover binding.
+NEXUS_POINTERS = ('nexus.json', 'home.json')
 START_CHOICES = 'runtime/start-choices.jsonl'
 ACTIVE_STATE = 'runtime/active'
 
@@ -275,22 +275,22 @@ def plan_project(root, home, *, offline=False, archive=False, export=None):
 
 
 def _plan_home_pointer(fragment, root, home):
-    """A project uninstall of the selected MAVEN Home root also turns Home off on this machine."""
-    path = home / HOME_POINTER
-    if not _exists(path):
-        return
-    try:
-        selected = read_private(path).get('root')
-    except (OSError, ValueError, UninstallError, AttributeError):
-        fragment['warnings'].append(f'{path} could not be read safely; it is preserved. MAVEN refuses an invalid Home selection when it loads.')
-        return
-    if not isinstance(selected, str) or Path(selected).resolve() != root.resolve():
-        return
-    fragment['actions'].append(_action('local_home_unset', path, 60, home=str(home),
-        root=str(root), inventory=inventory(path)))
-    fragment['warnings'].append(f'This folder is the MAVEN Home on this machine: {path} is removed, so MAVEN Home '
-                                'is turned off here. Cloud memory and the project entity (including its maven-home '
-                                'tag) are unchanged.')
+    """Unbinding a workspace also disconnects its local Nexus pointer."""
+    for name in NEXUS_POINTERS:
+        path = home / name
+        if not _exists(path):
+            continue
+        try:
+            selected = read_private(path).get('root')
+        except (OSError, ValueError, UninstallError, AttributeError):
+            fragment['warnings'].append(f'{path} could not be read safely; the Nexus binding is preserved.')
+            continue
+        if not isinstance(selected, str) or Path(selected).resolve() != root.resolve():
+            continue
+        fragment['actions'].append(_action('local_home_unset', path, 60, home=str(home),
+            root=str(root), inventory=inventory(path)))
+        fragment['warnings'].append(f'This workspace is Nexus on this machine: removal disconnects {path}. '
+                                    'The cloud project and its memory are unchanged.')
 
 
 def _unset_home(action):
@@ -298,7 +298,7 @@ def _unset_home(action):
     if not _exists(path):
         return {'status': 'removed', 'path': str(path), 'home_unset': True}
     if inventory(path) != action['details']['inventory']:
-        raise UninstallError(f'MAVEN Home selection changed since review; preserved: {path}')
+        raise UninstallError(f'Nexus binding changed since review; preserved: {path}')
     path.unlink()
     _sync(path.parent)
     return {'status': 'removed', 'path': str(path), 'home_unset': True}
@@ -428,12 +428,12 @@ def plan_machine(home, *, selected_homes=(), offline=False, export=None, adopt_l
     fragment['retained'] = [item for item in fragment['retained'] if item not in inside]
     fragment['actions'].append(_action('local_home_purge', home, 110, home=str(home), root=None,
                                        inventory=entries))
-    home_files = [str(home / name) for name in (HOME_POINTER, START_CHOICES, START_CHOICES + '.1', ACTIVE_STATE)
+    home_files = [str(home / name) for name in (*NEXUS_POINTERS, START_CHOICES, START_CHOICES + '.1', ACTIVE_STATE)
                   if _exists(home / name)]
     fragment['warnings'].append(
         f'The whole installation folder {home} is permanently deleted after removal, including private '
         'settings (.env), saved AWS sign-in caches and unfinished setup state'
-        + (', the MAVEN Home selection and local start-choice records (' + ', '.join(home_files) + ')'
+        + (', the Nexus binding and local start-choice records (' + ', '.join(home_files) + ')'
            if home_files else '')
         + (', and these files that did not match the installer receipt: ' + ', '.join(item['path'] for item in inside)
            if inside else '') + '. '

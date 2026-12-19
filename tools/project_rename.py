@@ -7,6 +7,7 @@ from tools.coordination import project_binding_lock
 from tools.memory.client import MemoryClientError
 from tools.memory.environment import configured_client
 from tools.memory.validation import validate
+from tools.nexus import NEXUS_LABEL, NEXUS_TAG
 from tools.project import load_project, require_binding, save_project_name
 from tools.setup_common import SetupPending, expected_account, verify_connection
 
@@ -49,6 +50,8 @@ def prepare_rename(home, root, project_id, name, operation_id, binding):
         record = _record(client, project_id)
     finally:
         client.close()
+    if NEXUS_TAG in record['tags'] or name.strip().casefold() == NEXUS_LABEL.casefold():
+        raise SetupPending('Nexus is a reserved project name; normal project rename cannot set or change it.')
     if record['data']['name'] == name:
         raise SetupPending('The project already has that exact name; no rename is needed.')
     request = {**_fields(record), 'record_id': project_id, 'expected_revision': record['revision'],
@@ -65,7 +68,7 @@ def prepare_rename(home, root, project_id, name, operation_id, binding):
             'expected_revision': record['revision'],
             'affects_all_machines': True, 'local_project': local, 'original': _fields(record),
             'request': request,
-            'unchanged': 'Project UUID, folder, local binding, aliases, tags, memory/history, Home selection, Git and cloud infrastructure.'}
+            'unchanged': 'Project UUID, folder, local binding, aliases, tags, memory/history, Nexus selection, Git and cloud infrastructure.'}
 
 
 def apply_rename(home, candidate, binding, source, progress, persist):

@@ -327,15 +327,15 @@ class LaunchTests(TestCase):
     def test_first_spawn_claims_slug_from_binding_then_keeps_it_after_rename(self):
         from tools.project import load_project, save_project_name
         from tools.address_registry import SLUG_MAP, registry_id
-        from tools.home import load_home
+        from tools.nexus import load_nexus
         binding = load_project(self.cwd)
         save_project_name(self.cwd, binding, 'pairsoft')
         self.args.slug = 'pairsoft'  # Previous launch scripts may pass the label unabridged.
         first = case.load_case(Path(launch.spawn(self.args)['directory']))
         self.assertEqual(first['name'], 'prsft-mac-worker-1')
         home = self.base / 'install'
-        with LocalApplication(home=home).local(home, use_home=True) as store:
-            record = store.lookup(registry_id(load_home(home)['project_id'], SLUG_MAP), store.inventory()['token'])
+        with LocalApplication(home=home).local(home, use_nexus=True) as store:
+            record = store.lookup(registry_id(load_nexus(home)['project_id'], SLUG_MAP), store.inventory()['token'])
             self.assertEqual(record['record']['data']['projects'][self.project], 'prsft')
         save_project_name(self.cwd, binding, 'renamed')
         self.args.assignment = str(uuid4())

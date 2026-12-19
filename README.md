@@ -22,7 +22,7 @@ Alternatively, extract the source archive and run `python3 install.py` there. No
 
 Review the exact harness integration, restart the affected harness, and confirm it lists MAVEN. Writing a configuration file isn't a verified MCP connection. [Harness configuration](docs/integrations.md#harness-capability-matrix) covers OMP, Claude Code, Codex, Copilot CLI and Gemini CLI.
 
-Open the intended folder and ask **“Enable MAVEN for this project.”** Review the absolute root, instance and cloud project ID. The source checkout isn't enabled by installation. A schema-1 binding requires a reviewed switch; don't edit it in place. With turn capture enabled, untracked folders use configured Nexus Home for local memory without enabling those folders. A damaged binding never redirects project work into Home.
+Open the intended folder and ask **“Enable MAVEN for this project.”** Review the absolute root, instance and cloud project ID. The source checkout isn't enabled by installation. A schema-1 binding requires a reviewed switch; don't edit it in place. With turn capture enabled, untracked folders use configured Nexus for local memory without enabling those folders. A damaged binding never redirects project work into Nexus.
 
 ## Working with project memory
 
@@ -37,7 +37,7 @@ The [MAVEN skill](maven_resources/templates/skills/maven/SKILL.md) loads local p
 ## Setup, update and removal
 
 - [Getting started](docs/getting-started.md): cloud identities, cost and permissions, private sign-in, installer options, and [resuming interrupted setup](docs/getting-started.md#resume-instance-setup).
-- [Updating MAVEN](docs/getting-started.md#existing-instance-upgrade): separately review local software, cloud schema and service changes. This checkout is not evidence of installation, live rollout, Home migration or legacy deletion.
+- [Updating MAVEN](docs/getting-started.md#existing-instance-upgrade): separately review local software, cloud schema and service changes. This checkout is not evidence of installation, live rollout, Nexus migration or legacy deletion.
 - [Uninstall and retirement](docs/getting-started.md#uninstall-and-retirement): choose project, machine and cloud scopes independently. Inspect exact targets, retention and any remaining charges; preserve the pinned recovery plan.
 - [Project workflow and optional Git](docs/workflow.md) · [Architecture](docs/architecture.md) · [Secrets and harnesses](docs/integrations.md) · [Security and privacy](docs/security.md) · [Contributing](CONTRIBUTING.md).
 

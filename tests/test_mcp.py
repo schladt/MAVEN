@@ -322,7 +322,7 @@ class OfflineStdioTests(unittest.IsolatedAsyncioTestCase):
                 context = await call(client, 'maven_context', {'cwd': str(child)})
                 self.assertEqual(context['status'], 'partial')  # No configured Nexus.
                 self.assertIsNone(context['nexus'])
-                self.assertIn('Nexus Home', context['next_action'])
+                self.assertIn('Nexus workspace', context['next_action'])
                 invalid = await call(client, 'maven_reconcile', {'action': 'PRIVATE-INVALID-VALUE'}, ok=False)
                 self.assertIn('argument', invalid['next_action'])
                 self.assertNotIn('PRIVATE-INVALID-VALUE', json.dumps(invalid))

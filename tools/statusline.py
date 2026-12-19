@@ -28,7 +28,9 @@ def status_line(home: Path, payload: dict) -> str:
     selected = select_project(folder, home)
     if selected is None:
         return OFF
-    return _clean(f'MAVEN: {selected["mode"]} {selected["label"]} (local)')
+    if selected['mode'] == 'nexus':
+        return 'MAVEN: Nexus (local)'
+    return _clean(f'MAVEN: project {selected["label"]} (local)')
 
 
 def main(argv: list[str] | None = None) -> int:

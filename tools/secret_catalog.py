@@ -1,4 +1,4 @@
-"""Explicit one-secret Home catalog writes, independent of memory session capture."""
+"""Explicit one-secret Nexus catalog writes, independent of memory session capture."""
 from __future__ import annotations
 
 from contextlib import closing, nullcontext
@@ -10,7 +10,7 @@ import uuid
 from tools.aws.secret_store import DEFAULT_STREAM_LIMIT, MAX_VALUE_BYTES, SecretStore, valid_name, _operation
 from tools.aws.secrets import StorageRejected, StoreError, open_input
 from tools.coordination import private_lock
-from tools.home import load_home
+from tools.nexus import load_nexus
 from tools.memory.boundary import private_path, read_private, save_private
 from tools.memory.client import MemoryClientError
 from tools.memory.environment import configured_client
@@ -33,12 +33,12 @@ class SecretCatalog:
     def __init__(self, home, client=None, store=None):
         self.home = Path(home).expanduser().absolute()
         self.values = ensure_store(self.home / '.env')
-        selected = load_home(self.home)
+        selected = load_nexus(self.home)
         if not selected or selected.get('invalid'):
-            raise StoreError('select a valid MAVEN Home before using its secret catalog')
+            raise StoreError('select a valid MAVEN Nexus before using its secret catalog')
         for field in ('instance_id', 'recovery_epoch'):
             if not selected.get(field) or self.values.get('MAVEN_MEMORY_' + field.upper()) != selected[field]:
-                raise StoreError('Home secret catalog does not match the selected instance and recovery epoch')
+                raise StoreError('Nexus secret catalog does not match the selected instance and recovery epoch')
         self.recovery_epoch = selected['recovery_epoch']
         self.home_id = selected['project_id']
         self.instance_id = selected['instance_id']
@@ -85,7 +85,7 @@ class SecretCatalog:
                 or state.get('recovery_epoch') != self.recovery_epoch
                 or state.get('home_id') != self.home_id or state.get('instance_id') != self.instance_id
                 or state.get('store_id') != self.store.store_id):
-            raise StoreError('secret operation belongs to a different Home, instance or store')
+            raise StoreError('secret operation belongs to a different Nexus, instance or store')
         return state
 
     @staticmethod
@@ -165,7 +165,7 @@ class SecretCatalog:
                      'name': name, 'physical_name': physical, 'intent': intent, 'prior': prior,
                      'state': 'storing', 'catalog_attempt': 0}
             # Verify current skill authority before storing anything. This path fetches
-            # instructions only, never ordinary Home memory or a session/handover.
+            # instructions only, never ordinary Nexus memory or a session/handover.
             self._authority()
             with self._input(source_path, from_stdin) as stream:
                 self._save(state)

@@ -28,9 +28,9 @@ class LocalApplication:
             self._unbound_client.close()
             self._unbound_client = None
 
-    def _open_checked(self, cwd, root, selected, binding, replica, *, use_home=False, delivering=False):
+    def _open_checked(self, cwd, root, selected, binding, replica, *, use_nexus=False, delivering=False):
         ensure_available(self.home, root)
-        if selected != select_project(cwd, self.home, use_home=use_home) or load_project(root) != binding:
+        if selected != select_project(cwd, self.home, use_nexus=use_nexus) or load_project(root) != binding:
             raise ProjectError('workspace selection changed')
         if self.env.exists() or self.env.is_symlink():
             from tools.memory.environment import load_environment
@@ -47,22 +47,22 @@ class LocalApplication:
         return store
 
     @contextmanager
-    def local(self, cwd, *, project_id=None, use_home=False, delivering=False, exclusive=False):
-        selected = select_project(cwd, self.home, use_home=use_home)
+    def local(self, cwd, *, project_id=None, use_nexus=False, delivering=False, exclusive=False):
+        selected = select_project(cwd, self.home, use_nexus=use_nexus)
         if not selected or project_id is not None and project_id != selected['project_id']:
             raise ProjectError('workspace does not select the requested project')
         root = Path(selected['root'])
         binding = load_project(root)
         replica = Replica(self.home, binding['instance_id'])
         with replica.locked(shared=not exclusive), project_binding_lock(self.home, root):
-            store = self._open_checked(cwd, root, selected, binding, replica, use_home=use_home, delivering=delivering)
+            store = self._open_checked(cwd, root, selected, binding, replica, use_nexus=use_nexus, delivering=delivering)
             replica.protect(store, delivering=delivering)
             yield store
 
     @contextmanager
-    def reconcile_store(self, cwd, *, project_id=None, use_home=False):
+    def reconcile_store(self, cwd, *, project_id=None, use_nexus=False):
         """Acquire filesystem locks only for brief local steps, never across cloud HTTP calls."""
-        with self.local(cwd, project_id=project_id, use_home=use_home, delivering=True) as live:
+        with self.local(cwd, project_id=project_id, use_nexus=use_nexus, delivering=True) as live:
             root = live.root
             binding = live.binding
             selection = live.selection
@@ -70,7 +70,7 @@ class LocalApplication:
             brief_id = live.brief_id
             path = live.path
             pid = live.project_id
-        yield _ReconcileStore(self, cwd, pid, use_home, root, binding, selection, replica, brief_id, path), (root, binding)
+        yield _ReconcileStore(self, cwd, pid, use_nexus, root, binding, selection, replica, brief_id, path), (root, binding)
 
 
 class _UnlockedReplica:
@@ -92,11 +92,11 @@ class _UnlockedReplica:
 
 class _ReconcileStore:
     """Short-locked LocalStore facade so AWS reconcile calls never starve other local projects."""
-    def __init__(self, app, cwd, project_id, use_home, root, binding, selection, replica, brief_id, path):
+    def __init__(self, app, cwd, project_id, use_nexus, root, binding, selection, replica, brief_id, path):
         self._app = app
         self._cwd = cwd
         self.project_id = project_id
-        self._use_home = use_home
+        self._use_nexus = use_nexus
         self.root = root
         self.binding = binding
         self.selection = selection
@@ -110,12 +110,12 @@ class _ReconcileStore:
         """Caller already holds replica.locked(shared=False); keep strict lock order."""
         with project_binding_lock(self._app.home, self.root):
             live = self._app._open_checked(self._cwd, self.root, self.selection, self.binding, self._replica,
-                                           use_home=self._use_home, delivering=True)
+                                           use_nexus=self._use_nexus, delivering=True)
             yield live
 
     @contextmanager
     def _short(self):
-        with self._app.local(self._cwd, project_id=self.project_id, use_home=self._use_home, delivering=True) as live:
+        with self._app.local(self._cwd, project_id=self.project_id, use_nexus=self._use_nexus, delivering=True) as live:
             if (live.root, live.binding, live.selection) != (self.root, self.binding, self.selection):
                 raise StaleView('project binding changed during reconcile')
             yield live
@@ -163,28 +163,30 @@ def _cohort(binding):
 
 @contextmanager
 def _destination(app, cwd, tracked, selected, *, active, cohort=None):
-    # Select tracked Home through the workspace, not via an independently mutable Home pointer.
-    via_home = selected != tracked
-    with app.local(cwd, project_id=selected['project_id'], use_home=via_home) as store:
-        if store.selection != selected or via_home and select_project(cwd, app.home) != tracked:
+    # Select tracked Nexus through the workspace, not via an independently mutable Nexus pointer.
+    via_nexus = selected != tracked
+    with app.local(cwd, project_id=selected['project_id'], use_nexus=via_nexus) as store:
+        if store.selection != selected or via_nexus and select_project(cwd, app.home) != tracked:
             raise ProjectError('workspace selection changed')
         binding = store.binding
         identity = _cohort(binding)
         if cohort is not None and identity != cohort:
-            raise ProjectError('Home does not belong to the active instance and recovery epoch')
+            raise ProjectError('Nexus does not belong to the active instance and recovery epoch')
         # The SQLite token alone is insufficient: restored/copied worktrees can share it,
         # and a preferences-only Nexus view cannot stand in for an active project's brief.
+        # Preserve the v1 token preimage for retained reviewed proposals.
+        token_mode = 'home' if selected['mode'] == 'nexus' else selected['mode']
         scope = digest(['workspace-context-v1', str(app.home), str(store.root), store.project_id, identity,
-                        selected['mode'], active, tracked['root'] if tracked else str(Path(cwd).resolve()),
+                        token_mode, active, tracked['root'] if tracked else str(Path(cwd).resolve()),
                         tracked['project_id'] if tracked else None])
         yield store, scope, identity
 
 
 def _view(app, cwd, tracked, selected, *, active, cohort=None):
     with _destination(app, cwd, tracked, selected, active=active, cohort=cohort) as (store, scope, identity):
-        nexus = selected['mode'] == 'home'
+        nexus = selected['mode'] == 'nexus'
         view = store.context_view(active=active, nexus=nexus)
-        return {**selected, **view, 'token': scope + '.' + view['token'], 'use_home': nexus}, identity
+        return {**selected, **view, 'token': scope + '.' + view['token'], 'use_nexus': nexus}, identity
 
 
 def consult(app, cwd):
@@ -193,22 +195,22 @@ def consult(app, cwd):
     error = 'project_unavailable'
     try:
         tracked = select_project(cwd, app.home)
-        if tracked is None or tracked['mode'] == 'home':
+        if tracked is None or tracked['mode'] == 'nexus':
             error = 'nexus_unavailable'
-        selected = tracked or select_project(cwd, app.home, use_home=True)
+        selected = tracked or select_project(cwd, app.home, use_nexus=True)
         active, identity = _view(app, cwd, tracked, selected, active=True)
         result['active'] = active
-        if selected['mode'] == 'home':
+        if selected['mode'] == 'nexus':
             nexus = 'same_as_active'
         else:
             error = 'nexus_unavailable'
-            selected = select_project(cwd, app.home, use_home=True)
+            selected = select_project(cwd, app.home, use_nexus=True)
             nexus, _ = _view(app, cwd, tracked, selected, active=False, cohort=identity)
         return {**result, 'status': 'consulted', 'nexus': nexus}
     except Exception:
         # A damaged binding, guard, or unreadable store never enables a fallback. Do not
         # reflect file names or exception text across the workspace context boundary.
-        action = ('Owner background is unavailable. Check the selected Nexus Home in MAVEN setup, then load context again. '
+        action = ('Owner background is unavailable. Check the configured Nexus workspace in MAVEN setup, then load context again. '
                   'You can continue with any project context already returned.'
                   if error == 'nexus_unavailable' else
                   'Open the intended project folder and ask MAVEN to inspect its local binding. '
@@ -218,17 +220,17 @@ def consult(app, cwd):
 
 
 @contextmanager
-def _capture_store(app, cwd, project_id, use_home):
-    if type(use_home) is not bool:
+def _capture_store(app, cwd, project_id, use_nexus):
+    if type(use_nexus) is not bool:
         raise ValueError('invalid capture selection')
     tracked = select_project(cwd, app.home)  # Never equate a broken binding with an untracked directory.
-    selected = select_project(cwd, app.home, use_home=True) if use_home else tracked
+    selected = select_project(cwd, app.home, use_nexus=True) if use_nexus else tracked
     if not selected or selected['project_id'] != project_id:
         raise ProjectError('workspace does not select the requested project')
     active = tracked is None or tracked == selected
     cohort = None
     if not active:
-        # Cross-project Home capture cannot escape a retired/inaccessible workspace.
+        # Cross-project Nexus capture cannot escape a retired/inaccessible workspace.
         with _destination(app, cwd, tracked, tracked, active=True) as (_, _, identity):
             cohort = identity
     with _destination(app, cwd, tracked, selected, active=active, cohort=cohort) as (store, binding, _):
@@ -247,9 +249,9 @@ def _write_pin(expected_token, record_id, versions):
     return digest(['local-capture-v1', expected_token, record_id, versions])
 
 
-def read_for_write(app, cwd, *, project_id, use_home, expected_token, ids, include_history=False):
+def read_for_write(app, cwd, *, project_id, use_nexus, expected_token, ids, include_history=False):
     """Return the records and their guard from the same context-pinned SQLite read."""
-    with _capture_store(app, cwd, project_id, use_home) as (store, binding, _):
+    with _capture_store(app, cwd, project_id, use_nexus) as (store, binding, _):
         token = _capture_token(binding, expected_token)
         records, versions = store.read_for_write(ids, token, include_history=include_history)
         return {'status': 'local', 'records': records, 'cloud_checked': False,
@@ -257,7 +259,7 @@ def read_for_write(app, cwd, *, project_id, use_home, expected_token, ids, inclu
 
 
 @contextmanager
-def capture_destination(app, cwd, *, project_id, use_home, reason, kind, data, record_id, erase=False):
+def capture_destination(app, cwd, *, project_id, use_nexus, reason, kind, data, record_id, erase=False):
     """Keep binding/replica protection through a conditional capture and any readback."""
     if type(erase) is not bool:
         raise ValueError('invalid capture selection')
@@ -268,10 +270,10 @@ def capture_destination(app, cwd, *, project_id, use_home, reason, kind, data, r
             raise ValueError('erasure requires a reason')
     elif not isinstance(data, dict):
         raise ValueError('invalid capture selection or data')
-    with _capture_store(app, cwd, project_id, use_home) as (store, binding, active):
+    with _capture_store(app, cwd, project_id, use_nexus) as (store, binding, active):
         if kind == 'preference':
             scope = data.get('scope')
-            if (scope == 'nexus' and store.selection['mode'] != 'home') or (scope == 'project' and not active):
+            if (scope == 'nexus' and store.selection['mode'] != 'nexus') or (scope == 'project' and not active):
                 raise ProjectError('preference scope does not match the selected destination')
         elif not active and kind not in ('profile', 'reference'):
             raise ProjectError('ordinary capture belongs to the active project')
@@ -298,7 +300,7 @@ def _capture_at(store, binding, active, token, reason, kind, data, record_id, er
         previous = snapshot.prior if snapshot is not None else store.lookup(record_id, token)
     if not active and kind == 'reference' and record_id:
         if previous and previous['record'].get('kind') != 'reference':
-            raise ProjectError('only an existing Home reference may be edited across project boundaries')
+            raise ProjectError('only an existing Nexus reference may be edited across project boundaries')
     if record_id and not erase and kind == 'preference':
         if previous is not None:
             old = previous['record']
@@ -316,9 +318,9 @@ def _capture_at(store, binding, active, token, reason, kind, data, record_id, er
     return {**result, 'changed': bool(result['changed']), 'token': binding + '.' + result['token']}
 
 
-def capture(app, cwd, *, project_id, use_home, expected_token, reason, kind=None, data=None, record_id=None,
+def capture(app, cwd, *, project_id, use_nexus, expected_token, reason, kind=None, data=None, record_id=None,
             erase=False, write_guard=None):
     """Capture at the explicitly selected destination; the caller obtains the owner's preference scope."""
-    with capture_destination(app, cwd, project_id=project_id, use_home=use_home, reason=reason, kind=kind,
+    with capture_destination(app, cwd, project_id=project_id, use_nexus=use_nexus, reason=reason, kind=kind,
                              data=data, record_id=record_id, erase=erase) as (_, _, write):
         return write(expected_token, write_guard=write_guard)

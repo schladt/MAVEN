@@ -139,7 +139,7 @@ def _targets(mapping, project_id):
 
     def add(key, role, kind, data):
         if kind == 'profile':
-            raise ConversionError('profile is not authored by conversion; use the configured Home')
+            raise ConversionError('profile is not authored by conversion; use the configured Nexus')
         if kind is not None:
             validate_current_data(kind, data)
         elif role != 'erase':

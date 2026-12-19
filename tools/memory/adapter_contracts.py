@@ -1,4 +1,4 @@
-"""Pure server-side contracts for owner-approved Home secret adapter procedures."""
+"""Pure server-side contracts for owner-approved Nexus secret adapter procedures."""
 from datetime import datetime
 import hashlib
 import json

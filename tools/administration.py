@@ -22,9 +22,9 @@ from uuid import UUID, uuid4, uuid5
 
 from tools.interaction import Field
 from tools.memory.redaction_ledger import KINDS as _REDACTION_KINDS
+from tools.nexus import NEXUS_TAG
 from tools.setup_common import SetupPending, private_directory, read_private, save_json, setup_lock
 
-HOME_TAG = 'maven-home'
 _REDACTION_INVENTORIES = ('redaction_candidates', 'provider_candidates', 'redaction_pending')
 _REDACTION_ACTIONS = ('redact', 'purge_provider', 'restore_redactions', 'retry_objects', *_REDACTION_INVENTORIES)
 CLEANUP_ACTIONS = ('review', 'forget', 'restore', 'erase', *_REDACTION_ACTIONS)
@@ -40,7 +40,7 @@ ERASE_CAVEATS = (
     '["erased"] and the record stays forgotten.',
     'Aurora automated backups keep the old content up to 30 days; erase cannot reach them.',
     'This machine\'s local MAVEN runtime files (last-write receipts, failed-write records and maintenance '
-    'state, for every project registered on this machine and the Home folder) are swept after the cloud '
+    'state, for every project registered on this machine and the Nexus workspace) are swept after the cloud '
     'erase; every file changed is reported. Checkpoint manifests hold only record references and are kept.',
     'Other machines keep any locally cached copy until a separately selected cleanup applies there. '
     'Read-only inspection never changes a cache.',
@@ -414,7 +414,7 @@ class AdminOperations:
                           'offline', 'export', 'optional_resource', 'retained_resource',
                           'output', 'adopt_legacy', 'plan_path'},
             'recovery': {'operation_id', 'action'},
-            'home': {'action', 'root', 'project_id', 'label'},
+            'nexus': {'action', 'root'},
             'cleanup': {'action', 'record_ids', 'reason', 'targets', 'job_id', 'after'},
             'project_lifecycle': {'action', 'project_id'},
         }
@@ -435,9 +435,10 @@ class AdminOperations:
         if kind == 'install' and (not isinstance(parameters.get('harness', []), list)
                 or any(not isinstance(item, str) for item in parameters.get('harness', []))):
             raise AdminInputError('Install harness must be an explicit list of names.')
-        if kind == 'home' and (parameters.get('action', 'enable') not in ('enable', 'disable')
-                or any(not isinstance(parameters.get(key, ''), str) for key in ('root', 'project_id', 'label'))):
-            raise AdminInputError('Home action must be enable or disable; root, project_id and label are text.')
+        if kind == 'nexus' and (parameters.get('action', 'enable') not in ('enable', 'disable', 'migrate')
+                or not isinstance(parameters.get('root', ''), str)
+                or 'root' in parameters and parameters.get('action', 'enable') != 'enable'):
+            raise AdminInputError('Nexus supports enable, migrate or disable. Only enable takes a workspace root.')
         if kind == 'project_lifecycle':
             if set(parameters) != {'action', 'project_id'} or parameters.get('action') not in ('archive', 'reactivate'):
                 raise AdminInputError('Project lifecycle requires action archive or reactivate and an exact project_id.')
@@ -585,13 +586,8 @@ class AdminOperations:
                 if key == 'cleanup_selection':
                     _cleanup_ids(re.split(r'[\s,]+', response['record_ids'].strip()))
                     _cleanup_reason(response['reason'])
-                if key == 'home':
-                    try:
-                        self._home_selection(response)
-                    except (ValueError, SetupPending) as error:
-                        raise AdminInputError(str(error)) from None
-                    except OSError:
-                        raise AdminInputError('Select an accessible Home folder.') from None
+                if key == 'nexus_workspace' and not Path(response.get('root', '')).expanduser().is_absolute():
+                    raise AdminInputError('Select an absolute Nexus workspace.')
                 if key == 'project':
                     if not Path(response['root']).is_absolute() or not Path(response['root']).is_dir():
                         raise AdminInputError('Select an absolute existing project directory.')
@@ -706,7 +702,7 @@ class AdminOperations:
                               'briefly return errors while the update runs; interruption resumes this same change set.',
         }.get(key, title + '. Approve only this exact candidate; changes require a fresh review.')
         summary += '\nAccount: ' + str(context.get('account', 'Unknown')) + '; region: ' + str(context.get('region', 'us-east-1'))
-        summary += '\nTarget home: ' + state['home']
+        summary += '\nInstallation: ' + state['home']
         if context.get('target'):
             summary += '\nExact target: ' + context['target']
         if isinstance(review, dict):
@@ -779,8 +775,8 @@ class AdminOperations:
             prerequisite_target = self._load(original['parameters']['operation_id'])
         local_only = (prerequisite_target['kind'] in ('install', 'environment_migration')
                       or prerequisite_target['kind'] == 'recovery'
-                      or (prerequisite_target['kind'] == 'home'
-                          and prerequisite_target['parameters'].get('action') == 'disable')
+                      or (prerequisite_target['kind'] == 'nexus'
+                          and prerequisite_target['parameters'].get('action') in ('disable', 'migrate'))
                       or (prerequisite_target['kind'] == 'uninstall'
                           and prerequisite_target['parameters'].get('offline')))
         if original['kind'] == 'recovery' and original['parameters'].get('action', 'diagnose') == 'diagnose':
@@ -825,7 +821,7 @@ class AdminOperations:
         if state['step'] in ('connection', 'plan', 'apply', 'initialize', 'migrate',
                               'migration_bind',
                               'update_service_apply', 'project_apply', 'removal_apply', 'recover',
-                              'home_apply', 'home_disable', 'cleanup_apply', 'cleanup_sweep',
+                              'nexus_apply', 'nexus_local_apply', 'cleanup_apply', 'cleanup_sweep',
                               'redaction_apply', 'redaction_sweep', 'project_lifecycle_apply'):
             state['effect_sequence'] = state.get('effect_sequence', 0) + 1
             state['effect_started'] = True
@@ -838,6 +834,8 @@ class AdminOperations:
                     self._cleanup(state)
             else:
                 with redirect_stdout(sys.stderr):
+                    if state['kind'] == 'home':  # Retained pre-cutover review; do not apply a stale selection.
+                        raise SetupPending('This legacy Nexus setup review cannot be applied. Preserve it and start a fresh Nexus review.')
                     getattr(self, '_' + state['kind'])(state)
         except Exception as error:
             if _private_cleanup(state):
@@ -1715,7 +1713,7 @@ class AdminOperations:
                 'region': values.get('MAVEN_AWS_REGION', 'us-east-1'),
                 'target': review['binding']['connection']['instance_id'], 'description': '', 'details': ''}
             self._preflight(state, values, 'routine')
-            title = ('Approve exact cloud project rename across all machines; UUID, folder, memory and Home selection unchanged'
+            title = ('Approve exact cloud project rename across all machines; UUID, folder, memory and Nexus binding unchanged'
                      if review['selection']['mode'] == 'rename' else
                      'Approve exact cloud-only project creation; local association unchanged until a separately reviewed switch'
                      if review['selection']['mode'] == 'create_cloud' else
@@ -1762,310 +1760,197 @@ class AdminOperations:
             self._receipt(state, step, result)
             state.update(state='completed', outcome=result)
 
-    def _home_selection(self, answer):
-        """Normalize one Home form answer; local checks only, no cloud access."""
-        from tools.home import HomeError, validate_root
-        from tools.project import load_project
-        mode = answer.get('mode')
-        if mode not in ('enabled', 'existing', 'create', 'switch'):
-            raise HomeError('Choose how the Home folder is selected.')
-        root = Path(str(answer.get('root', '')).strip()).expanduser()
-        if not root.is_absolute():
-            raise HomeError('Home folder must be an absolute path')
-        if mode == 'create' and not root.exists() and not root.is_symlink():
-            parent = root.parent
-            if not parent.is_dir():
-                raise HomeError('The parent folder of a new Home folder must exist')
-            # A new child of the user home is allowed; any other parent gets the full Home checks.
-            if parent.resolve() != Path.home().resolve():
-                parent = validate_root(self.home, parent)
-            root = parent.resolve() / root.name
-        else:
-            root = validate_root(self.home, root)
-        project_id = str(answer.get('project_id', '')).strip()
-        enabled = (root / '.maven/project.json').exists() or (root / '.maven/project.json').is_symlink()
-        if mode == 'enabled':
-            if not enabled:
-                raise HomeError('This folder is not an enabled MAVEN project; choose another option.')
-            from tools.project import require_binding
-            project = load_project(root)
-            require_binding(project, self._project_binding()['connection'])
-            current = project['project_id']
-            if project_id and project_id != current:
-                raise HomeError('This folder belongs to a different MAVEN project than the UUID entered.')
-            project_id = current
-        elif mode == 'switch':
-            from tools.project import _uuid
-            if not enabled:
-                raise HomeError('Switch requires an already enabled MAVEN project folder.')
-            _uuid(project_id)
-        elif enabled:
-            raise HomeError('This folder is already enabled; use its current project or explicitly choose Switch to a different existing project.')
-        elif mode == 'existing':
-            try:
-                project_id = str(UUID(project_id))
-            except ValueError:
-                raise HomeError('Enter the exact existing MAVEN project UUID.') from None
-        else:
-            if project_id:
-                raise HomeError('A new project gets its UUID when it is created; leave the project UUID blank.')
-            if root.exists() and any(root.iterdir()):
-                raise HomeError('A new Home project needs a new or empty folder.')
-            project_id = None
-        label = str(answer.get('label', '')).strip() or root.name
-        return {'mode': mode, 'root': str(root), 'project_id': project_id, 'label': label,
-                'replace': answer.get('replace') is True}
-
-    def _home_client(self, values=None):
+    def _nexus_client(self, values=None):
         from tools.memory.environment import configured_client
         return configured_client(self.home / '.env', values=values)
 
-    def _home_projects(self):
-        """Universal project entities on this instance that carry the maven-home tag."""
-        client = self._home_client()
+    def _nexus_projects(self):
+        """Universal project entities on this instance that identify the reserved Nexus."""
+        client = self._nexus_client()
         try:
             records = []
             seen = set()
-            request = {'kind': 'entity', 'tag': HOME_TAG, 'scope': 'universal', 'limit': 20}
+            request = {'kind': 'entity', 'tag': NEXUS_TAG, 'scope': 'universal', 'limit': 20}
             for _ in range(100):
                 page = client.invoke('/v1/memory/search', request)['data']
                 rows = page.get('records', [])
                 identifiers = {row['record_id'] for row in rows}
                 if len(identifiers) != len(rows) or seen & identifiers:
-                    raise SetupPending('Home discovery did not advance; no complete replacement review is available.')
+                    raise SetupPending('Nexus discovery did not advance; no complete replacement review is available.')
                 for row in rows:
                     record = client.invoke('/v1/memory/read', {'record_id': row['record_id']})['data']
                     if record['record_id'] != row['record_id'] or record['revision'] != row['revision']:
-                        raise SetupPending('Home discovery changed during review; refresh the candidate inventory.')
-                    records.append(record)
+                        raise SetupPending('Nexus discovery changed during review; refresh the candidate inventory.')
+                    if record.get('data', {}).get('entity_type') == 'project':
+                        if (record.get('kind') != 'entity' or record.get('data_scope') != 'owner'
+                                or record.get('project_id') is not None or NEXUS_TAG not in record.get('tags', [])
+                                or 'archived' in record.get('tags', []) or record['data'].get('state') == 'archived'):
+                            raise SetupPending('The reserved Nexus cloud identity is not an active owner project.')
+                        if not _canonical_uuid(record['record_id']):
+                            raise SetupPending('The reserved Nexus cloud project has an invalid UUID.')
+                        records.append({'project_id': record['record_id']})
                 seen.update(identifiers)
                 cursor = page['next_after_id']
                 if cursor is None:
                     break
                 if not rows or cursor != rows[-1]['record_id']:
-                    raise SetupPending('Home discovery returned an inconsistent continuation.')
+                    raise SetupPending('Nexus discovery returned an inconsistent continuation.')
                 request['after_id'] = cursor
             else:
-                raise SetupPending('Home discovery exceeds the bounded review; narrow the tagged project inventory before replacement.')
+                raise SetupPending('Nexus discovery exceeds the bounded review; narrow the tagged project inventory before replacement.')
         finally:
             client.close()
-        return sorted(({'project_id': record['record_id'], 'name': record.get('data', {}).get('name')}
-                       for record in records
-                       if record.get('data', {}).get('entity_type') == 'project'
-                       and HOME_TAG in (record.get('tags') or [])), key=lambda item: item['project_id'])
+        return sorted(records, key=lambda item: item['project_id'])
 
-    @staticmethod
-    def _home_conflicts(project_id, homes, current):
-        """Other projects already serving as Home: tagged on the instance or selected on this machine."""
-        others = {item['project_id'] for item in homes if item['project_id'] != project_id}
-        if current and 'invalid' not in current and current['project_id'] != project_id:
-            others.add(current['project_id'])
-        return sorted(others)
-
-    def _tag_home(self, state, project_id, source, values):
+    def _tag_nexus(self, state, project_id, source, values):
         """Write the next entity revision with the maven-home tag; kind, scope and data unchanged."""
-        client = self._home_client(values)
+        client = self._nexus_client(values)
         try:
             record = client.invoke('/v1/memory/read', {'record_id': project_id})['data']
             if (record.get('record_id') != project_id or record.get('kind') != 'entity' or record.get('data_scope') != 'owner'
                     or record.get('project_id') is not None
                     or record.get('data', {}).get('entity_type') != 'project'
                     or 'archived' in record.get('tags', []) or record.get('data', {}).get('state') == 'archived'):
-                raise SetupPending('The exact active Home project was not found; it was not tagged.')
+                raise SetupPending('The exact active Nexus project was not found; it was not tagged.')
             tags = list(record.get('tags') or [])
-            if HOME_TAG in tags:
+            if NEXUS_TAG in tags:
                 return {'status': 'unchanged', 'record_id': project_id, 'revision': record['revision']}
             client.invoke('/v1/memory/write', {
-                'request_key': str(uuid5(UUID(state['operation_id']), f'home-tag:{project_id}:{record["revision"]}')),
+                'request_key': str(uuid5(UUID(state['operation_id']), f'nexus-tag:{project_id}:{record["revision"]}')),
                 'record_id': project_id, 'expected_revision': record['revision'], 'kind': 'entity',
                 'classification': 'Sensitive', 'data_scope': record['data_scope'], 'data': record['data'],
-                'tags': [*tags, HOME_TAG], 'source': {'origin': source['origin'], 'excerpt': source['excerpt']},
-                'change_reason': 'Mark the owner-approved MAVEN Home project',
+                'tags': [*tags, NEXUS_TAG], 'source': {'origin': source['origin'], 'excerpt': source['excerpt']},
+                'change_reason': 'Mark the owner-approved reserved Nexus project',
             })
+            expected = {**record, 'tags': [*tags, NEXUS_TAG], 'revision': record['revision'] + 1}
+            current = client.invoke('/v1/memory/read', {'record_id': project_id})['data']
+            if any(current.get(key) != expected[key] for key in ('record_id', 'kind', 'revision', 'data_scope', 'data', 'tags')):
+                raise SetupPending('The reserved Nexus tag was not verified. Preserve the original operation.')
         finally:
             client.close()
-        return {'status': 'tagged', 'record_id': project_id, 'previous_revision': record['revision']}
+        return {'status': 'tagged', 'record_id': project_id, 'revision': expected['revision']}
 
-    def _home(self, state):
-        from tools.home import HOME_FILE, HomeError, load_home, remove_home, save_home, validate_root
-        from tools.project import load_project
+    def _nexus(self, state):
+        from tools.nexus import (LEGACY_NEXUS_FILE, NEXUS_FILE, NEXUS_LABEL, NexusError, load_nexus,
+                                 migrate_nexus, nexus_path, remove_nexus, save_nexus, validate_root)
+        from tools.project import load_project, require_binding
+        from tools.project_setup import setup_project
+
         step, parameters = state['step'], state['parameters']
-        path = str(self.home / HOME_FILE)
-        if parameters.get('action', 'enable') == 'disable':
-            from tools.uninstall.common import read_private as read_selection
-            current = load_home(self.home)
-            review = {'action': 'disable', 'remove': [path], 'current_home': current,
-                      'unchanged': 'Cloud memory, the project entity and its maven-home tag, and the project folder are not changed.'}
-            review['selection_digest'] = _digest(read_selection(Path(path))) if current is not None else None
+        action = parameters.get('action', 'enable')
+        current = load_nexus(self.home)
+        if current and 'invalid' in current:
+            raise SetupPending('The local Nexus binding is invalid. Preserve it and correct the binding before continuing.')
+        path = nexus_path(self.home)
+        destination = self.home / NEXUS_FILE
+        if action in ('migrate', 'disable'):
             if step == 'start':
-                if current is None:
-                    state.update(state='completed', pending_interaction=None, outcome={
-                        'status': 'unchanged', 'removed': [], 'reason': 'MAVEN Home is not set up on this machine.'})
+                if current is None or action == 'migrate' and path == destination:
+                    state.update(state='completed', outcome={'status': 'unchanged', 'cloud_changed': False})
                     return
-                state['presentation'] = {'title': 'Turn off MAVEN Home', 'purpose': 'Local Home selection only',
-                                         'target': path, 'description': '', 'details': ''}
-                self._review(state, 'home_disable', 'Turn off MAVEN Home on this machine: remove only ' + path,
-                             review, 'home_disable')
-            elif step == 'home_disable':
-                approved = state['approvals'][-1]['review']
-                self._approved(state, 'home_disable', approved)
-                same = current == approved['current_home'] and review['selection_digest'] == approved.get('selection_digest')
-                if not same and not (current is None and state.get('home_remove_intent')):
-                    raise SetupPending('The local Home selection changed after review; nothing was removed.')
-                if not state.get('home_remove_intent'):
-                    state['home_remove_intent'] = {'current_home': current, 'path': path}
-                    self._save(state)
-                remove_home(self.home)
-                result = {'status': 'removed', 'removed': [path], 'cloud_changed': False}
-                self._receipt(state, step, result)
-                state.update(state='completed', outcome=result)
+                review = dict(action=action, source=str(path), destination=str(destination) if action == 'migrate' else None,
+                              binding=current, unchanged='Project UUID, workspace, history, relationships and cloud records.')
+                self._review(state, 'nexus_local', 'Review exact local Nexus binding change', review, 'nexus_local_apply')
+                return
+            review = state['approvals'][-1]['review']
+            self._approved(state, 'nexus_local', review)
+            try:
+                if action == 'migrate':
+                    migrate_nexus(self.home, expected=review['binding'])
+                else:
+                    removed = state.get('nexus_remove_intent')
+                    if (current != review['binding'] or str(path) != review['source']) and not (removed and current is None):
+                        raise SetupPending('The reviewed Nexus binding changed; nothing was removed.')
+                    if not removed:
+                        state['nexus_remove_intent'] = True
+                        self._save(state)
+                    remove_nexus(self.home)
+            except NexusError as error:
+                raise SetupPending(str(error)) from None
+            result = dict(status='migrated' if action == 'migrate' else 'removed',
+                          project_id=review['binding']['project_id'], cloud_changed=False)
+            self._receipt(state, step, result)
+            state.update(state='completed', outcome=result)
             return
-        if step in ('start', 'home_selection'):
-            from tools.memory.client import MemoryClientError
-            try:
-                homes, lookup = self._home_projects(), ''
-            except (MemoryClientError, SetupPending, OSError) as error:
-                homes, lookup = [], ' The optional Home lookup was unavailable (' + _error_code(error) + ').'
-            root = parameters.get('root', '')
-            enabled = bool(root) and Path(root).is_absolute() and (Path(root) / '.maven/project.json').is_file()
-            mode = 'enabled' if enabled else 'existing' if homes else 'create'
-            found = ''.join(f'\nExisting MAVEN Home on this instance: {item["name"] or "unnamed"} ({item["project_id"]})'
-                            for item in homes)
-            self._question(state, 'home', 'Choose the MAVEN Home folder', [
-                Field('mode', 'Home folder', mode, kind='select', choices=(
-                    ('Use an already enabled project folder', 'enabled'),
-                    ('Rebind this folder to an exact MAVEN project and instance', 'switch'),
-                    ('Enable an existing folder for an existing MAVEN project (another machine)', 'existing'),
-                    ('Create a new project in a new or empty folder', 'create'))),
-                Field('root', 'Absolute Home folder, outside the MAVEN installation', root),
-                Field('project_id', 'Existing project UUID (blank for an enabled folder or a new project)',
-                      parameters.get('project_id') or (homes[0]['project_id'] if len(homes) == 1 else ''),
-                      required=False),
-                Field('label', 'Home label (blank uses the folder name)', parameters.get('label', ''), required=False),
-                Field('replace', 'Replace a different project that is already MAVEN Home', False, kind='bool',
-                      help='Required when another project is already Home. Its maven-home tag is left unchanged.'),
-            ], 'home_review', description='MAVEN Home is a distinct, explicitly selected project on this machine. '
-                'Nothing is changed until you approve the exact review.' + found + lookup)
-        elif step == 'home_review':
-            try:
-                new_project_id = str(uuid5(UUID(state['operation_id']), 'new-home'))
-                selection = self._home_selection(state['answers']['home'])
-            except (ValueError, OSError) as error:
-                raise SetupPending(str(error) if isinstance(error, ValueError) else 'Home folder is not accessible.') from None
-            homes, current = self._home_projects(), load_home(self.home)
-            if current and 'invalid' in current:
-                raise SetupPending('Existing Home selection is invalid; review its explicit removal before replacing it.')
-            others = self._home_conflicts(selection['project_id'], homes, current)
-            if others and not selection['replace']:
-                raise SetupPending('A different project is already MAVEN Home (' + ', '.join(others) + '). '
-                                   'Go back and select it, or explicitly choose Replace.')
+
+        if step == 'start':
+            if current:
+                status = 'migration_required' if path.name == LEGACY_NEXUS_FILE else 'unchanged'
+                state.update(state='completed', outcome=dict(status=status, project_id=current['project_id'],
+                                                            root=current['root'], label=NEXUS_LABEL))
+                return
+            self._question(state, 'nexus_workspace', 'Set up the reserved Nexus workspace', [
+                Field('root', 'Absolute Nexus workspace outside the installation', parameters.get('root', '')),
+            ], 'nexus_review')
+            return
+
+        if step == 'nexus_review':
+            if current:
+                raise SetupPending('A local Nexus binding now exists. Inspect it rather than replacing it.')
+            root = Path(state['answers']['nexus_workspace']['root']).expanduser()
+            if not root.is_absolute():
+                raise SetupPending('Nexus workspace must be an absolute path.')
+            root = root.resolve()
+            if root.exists():
+                validate_root(self.home, root)
+            else:
+                if not root.parent.is_dir():
+                    raise SetupPending('The parent of the new Nexus workspace must exist.')
+                if root.parent != Path.home().resolve():
+                    validate_root(self.home, root.parent)
+            discovered = self._nexus_projects()
+            if len(discovered) > 1:
+                raise SetupPending('More than one cloud project is marked as Nexus. Resolve the legacy conflict before binding this machine.')
             binding = self._project_binding()
             instance = binding['connection']['instance_id']
-            consent = (f'Use {selection["root"]} as MAVEN Home ("{selection["label"]}") on this machine for '
-                       + (f'new project {new_project_id}' if selection['mode'] == 'create'
-                          else f'project {selection["project_id"]}')
-                       + f' on MAVEN instance {instance}. Home memory is distinct from other projects. '
-                       f'This approval is recorded in {path} and the project entity '
-                       'gets the maven-home tag; its data is unchanged.')
-            review = {'action': 'enable', 'selection': selection, 'instance_id': instance, 'home_file': path,
-                      'consent': consent, 'replaces': others, 'current_home': current, 'binding': binding}
-            if selection['mode'] == 'create':
-                review['new_project_id'] = new_project_id
-            if selection['mode'] == 'switch':
-                from tools.project_switch import prepare_switch
-                review['switch'] = prepare_switch(
-                    self.home, selection['root'], selection['project_id'], state['operation_id'],
-                    binding, home_selection=selection)
-            values = binding['environment']
-            from tools.setup_common import expected_account
-            state['presentation'] = {'title': 'MAVEN Home', 'purpose': 'Daily-use memory access',
-                'account': expected_account(values), 'profile': values.get('MAVEN_AWS_PROFILE', 'Not selected'),
-                'principal': values.get('MAVEN_AWS_EXPECTED_PRINCIPAL', 'Unknown'), 'verified': False,
-                'region': values.get('MAVEN_AWS_REGION', 'us-east-1'), 'target': selection['root'],
-                'description': '', 'details': ''}
-            self._preflight(state, values, 'routine')
-            self._review(state, 'home_review', 'Approve MAVEN Home: exact folder, project, instance and consent',
-                         review, 'home_apply')
-        elif step == 'home_apply':
-            from tools.project_setup import setup_project
-            reviewed = state['approvals'][-1]['review']
-            source = self._approved(state, 'home_review', {**reviewed, 'binding': self._project_binding()})
-            selection = reviewed['selection']
-            root = Path(selection['root'])
-            prior = next((receipt['result'] for receipt in state['receipts'] if receipt['step'] == 'home_project'), None)
-            project_id = selection['project_id'] or reviewed.get('new_project_id')
-            if not project_id or (prior and project_id != prior.get('project_id')):
-                raise SetupPending('Home selection lacks an exact matching project UUID; preserve the original review.')
-            current = load_home(self.home)
-            intent = state.get('home_write_intent')
-            own_selection = intent is not None and current == intent
-            switching = selection['mode'] == 'switch' and state.get('home_transition_started')
-            if not own_selection and not switching:
-                if current != reviewed['current_home']:
-                    raise SetupPending('The local Home selection changed after review; preserve it and review the new exact target.')
-                others = self._home_conflicts(selection['project_id'], self._home_projects(), current)
-                if others != reviewed['replaces']:
-                    raise SetupPending('The Home replacement conflicts changed after review; review the new exact targets.')
-            if not state.get('home_transition_started'):
-                state['home_transition_started'] = True
-                self._save(state)
-            try:
-                if prior is None:
-                    if selection['mode'] == 'enabled':
-                        from tools.project import require_binding
-                        project = load_project(root)
-                        require_binding(project, reviewed['binding']['connection'])
-                        if project['project_id'] != project_id:
-                            raise SetupPending('The reviewed folder now belongs to a different project; nothing was changed.')
-                        result = {'status': 'unchanged', 'root': str(root)}
-                    elif selection['mode'] == 'switch':
-                        from tools.project_switch import apply_switch
-                        result = apply_switch(self.home, reviewed['switch'], reviewed['binding'], source)
-                    else:
-                        create = selection['mode'] == 'create'
-                        if create and not root.exists():
-                            root.mkdir()
-                        validate_root(self.home, root)
-                        result = setup_project(argparse.Namespace(
-                            root=root, env=self.home / '.env', non_interactive=True, create=create,
-                            new_project_id=reviewed.get('new_project_id'),
-                            project_id=None if create else project_id, name=selection['label'] if create else None,
-                            source_origin=source['origin'] if create else None,
-                            source_excerpt=source['excerpt'] if create else None,
-                            remote=None, accepted_url=None, branch=None, check=[],
-                            reviewed_environment=reviewed['binding']['environment']))
-                        if project_id != result['project']['project_id']:
-                            raise SetupPending('Home setup returned a different project than the reviewed UUID; no Home was selected.')
-                    prior = {'project_id': project_id, 'setup': result}
-                    self._receipt(state, 'home_project', prior)
-                    self._save(state)
-                if selection['mode'] == 'switch':
-                    record = load_home(self.home)
-                    if (not record or 'invalid' in record or record['project_id'] != project_id
-                            or record['root'] != str(root) or record['label'] != selection['label']
-                            or record['instance_id'] != reviewed['instance_id'] or record['consent'] != source):
-                        raise SetupPending('Switched Home selection changed; recover the exact original switch.')
-                else:
-                    if intent is None:
-                        from datetime import datetime, timezone
-                        intent = {'schema': 1, 'root': str(root), 'project_id': project_id,
-                                  'instance_id': reviewed['instance_id'], 'label': selection['label'],
-                                  'recovery_epoch': reviewed['binding']['connection']['recovery_epoch'],
-                                  'consent': source, 'enabled_at': datetime.now(timezone.utc).isoformat()}
-                        state['home_write_intent'] = intent
-                        self._save(state)
-                    if load_home(self.home) not in (reviewed['current_home'], intent):
-                        raise SetupPending('The local Home selection changed before replacement; preserve both operation receipts.')
-                    record = save_home(self.home, root=root, project_id=project_id, instance_id=reviewed['instance_id'],
-                                       recovery_epoch=intent['recovery_epoch'],
-                                       label=selection['label'], consent=source, enabled_at=intent['enabled_at'])
-            except HomeError as error:
-                raise SetupPending(str(error)) from None
-            self._receipt(state, 'home_file', record)
-            self._save(state)
-            tag = self._tag_home(state, project_id, source, reviewed['binding']['environment'])
-            self._receipt(state, 'home_tag', tag)
-            state.update(state='completed', outcome={'status': 'ready', 'home': record, 'entity_tag': tag})
+            create = not discovered
+            project_id = (str(uuid5(UUID(instance), 'reserved-nexus')) if create else discovered[0]['project_id'])
+            enabled = os.path.lexists(root / '.maven/project.json')
+            if enabled:
+                if create or load_project(root)['project_id'] != project_id:
+                    raise SetupPending('This workspace belongs to another project. Choose a separate Nexus workspace.')
+                require_binding(load_project(root), binding['connection'])
+            elif create and root.exists() and any(root.iterdir()):
+                raise SetupPending('A new Nexus needs a new or empty workspace.')
+            review = dict(root=str(root), project_id=project_id, create=create, enabled=enabled,
+                          label=NEXUS_LABEL, binding=binding, pointer=str(destination))
+            self._preflight(state, binding['environment'], 'routine')
+            self._review(state, 'nexus_review', 'Approve the exact reserved Nexus identity and workspace', review, 'nexus_apply')
+            return
+
+        review = state['approvals'][-1]['review']
+        source = self._approved(state, 'nexus_review', {**review, 'binding': self._project_binding()})
+        project_id, root = review['project_id'], Path(review['root'])
+        discovered = self._nexus_projects()
+        if any(row['project_id'] != project_id for row in discovered) or not (review['create'] or discovered):
+            raise SetupPending('The reserved Nexus identity changed after review. No different project was selected.')
+        if current and (current['project_id'], current['root']) != (project_id, str(root)):
+            raise SetupPending('The local Nexus binding changed after review. Preserve it.')
+        if not current:
+            if not root.exists():
+                root.mkdir()
+            validate_root(self.home, root)
+            binding = review['binding']
+            if not review['enabled']:
+                result = setup_project(argparse.Namespace(
+                    root=root, env=self.home / '.env', non_interactive=True, create=review['create'], reserved_nexus=True,
+                    new_project_id=project_id if review['create'] else None,
+                    project_id=None if review['create'] else project_id, name=NEXUS_LABEL if review['create'] else None,
+                    source_origin=source['origin'] if review['create'] else None,
+                    source_excerpt=source['excerpt'] if review['create'] else None,
+                    remote=None, accepted_url=None, branch=None, check=[], reviewed_environment=binding['environment']))
+                if result['project']['project_id'] != project_id:
+                    raise SetupPending('Setup returned a different project. Nexus was not bound.')
+            project = load_project(root)
+            require_binding(project, binding['connection'])
+            if project['project_id'] != project_id:
+                raise SetupPending('The Nexus workspace changed after review.')
+            self._tag_nexus(state, project_id, source, binding['environment'])
+            current = save_nexus(self.home, root=root, project_id=project_id, instance_id=project['instance_id'],
+                                 recovery_epoch=project['recovery_epoch'], consent=source)
+        result = dict(status='ready', nexus={**current, 'label': NEXUS_LABEL})
+        self._receipt(state, step, result)
+        state.update(state='completed', outcome=result)
 
     def _cleanup_admin(self):
         """The separately assumed administration role, obtained exactly as the schema migration does."""
@@ -2076,9 +1961,9 @@ class AdminOperations:
         return values, config, selected_session(config, admin=True, environment=values)
 
     def _cleanup_roots(self):
-        """Project roots known to this machine's session registry, plus the Home folder."""
+        """Project roots known to this machine's session registry, plus the Nexus workspace."""
         from tools.coordination import private_lock
-        from tools.home import load_home
+        from tools.nexus import load_nexus
         from tools.memory.boundary import private_path, read_private
         roots = set()
         if private_path(self.home, 'runtime/sessions.json').exists():
@@ -2089,7 +1974,7 @@ class AdminOperations:
                 raise SetupPending('The local session registry is malformed; preserve it for recovery. Nothing was swept.')
             roots.update(item['root'] for item in sessions.values()
                          if isinstance(item, dict) and isinstance(item.get('root'), str))
-        home = load_home(self.home)
+        home = load_nexus(self.home)
         if home and 'invalid' not in home:
             roots.add(home['root'])
         return sorted(root for root in roots if Path(root).is_absolute() and Path(root).is_dir())
@@ -2340,7 +2225,7 @@ class AdminOperations:
                                     'MAVEN_DEPLOY_EXPECTED_PRINCIPAL', 'Unknown'), 'verified': False,
             'region': values.get('MAVEN_AWS_REGION', 'us-east-1'),
             'target': values.get('MAVEN_STACK_NAME', '') + '; instance ' + values.get('MAVEN_MEMORY_INSTANCE_ID', ''),
-            'description': 'Home: ' + str(home) + '. No resources are removed until the exact removal plan is approved.', 'details': ''}
+            'description': 'Installation: ' + str(home) + '. No resources are removed until the exact removal plan is approved.', 'details': ''}
         if mode == 'deferred' or (mode == 'profile' and not all(values.get(prefix + key) for key in ('PROFILE', 'LOGIN_CACHE'))):
             raise SetupPending('Configure deployment access first: ' + shlex.join(
                 ['maven-setup', '--home', str(home), '--deployment-access']) +

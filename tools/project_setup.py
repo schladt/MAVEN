@@ -52,6 +52,9 @@ def _selection(args, root):
         if not all(isinstance(selected[key], str) and selected[key].strip()
                    for key in ('name', 'source_origin', 'source_excerpt')):
             raise ProjectError('--create requires --name, --source-origin and --source-excerpt from the actual owner approval.')
+        from tools.nexus import NEXUS_LABEL
+        if selected['name'].strip().casefold() == NEXUS_LABEL.casefold() and not getattr(args, 'reserved_nexus', False):
+            raise ProjectError('Nexus is reserved. Use the reviewed Nexus setup instead.')
         reviewed_id = getattr(args, 'new_project_id', None)
         selected.update(project_id=_uuid(reviewed_id) if reviewed_id else str(uuid4()), request_key=str(uuid4()))
     else:

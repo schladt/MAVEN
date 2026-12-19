@@ -77,7 +77,7 @@ class SecretMCPTests(unittest.IsolatedAsyncioTestCase):
         self.store = SecretStore(VALUES, self.session)
         for target, value in (
             ('tools.secret_catalog.ensure_store', VALUES),
-            ('tools.secret_catalog.load_home', {'project_id': HOME_ID, 'instance_id': INSTANCE_ID, 'recovery_epoch': EPOCH}),
+            ('tools.secret_catalog.load_nexus', {'project_id': HOME_ID, 'instance_id': INSTANCE_ID, 'recovery_epoch': EPOCH}),
             ('tools.secret_catalog.SecretStore', self.store),
             ('tools.mcp.secrets.ensure_store', VALUES),
             ('tools.mcp.secrets.SecretStore', self.store),
@@ -172,13 +172,13 @@ class SecretMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_stdio_can_use_a_secret_only_under_its_normal_consumer_grant(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
-        from tools.home import save_home
+        from tools.nexus import save_nexus
         from tools.secret_setup import BINDING_RECEIPT, binding_marker
         from tools.setup_common import atomic_private
         from test_mcp import server_args
 
-        save_home(self.home, root=self.project, project_id=HOME_ID, instance_id=INSTANCE_ID,
-                  label='Fixture Home', consent=SOURCE)
+        save_nexus(self.home, root=self.project, project_id=HOME_ID, instance_id=INSTANCE_ID,
+                  consent=SOURCE)
         atomic_private(self.home / '.env', ''.join(f'{key}={value}\n' for key, value in VALUES.items()))
         receipt = self.home / BINDING_RECEIPT
         receipt.parent.mkdir(mode=0o700, exist_ok=True)

@@ -71,7 +71,7 @@ def _wizard(ui):
                       cli._default_home(), multiline=True),
             _boolean('all_homes', 'Include all discovered current-user homes'),
             _boolean('adopt_legacy', 'Inventory recognized legacy installations without ownership receipts')],
-         'Home selection also supplies the default installation for project/cloud work. '
+         'This selection also supplies the default installation for project/cloud work. '
          'Multiple homes, all-homes, and legacy adoption require machine removal. '
          'Exact discovered inventories will be reviewed before any removal.'),
         ('Cloud', 'cloud', [

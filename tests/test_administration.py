@@ -1365,8 +1365,8 @@ class PermissionPreflightTests(unittest.TestCase):
             session.client.assert_not_called()
 
 
-class HomeAdministrationTests(unittest.TestCase):
-    """MAVEN Home enable/disable with a fake memory service and fake project setup."""
+class NexusAdministrationTests(unittest.TestCase):
+    """Nexus enable/disable with a fake memory service and fake project setup."""
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -1374,7 +1374,7 @@ class HomeAdministrationTests(unittest.TestCase):
         self.base = Path(self.temporary.name).resolve()
         self.home = self.base / 'maven-home'
         self.home.mkdir(mode=0o700)
-        self.source = {'origin': 'owner chat message 7', 'excerpt': 'Yes, make this folder my MAVEN Home.'}
+        self.source = {'origin': 'owner chat message 7', 'excerpt': 'Yes, make this folder my Nexus.'}
         environment = patch.dict(os.environ, {'HOME': str(self.base)})
         environment.start()
         self.addCleanup(environment.stop)
@@ -1394,7 +1394,7 @@ class HomeAdministrationTests(unittest.TestCase):
         self.entities, self.writes, self.lookup_fails = {}, [], False
         client = Mock()
         client.invoke.side_effect = self.invoke
-        started = patch.object(AdminOperations, '_home_client', side_effect=self.client_factory(client))
+        started = patch.object(AdminOperations, '_nexus_client', side_effect=self.client_factory(client))
         started.start()
         self.addCleanup(started.stop)
         self.controller = AdminOperations(self.home)
@@ -1444,22 +1444,6 @@ class HomeAdministrationTests(unittest.TestCase):
             'instance_id': self.instance, 'recovery_epoch': self.binding['connection']['recovery_epoch'],
             'remote': None, 'accepted_url': None, 'branch': None, 'checks': []})
 
-    def fake_setup(self, created=None):
-        def setup(args):
-            project_id = created if args.create else args.project_id
-            if args.create:
-                self.entities[project_id] = {**self.entities.pop('pending'), 'record_id': project_id}
-            self.enable_folder(args.root, project_id)
-            return {'status': 'ready', 'project': {'project_id': project_id, 'root': str(args.root)}}
-        return setup
-
-    def answer(self, result, **values):
-        question = result['pending_interaction']
-        self.assertEqual(question['key'], 'home')
-        response = {'mode': 'create', 'root': '', 'project_id': '', 'label': '', 'replace': False, **values}
-        return self.controller.respond(result['operation_id'], question['interaction_id'],
-                                       question['revision'], response)
-
     def approve(self, result):
         question = result['pending_interaction']
         self.assertEqual(question['kind'], 'review')
@@ -1467,222 +1451,78 @@ class HomeAdministrationTests(unittest.TestCase):
                                        {'approved': True, 'review_digest': question['review_digest'],
                                         'source': self.source})
 
-    def test_create_mode_creates_project_saves_consent_and_tags_entity_with_exact_revision(self):
-        from tools.home import load_home
-        result = self.controller.begin('home', {})
-        self.assertEqual(next(field['default'] for field in result['pending_interaction']['fields']
-                              if field['name'] == 'mode'), 'create')
-        root = self.base / 'Assistant'
-        result = self.controller.advance(self.answer(result, root=str(root))['operation_id'])
-        review = result['pending_interaction']['review']
-        self.assertEqual(review['selection'], {'mode': 'create', 'root': str(root), 'project_id': None,
-                                               'label': 'Assistant', 'replace': False})
-        self.assertEqual(review['instance_id'], self.instance)
-        self.assertIn(str(root), review['consent'])
+    def create_review(self, root):
+        state = self.controller.begin('nexus', {'root': str(root)})
+        interaction = state['pending_interaction']
+        self.assertEqual([field['name'] for field in interaction['fields']], ['root'])
+        state = self.controller.respond(state['operation_id'], interaction['interaction_id'], interaction['revision'],
+                                        {'root': str(root)})
+        return self.controller.advance(state['operation_id'])
+
+    def test_first_review_creates_only_reserved_project_and_binds_it(self):
+        from tools.nexus import load_nexus
+        root = self.base / 'workspace'
+        review = self.create_review(root)
+        self.assertEqual(review['state'], 'awaiting_decision')
         self.assertFalse(root.exists())
-        result = self.approve(result)
-        created = review['new_project_id']
-        self.entities['pending'] = {'revision': 1, 'kind': 'entity', 'classification': 'Sensitive',
-                                    'data_scope': 'owner', 'project_id': None, 'tags': [],
-                                    'data': {'entity_type': 'project', 'name': 'Assistant', 'aliases': []}}
-        original = json.loads(json.dumps(self.entities['pending']['data']))
-        with patch('tools.project_setup.setup_project', side_effect=self.fake_setup(created)) as setup:
-            result = self.controller.advance(result['operation_id'])
-        self.assertEqual(result['state'], 'completed', result.get('error'))
-        args = setup.call_args.args[0]
-        self.assertTrue(args.create)
-        self.assertEqual((args.name, args.source_origin, args.source_excerpt),
-                         ('Assistant', self.source['origin'], self.source['excerpt']))
-        home = load_home(self.home)
-        self.assertEqual((home['root'], home['project_id'], home['label'], home['consent']),
-                         (str(root), created, 'Assistant', self.source))
-        self.assertEqual((self.home / 'home.json').stat().st_mode & 0o777, 0o600)
-        self.assertEqual(len(self.writes), 1)
-        write = self.writes[0]
-        self.assertEqual((write['record_id'], write['expected_revision'], write['kind'], write['data_scope']),
-                         (created, 1, 'entity', 'owner'))
-        self.assertEqual(write['data'], original)
-        self.assertEqual(write['tags'], ['maven-home'])
-        self.assertNotIn('project_id', write)
-        self.assertEqual(write['source'], self.source)
+        existing = self.entity('Nexus template')
+        def setup(args):
+            self.assertEqual(args.name, 'Nexus')
+            identifier = args.new_project_id
+            self.entities[identifier] = {**self.entities[existing], 'record_id': identifier}
+            self.enable_folder(args.root, identifier)
+            return {'project': {'project_id': identifier}}
+        state = self.approve(review)
+        with patch('tools.project_setup.setup_project', side_effect=setup):
+            state = self.controller.advance(state['operation_id'])
+        self.assertEqual(state['state'], 'completed', state.get('error'))
+        self.assertEqual(load_nexus(self.home)['project_id'], self.writes[0]['record_id'])
+        self.assertEqual(load_nexus(self.home)['label'], 'Nexus')
+        self.assertEqual(self.writes[0]['tags'], ['maven-home'])
+        self.assertEqual(load_nexus(self.home)['consent'], self.source)
 
-    def test_second_machine_offers_discovered_home_and_binds_existing_project_without_rewriting_tag(self):
-        existing = self.entity('Nexus', tags=['maven-home'])
-        result = self.controller.begin('home', {})
-        defaults = {field['name']: field['default'] for field in result['pending_interaction']['fields']}
-        self.assertEqual((defaults['mode'], defaults['project_id']), ('existing', existing))
-        self.assertIn(existing, result['pending_interaction']['description'])
-        root = self.base / 'nexus'
-        root.mkdir()
-        result = self.controller.advance(self.answer(result, mode='existing', root=str(root),
-                                                     project_id=existing)['operation_id'])
-        self.assertEqual(result['pending_interaction']['review']['replaces'], [])
-        result = self.approve(result)
-        with patch('tools.project_setup.setup_project', side_effect=self.fake_setup()) as setup:
-            result = self.controller.advance(result['operation_id'])
-        self.assertEqual(result['state'], 'completed', result.get('error'))
-        args = setup.call_args.args[0]
-        self.assertFalse(args.create)
-        self.assertEqual(args.project_id, existing)
-        self.assertEqual(self.writes, [])
-        self.assertEqual(result['outcome']['entity_tag']['status'], 'unchanged')
-
-    def test_enabled_folder_skips_project_setup_and_unreachable_lookup_is_not_fatal(self):
-        project = self.entity('Personal')
-        root = self.base / 'personal'
+    def test_existing_nexus_idempotence_and_ambiguous_cloud_discovery(self):
+        from tools.nexus import load_nexus
+        root = self.base / 'workspace'
+        project = self.entity('Old owner-selected name', tags=['maven-home'])
         self.enable_folder(root, project)
-        self.lookup_fails = True
-        result = self.controller.begin('home', {'root': str(root), 'label': 'Me'})
-        self.assertEqual(result['state'], 'awaiting_decision')
-        self.assertIn('unavailable', result['pending_interaction']['description'])
-        self.lookup_fails = False
-        result = self.controller.advance(self.answer(result, mode='enabled', root=str(root), label='Me')['operation_id'])
-        self.assertEqual(result['pending_interaction']['review']['selection']['project_id'], project)
-        result = self.approve(result)
+        review = self.create_review(root)
+        other = self.entity('Conflict', tags=['maven-home'])
+        blocked = self.controller.advance(self.approve(review)['operation_id'])
+        self.assertEqual(blocked['state'], 'blocked')
+        self.assertIsNone(load_nexus(self.home))
+        self.entities.pop(other)
+        review = self.create_review(root)
         with patch('tools.project_setup.setup_project') as setup:
-            result = self.controller.advance(result['operation_id'])
-        self.assertEqual(result['state'], 'completed', result.get('error'))
-        setup.assert_not_called()
-        self.assertEqual([write['tags'] for write in self.writes], [['maven-home']])
-        self.assertEqual(self.entities[project]['data']['aliases'], ['x'])
+            state = self.controller.advance(self.approve(review)['operation_id'])
+            setup.assert_not_called()
+        self.assertEqual(state['state'], 'completed', state.get('error'))
+        self.assertEqual(load_nexus(self.home)['project_id'], project)
+        self.assertFalse(self.writes)
+        with self.assertRaisesRegex(ValueError, 'Unsupported administration'):
+            self.controller.begin('nexus', {'label': 'Another name'})
 
-    def test_unsafe_roots_and_mismatched_modes_are_refused_before_review(self):
-        project = self.entity('Personal')
-        enabled = self.base / 'enabled'
-        self.enable_folder(enabled, project)
-        full = self.base / 'full'
-        full.mkdir()
-        (full / 'notes.txt').write_text('keep')
-        cases = [dict(mode='enabled', root=str(self.home)), dict(mode='enabled', root=str(self.base)),
-                 dict(mode='create', root='relative/path'), dict(mode='create', root=str(self.home / 'inside')),
-                 dict(mode='create', root=str(full)), dict(mode='existing', root=str(enabled), project_id=project),
-                 dict(mode='existing', root=str(full), project_id='not-a-uuid'),
-                 dict(mode='enabled', root=str(full))]
-        for values in cases:
-            with self.subTest(values=values):
-                result = self.controller.begin('home', {})
-                with self.assertRaises(ValueError):
-                    self.answer(result, **values)
-        self.assertFalse((self.home / 'home.json').exists())
-        self.assertFalse((self.home / 'inside').exists())
-
-    def test_second_home_needs_explicit_replace_and_approval_is_bound_to_review(self):
-        self.entity('Old Home', tags=['maven-home'])
-        project = self.entity('New Home')
-        root = self.base / 'new-home'
+    def test_reviewed_migration_and_disconnect_are_local_and_preserve_workspace(self):
+        from tools.nexus import load_nexus, save_nexus
+        root = self.base / 'workspace'
+        project = self.entity('Existing legacy identity', tags=['maven-home'])
         self.enable_folder(root, project)
-        result = self.controller.begin('home', {})
-        result = self.controller.advance(self.answer(result, mode='enabled', root=str(root))['operation_id'])
-        self.assertEqual(result['state'], 'blocked')
-        self.assertIn('already MAVEN Home', result['error'])
-        result = self.controller.begin('home', {})
-        result = self.controller.advance(self.answer(result, mode='enabled', root=str(root),
-                                                     replace=True)['operation_id'])
-        self.assertEqual(len(result['pending_interaction']['review']['replaces']), 1)
-        result = self.approve(result)
-        self.binding = {**self.binding, 'connection': {**self.binding['connection'], 'instance_id': str(uuid4())}}
-        result = self.controller.advance(result['operation_id'])
-        self.assertEqual(result['state'], 'blocked')
-        self.assertIn('candidate changed', result['error'])
-        self.assertFalse((self.home / 'home.json').exists())
-        self.assertEqual(self.writes, [])
-
-    def test_replacement_review_lists_conflicts_beyond_first_search_page(self):
-        homes = [self.entity(str(i), tags=['maven-home']) for i in range(21)]
-        root = self.base / 'new-home'
-        self.enable_folder(root, self.entity('Replacement'))
-        result = self.controller.begin('home', {})
-        result = self.controller.advance(self.answer(result, mode='enabled', root=str(root),
-                                                     replace=True)['operation_id'])
-        self.assertEqual(result['pending_interaction']['review']['replaces'], sorted(homes))
-
-    def test_disable_reviews_and_removes_only_home_selection(self):
-        project = self.entity('Personal', tags=['maven-home'])
-        root = self.base / 'personal'
-        self.enable_folder(root, project)
-        from tools.home import save_home
-        save_home(self.home, root=root, project_id=project, instance_id=self.instance, label='Me',
-                  consent=self.source)
-        before = {path: path.read_bytes() for path in (root / '.maven/project.json', self.home / '.env')}
-        result = self.controller.begin('home', {'action': 'disable'})
-        self.assertEqual(result['pending_interaction']['review']['remove'], [str(self.home / 'home.json')])
-        self.assertTrue((self.home / 'home.json').exists())
-        result = self.controller.advance(self.approve(result)['operation_id'])
-        self.assertEqual(result['state'], 'completed')
-        self.assertFalse((self.home / 'home.json').exists())
-        self.assertEqual({path: path.read_bytes() for path in before}, before)
-        self.assertEqual(self.writes, [])
-        self.assertEqual(self.entities[project]['tags'], ['maven-home'])
-        again = self.controller.begin('home', {'action': 'disable'})
-        self.assertEqual((again['state'], again['outcome']['status']), ('completed', 'unchanged'))
-
-    def test_home_review_refuses_intervening_local_selection(self):
-        from tools.home import save_home, load_home
-        projects = [self.entity(name) for name in ('Old', 'Intervening', 'Replacement')]
-        roots = [self.base / name for name in ('old', 'intervening', 'replacement')]
-        for root, project in zip(roots, projects):
-            self.enable_folder(root, project)
-        save_home(self.home, root=roots[0], project_id=projects[0], instance_id=self.instance,
-                  label='Old', consent=self.source)
-        result = self.controller.begin('home', {})
-        result = self.controller.advance(self.answer(result, mode='enabled', root=str(roots[2]), replace=True)['operation_id'])
-        result = self.approve(result)
-        intervening = save_home(self.home, root=roots[1], project_id=projects[1], instance_id=self.instance,
-                                label='Intervening', consent=self.source)
-        result = self.controller.advance(result['operation_id'])
-        self.assertEqual(result['state'], 'blocked')
-        self.assertEqual(load_home(self.home), intervening)
-        self.assertEqual(self.writes, [])
-
-    def test_interrupted_disable_reconciles_original_removal_without_cloud(self):
-        from tools.home import save_home, remove_home
-        project = self.entity('Personal')
-        root = self.base / 'personal'
-        self.enable_folder(root, project)
-        save_home(self.home, root=root, project_id=project, instance_id=self.instance,
-                  label='Personal', consent=self.source)
-        result = self.approve(self.controller.begin('home', {'action': 'disable'}))
-
-        def interrupted(home):
-            remove_home(home)
-            raise KeyboardInterrupt()
-
-        with patch('tools.home.remove_home', side_effect=interrupted):
-            with self.assertRaises(KeyboardInterrupt):
-                self.controller.advance(result['operation_id'])
-        with patch('tools.environment_migrations.prerequisite', side_effect=AssertionError('local-only')):
-            result = AdminOperations(self.home).advance(result['operation_id'])
-        self.assertEqual(result['state'], 'completed')
-        self.assertEqual(result['outcome']['status'], 'removed')
-        self.assertFalse((self.home / 'home.json').exists())
-        self.assertEqual(self.writes, [])
-
-    def test_interrupted_home_write_reuses_exact_selection(self):
-        from tools.home import save_home, load_home
-        project = self.entity('Personal')
-        root = self.base / 'personal'
-        self.enable_folder(root, project)
-        result = self.controller.begin('home', {})
-        result = self.controller.advance(self.answer(result, mode='enabled', root=str(root))['operation_id'])
-        result = self.approve(result)
-
-        def interrupted(*args, **kwargs):
-            save_home(*args, **kwargs)
-            raise KeyboardInterrupt()
-
-        with patch('tools.home.save_home', side_effect=interrupted):
-            with self.assertRaises(KeyboardInterrupt):
-                self.controller.advance(result['operation_id'])
-        original = load_home(self.home)
-        result = AdminOperations(self.home).advance(result['operation_id'])
-        self.assertEqual(result['state'], 'completed', result.get('error'))
-        self.assertEqual(load_home(self.home), original)
-        self.assertEqual(len(self.writes), 1)
-
-    def test_home_parameters_are_validated(self):
-        for parameters in ({'action': 'remove'}, {'mode': 'create'}, {'root': 7}):
-            with self.subTest(parameters=parameters), self.assertRaises(ValueError):
-                self.controller.begin('home', parameters)
+        save_nexus(self.home, root=root, project_id=project, instance_id=self.instance, consent=self.source)
+        target, legacy = self.home / 'nexus.json', self.home / 'home.json'
+        target.rename(legacy)
+        binding = (root / '.maven/project.json').read_bytes()
+        before = legacy.read_bytes()
+        with patch.object(self.controller, '_nexus_client', side_effect=AssertionError('local only')):
+            for action in ('migrate', 'disable'):
+                review = self.controller.begin('nexus', {'action': action})
+                state = self.controller.advance(self.approve(review)['operation_id'])
+                self.assertEqual(state['state'], 'completed', state.get('error'))
+                if action == 'migrate':
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertFalse(legacy.exists())
+                    self.assertEqual(load_nexus(self.home)['project_id'], project)
+        self.assertEqual((root / '.maven/project.json').read_bytes(), binding)
+        self.assertIsNone(load_nexus(self.home))
 
 
 class CleanupAdministrationTests(unittest.TestCase):

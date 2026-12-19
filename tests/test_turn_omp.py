@@ -37,7 +37,7 @@ class OmpTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('MAVEN_TEST_OMP_LIVE') == '1', 'opt-in real OMP qualification')
     def test_retained_context_and_before_reply_save(self):
-        from tools.home import save_home
+        from tools.nexus import save_nexus
         from tools.memory.boundary import save_private
         from tools.reconcile import local_write
         from tools.reconcile_local import LocalStore
@@ -73,7 +73,7 @@ class OmpTests(unittest.TestCase):
         for root, key in ((self.cwd, project), (nexus, nexus_project)):
             save_private(root, '.maven/project.json', {'schema': 2, 'root': str(root), 'project_id': key,
                          'instance_id': instance, 'recovery_epoch': epoch})
-        save_home(self.home, root=nexus, project_id=nexus_project, instance_id=instance, label='Nexus',
+        save_nexus(self.home, root=nexus, project_id=nexus_project, instance_id=instance, label='Nexus',
                   consent={'origin':'Test fixture', 'excerpt':'Use Nexus for standing preferences.'})
         pref = LocalStore(nexus, nexus_project)
         local_write(pref, pref.inventory()['token'], 'preference', {'title':'Git commits are manual by default',

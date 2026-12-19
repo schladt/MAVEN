@@ -21,7 +21,7 @@ from botocore import exceptions as aws_exceptions
 from botocore.session import Session as BotocoreSession
 import requests
 
-from .validation import CLIENT_PROTOCOL, MUTATION_ROUTES, ROUTES, SCHEMA_VERSION, handoff_mutation
+from .validation import CLIENT_PROTOCOL, MUTATION_ROUTES, ROUTES, SCHEMA_VERSION, handoff_mutation, portfolio_mutation
 
 REGION = 'us-east-1'
 MAX_RESPONSE = 256 * 1024
@@ -36,7 +36,7 @@ DEFINITIVE_MUTATION_ERRORS = frozenset({
     'project_archived', 'idempotency_conflict', 'setting_conflict',
     'project_unavailable', 'view_conflict', 'erased_record', 'snapshot_incomplete',
     'reference_unavailable', 'session_unavailable', 'context_stale',
-    'database_statement_rejected',
+    'database_statement_rejected', 'workspace_conflict',
 })
 
 
@@ -268,13 +268,13 @@ class MemoryClient:
                 content = bytearray()
                 for chunk in response.iter_content(8192):
                     content.extend(chunk)
-                    if len(content) > (655360 if route in ('/v1/reconcile/read', '/v1/reconcile/inventory') else MAX_RESPONSE):
+                    if len(content) > (655360 if route in ('/v1/reconcile/read', '/v1/reconcile/inventory', '/v1/reconcile/portfolio') else MAX_RESPONSE):
                         raise MemoryClientError('invalid_service_response')
                 try:
                     result = json.loads(content)
                 except (ValueError, RecursionError):
                     raise MemoryClientError('service_response_unavailable') from None
-                if route == '/v1/reconcile/handoff' and response.status_code == 404 and result == {'message': 'Not Found'}:
+                if route in ('/v1/reconcile/handoff', '/v1/reconcile/portfolio') and response.status_code == 404 and result == {'message': 'Not Found'}:
                     raise MemoryClientError('unsupported_operation')
                 if not isinstance(result, dict) or not isinstance(result.get('status'), str):
                     raise MemoryClientError('service_response_unavailable')
@@ -292,8 +292,8 @@ class MemoryClient:
         if route not in ROUTES:
             raise MemoryClientError('unsupported_operation')
         deadline = time.monotonic() + budget
-        mutation = route in MUTATION_ROUTES or handoff_mutation(route, body)
-        nonreplayable = route == '/v1/reconcile/apply' or handoff_mutation(route, body)
+        mutation = route in MUTATION_ROUTES or handoff_mutation(route, body) or portfolio_mutation(route, body)
+        nonreplayable = route == '/v1/reconcile/apply' or handoff_mutation(route, body) or portfolio_mutation(route, body)
         request_key = body.get('request_key') if route in MUTATION_ROUTES else None
         uncertain = False
         delay = 0.5
@@ -329,7 +329,7 @@ class MemoryClient:
                     # A lookup receipt proves only that this key committed, not that it
                     # committed this body; callers verify reconciled writes by read-back.
                     return {**result, 'reconciled': True} if uncertain else result
-                if (route == '/v1/reconcile/handoff' and code == 'database_statement_rejected'
+                if (route in ('/v1/reconcile/handoff', '/v1/reconcile/portfolio') and code == 'database_statement_rejected'
                         and result.get('detail') == 'SQLSTATE: 42883'):
                     raise MemoryClientError('unsupported_operation')
                 if nonreplayable and (status >= 500 or status == 200):

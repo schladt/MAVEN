@@ -16,7 +16,7 @@ and **Remove**. An existing installation shows its saved, unverified
 instance/account/region/profiles and offers **Install** (a separate instance or
 software only, in an unused private home), **Update** (everything, or local software
 only), **Remove**, and **Settings and repair** (connection check/repair, secrets,
-deployment access, MAVEN Home, harnesses, certificate and staging settings), plus
+deployment access, Nexus, harnesses, certificate and staging settings), plus
 **Resume unfinished setup** when one is pending. Check/repair does not reinstall packages
 or automatically redeploy. The private installation home defaults to `~/.maven`.
 
@@ -33,7 +33,7 @@ identity, resources and effects; plaintext never belongs in reviews, journals or
 Read-only verification checks the selected resources/access; it does **not** prove
 write permissions. Resume retains the original create operation and verifies its
 outcome, never regenerating an existing wrapping key. Keep keys separately protected
-from ciphertext. The store can be configured before selecting MAVEN Home; Home is
+from ciphertext. The store can be configured before selecting Nexus; Nexus is
 required only for the secret catalog.
 SSM metadata listing requires `ssm:DescribeParameters` on `Resource: "*"`, because
 AWS cannot scope that action to a prefix. The proposed daily-use policy discloses
@@ -209,9 +209,9 @@ Project enablement can select an existing cloud project or create a named one wi
 genuine source evidence. Memory needs no Git configuration; optional Git assistance
 is separate. Project selection does not commit, push, pull or switch branches.
 
-New bindings use `project.json` schema 2 to pin the signed service's instance ID and recovery epoch with the project ID. To change destinations, or if the folder has an older schema-1 binding, ask **“Switch this folder to the existing project …”** and review the full old/new identities, preservation path and any Home change. Use the reviewed switch even if the destination project ID is unchanged. Never update the schema number by hand.
+New bindings use `project.json` schema 2 to pin the signed service's instance ID and recovery epoch with the project ID. To change destinations, or if the folder has an older schema-1 binding, ask **“Switch this folder to the existing project …”** and review the full old/new identities, and preservation path. Use the reviewed switch even if the destination project ID is unchanged. Never update the schema number by hand.
 
-For a Home switch, the replacement review lists other tagged Home projects across all discovery pages. If discovery cannot finish or a candidate changes while it is being read, the switch does not proceed.
+Nexus is reserved; a normal project switch cannot rebind its workspace or replace its UUID.
 
 Switch preserves the old `.maven` directory, including unsynced local knowledge, at the reviewed private sibling path. Resolve outstanding external operations first. If interrupted, resume the same administrative operation. No cloud project is merged or erased. Other machines' selections do not change.
 
@@ -260,15 +260,17 @@ The recovery CLI is `maven-setup --home PATH --restart-operation UUID`, using th
 actual home and original operation ID. Unlike `--fresh-operation`, this is an explicit
 reviewed abandonment; it cannot be combined with `--mode` or `--operation`.
 
-Instance readiness checks the signed reconcile capability. Project and Home selections require separate review. For an interrupted setup, binding change, or external handoff, resume its original operation. The assistant presents the complete review and records your actual response against its identity and revision; recording approval is not execution. A changed target or artifact requires a fresh review.
+Instance readiness checks the signed reconcile capability. Project and Nexus selections require separate review. For an interrupted setup, binding change, or external handoff, resume its original operation. The assistant presents the complete review and records your actual response against its identity and revision; recording approval is not execution. A changed target or artifact requires a fresh review.
 
 ### First use and everyday work
 
 The agent loads local preferences on first use, reuses them, and reports whether MAVEN changed on each enabled turn. Ask “Remember this decision” to save evidence locally or “Reconcile this project” to compare with the cloud. See the [project workflow](workflow.md) and [client capabilities](integrations.md#harness-capability-matrix).
 
-### MAVEN Home
+### Nexus
 
-Home is an optional, per-machine selection for personal knowledge and cross-project preferences. Use the installer's **Set up or change MAVEN Home** or explicitly ask the assistant to configure it. To share Home, select the same cloud project ID on each machine; names alone do not establish identity. Outside tracked roots, local turn capture defaults to this configured Home. Missing or damaged configuration is reported, not repaired implicitly. Disabling the pointer is not deletion.
+Nexus is the reserved project for owner knowledge and cross-project preferences. Use **Settings and repair → Nexus** to bind a workspace to the instance's existing Nexus identity. If there is no existing identity, setup reviews creation of the reserved project. No project name or replacement UUID is requested. If multiple legacy identities are visible, setup stops rather than picking one.
+
+An upgraded installation can read its existing binding without changing anything. Run the reviewed **Migrate the existing Nexus binding** action to rename the local pointer to `nexus.json` without touching the workspace, UUID, history, relationships, or cloud records. Disconnecting this machine removes only the local pointer. `MAVEN_HOME` and `--home` still select the software installation directory, not the Nexus workspace. Missing or damaged bindings are reported, not repaired implicitly.
 
 ### Installer options and harnesses
 
@@ -387,7 +389,7 @@ For cloud activation, review the exact ordered database migrations (including `0
 
 The service update compares the stack template **and its parameter values**. The Lambda code is stored in those parameters, so a code-only change still needs a service change-set review. If an older updater skipped that review and the operation is already complete, install the corrected local software and start a new full update. Already-applied migrations are not reapplied.
 
-This is a software and infrastructure update, **not a legacy memory import or purge**. Any one-time Home migration, verification, cleanup of legacy clients and destructive removal need separate exact-target approval; they are not part of ordinary reconcile. Secure grants and cloud policy activation remain independent. For the separately reviewed migration of a retired Google environment locator, see [integrations](integrations.md#google-removal-and-independent-integrations).
+This is a software and infrastructure update, **not a legacy memory import or purge**. Any one-time Nexus migration, verification, cleanup of legacy clients and destructive removal need separate exact-target approval; they are not part of ordinary reconcile. Secure grants and cloud policy activation remain independent. For the separately reviewed migration of a retired Google environment locator, see [integrations](integrations.md#google-removal-and-independent-integrations).
 
 ## Uninstall and retirement
 

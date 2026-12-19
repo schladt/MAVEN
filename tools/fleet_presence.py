@@ -28,7 +28,7 @@ def require(ok):
 
 
 def registry():
-    with closing(LocalApplication()) as app, app.local(app.home, use_home=True) as store:
+    with closing(LocalApplication()) as app, app.local(app.home, use_nexus=True) as store:
         machines = _registry(store, MACHINES, 'machines', 'Machine directory')[3]
         slugs = _registry(store, SLUG_MAP, 'projects', 'Project slugs')[3]
         return machines, slugs

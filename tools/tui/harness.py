@@ -382,34 +382,34 @@ def show_completion(ui, home, result, *, outcome=None):
     return result
 
 
-def offer_home(ui, home):
-    """Optional MAVEN Home step; Skip changes nothing and never blocks completion."""
-    from tools.home import load_home
-    if load_home(home) is not None:
+def offer_nexus(ui, home):
+    """Optional Nexus step; Skip changes nothing and never blocks completion."""
+    from tools.nexus import load_nexus
+    if load_nexus(home) is not None:
         return {'status': 'present'}
-    choice = ui.choose('Set up MAVEN Home (optional)', [
-        ('Set up MAVEN Home — choose a separate project for personal memory', 'home'),
+    choice = ui.choose('Set up Nexus (optional)', [
+        ('Set up Nexus — bind this machine to the reserved Nexus project', 'nexus'),
         ('Skip — nothing changes; set it up later from the installer menu', 'skip'),
-    ], description='MAVEN Home remains separate from the current folder. Select it explicitly to use its memory. '
+    ], description='Nexus remains separate from the current folder. Select it explicitly to use its memory. '
                    'Every change is shown in an exact review before it is applied.')
-    if choice != 'home':
+    if choice != 'nexus':
         return {'status': 'skipped'}
     from tools.tui.administration import present
     from tools.setup_common import SetupPending
     try:
-        code = present(ui, home, kind='home', parameters={'action': 'enable'})
+        code = present(ui, home, kind='nexus', parameters={'action': 'enable'})
     except (OperationPaused, SetupPending, ValueError, OSError) as exc:
-        ui.message(f'MAVEN Home was not finished: {exc}. Setup is complete; resume Home later from the installer menu.')
+        ui.message(f'Nexus was not finished: {exc}. Setup is complete; resume Nexus later from the installer menu.')
         return {'status': 'paused'}
     return {'status': 'completed' if code == 0 else 'stopped'}
 
 
 def finish_setup(ui, home, outcome):
-    """Offer optional harness integration and MAVEN Home only after a verified setup outcome."""
+    """Offer optional harness integration and Nexus only after a verified setup outcome."""
     home = Path(home).expanduser().absolute()
     if not _verified(home, outcome):
         raise ValueError('Harness setup handoff requires a verified setup outcome for this exact MAVEN home.')
     result = configure_harnesses(ui, home, context=_cloud_context(home, outcome))
     result = show_completion(ui, home, result, outcome=outcome)
-    offer_home(ui, home)
+    offer_nexus(ui, home)
     return result

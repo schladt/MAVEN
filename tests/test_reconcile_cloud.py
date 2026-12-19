@@ -49,7 +49,7 @@ def ready(data):
 class ReconciliationBoundaryTests(unittest.TestCase):
     def test_every_route_refuses_approval_role_before_provider_access(self):
         with patch.object(service, 'configuration', return_value=CONFIG), patch.object(service, 'make_store') as provider:
-            for action in ('status', 'inventory', 'read', 'apply', 'markers', 'handoff'):
+            for action in ('status', 'inventory', 'read', 'apply', 'markers', 'handoff', 'portfolio'):
                 with self.subTest(action=action):
                     self.assertEqual(service.handler(event(action, {}, 'MavenApproval'), None)['statusCode'], 403)
             provider.assert_not_called()
@@ -312,6 +312,10 @@ class SQLTransport:
         self.conn = conn
 
     def json_scalar(self, expression, values, tx=None, **kwargs):
+        if expression == 'maven.portfolio_request(CAST(:request AS jsonb), :actor)':
+            from test_memory_concurrency import literal
+            actor = values['actor'].replace("'", "''")
+            return '\n'.join(self.conn.query(f"SELECT maven.portfolio_request({literal(json.loads(values['request']))},'{actor}');"))
         if expression == 'maven.handoff_request(CAST(:request AS jsonb))':
             from test_memory_concurrency import literal
             return '\n'.join(self.conn.query('SELECT maven.handoff_request(' + literal(json.loads(values['request'])) + ');'))

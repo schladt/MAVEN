@@ -217,7 +217,7 @@ def _steps(home, live, session):
         result = consult(app, live['cwd'])
     active = result['active']
     if active is not None and active['root'] != live['cwd']:
-        return {}  # A removed binding must not redirect the injected workspace context to Home.
+        return {}  # A removed binding must not redirect the injected workspace context to Nexus.
     for name in ('active', 'nexus'):
         if isinstance(result.get(name), dict):
             result[name].pop('token', None)  # Retain live write guards only in the ordinary local tool response.

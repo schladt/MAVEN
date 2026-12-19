@@ -1,9 +1,9 @@
-"""Client-side Home address registries (ordinary entity records, not a cloud schema).
+"""Client-side Nexus address registries (ordinary entity records, not a cloud schema).
 
 `project-slug-map.projects` maps canonical project UUID strings to unique slugs.
 `machine-directory.machines` maps opaque machine IDs to {nickname, hints?};
 optional hints are a string-to-string display dictionary, never identity or routes.
-Each type has one deterministic record ID per Home. Local authors and reconcile
+Each type has one deterministic record ID per Nexus. Local authors and reconcile
 validate current values, not historical snapshots. A divergent reconciliation
 must preserve both parent maps; an ordinary descendant edit is not a fork.
 Erasure/redaction remains terminal and takes precedence over registry validation.
@@ -72,7 +72,7 @@ def validate_registry_record(record, project_id):
     typ = registry_type(record.get('kind'), data)
     if typ:
         if record['id'] != registry_id(project_id, typ):
-            raise ValueError('address registry requires its reserved Home record ID')
+            raise ValueError('address registry requires its reserved Nexus record ID')
         _mapping(data)
     return typ
 
@@ -97,7 +97,7 @@ def _registry(store, typ, field, name):
     key = registry_id(store.project_id, typ)
     view = store.inventory(entity_type=typ)
     if any(item['id'] != key for item in view['items']):
-        raise ValueError('competing address registries; resolve them before modifying Home')
+        raise ValueError('competing address registries; resolve them before modifying Nexus')
     records = store.read([key], view['token'], include_history=False) if view['items'] else []
     data = records[0]['record']['data'] if records else {'type': typ, 'name': name, field: {}}
     return key, view['token'], data, _mapping(data)
@@ -112,12 +112,12 @@ def enroll_machine(home, stable_id, nickname):
     machine_nickname(nickname)
     app = LocalApplication(home=home)
     try:
-        with app.local(home, use_home=True) as store:
+        with app.local(home, use_nexus=True) as store:
             key, token, data, machines = _registry(store, MACHINES, 'machines', 'Machine directory')
             existing = machines.get(stable_id)
             if existing is not None:
                 if existing['nickname'] != nickname:
-                    raise ValueError('machine already has a different nickname; explicitly review the Home directory edit')
+                    raise ValueError('machine already has a different nickname; explicitly review the Nexus directory edit')
                 return {'id': key, 'machine_id': stable_id, 'nickname': nickname, 'changed': False}
             machines[stable_id] = {'nickname': nickname}
             validate_directory(machines)
@@ -128,7 +128,7 @@ def enroll_machine(home, stable_id, nickname):
 
 
 def stored_slug(home: Path, project_id: str, label: str, *, rename: str | None = None) -> str:
-    """Lookup or claim a slug in the explicitly bound local Home; rename is a literal slug."""
+    """Lookup or claim a slug in the explicitly bound local Nexus; rename is a literal slug."""
     from tools.reconcile import local_write
     from tools.reconcile_local import StaleView
     from tools.turn_memory import LocalApplication
@@ -140,7 +140,7 @@ def stored_slug(home: Path, project_id: str, label: str, *, rename: str | None =
         validate_slug(rename)
     app = LocalApplication(home=home)
     try:
-        with app.local(home, use_home=True) as store:
+        with app.local(home, use_nexus=True) as store:
             key, token, data, projects = _registry(store, SLUG_MAP, 'projects', 'Project slugs')
             current = projects.get(project_id)
             if current is not None and (rename is None or rename == current):
@@ -158,6 +158,6 @@ def stored_slug(home: Path, project_id: str, label: str, *, rename: str | None =
             local_write(store, token, 'entity', data, reason, record_id=key)
             return slug
     except StaleView as exc:
-        raise StaleView('Home address registry changed; retry the slug command against the current Home') from exc
+        raise StaleView('Nexus address registry changed; retry the slug command against the current Nexus') from exc
     finally:
         app.close()

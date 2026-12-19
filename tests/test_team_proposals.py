@@ -12,7 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from tools import team_proposals as proposals
-from tools.home import save_home
+from tools.nexus import save_nexus
 from tools.memory.boundary import save_private
 from tools.reconcile_local import LocalStore
 from tools.reconcile_records import brief_id, canonical, digest, make_change, profile_id
@@ -57,7 +57,7 @@ class ProposalFixture(unittest.TestCase):
     def document(self, **options):
         return {'schema': 1, 'project_id': self.project_id, 'assignment_id': self.assignment.name,
                 'session_id': self.inbox.name, 'proposal_id': uid(), 'record_id': uid(),
-                'expected_token': self.token, 'use_home': False, 'kind': 'risk',
+                'expected_token': self.token, 'use_nexus': False, 'kind': 'risk',
                 'data': {'title': 'Private synthetic observation', 'state': 'open'},
                 'reason': 'Fixture capture', **options}
 
@@ -99,7 +99,7 @@ class PrivateDocumentTests(ProposalFixture):
                  dict(kind='reference', data={'name': 'Wrong grammar', 'body': 'No state/date/trigger'}),
                  dict(kind='plan', data={'steps': ['No task or state']}), dict(assignment_id=uid()),
                  dict(session_id='../escape'), dict(proposal_id='../target'), dict(schema=True), dict(role='leader'),
-                 dict(erase=True), dict(operation='admin'), dict(owner_approved=True), dict(use_home=0),
+                 dict(erase=True), dict(operation='admin'), dict(owner_approved=True), dict(use_nexus=0),
                  dict(schema=2, expected_target='absent'), dict(schema=2, expected_target=None),
                  dict(data={'title': 'Secret field', 'state': 'open', 'credentials': 'do not persist'}),
                  dict(reason='Bearer ' + 'x' * 22), dict(expected_token='unscoped'),
@@ -170,8 +170,8 @@ class LeaderApplyTests(ProposalFixture):
         super().setUp()
         self.enable_project()
         self.nexus = self.bind('nexus', uid())
-        save_home(self.install, root=self.nexus.root, project_id=self.nexus.project_id, **self.ident,
-                  label='Fixture Home', consent={'origin': 'owner', 'excerpt': 'Use test Home.'})
+        save_nexus(self.install, root=self.nexus.root, project_id=self.nexus.project_id, **self.ident,
+                  consent={'origin': 'owner', 'excerpt': 'Use test Home.'})
 
     def legacy(self, doc):
         raw = (canonical(doc) + '\n').encode()
@@ -181,7 +181,7 @@ class LeaderApplyTests(ProposalFixture):
 
     def bound_doc(self, *, nexus=False, **options):
         view = consult(self.app, self.project.root)['nexus' if nexus else 'active']
-        return self.document(expected_token=view['token'], use_home=nexus, project_id=view['project_id'], **options)
+        return self.document(expected_token=view['token'], use_nexus=nexus, project_id=view['project_id'], **options)
 
     def settle(self, doc, pin, **kwargs):
         return proposals.settle(doc['proposal_id'], pin, kwargs.pop('cwd', self.project.root), **kwargs)['status']
@@ -191,7 +191,7 @@ class LeaderApplyTests(ProposalFixture):
 
     def edit(self, doc, title):
         token = consult(self.app, self.project.root)['active']['token']
-        capture(self.app, self.project.root, project_id=self.project_id, use_home=False, expected_token=token,
+        capture(self.app, self.project.root, project_id=self.project_id, use_nexus=False, expected_token=token,
                 record_id=doc['record_id'], kind='risk', data={'title': title, 'state': 'open'}, reason='Leader edit')
 
     @patch.dict(os.environ, MAVEN_ROLE='worker')
@@ -284,7 +284,7 @@ class LeaderApplyTests(ProposalFixture):
         task = uid()
         capture(self.app, self.project.root, project_id=self.project_id, record_id=task, kind='task',
                 data={'title': 'Review', 'state': 'open', 'added_on': '2026-12-01'}, reason='New task',
-                use_home=False, expected_token=consult(self.app, self.project.root)['active']['token'])
+                use_nexus=False, expected_token=consult(self.app, self.project.root)['active']['token'])
         plan = self.bound_doc(kind='plan', data={'task_id': task, 'state': 'approved', 'steps': ['Review'],
                                                  'completion_check': 'Check results'})
         original = LocalStore.apply
@@ -298,6 +298,23 @@ class LeaderApplyTests(ProposalFixture):
             self.assertEqual(self.settle(plan, pin), 'conflict')
         self.assertIsNone(self.current(plan))
         self.assertEqual(self.settle(plan, pin, inspect_only=True), 'unknown')
+
+    def test_retained_legacy_nexus_proposal_drains_at_original_token_and_digest(self):
+        doc = self.bound_doc(nexus=True, kind='preference',
+                             data={'scope': 'nexus', 'title': 'Known scope', 'summary': 'Keep agreed routing'})
+        doc['use_home'] = doc.pop('use_nexus')
+        pin = self.legacy(doc)
+        raw = self.path(doc).read_bytes()
+        from tools.nexus import load_nexus, migrate_nexus
+        pointer = self.install / 'nexus.json'
+        pointer.rename(self.install / 'home.json')
+        selected = load_nexus(self.install)
+        migrate_nexus(self.install, expected=selected)
+        self.assertEqual(self.settle(doc, pin), 'applied')
+        self.assertEqual(self.settle(doc, pin), 'already_applied')
+        self.assertEqual(self.path(doc).read_bytes(), raw)
+        saved = self.nexus.lookup(doc['record_id'], self.nexus.inventory()['token'])
+        self.assertEqual(saved['record']['data'], doc['data'])
 
     def test_original_v1_bytes_recover_as_reviewed_create_without_inventing_historical_absence(self):
         doc = self.bound_doc()

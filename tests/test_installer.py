@@ -1162,21 +1162,20 @@ class HarnessFinishTests(unittest.TestCase):
     def test_menu_home_entry_dispatches_home_operation_and_offers_turn_off_when_set(self):
         self.completed()
         args, ui = argparse.Namespace(home=self.home), Mock()
-        ui.choose.side_effect = ['manage', 'home']
+        ui.choose.side_effect = ['manage', 'nexus']
         with using(ui):
             install._options(args)
-        self.assertIn('home', [value for _, value in ui.choose.call_args.args[1]])
-        self.assertEqual(args.home_action, 'enable')
+        self.assertIn('nexus', [value for _, value in ui.choose.call_args.args[1]])
+        self.assertEqual(args.nexus_action, 'enable')
         self.assertFalse(args.uninstall)
-        command = install._handoff_command({'home': self.home, 'home_action': args.home_action})
+        command = install._handoff_command({'home': self.home, 'nexus_action': args.nexus_action})
         self.assertEqual(command[-5:], ['tools.tui.administration', '--home', str(self.home),
                                        '--action', 'enable'])
-        (self.home / 'home.json').write_text('{}')
-        ui.choose.side_effect = ['manage', 'home', 'disable']
-        with using(ui):
+        ui.choose.side_effect = ['manage', 'nexus', 'disable']
+        with using(ui), patch('tools.nexus.load_nexus', return_value={'root': str(self.user)}):
             install._options(args)
-        self.assertEqual(args.home_action, 'disable')
-        self.assertEqual(install._handoff_command({'home': self.home, 'home_action': 'disable'})[-1], 'disable')
+        self.assertEqual(args.nexus_action, 'disable')
+        self.assertEqual(install._handoff_command({'home': self.home, 'nexus_action': 'disable'})[-1], 'disable')
 
     def test_home_offer_appears_only_without_home_and_skip_writes_nothing(self):
         from tools.tui import harness
@@ -1190,19 +1189,19 @@ class HarnessFinishTests(unittest.TestCase):
             ui = Mock()
             ui.choose.return_value = 'skip'
             self.assertEqual(harness.finish_setup(ui, self.home, {}), outcome)
-            self.assertEqual(ui.choose.call_args.args[0], 'Set up MAVEN Home (optional)')
+            self.assertEqual(ui.choose.call_args.args[0], 'Set up Nexus (optional)')
             present.assert_not_called()
             self.assertEqual(sorted(str(path) for path in self.home.rglob('*')), before)
             ui = Mock()
-            ui.choose.return_value = 'home'
+            ui.choose.return_value = 'nexus'
             present.return_value = 0
             self.assertEqual(harness.finish_setup(ui, self.home, {}), outcome)
-            self.assertEqual(present.call_args.kwargs['kind'], 'home')
+            self.assertEqual(present.call_args.kwargs['kind'], 'nexus')
             present.reset_mock()
             present.side_effect = OperationPaused('paused')
             self.assertEqual(harness.finish_setup(ui, self.home, {}), outcome)
             present.reset_mock()
-            with patch('tools.home.load_home', return_value={'root': str(self.user)}):
+            with patch('tools.nexus.load_nexus', return_value={'root': str(self.user)}):
                 ui = Mock()
                 self.assertEqual(harness.finish_setup(ui, self.home, {}), outcome)
                 ui.choose.assert_not_called()

@@ -324,8 +324,8 @@ def main(argv=None) -> int:
                     handoff.update(home=home, uninstall=True)
                     ui.close_when_finished()
                     return 0
-                if args.home_action or getattr(args, 'deployment_access', False):
-                    handoff.update(home=home, home_action=args.home_action,
+                if args.nexus_action or getattr(args, 'deployment_access', False):
+                    handoff.update(home=home, nexus_action=args.nexus_action,
                                    deployment_access=getattr(args, 'deployment_access', False))
                     ui.close_when_finished()
                     return 0
@@ -439,9 +439,9 @@ def _handoff_command(handoff):
                   str(source)]
     if handoff.get('uninstall'):
         return [*prefix, 'tools.uninstall']
-    if handoff.get('home_action'):
+    if handoff.get('nexus_action'):
         return [*prefix, 'tools.tui.administration', '--home', str(home),
-                '--action', handoff['home_action']]
+                '--action', handoff['nexus_action']]
     if handoff.get('restart_operation'):
         return [*prefix, 'tools.setup',
                 '--home', str(home), '--restart-operation', handoff['restart_operation']]
@@ -562,7 +562,7 @@ def _options(args):
     args.refresh_integrations = False
     args.uninstall = False
     args.restart_operation = None
-    args.home_action = None
+    args.nexus_action = None
     args.repair_secrets = False
     args.deployment_access = False
     while True:
@@ -578,7 +578,7 @@ def _options(args):
                 ('Install — another instance, or software only', 'install'),
                 ('Update — MAVEN software and skills, optionally the cloud service', 'update-menu'),
                 ('Remove — choose what to uninstall', 'uninstall'),
-                ('Settings and repair — connection, secrets, access, Home, harnesses', 'manage'),
+                ('Settings and repair — connection, secrets, access, Nexus, harnesses', 'manage'),
             ], description=summary)
             if task == 'install':
                 task = _submenu(ui, 'Install', [
@@ -601,7 +601,7 @@ def _options(args):
                         'restart')] if pending else []),
                     *([('Repair secrets and integrations', 'repair-secrets')] if not pending else []),
                     *([('Change deployment access', 'deployment-access')] if (home / '.env').is_file() else []),
-                    *([('MAVEN Home — set up, change or turn off', 'home')] if completed and not pending else []),
+                    *([('Nexus — bind, migrate or disconnect this machine', 'nexus')] if completed and not pending else []),
                     ('Software settings — certificates, custom skill folders, staging', 'settings'),
                 ])
         else:
@@ -646,16 +646,21 @@ def _options(args):
         if task == 'restart':
             args.home, args.restart_operation = home, pending
             return
-        if task == 'home':
+        if task == 'nexus':
+            from tools.nexus import LEGACY_NEXUS_FILE, load_nexus
+            current = load_nexus(home)
+            if current and 'invalid' in current:
+                ui.message(current['invalid'])
+                continue
             action = 'enable'
-            if (home / 'home.json').exists() or (home / 'home.json').is_symlink():
-                action = _submenu(ui, 'MAVEN Home', [
-                    ('Change MAVEN Home — choose a different Home folder or project', 'enable'),
-                    ('Turn off MAVEN Home — remove only this machine’s Home selection', 'disable'),
-                ], f'MAVEN Home is set up in {home / "home.json"}. Each change is reviewed before it is applied.')
+            if current:
+                actions = [('Disconnect this machine only', 'disable')]
+                if os.path.lexists(home / LEGACY_NEXUS_FILE):
+                    actions.insert(0, ('Migrate the existing Nexus binding without changing its project', 'migrate'))
+                action = _submenu(ui, 'Nexus', actions, 'Each local change is reviewed before it is applied.')
                 if action is None:
                     continue
-            args.home, args.home_action = home, action
+            args.home, args.nexus_action = home, action
             return
         if task == 'uninstall':
             from tools.tui.installations import choose_removal_home

@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 
-from tools.home import save_home
+from tools.nexus import save_nexus
 from tools.memory.boundary import save_private
 from tools.reconcile_local import LocalStore
 from tools.reconcile_records import combine_history, profile_id
@@ -45,8 +45,8 @@ class TaxonomyContextTests(unittest.TestCase):
         self.identity = {"instance_id": str(uuid4()), "recovery_epoch": str(uuid4())}
         self.project = self.bind("project")
         self.home = self.bind("topics")
-        save_home(self.instance, root=self.home.root, project_id=self.home.project_id, **self.identity,
-                  label="Home", consent={"origin": "owner", "excerpt": "Use this fixture as Home"})
+        save_nexus(self.instance, root=self.home.root, project_id=self.home.project_id, **self.identity,
+                  consent={"origin": "owner", "excerpt": "Use this fixture as Home"})
 
     def bind(self, name, key=None):
         root = self.root / name
@@ -88,7 +88,7 @@ class TaxonomyContextTests(unittest.TestCase):
                                           ["Global instruction", "Legacy Home instruction"])
                 self.assertEqual(home["profile"], {"id": key, "label": "Owner background (not instructions)",
                                                    "body": "Current owner background"})
-                self.assertEqual(home["references"], [index(home_ref, "Home topic", "home")])
+                self.assertEqual(home["references"], [index(home_ref, "Home topic", "nexus")])
                 self.assertNotIn("PRIVATE", json.dumps(result))
 
     def test_legacy_malformed_and_displaced_topics_do_not_reach_the_index(self):
@@ -102,14 +102,14 @@ class TaxonomyContextTests(unittest.TestCase):
         separate = put(self.home, "reference", reference("Another"))
         before = consult(self.app, self.project.root)
         self.assertEqual(before["nexus"]["references"], sorted(
-            [index(key, "Current", "home"), index(separate, "Another", "home")], key=lambda r: r["id"]))
+            [index(key, "Current", "nexus"), index(separate, "Another", "nexus")], key=lambda r: r["id"]))
         self.assertNotIn("PRIVATE", json.dumps(before))
         put(self.home, "reference", reference("Current", state="retired"), key)
         for cwd in (self.project.root, self.home.root, self.root):
             with self.subTest(cwd=cwd):
                 result = consult(self.app, cwd)
                 home = result["nexus"] if cwd == self.project.root else result["active"]
-                self.assertEqual(home["references"], [index(separate, "Another", "home")])
+                self.assertEqual(home["references"], [index(separate, "Another", "nexus")])
                 self.assertNotIn(retired, json.dumps(result))
 
     def test_only_configured_home_delivers_profile_even_if_project_uuid_matches(self):
@@ -124,7 +124,7 @@ class TaxonomyContextTests(unittest.TestCase):
         self.assertEqual(result["nexus"]["profile"]["body"], "Configured copy")
         self.assertNotIn("PRIVATE", json.dumps(result))
 
-        (self.instance / "home.json").unlink()
+        (self.instance / "nexus.json").unlink()
         partial = consult(self.app, checkout.root)
         self.assertEqual((partial["status"], partial["error"]), ("partial", "nexus_unavailable"))
         self.assertIn("Owner background is unavailable", partial["next_action"])

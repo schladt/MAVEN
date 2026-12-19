@@ -6,17 +6,17 @@ For ordinary work, follow **Every turn** in the [installed MAVEN skill](../maven
 
 Enable the intended root through the reviewed project setup. Selection follows the nearest enabled project, not the repository name, the last conversation, or another machine's choice. A schema-2 binding records the reviewed signed cloud identity. A schema-1 binding needs an explicit, reviewed switch, not an automatic upgrade or a hand edit. To share a project across machines, select the same instance and cloud project ID on each; local paths can differ.
 
-The footer uses the last verified project name, not the checkout folder name. Setup, switching projects and a verified rename refresh the name locally; ordinary replies never look it up in the cloud. If an older checkout has no verified name, the footer uses its project UUID. Run project setup for the existing binding to refresh the name without renaming or rebinding it. Nexus Home keeps its configured label.
+The footer uses the last verified project name, not the checkout folder name. Setup, switching projects and a verified rename refresh the name locally; ordinary replies never look it up in the cloud. If an older checkout has no verified name, the footer uses its project UUID. Run project setup for the existing binding to refresh the name without renaming or rebinding it. Nexus keeps its configured label.
 
-Outside an enabled project, use configured **Nexus Home**. On first load, consult the active brief and preferences plus Nexus preferences; reuse them until the workspace changes, context is lost or a refresh is needed. Never redirect a broken project to Home. “Turn off MAVEN for this session” disables automatic memory for this conversation only.
+Outside an enabled project, use configured **Nexus**. On first load, consult the active brief and preferences plus Nexus preferences; reuse them until the workspace changes, context is lost or a refresh is needed. Never redirect a broken project to Nexus. “Turn off MAVEN for this session” disables automatic memory for this conversation only.
 
-Session context delivers the configured Home's owner profile as **background, not instructions**. The active reference index contains only ID, name, `read_when` and origin from Home and the current project. Read a relevant card by ID in its origin store; neither card bodies nor history are in the index. Home appears only once when it is the active project. An unavailable Home does not hide available project context or cause another store to be used as the owner's profile.
+Session context delivers the configured Nexus's owner profile as **background, not instructions**. The active reference index contains only ID, name, `read_when` and origin from Nexus and the current project. Read a relevant card by ID in its origin store; neither card bodies nor history are in the index. Nexus appears only once when it is the active project. An unavailable Nexus does not hide available project context or cause another store to be used as the owner's profile.
 
 ## What to save
 
 Use the [record guide](../maven_resources/templates/skills/maven/references/reconcile.md#choose-a-record) to choose among the eleven kinds and their required fields. Route in order: instruction, procedure, work to do, choice, uncertainty, verified result, background, catalog item. If none fits, don't save it. One fact, one home: update the existing ID; link to it rather than copying it. Record verified results on the task when one exists; an `outcome` is only for a result outside a task. “Implemented” is not “tested” or “deployed.”
 
-Use `preference` for standing instructions. Write only owner-stated facts directly into the Home `profile` or owner reference cards; propose an inferred fact to the owner before saving it. The `body` of each profile or reference is limited to 7,000 Unicode code points; summarize longer sources and link to files. Never store a topic list. Keep `read_first` in the project brief; `consult_when_relevant` is for files and documents only.
+Use `preference` for standing instructions. Write only owner-stated facts directly into the Nexus `profile` or owner reference cards; propose an inferred fact to the owner before saving it. The `body` of each profile or reference is limited to 7,000 Unicode code points; summarize longer sources and link to files. Never store a topic list. Keep `read_first` in the project brief; `consult_when_relevant` is for files and documents only.
 
 Use `maven_local_read` with `kind`, `task_id`, `entity_type` or reference `state` (`active` or `retired`) to look up records without fetching every body. Local and reconcile exact reads return current records by default (`{"record": ...}` per match/side); add `include_history=true` when comparing earlier versions. History is still stored and synced.
 
@@ -42,7 +42,7 @@ Acknowledging deletion skips only the missing directory. If the project is later
 
 ## Compute or resolve a session address
 
-`maven-address slug --project UUID --label 'Project label'` previews an abbreviation without writing anything. Add `--save` to allocate it in configured Home; `--rename SLUG` explicitly changes it. Future display-label changes do not change an allocated slug.
+`maven-address slug --project UUID --label 'Project label'` previews an abbreviation without writing anything. Add `--save` to allocate it in configured Nexus; `--rename SLUG` explicitly changes it. Future display-label changes do not change an allocated slug.
 
 `maven-address name --slug prsft --machine gen --worker 42` returns `prsft-gen-worker-42`. Omit `--worker` for a leader. Use `maven-fleet find --to prsft-gen-leader` to resolve the canonical name through Herdr, and `send --to` to reach that exact seat. A name is not authority. Worker numbers are reusable after verified close; identify historical work by assignment and session UUIDs.
 
@@ -62,13 +62,9 @@ Each leader's OMP or AGY workers share one background Herdr tab named `<project>
 
 Fleet closes the exact finished terminal after completion, without changing the task or deleting native history. It can send literal `/exit` only when its [safety checks](../maven_resources/templates/skills/maven/references/team.md#exit-one-worker) pass. Use the original retained protocol for legacy or resumable workers.
 
-## Deliver an approved item to another project
+## Drain retained handoffs
 
-`maven-handoff directory` lists active cloud project UUIDs, labels and rules. A folder on the reviewing machine is not required. The default destination is configured Home; `rules: null` means no current projection. UUID filtering uses the existing owner identity, not separate project credentials.
-
-Approve **what to do and where it goes** together. Submit the approved payload once with `maven-handoff enqueue --project UUID --id HANDOFF_UUID --payload PRIVATE_JSON_FILE`. Keep the review item ID stable; the CLI can derive new record IDs for create actions. Inspect `maven-handoff status --project UUID --id HANDOFF_UUID` after a lost reply. `pending` means queued, `claimed` means delivery may already be in progress, `delivered` means the destination effects were verified. Use `pending --project UUID` to inspect the inbox. Do not issue a new handoff ID to fix a lost response.
-
-On the next requested reconcile on any device holding that project, fresh inspect/verify handles its inbox, even when its local and cloud records already match. Failed/conflicting items stay visible; they do not block unrelated work. Check the handoff and routing outcomes separately from record convergence. Source messages stay in the vault. See the [handoff contract](../maven_resources/templates/skills/maven/references/reconcile.md#approved-communications-handoffs) for action shapes and rule overrides.
+Use `maven-handoff pending --project UUID` or `status --project UUID --id HANDOFF_UUID` to inspect existing delivery. A requested reconcile can still process an existing item and verify its effects. Do not enqueue or reroute through the retired handoff entry. For an unclaimed item, cancel or reject only the exact current receipt digest. Report pending or uncertain legacy delivery separately from memory convergence.
 
 ## Optional Git publication
 

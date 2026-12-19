@@ -30,17 +30,17 @@ class ProjectRenameTests(unittest.TestCase):
                       'git_enabled': False, 'remote': None, 'accepted_url': None,
                       'branch': None, 'checks': []}
         save_json(self.root / '.maven/project.json', self.local)
-        save_json(self.home / 'home.json', {'root': str(self.root), 'project_id': self.project_id,
+        save_json(self.home / 'nexus.json', {'root': str(self.root), 'project_id': self.project_id,
                                           'label': 'Personal Home'})
         self.original_files = {path: path.read_bytes() for path in
-                               (self.root / '.maven/project.json', self.home / 'home.json')}
+                               (self.root / '.maven/project.json', self.home / 'nexus.json')}
         self.binding = {'connection': {'instance_id': self.instance_id, 'recovery_epoch': self.local['recovery_epoch'],
                                        'region': 'us-east-1', 'endpoint': 'https://example.invalid'},
                         'environment': {'MAVEN_ACCOUNT_ID': '123456789012', 'MAVEN_AWS_REGION': 'us-east-1'}}
         self.record = {'record_id': self.project_id, 'revision': 4, 'kind': 'entity',
                        'classification': 'Sensitive', 'data_scope': 'owner', 'project_id': None,
                        'data': {'entity_type': 'project', 'name': 'MAVEN', 'aliases': ['Original name']},
-                       'tags': ['maven-home', 'important']}
+                       'tags': ['fixture', 'important']}
         self.original = deepcopy(self.record)
         self.receipts = {}
         self.writes = []
@@ -96,7 +96,15 @@ class ProjectRenameTests(unittest.TestCase):
         return apply_rename(self.home, candidate, self.binding, self.source,
                             progress if progress is not None else {}, persist or Mock())
 
-    def test_preserves_uuid_aliases_tags_folder_home_and_binding(self):
+    def test_reservation_prevents_renaming_nexus_or_claiming_its_name(self):
+        with self.assertRaisesRegex(SetupPending, 'reserved'):
+            prepare_rename(self.home, str(self.root), self.project_id, ' nEXus ', self.operation_id, self.binding)
+        self.record['tags'].append('maven-home')
+        with self.assertRaisesRegex(SetupPending, 'reserved'):
+            self.candidate()
+        self.assertFalse(self.writes)
+
+    def test_preserves_uuid_aliases_tags_folder_nexus_and_binding(self):
         candidate = self.candidate()
         result = self.apply(candidate)
         self.assertEqual(result['status'], 'renamed')

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from tools.administration import AdminInputError, AdminOperations
 from tools.coordination import CoordinationError, ensure_available, project_binding_lock
-from tools.home import load_home, save_home
+from tools.nexus import load_nexus, save_nexus
 from tools.memory.boundary import save_private
 from tools.memory.client import MemoryClientError
 from tools.project import load_project
@@ -53,7 +53,6 @@ class ProjectSwitchTests(unittest.TestCase):
                 ('tools.memory.environment.configured_client', {'return_value': self.client}),
                 ('tools.memory.reconcile_cloud.status', {'return_value': {**self.binding['connection'], 'capability': 'project_reconcile_v1'}}),
                 ('tools.administration.AdminOperations._project_binding', {'side_effect': lambda: self.binding}),
-                ('tools.administration.AdminOperations._home_client', {'return_value': self.client}),
                 ('tools.setup_common.permission_preflight', {'return_value': {
                     'status': 'Passed', 'checks': [], 'limitations': [], 'remediation': ''}})):
             patched = patch(target, **options)
@@ -90,17 +89,16 @@ class ProjectSwitchTests(unittest.TestCase):
         return path
 
     def make_home(self):
-        return save_home(self.home, root=self.root, project_id=self.old_id,
-                         instance_id=self.instance, label='Personal', consent=self.source)
+        return save_nexus(self.home, root=self.root, project_id=self.old_id,
+                         instance_id=self.instance, consent=self.source)
 
     def answer(self, state, response):
         question = state['pending_interaction']
         return self.admin.respond(state['operation_id'], question['interaction_id'], question['revision'], response)
 
-    def review(self, kind='project', *, replace=True):
-        state = self.admin.begin(kind, {'root': str(self.root)})
-        response = {'mode': 'switch', 'root': str(self.root), 'project_id': self.new_id}
-        response.update({'name': ''} if kind == 'project' else {'label': 'Switched Home', 'replace': replace})
+    def review(self):
+        state = self.admin.begin('project', {'root': str(self.root)})
+        response = {'mode': 'switch', 'root': str(self.root), 'project_id': self.new_id, 'name': ''}
         state = self.answer(state, response)
         state = self.admin.advance(state['operation_id'])
         self.assertEqual(state['state'], 'awaiting_decision', state.get('error'))
@@ -137,17 +135,6 @@ class ProjectSwitchTests(unittest.TestCase):
             self.assertEqual((self.root / name).read_text(), content)
         self.assertEqual(self.apply(candidate), result)
         self.assertFalse(switching.barrier_path(self.home, self.root).exists())
-
-    def test_standalone_switch_updates_selected_home_with_exact_new_consent(self):
-        self.make_home()
-        candidate = self.prepare()
-        self.assertTrue(candidate['update_home'])
-        self.apply(candidate)
-        current = load_home(self.home)
-        self.assertEqual((current['root'], current['project_id'], current['label']),
-                         (str(self.root), self.new_id, 'Personal'))
-        self.assertEqual(current['consent'], self.source)
-        self.assertFalse(self.writes)
 
     def test_switch_of_legacy_root_to_same_uuid_never_adopts_old_records(self):
         old = {key: value for key, value in self.old.items() if key not in ('instance_id', 'recovery_epoch')}
@@ -199,7 +186,7 @@ class ProjectSwitchTests(unittest.TestCase):
         self.make_home()
         with self.assertRaisesRegex(SetupPending, 'approval is invalid'):
             self.apply(candidate)
-        (self.home / 'home.json').unlink()
+        (self.home / 'nexus.json').unlink()
         self.entities[self.new_id]['revision'] += 1
         with self.assertRaisesRegex(SetupPending, 'Destination cloud project changed'):
             self.apply(candidate)
@@ -246,25 +233,16 @@ class ProjectSwitchTests(unittest.TestCase):
         self.assertIn('approval is invalid', state['error'])
         self.assertEqual(load_project(self.root)['project_id'], self.old_id)
 
-    def test_home_switch_requires_replace_and_changes_only_target_tag(self):
-        self.make_home()
-        self.entities[self.old_id]['tags'] = ['maven-home']
-        old = deepcopy(self.entities[self.old_id])
-        state = self.admin.begin('home', {'root': str(self.root)})
-        state = self.answer(state, {'mode': 'switch', 'root': str(self.root), 'project_id': self.new_id,
-                                    'label': 'Home', 'replace': False})
-        blocked = self.admin.advance(state['operation_id'])
-        self.assertEqual(blocked['state'], 'blocked')
-        state = self.approve(self.review('home'))
-        state = self.admin.advance(state['operation_id'])
-        self.assertEqual(state['state'], 'completed', state.get('error'))
-        self.assertEqual(load_home(self.home)['project_id'], self.new_id)
-        self.assertEqual(self.entities[self.old_id], old)
-        self.assertEqual([item['record_id'] for item in self.writes], [self.new_id])
+    def test_reserved_nexus_workspace_cannot_switch_to_another_project(self):
+        original = self.make_home()
+        with self.assertRaisesRegex(SetupPending, 'Nexus is reserved'):
+            self.prepare()
+        self.assertEqual(load_nexus(self.home), original)
+        self.assertEqual(load_project(self.root)['project_id'], self.old_id)
+        self.assertFalse(self.writes)
 
     def test_crash_after_each_rename_resumes_exact_archive_and_blocks_project_access(self):
         path = self.local_records()
-        self.make_home()
         candidate = self.prepare()
         original = switching._rename
         for boundary in ('old', 'new'):
@@ -284,7 +262,7 @@ class ProjectSwitchTests(unittest.TestCase):
         result = self.apply(candidate)
         self.assertTrue((Path(result['preservation_path']) / path).exists())
         self.assertFalse((self.root / '.maven/runtime').exists())
-        self.assertEqual(load_home(self.home)['project_id'], self.new_id)
+        self.assertIsNone(load_nexus(self.home))
 
     def test_crash_after_barrier_and_staged_write_and_completion_recovers(self):
         candidate = self.prepare()
@@ -305,34 +283,6 @@ class ProjectSwitchTests(unittest.TestCase):
         result = self.apply(candidate)
         self.assertEqual(result['status'], 'ready')
         self.assertFalse(switching.barrier_path(self.home, self.root).exists())
-
-    def test_crash_after_home_write_and_before_admin_receipt_is_resumable(self):
-        self.make_home()
-        state = self.approve(self.review('home'))
-        original = switching.save_json
-        def interrupt(path, value):
-            original(path, value)
-            if path == self.home / 'home.json':
-                raise Crash()
-        with patch.object(switching, 'save_json', side_effect=interrupt), self.assertRaises(Crash):
-            self.admin.advance(state['operation_id'])
-        resumed = self.admin.advance(state['operation_id'])
-        self.assertEqual(resumed['state'], 'completed', resumed.get('error'))
-        self.assertEqual(load_home(self.home)['project_id'], self.new_id)
-
-    def test_home_tag_crash_reuses_completed_local_switch_without_duplicate_tagging(self):
-        self.make_home()
-        state = self.approve(self.review('home'))
-        original = self.admin._tag_home
-        def interrupt(*args):
-            original(*args)
-            raise Crash()
-        with patch.object(self.admin, '_tag_home', side_effect=interrupt), self.assertRaises(Crash):
-            self.admin.advance(state['operation_id'])
-        resumed = self.admin.advance(state['operation_id'])
-        self.assertEqual(resumed['state'], 'completed', resumed.get('error'))
-        self.assertEqual(len(self.writes), 1)
-        self.assertEqual(self.writes[0]['record_id'], self.new_id)
 
     def test_directory_replacement_invalidates_review_even_with_identical_project_id(self):
         candidate = self.prepare()

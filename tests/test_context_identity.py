@@ -17,7 +17,7 @@ from tools import team_case
 from tools.address_local import assign_role, handover
 from tools.address_registry import enroll_machine, stored_slug
 from tools.harness import _mcp_change
-from tools.home import save_home
+from tools.nexus import save_nexus
 from tools.mcp import server
 from tools.memory.boundary import save_private
 from tools.reconcile import local_write
@@ -73,7 +73,7 @@ class ContextIdentityTests(unittest.IsolatedAsyncioTestCase):
         nexus, nexus_id = self.base / 'nexus', uid()
         nexus.mkdir(mode=0o700)
         self.bind(nexus, nexus_id)
-        save_home(self.home, root=nexus, project_id=nexus_id, **self.cohort, label='Practice',
+        save_nexus(self.home, root=nexus, project_id=nexus_id, **self.cohort,
                   consent={'origin': 'owner', 'excerpt': 'Use fixture Home.'})
         stored_slug(self.home, self.project, 'Demo')
         enroll_machine(self.home, 'fixture-machine', 'wrk')

@@ -37,11 +37,11 @@ class StatusLineTests(unittest.TestCase):
         return lines[0]
 
     def test_uses_actual_folder_never_conversation_identity(self):
-        for mode in ('home', 'project'):
+        for mode, expected in (('nexus', 'MAVEN: Nexus (local)'), ('project', 'MAVEN: project Test (local)')):
             with self.subTest(mode=mode), patch.object(statusline, 'select_project', return_value={
                     'mode': mode, 'label': 'Test'}) as select:
                 self.assertEqual(self.run_line({'session_id': 'ignored',
-                                 'workspace': {'current_dir': str(self.outside)}}), f'MAVEN: {mode} Test (local)')
+                                 'workspace': {'current_dir': str(self.outside)}}), expected)
                 select.assert_called_once_with(str(self.outside), self.home)
         with patch.object(statusline, 'select_project', return_value=None):
             self.assertEqual(self.run_line({'cwd': str(self.outside)}), statusline.OFF)

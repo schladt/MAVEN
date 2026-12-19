@@ -80,7 +80,7 @@ class Wizard:
         message('Purpose: ' + purpose + '\nExpected account: ' + expected_account(self.values) +
                 '\nExpected principal: ' + self.values.get(prefix + 'EXPECTED_PRINCIPAL', 'Unknown — confirm actual identity after sign-in'))
         require().set_context('Purpose: ' + purpose + '\nExpected account: ' + expected_account(self.values) +
-                              '\nHome: ' + str(self.home))
+                              '\nInstallation: ' + str(self.home))
         profile = self.values.get(prefix + 'PROFILE')
         cache_setting = self.values.get(prefix + 'LOGIN_CACHE')
         if profile is None or cache_setting is None:
@@ -142,7 +142,7 @@ class Wizard:
         approve(f'Confirm this explicitly selected {purpose} identity.', arn,
                 body=f'Principal: {arn}\nAccount: {identity.get("Account", "unknown")}\nRegion: {region}\nProfile: {profile}\nLogin cache: {cache}')
         self.settings({prefix + 'EXPECTED_PRINCIPAL': arn})
-        require().set_context(f'{purpose}\nAccount: {identity["Account"]}\nPrincipal: {arn}\nProfile: {profile}\nRegion: {region}\nHome: {self.home}')
+        require().set_context(f'{purpose}\nAccount: {identity["Account"]}\nPrincipal: {arn}\nProfile: {profile}\nRegion: {region}\nInstallation: {self.home}')
         return selected_aws_session(self.values, region=region), identity
 
     def preflight(self, task):
@@ -379,7 +379,7 @@ class Wizard:
         message('\nInstance ready; no project was enabled by installer setup.')
         if self.state.get('project') and not self.state.get('ready_project'):
             message('An original interrupted project receipt remains preserved. Reconcile that exact standalone project operation separately; setup did not retry it.')
-        message(f'Home: {self.home}\nPrivate settings: {self.env}\nVirtual environment: {sys.prefix}')
+        message(f'Installation: {self.home}\nPrivate settings: {self.env}\nVirtual environment: {sys.prefix}')
         message('For a new shell (never source .env):')
         message('export MAVEN_HOME=' + shlex.quote(str(self.home)))
         message('export PATH=' + shlex.quote(str(Path(sys.executable).parent)) + ':"$PATH"')
@@ -464,7 +464,7 @@ def _present(ui, args, home):
             digest = _digest(review)
             ui.set_context('Abandon setup • Local configuration reset only • Cloud resources and sign-ins remain')
             approved = ui.review('Abandon unfinished setup and start over?',
-                f'Home: {home}\nOperation: {review["operation_id"]}\nSaved step: {review["saved_step"]}\n\n' +
+                f'Installation: {home}\nOperation: {review["operation_id"]}\nSaved step: {review["saved_step"]}\n\n' +
                 review['effect'] + '\n\n' + review['retained'] + '\n\n' + review['warning'] +
                 '\n\nThe old operation becomes read-only; its exact evidence remains archived.',
                 details=json.dumps(review, indent=2), identity=review['operation_id'],
@@ -520,7 +520,7 @@ def _present(ui, args, home):
         return finish_setup(ui, home, outcome)
     if args.fresh_operation:
         if not ui.review('Start a new instance check/repair operation?',
-                         'Home: ' + str(home) + '\nPrevious operation: ' + str(identifier or 'None') +
+                         'Installation: ' + str(home) + '\nPrevious operation: ' + str(identifier or 'None') +
                          '\nMode: ' + (args.mode or 'existing') +
                          '\nOriginal approvals, requests and receipts remain archived. This starts a new local administration record, not deployment or project enablement.',
                          identity=identifier or str(home)):
