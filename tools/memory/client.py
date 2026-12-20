@@ -25,6 +25,7 @@ from .validation import CLIENT_PROTOCOL, MUTATION_ROUTES, ROUTES, SCHEMA_VERSION
 
 REGION = 'us-east-1'
 MAX_RESPONSE = 256 * 1024
+_SNAPSHOT_READS = frozenset({'/v1/reconcile/inventory', '/v1/reconcile/read', '/v1/reconcile/markers'})
 CONFIG_KEYS = {'cluster_arn', 'app_secret_arn', 'admin_secret_arn', 'database',
                'journal_bucket', 'instance_id', 'recovery_epoch', 'region',
                'client_role_arn', 'admin_role_arn', 'approval_role_arn', 'endpoint', 'schema_version'}
@@ -279,9 +280,10 @@ class MemoryClient:
                 if not isinstance(result, dict) or not isinstance(result.get('status'), str):
                     # Gateway overload can precede the service envelope. Only these
                     # read routes may use invoke's bounded backoff for an untyped 503.
-                    if response.status_code == 503 and route in ('/v1/reconcile/inventory', '/v1/reconcile/read'):
+                    if response.status_code == 503 and route in _SNAPSHOT_READS:
                         return 503, {'status': 'temporarily_unavailable'}
-                    raise MemoryClientError('service_response_unavailable')
+                    raise MemoryClientError('service_response_unavailable',
+                                            detail=f'HTTP {response.status_code}' if route in _SNAPSHOT_READS else None)
                 return response.status_code, result
         except (BotoCoreError, ClientError) as error:
             raise aws_error(error) from None
@@ -301,6 +303,7 @@ class MemoryClient:
         request_key = body.get('request_key') if route in MUTATION_ROUTES else None
         uncertain = False
         delay = 0.5
+        retry_status = None
         while time.monotonic() < deadline:
             current_route = '/v1/operations/lookup' if uncertain else route
             current_body = {'request_key': request_key} if uncertain else body
@@ -357,10 +360,15 @@ class MemoryClient:
                         'dependency_unavailable', 'dependency_conflict', 'context_incomplete'}
                     raise MemoryClientError(code if code in allowed else 'service_failure', request_key=request_key,
                                             detail=_detail(result) if code in allowed else None)
+                elif route in _SNAPSHOT_READS:
+                    retry_status = status
             remaining = deadline-time.monotonic()
             if remaining > 0:
                 time.sleep(min(remaining, random.uniform(delay/2, delay)))
             delay = min(5.0, delay*2)
+        if retry_status is not None:
+            raise MemoryClientError('rate_limited' if retry_status == 429 else 'temporarily_unavailable',
+                                    detail=f'HTTP {retry_status} · retry budget exhausted')
         raise MemoryClientError('outcome_unknown' if uncertain else 'temporarily_unavailable', request_key=request_key)
 
     def read_full(self, body: dict, *, budget: float = 90.0) -> dict:

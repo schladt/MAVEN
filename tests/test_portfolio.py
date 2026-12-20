@@ -98,6 +98,32 @@ class Workspaces(unittest.TestCase):
         with self.assertRaises(ValueError):
             ws.device(dict(TARGET, project_id=self.pid, machine_id=uuid4().hex, method='discover'))
 
+    def test_sync_and_reconcile_bound_concurrent_projects_without_skipping_any(self):
+        from contextlib import nullcontext
+        from threading import Barrier, Lock
+
+        projects = [dict(id=pid, label=pid, state='active', workspaces=[])
+                    for pid in [self.pid, ident(), ident(), ident()]]
+        for op in ('sync', 'reconcile'):
+            pair, lock = Barrier(2, timeout=3), Lock()
+            active = peak = 0
+
+            def synchronize(client, selection, project, mode, choices, emit):
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                pair.wait()
+                with lock:
+                    active -= 1
+                return {'status': 'synced'}
+
+            with self.subTest(op=op), patch('tools.portfolio_registry.registry', return_value={'projects': projects}), \
+                    patch.object(portfolio, '_sync_project', synchronize):
+                result = portfolio._request(None, self.selection, {'op': op}, lambda _: None, open_client=nullcontext)
+                self.assertEqual(peak, 2)
+                self.assertCountEqual([p['id'] for p in result['projects']], [p['id'] for p in projects])
+
     def test_mcp_cannot_operate_from_another_project(self):
         import asyncio
         from tools.mcp.server import MavenApplication, create_server

@@ -740,6 +740,30 @@ class PortfolioSyncTests(unittest.TestCase):
 
     # ---- Partial failures, uncertainty safety, fast-path sync, replica hook ----
 
+    def test_remote_marker_failure_keeps_the_cloud_reason_and_blocks_workspace_writes(self):
+        import io
+        from contextlib import redirect_stdout
+        from tools import portfolio_cli, portfolio_workspace as ws
+
+        remote = ws.RemoteStore(dict(instance_id=uid(1), recovery_epoch=uid(2), project_id=self.project_id),
+                                self.project_id, dict(machine_id='other', id='ws2', path='/projects/client'))
+        failure = MemoryClientError('temporarily_unavailable', detail='HTTP 503 · retry budget exhausted')
+
+        def run_device(argv, **kwargs):
+            output = io.StringIO()
+            with patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(kwargs['input']))), redirect_stdout(output):
+                code = portfolio_cli.main(['device'])
+            return subprocess.CompletedProcess(argv, code, output.getvalue().encode(), b'')
+
+        with patch.object(ws, 'machine', return_value='here'), patch.object(ws.fleet_routes, 'verified_route',
+                return_value='other'), patch.object(portfolio_cli, 'device', side_effect=failure), \
+                patch.object(ws.subprocess, 'run', side_effect=run_device):
+            result = synchronize(self.cloud, {'ws1': self.ws1, 'ws2': remote})
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(result['errors'], [{'workspace_id': 'ws2', 'phase': 'inspect',
+                         'code': failure.code, 'detail': f'Cloud marker check: {failure.detail}'}])
+        self.assertEqual(next(w for w in result['workspaces'] if w['id'] == 'ws2')['applied'], 0)
+
     def test_partial_workspace_failure_syncs_healthy_workspaces_and_never_reports_synced(self):
         put(self.ws1, uid(801), 'task', task_data('Healthy write'))
 

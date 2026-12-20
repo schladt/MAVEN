@@ -22,6 +22,8 @@ from tools.turn_memory import LocalApplication
 
 
 _UNAVAILABLE = (BoundaryError, MemoryClientError, OSError, ValueError, subprocess.TimeoutExpired)
+# Both dashboards share four concurrent cloud slots. Discovery runs on devices instead.
+_CLOUD_PROJECT_LIMIT = 2
 
 
 def _now():
@@ -238,8 +240,7 @@ def _request(client, selection, body, progress, *, open_client):
         def inspect(p):
             with open_client() as reader:
                 return records(reader, p['id'], 'records', kind=['task', 'brief'])
-        # The service has four concurrent slots shared by both dashboards.
-        for p, result in _parallel(active, inspect, limit=2):
+        for p, result in _parallel(active, inspect, limit=_CLOUD_PROJECT_LIMIT):
             if 'items' not in result:
                 errors.append(f"{p['label']}: {result['error']}")
             else:
@@ -270,7 +271,7 @@ def _request(client, selection, body, progress, *, open_client):
                                        lambda event: progress({**event, 'id': p['id'], 'label': p['label']}))
             return result
         outcomes = []
-        for p, result in _parallel(targets, one):
+        for p, result in _parallel(targets, one, limit=_CLOUD_PROJECT_LIMIT):
             outcome = {**result, 'id': p['id'], 'label': p['label']}
             progress(outcome)
             outcomes.append(outcome)

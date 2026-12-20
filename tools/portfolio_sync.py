@@ -1058,13 +1058,16 @@ def synchronize(cloud, workspaces, *, mode='reconcile', choices=None, progress=N
 
     active_ws, ws_indexes, ws_tokens = {}, {}, {}
 
-    def fail_ws(ws_id, phase, exc, *, remove_from_active=True, uncertain=False):
+    def fail_ws(ws_id, phase, exc, *, remove_from_active=True, uncertain=False, operation=None):
         nonlocal had_partial_error, had_uncertain
         code = _error_code(exc, deps, default='outcome_unknown' if uncertain else 'store_error')
         is_uncertain = uncertain and (code in _UNCERTAIN_CODES or isinstance(exc, (OSError, sqlite3.Error)))
         ws_state[ws_id]['status'] = 'uncertain' if is_uncertain else ('stale' if code == 'view_conflict' else 'error')
         ws_state[ws_id]['error'] = code
-        errors.append({'workspace_id': ws_id, 'phase': phase, 'code': code, 'detail': str(exc)})
+        detail = exc.detail if isinstance(exc, deps.MemoryClientError) else str(exc)
+        if operation:
+            detail = f'{operation}: {detail}' if detail else operation
+        errors.append({'workspace_id': ws_id, 'phase': phase, 'code': code, 'detail': detail or code})
         had_partial_error = True
         if is_uncertain:
             had_uncertain = True
@@ -1077,10 +1080,14 @@ def synchronize(cloud, workspaces, *, mode='reconcile', choices=None, progress=N
     # Step 1: Deliver redaction markers and acquire pinned snapshots for cloud + available workspaces.
     for ws_id in ws_ids:
         ws = workspaces[ws_id]
-        try:
-            replica = getattr(ws, 'replica', None)
-            if replica is not None:
+        replica = getattr(ws, 'replica', None)
+        if replica is not None:
+            try:
                 replica.receive(ws, cloud)
+            except Exception as exc:
+                fail_ws(ws_id, 'inspect', exc, operation='Cloud marker check')
+                continue
+        try:
             inv = ws.inventory()
             ws_indexes[ws_id] = _by_id(inv)
             ws_tokens[ws_id] = inv['token']

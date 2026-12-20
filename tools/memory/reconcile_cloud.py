@@ -20,8 +20,8 @@ def _request(client, action, body):
     try:
         response = client.invoke(route, request)
     except MemoryClientError as exc:
-        if exc.code in {'service_response_unavailable', 'invalid_service_response'}:
-            raise MemoryClientError('outcome_unknown' if uncertain else 'snapshot_incomplete') from None
+        if uncertain and exc.code in {'service_response_unavailable', 'invalid_service_response'}:
+            raise MemoryClientError('outcome_unknown') from None
         raise
     if not isinstance(response, dict) or response.get('status') != 'ready' or not isinstance(response.get('data'), dict):
         raise MemoryClientError('outcome_unknown' if uncertain else 'snapshot_incomplete')

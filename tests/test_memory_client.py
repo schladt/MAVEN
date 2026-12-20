@@ -856,7 +856,8 @@ class InstructionClientBoundaries(unittest.TestCase):
 
         self.client.session = MagicMock()
         self.client.session.get_credentials.return_value = Credentials('synthetic', 'synthetic', 'synthetic')
-        for route, body in (('inventory', b'{"message":"Service Unavailable"}'), ('read', b'unavailable')):
+        for route, body in (('inventory', b'{"message":"Service Unavailable"}'), ('read', b'unavailable'),
+                            ('markers', b'{"message":"Service Unavailable"}'), ('markers', b'unavailable')):
             with self.subTest(route=route), patch.object(self.client.http, 'post', side_effect=[
                     reply(503, body), reply(200, b'{"status":"ready","data":{"total":12}}')
             ]) as post, patch('tools.memory.client.time.sleep') as delay:
@@ -864,6 +865,28 @@ class InstructionClientBoundaries(unittest.TestCase):
                 self.assertEqual(result['data']['total'], 12)
                 self.assertEqual(post.call_args_list[0].kwargs['data'], post.call_args_list[1].kwargs['data'])
                 delay.assert_called_once()
+
+        from tools.memory.reconcile_cloud import CloudStore
+        cloud = CloudStore(self.client, KEY)
+        for status, code in ((503, 'temporarily_unavailable'), (429, 'rate_limited'),
+                             (502, 'service_response_unavailable')):
+            clock = [0.0]
+            def advance(seconds):
+                clock[0] += seconds
+            with self.subTest(status=status), patch.object(self.client.http, 'post',
+                    side_effect=lambda *a, **kw: reply(status, b'private upstream body')) as post, \
+                    patch('tools.memory.client.time.monotonic', side_effect=lambda: clock[0]), \
+                    patch('tools.memory.client.time.sleep', side_effect=advance):
+                with self.assertRaises(MemoryClientError) as error:
+                    list(cloud.marker_pages())
+                self.assertEqual(error.exception.code, code)
+                self.assertIn(f'HTTP {status}', error.exception.detail)
+                self.assertNotIn('private', error.exception.detail)
+                if status == 502:
+                    post.assert_called_once()
+                else:
+                    self.assertGreater(post.call_count, 1)
+                    self.assertEqual(clock[0], 90.0)
         with patch.object(self.client.http, 'post', return_value=reply(503, b'unavailable')) as post:
             with self.assertRaisesRegex(MemoryClientError, '^outcome_unknown$'):
                 self.client.invoke('/v1/reconcile/apply', {})

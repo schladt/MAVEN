@@ -40,7 +40,10 @@ def main(argv=None):
         return 0
     except (BoundaryError, MemoryClientError, ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         reason = getattr(error, 'code', None) or (str(error) if isinstance(error, ValueError) else 'Check operation, workspace and installation')
-        _send({'error': reason, 'status': 'failed'})
+        failure = {'error': reason, 'status': 'failed'}
+        if mode == 'device' and isinstance(error, MemoryClientError):
+            failure.update(code=error.code, detail=error.detail)
+        _send(failure)
         return 2
 
 
