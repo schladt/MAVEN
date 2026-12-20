@@ -13,7 +13,7 @@ from tools import fleet_presence, fleet_routes, team_launch
 from tools.coordination import ensure_available, portfolio_detach_state, private_lock
 from tools.memory.boundary import BoundaryError, private_path, read_private, save_private
 from tools.nexus import load_nexus
-from tools.project import default_environment, instance_home, load_project, require_binding, _initialize
+from tools.project import ProjectError, default_environment, instance_home, load_project, require_binding, _initialize
 from tools.reconcile_records import record_uuid
 from tools.team_policy import require_reconcile_leader
 from tools.turn_memory import LocalApplication
@@ -50,6 +50,16 @@ def _bound(root, selection, project_id=None):
     return binding['project_id']
 
 
+def _preserved_archive(path):
+    if not path.name.startswith('.maven-preserved-'):
+        return False
+    try:
+        record_uuid(path.name.removeprefix('.maven-preserved-'))
+    except ValueError:
+        return False
+    return True
+
+
 def discover(selection):
     """Migrate only previously enabled folders, never initialize an unbound directory."""
     prefix = instance_home()
@@ -59,26 +69,37 @@ def discover(selection):
         with private_lock(prefix, 'runtime/registry.lock', shared=True, timeout=5):
             sessions = read_private(prefix, 'runtime/sessions.json')['sessions']
         paths.update(Path(s['root']) for s in sessions.values() if s.get('root'))
+    paths = {p for p in paths if not _preserved_archive(p)}
     # Sessionless installations keep no per-session directory; include immediate sibling bindings.
     if root.parent not in (Path.home(), Path(root.anchor)):
-        paths.update(p for p in root.parent.iterdir() if not p.is_symlink() and (p / '.maven/project.json').is_file())
-    found, skipped = [], []
+        paths.update(p for p in root.parent.iterdir() if not _preserved_archive(p)
+                     and not p.is_symlink() and (p / '.maven/project.json').is_file())
+    found, skipped, errors = [], {}, []
     for path in sorted(paths):
         try:
-            if not path.is_absolute() or path.resolve() != path or not (path / '.maven/project.json').is_file():
-                skipped.append(str(path))
+            if not path.is_absolute() or path.resolve() != path:
+                skipped[str(path)] = 'Path is not an absolute, canonical workspace path.'
+                continue
+            if not (path / '.maven/project.json').is_file():
+                skipped[str(path)] = 'No MAVEN project binding found.'
                 continue
             receipt = portfolio_detach_state(path)
             if receipt and receipt['state'] == 'detached':
                 continue
             if private_path(path, _PENDING_ATTACH).exists():
-                skipped.append(str(path))
+                skipped[str(path)] = 'An earlier attachment is unconfirmed. Review it before retrying.'
                 continue
             ensure_available(prefix, path)
-            found.append({'project_id': _bound(path, selection), 'path': str(path)})
+            binding = load_project(path)
+            try:
+                require_binding(binding, selection)
+            except ProjectError:
+                skipped[str(path)] = 'Project is not bound to this MAVEN instance and recovery epoch.'
+                continue
+            found.append({'project_id': binding['project_id'], 'path': str(path)})
         except (BoundaryError, OSError, ValueError):
-            skipped.append(str(path))
-    return {'found': found, 'skipped': skipped}
+            errors.append(f'{path}: Could not verify workspace. Check permissions and project configuration.')
+    return {'found': found, 'skipped': list(skipped), 'skip_reasons': skipped, 'errors': errors}
 
 
 def destination(path, adopt, selection, pid=None):

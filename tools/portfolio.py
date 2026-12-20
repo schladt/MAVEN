@@ -161,11 +161,14 @@ def _migrate(client, selection, projects, machines, progress):
                     if not any(w['id'] == wid for w in project['workspaces']):
                         registry(client, nexus_id, 'attach', project_id=pid, workspace_id=wid, machine_id=mid, path=path)
                     status = 'registered'
-                except _UNAVAILABLE:
+                except _UNAVAILABLE as exc:
                     status, outcome['status'] = 'unavailable', 'partial'
+                    found = {**found, 'error': getattr(exc, 'code', None) or 'Registration not confirmed'}
                 outcome['workspaces'].append(dict(found, id=wid, machine_id=mid, status=status))
             if scan['skipped']:
-                outcome.update(status='partial', skipped=scan['skipped'])
+                outcome.update(skipped=scan['skipped'], skip_reasons=scan.get('skip_reasons', {}))
+            if scan.get('errors'):
+                outcome.update(status='partial', errors=scan['errors'])
         results.append(outcome)
         progress(outcome)
     return {'status': 'complete' if results and all(r['status'] == 'complete' for r in results) else 'partial',

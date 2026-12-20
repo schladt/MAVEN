@@ -146,6 +146,34 @@ class PortfolioAttachAcceptanceTests(PostgreSQLReconciliationFixture):
     def _run(self, request: dict) -> dict:
         return portfolio.run(request, expected_nexus=self.nexus_id)
 
+    def test_discovery_separates_skips_from_inspection_and_registration_failures(self):
+        other = self.base / 'OtherInstance'
+        save_private(other, '.maven/project.json',
+                     dict(TARGET, schema=2, project_id=ident(), root=str(other), instance_id=ident()))
+        result = self._run({'op': 'migrate'})
+        machine = result['projects'][0]
+        self.assertEqual((result['status'], machine['status']), ('complete', 'complete'))
+        self.assertEqual(machine['skipped'], [str(other)])
+        self.assertIn('instance', machine['skip_reasons'][str(other)])
+        self.assertEqual([(w['path'], w['status']) for w in machine['workspaces']],
+                         [(str(self.nexus_root), 'registered')])
+
+        invalid = self.base / 'Invalid'
+        save_private(invalid, '.maven/project.json', {'schema': 99})
+        result = self._run({'op': 'migrate'})
+        self.assertEqual(result['status'], 'partial')
+        self.assertIn(str(invalid), result['projects'][0]['errors'][0])
+        (invalid / '.maven/project.json').unlink()
+
+        unknown = self.base / 'Unknown'
+        save_private(unknown, '.maven/project.json',
+                     dict(TARGET, schema=2, project_id=ident(), root=str(unknown)))
+        result = self._run({'op': 'migrate'})
+        machine = result['projects'][0]
+        self.assertEqual((result['status'], machine['status']), ('partial', 'partial'))
+        self.assertEqual([w['path'] for w in machine['workspaces'] if w['status'] == 'unavailable'],
+                         [str(unknown)])
+
     def test_create_with_new_physical_workspace_binds_registers_and_syncs(self):
         pid = ident()
         root = self.base / 'Alpha'

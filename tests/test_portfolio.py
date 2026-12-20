@@ -46,9 +46,26 @@ class Workspaces(unittest.TestCase):
         result = ws.invoke(self.selection, self.mid, 'discover')
         self.assertEqual({i['path'] for i in result['found']}, {str(self.nexus), str(other)})
         self.assertEqual(result['skipped'], [str(alt)])
+        self.assertIn('instance', result['skip_reasons'][str(alt)])
         self.assertEqual((self.prefix / 'home.json').read_bytes(), old)
         self.assertEqual(load_nexus(self.prefix)['project_id'], self.pid)
         self.assertEqual(ws.invoke(self.selection, self.mid, 'discover'), result)
+
+    def test_discovery_excludes_preserved_archives_but_not_similarly_named_projects(self):
+        archive = self.base / ('.maven-preserved-' + ident())
+        sibling = self.base / ('.maven-preserved-' + ident())
+        project = self.base / '.maven-preserved-research'
+        missing = self.base / 'gone'
+        for root in (archive, sibling, project):
+            self.bind(root, ident())
+        save_private(self.prefix, 'runtime/sessions.json', {'sessions': {
+            'old': {'root': str(archive)}, 'missing': {'root': str(missing)},
+        }})
+        result = ws.invoke(self.selection, self.mid, 'discover')
+        self.assertEqual({w['path'] for w in result['found']}, {str(self.nexus), str(project)})
+        self.assertEqual(result['skipped'], [str(missing)])
+        self.assertIn('binding', result['skip_reasons'][str(missing)])
+        self.assertEqual(result['errors'], [])
 
     def test_explicit_create_and_adopt_never_rebind_or_follow_links(self):
         root = self.base / 'Client'
