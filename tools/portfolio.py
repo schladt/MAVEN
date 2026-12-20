@@ -28,10 +28,10 @@ def _now():
     return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
-def _parallel(items, operation):
+def _parallel(items, operation, *, limit=6):
     if not items:
         return
-    with ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
+    with ThreadPoolExecutor(max_workers=min(limit, len(items))) as pool:
         running = {pool.submit(operation, item): item for item in items}
         for future in as_completed(running):
             try:
@@ -235,7 +235,8 @@ def _request(client, selection, body, progress, *, open_client):
         def inspect(p):
             with open_client() as reader:
                 return records(reader, p['id'], 'records', kind=['task', 'brief'])
-        for p, result in _parallel(active, inspect):
+        # The service has four concurrent slots shared by both dashboards.
+        for p, result in _parallel(active, inspect, limit=2):
             if 'items' not in result:
                 errors.append(f"{p['label']}: {result['error']}")
             else:

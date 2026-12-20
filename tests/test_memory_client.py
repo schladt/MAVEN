@@ -843,6 +843,32 @@ class InstructionClientBoundaries(unittest.TestCase):
                 with self.assertRaisesRegex(MemoryClientError, '^service_response_unavailable$'):
                     self.client._post('/v1/memory/read', {}, 5)
 
+    def test_gateway_503_retries_snapshot_reads_but_never_replays_apply(self):
+        from botocore.credentials import Credentials
+        from requests import Response
+
+        def reply(status, body):
+            response = Response()
+            response.status_code = status
+            response._content = body
+            response._content_consumed = True
+            return response
+
+        self.client.session = MagicMock()
+        self.client.session.get_credentials.return_value = Credentials('synthetic', 'synthetic', 'synthetic')
+        for route, body in (('inventory', b'{"message":"Service Unavailable"}'), ('read', b'unavailable')):
+            with self.subTest(route=route), patch.object(self.client.http, 'post', side_effect=[
+                    reply(503, body), reply(200, b'{"status":"ready","data":{"total":12}}')
+            ]) as post, patch('tools.memory.client.time.sleep') as delay:
+                result = self.client.invoke('/v1/reconcile/' + route, {'expected_token': KEY})
+                self.assertEqual(result['data']['total'], 12)
+                self.assertEqual(post.call_args_list[0].kwargs['data'], post.call_args_list[1].kwargs['data'])
+                delay.assert_called_once()
+        with patch.object(self.client.http, 'post', return_value=reply(503, b'unavailable')) as post:
+            with self.assertRaisesRegex(MemoryClientError, '^outcome_unknown$'):
+                self.client.invoke('/v1/reconcile/apply', {})
+            post.assert_called_once()
+
     def test_mutation_integrity_failures_never_become_retryable_outcomes(self):
         with patch.object(self.client, '_post', side_effect=MemoryClientError('invalid_service_response')):
             with self.assertRaises(MemoryClientError) as failure:

@@ -273,10 +273,14 @@ class MemoryClient:
                 try:
                     result = json.loads(content)
                 except (ValueError, RecursionError):
-                    raise MemoryClientError('service_response_unavailable') from None
+                    result = None
                 if route in ('/v1/reconcile/handoff', '/v1/reconcile/portfolio') and response.status_code == 404 and result == {'message': 'Not Found'}:
                     raise MemoryClientError('unsupported_operation')
                 if not isinstance(result, dict) or not isinstance(result.get('status'), str):
+                    # Gateway overload can precede the service envelope. Only these
+                    # read routes may use invoke's bounded backoff for an untyped 503.
+                    if response.status_code == 503 and route in ('/v1/reconcile/inventory', '/v1/reconcile/read'):
+                        return 503, {'status': 'temporarily_unavailable'}
                     raise MemoryClientError('service_response_unavailable')
                 return response.status_code, result
         except (BotoCoreError, ClientError) as error:
