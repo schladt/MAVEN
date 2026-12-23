@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+from threading import Lock
 from uuid import uuid4
 
 from . import peer_bytes, peer_policy, peer_revision as rev
@@ -47,6 +48,9 @@ def _schema():
     return statements, frozenset(sql.replace(' IF NOT EXISTS', '', 1) for sql in statements)
 
 
+_create_lock = Lock()
+
+
 def _database(root):
     root = Path(root).expanduser().absolute()
     if root.is_symlink() or '..' in root.parts:
@@ -62,6 +66,17 @@ def _database(root):
             or (p / '.git').exists() or (p / '.maven/project.json').exists() for p in (root, *root.parents)):
         raise ValueError('Choose an unsynchronized profile outside projects')
     path = root / 'maven.sqlite3'
+    # Closing even an unrelated fd for this inode releases the process's
+    # POSIX SQLite locks. Only the creator may open it outside SQLite, and
+    # must close it before another worker can start its first connection.
+    with _create_lock:
+        if not path.exists():
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            except FileExistsError:
+                pass  # Another process won creation, or a dangling symlink.
+            else:
+                os.close(fd)
     for suffix in ('', '-shm', '-wal', '-journal'):
         item = path.with_name(path.name + suffix)
         try:
@@ -70,7 +85,6 @@ def _database(root):
             continue
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o077:
             raise ValueError('Unsafe profile database or sidecar')
-    os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
     return root, path
 
 

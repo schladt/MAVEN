@@ -2,6 +2,8 @@ from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -55,6 +57,25 @@ class StoreTest(unittest.TestCase):
                 self.assertFalse(reader.db.in_transaction)
         with closing(Store(self.root)) as reader:
             self.assertEqual(reader.search('pending'), [pending])
+
+    def test_peer_exit_preserves_running_service_wal_and_new_writes(self):
+        saved = self.save('before peer', 'before')
+        wal = self.root / 'maven.sqlite3-wal'
+        original = wal.stat()
+        with closing(Store(self.root)) as request:
+            self.assertEqual(request.sequence(), 1)
+        # A separate short-lived process must not see itself as the last
+        # reader and unlink the live service's WAL when it exits.
+        subprocess.run([sys.executable, '-I', '-c', """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute('SELECT count(*) FROM hm_revisions').fetchone() == (1,)
+db.close()
+""", str(self.root / 'maven.sqlite3')], check=True, timeout=10)
+        self.assertTrue(os.path.samestat(original, wal.stat()))
+        latest = self.save('after peer', 'after', saved['revision'])
+        with closing(Store(self.root)) as reader:
+            self.assertEqual(reader.get('p', 'task', 't'), latest)
 
     def test_reopen_repairs_missing_extensions_and_fts_but_refuses_unknown_shapes(self):
         committed = self.save('indexed', 'r1')
