@@ -12,7 +12,6 @@ from uuid import UUID, uuid5
 from tools import fleet_presence, fleet_routes, team_launch
 from tools.coordination import ensure_available, portfolio_detach_state, private_lock
 from tools.memory.boundary import BoundaryError, private_path, read_private, save_private
-from tools.memory.client import MemoryClientError
 from tools.nexus import load_nexus
 from tools.project import ProjectError, default_environment, instance_home, load_project, require_binding, _initialize
 from tools.reconcile_records import record_uuid
@@ -202,6 +201,7 @@ def invoke(selection, mid, method, **params):
         error = json.loads(response.stdout)
         if error.get('status') == 'failed':
             if isinstance(error.get('code'), str):
+                from tools.memory.client import MemoryClientError
                 raise MemoryClientError(error['code'], detail=error.get('detail'))
             raise ValueError(error['error'])
     if response.returncode or len(response.stdout) >= LIMIT or b'[hc] output cut:' in response.stderr:

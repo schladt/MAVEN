@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS hm_revisions(
 CREATE INDEX IF NOT EXISTS hm_history ON hm_revisions(doc,seq);
 CREATE INDEX IF NOT EXISTS hm_tips ON hm_revisions(doc) WHERE tip=1;
 CREATE INDEX IF NOT EXISTS hm_visible ON hm_revisions(project_id,kind,id) WHERE visible=1;
+CREATE INDEX IF NOT EXISTS hm_visible_doc ON hm_revisions(doc) WHERE visible=1;
+CREATE INDEX IF NOT EXISTS hm_visible_kind ON hm_revisions(kind,project_id,id) WHERE visible=1;
 CREATE TABLE IF NOT EXISTS hm_wait(parent TEXT NOT NULL,child TEXT NOT NULL,PRIMARY KEY(parent,child));
 CREATE INDEX IF NOT EXISTS hm_blocked ON hm_wait(child);
 CREATE TABLE IF NOT EXISTS hm_requests(intent TEXT PRIMARY KEY,revision TEXT NOT NULL);
@@ -209,11 +211,21 @@ class Store(peer_policy.Policy, peer_bytes.Bindings):
             'SELECT body FROM hm_revisions WHERE doc=? AND ready=1 ORDER BY seq', (rev.key(project_id, kind, record_id),))]
 
     def conflicts(self, project_id=None):
-        rows = self.db.execute('''SELECT doc,project_id,kind,id, json_group_array(body) AS bodies FROM
-            (SELECT * FROM hm_revisions WHERE visible=1 AND (? IS NULL OR project_id=?) ORDER BY revision)
-            GROUP BY doc HAVING count(*)>1 ORDER BY project_id,kind,id''', (project_id, project_id))
-        return [dict(project_id=r['project_id'], kind=r['kind'], id=r['id'],
-                     heads=[rev.public(json.loads(b)) for b in json.loads(r['bodies'])]) for r in rows]
+        # Resolve the small set of disputed keys first. Ordering and aggregating the
+        # entire body column here used to materialize the whole Vault on each poll.
+        scope = '' if project_id is None else ' AND project_id=?'
+        rows = self.db.execute(f'''SELECT doc,project_id,kind,id,body FROM hm_revisions
+            WHERE visible=1 AND doc IN (SELECT doc FROM hm_revisions WHERE visible=1{scope}
+                GROUP BY doc HAVING count(*)>1)
+            ORDER BY project_id,kind,id,revision''', () if project_id is None else (project_id,))
+        result = []
+        last = None
+        for row in rows:
+            if last != row['doc']:
+                result.append(dict(project_id=row['project_id'], kind=row['kind'], id=row['id'], heads=[]))
+                last = row['doc']
+            result[-1]['heads'].append(rev.public(json.loads(row['body'])))
+        return result
 
     def put(self, project_id, kind, record_id, data, *, expected, request_id):
         return self._edit(project_id, kind, record_id, data, [] if expected is None else [expected], request_id)
