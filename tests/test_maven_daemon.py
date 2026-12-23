@@ -941,6 +941,17 @@ class PrivateLogRotationAndCLITests(DaemonTestBase):
                 self.profile, force=True, runner=runner, platform_name="darwin", home=self.home, user="u"
             )
 
+    def test_public_only_service_runs_without_private_adapters(self):
+        self._make_harness(self.profile, with_extension=False)
+        runner = _FakeLaunchdRunner(self.harnesses)
+        parser = daemon.build_parser()
+        flags = ["--root", str(self.profile), "--executable", str(self.exe), "--public-only"]
+        for action in ("install", "update"):
+            opts = parser.parse_args([action, *flags])
+            res = daemon.dispatch_args(opts, runner=runner, platform_name="darwin", home=self.home, user="u")
+            self.assertTrue(res["live"]["verified"])
+            self.assertNotIn("--extension", res["argv"])
+
     def test_cli_dispatch_and_module_entrypoint(self):
         self._make_harness(self.profile)
         runner = _FakeLaunchdRunner(self.harnesses)

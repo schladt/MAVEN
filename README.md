@@ -1,6 +1,6 @@
 # MAVEN
 
-MAVEN gives coding assistants project memory they can read and update offline. In an enabled folder the assistant opens a local orientation brief, records useful knowledge as work happens, and uses **maven reconcile** to bring that project's local and AWS copies into agreement. Close the harness whenever you like: no work session to finish and no network call required on exit. A local save does not mean another machine has received it.
+MAVEN keeps project memory on your machine. The local service works without an open assistant or a cloud account. With an approved Herdr route, two enrolled devices exchange eligible changes automatically. A local save is not a delivery receipt or a backup.
 
 **No dead ends.** If MAVEN can’t finish, it must tell you what to do next. When the fix is known, it gives you that fix. When the outcome is unknown, it shows you how to check what happened before repeating anything.
 
@@ -10,7 +10,36 @@ MAVEN gives coding assistants project memory they can read and update offline. I
 - Python 3.11+ with `venv` and pip. Git is useful for cloning; neither a source archive nor a non-Git project needs a repository to use memory.
 - For cloud setup: AWS CLI v2 with `aws login` support (2.32.0+), an AWS account, network access, and an explicitly selected named identity. See [AWS CLI installation](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html). MAVEN is not a hosted model or a free cloud service.
 
-## Install and set up
+## Local release 0.2.0
+
+From the public checkout, install into a fresh, private environment. Keep the profile outside your repositories and synced folders. Use a short absolute path for the local socket.
+
+```sh
+umask 077
+base="$HOME/.local/share/maven"
+root="$base/profile"
+bin="$base/0.2.0/bin"
+python3 -m venv "$base/0.2.0"
+"$bin/python" -m pip install '.[local]'
+"$bin/maven" --root "$root" serve --ui
+```
+
+Use `maven --root "$root" status` from the same environment in another terminal. Stop the foreground process before installing its user service. The public runtime needs no private adapter, AWS account or AWS SDK.
+
+```sh
+"$bin/maven-daemon" install --root "$root" --executable "$bin/maven" --public-only
+"$bin/maven-daemon" status --root "$root"
+"$bin/maven" --root "$root" herdr install --verify
+```
+
+- **Herdr:** select `maven-nexus`. The desktop overlay is separate from the background service. Use `herdr status`, `upgrade --verify`, `restore` or `uninstall` on the same profile. Do not overwrite unexplained local edits.
+- **Sync:** on already enrolled devices, use `"$bin/python" -IB -m tools.maven.peer_setup --help`. Pin the same physical receiver interpreter and profile on both devices. Confirm the receiver first, then the initiator, each in its own foreground terminal. Check Machines for confirmed revisions, remaining outbound changes and last verification. Zero outstanding records does not prove that a disconnected peer has no new work. Record sync does not copy arbitrary files or credentials.
+- **Harnesses:** use `maven-harness plan --help` to preview workspace-scoped OMP and AGY integration. Stage before activation, retain the rollback bundle and verify a real session in a bound workspace before retiring the old integration.
+- **Upgrade and repair:** install a new environment alongside the old one. Use `maven-daemon update` with the same arguments as install, the new executable and the existing profile. Verify the same device ID and health. Keep the prior environment for rollback; a changed receiver path requires reviewed route rotation. `maven-daemon remove --root "$root"` removes the managed service, not your database or backup. Never delete a profile to fix an installation.
+
+## Legacy cloud setup
+
+The following instructions apply to the separate AWS-backed workflow, not local peer setup. Use the cloud installer only for that workflow.
 
 ```sh
 git clone https://github.com/schladt/MAVEN.git

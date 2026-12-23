@@ -3162,12 +3162,17 @@ def _add_install_like_args(parser: argparse.ArgumentParser) -> None:
         required=True,
         help="Explicit absolute canonical path to immutable installed maven launcher",
     )
-    parser.add_argument(
+    extensions = parser.add_mutually_exclusive_group()
+    extensions.add_argument(
         "--extension",
         dest="extensions",
         action="append",
         default=None,
         help="Extension to load (repeatable; defaults to nexus)",
+    )
+    extensions.add_argument(
+        "--public-only", dest="extensions", action="store_const", const=(),
+        help="Start the public runtime without the optional Nexus extension",
     )
     parser.add_argument("--no-ui", action="store_true", help="Omit --ui (default enables --ui)")
     parser.add_argument("--expected-device", help="Require exact profile and live socket device UUID")
