@@ -1,0 +1,222 @@
+{
+  "id": "root",
+  "type": "row",
+  "title": "MAVEN // NEXUS",
+  "theme": "graphite",
+  "colors": {
+    "background": "#0d1117",
+    "canvas": "#0a0e13",
+    "chrome": "#11161d",
+    "surface": "#151b23",
+    "popover": "#18202a",
+    "raised": "#1c2430",
+    "hover": "#212b38",
+    "selected": "#1a2f3a",
+    "border": "#253040",
+    "input": "#2f4054",
+    "foreground": "#e2e8f0",
+    "muted": "#94a3b8",
+    "dim": "#64748b",
+    "accent": "#22d3ee",
+    "accent_foreground": "#081217",
+    "solid": "#0e7490",
+    "solid_foreground": "#ecfeff",
+    "selection": "#164e63",
+    "working": "#22d3ee",
+    "blocked": "#eab308",
+    "done": "#22c55e",
+    "idle": "#64748b",
+    "unknown": "#94a3b8"
+  },
+  "options": {
+    "density": {
+      "kind": "choice",
+      "label": "Density",
+      "description": "Spacing across Nexus views and lists.",
+      "default": "comfortable",
+      "choices": [
+        { "value": "compact", "label": "Compact" },
+        { "value": "comfortable", "label": "Comfortable" },
+        { "value": "spacious", "label": "Spacious" }
+      ]
+    },
+    "nexus_panel": {
+      "kind": "choice",
+      "label": "Nexus workspace panel",
+      "description": "Show the Nexus panel beside the native terminal, wider, or hidden for focused terminal work.",
+      "default": "side",
+      "choices": [
+        { "value": "side", "label": "Balanced" },
+        { "value": "wide", "label": "Wide Nexus" },
+        { "value": "hidden", "label": "Terminal only" }
+      ],
+      "set": {
+        "side": {
+          "main": { "size": { "weight": 1 } },
+          "nexus-workspace": { "hidden": false, "size": { "weight": 1 } }
+        },
+        "wide": {
+          "main": { "size": { "weight": 1 } },
+          "nexus-workspace": { "hidden": false, "size": { "weight": 2 } }
+        },
+        "hidden": {
+          "nexus-workspace": { "hidden": true }
+        }
+      }
+    },
+    "sidebar_button": {
+      "kind": "choice",
+      "label": "Sidebar button",
+      "description": "Whether the sidebar toggle folds to an icon rail or hides the sidebar.",
+      "default": "rail",
+      "choices": [
+        { "value": "rail", "label": "Fold to rail" },
+        { "value": "hide", "label": "Hide" }
+      ]
+    }
+  },
+  "titlebar": "none",
+  "traffic_lights": [12, 16],
+  "background": "chrome",
+  "terminal_padding": [6, 14],
+  "children": [
+    {
+      "id": "sidebar",
+      "type": "column",
+      "size": { "px": 268 },
+      "min": 48,
+      "max": 480,
+      "resizable": false,
+      "children": [
+        {
+          "id": "sidebar-top",
+          "type": "block",
+          "size": { "px": 46 },
+          "window_drag": true,
+          "content": {
+            "mod": "maven-nexus",
+            "props": { "part": "top" }
+          }
+        },
+        {
+          "id": "sidebar-nav",
+          "type": "block",
+          "size": { "weight": 1 },
+          "min": 140,
+          "content": {
+            "mod": "maven-nexus",
+            "props": { "part": "nav" }
+          }
+        },
+        {
+          "id": "sidebar-footer",
+          "type": "block",
+          "size": { "px": 34 },
+          "content": {
+            "mod": "maven-nexus",
+            "props": { "part": "foot" }
+          }
+        }
+      ]
+    },
+    {
+      "id": "work",
+      "type": "column",
+      "resizable": false,
+      "children": [
+        {
+          "id": "tabs",
+          "type": "block",
+          "size": { "px": 46 },
+          "window_drag": true,
+          "content": { "mod": "sheet-tabs" }
+        },
+        {
+          "id": "work-body",
+          "type": "row",
+          "resizable": false,
+          "children": [
+            {
+              "id": "sheet-left-margin",
+              "type": "row",
+              "size": { "px": 8 },
+              "hidden": true,
+              "children": []
+            },
+            {
+              "id": "sheet",
+              "type": "row",
+              "background": "background",
+              "divider": {
+                "width": 1,
+                "color": "border",
+                "hover": "accent",
+                "active": "accent"
+              },
+              "children": [
+                {
+                  "id": "main",
+                  "type": "block",
+                  "size": { "weight": 1 },
+                  "min": 280,
+                  "background": "border",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "gap": 1,
+                      "background": "background",
+                      "border": { "width": 1, "color": "border" },
+                      "focus": { "width": 1, "color": "accent" },
+                      "focus_lone": false,
+                      "veil": 0.15,
+                      "lone": true,
+                      "header": {
+                        "content": { "mod": "sheet-pane" },
+                        "program_background": true,
+                        "height": 32
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "nexus-workspace",
+                  "type": "block",
+                  "size": { "weight": 1 },
+                  "min": 320,
+                  "content": {
+                    "mod": "maven-nexus",
+                    "props": { "part": "workspace" }
+                  }
+                },
+                {
+                  "id": "companion",
+                  "type": "block",
+                  "hidden": true,
+                  "size": { "px": 380 },
+                  "min": 280,
+                  "max": 720,
+                  "content": {
+                    "mod": "maven-companion",
+                    "props": { "bare": true }
+                  }
+                }
+              ]
+            },
+            {
+              "id": "sheet-right-margin",
+              "type": "row",
+              "size": { "px": 8 },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "work-bottom",
+          "type": "row",
+          "size": { "px": 8 },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

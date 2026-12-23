@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "MAVEN Project Companion",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "MAVEN Companion: Toggle panel",
+      "command": "layout.toggle",
+      "args": { "id": "companion" },
+      "group": "MAVEN",
+      "words": "project companion hide show"
+    },
+    {
+      "title": "MAVEN Companion: Refresh project",
+      "command": "maven-companion.refresh",
+      "group": "MAVEN",
+      "words": "project sync reload"
+    }
+  ]
+}

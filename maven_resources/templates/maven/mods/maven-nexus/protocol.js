@@ -1,0 +1,286 @@
+// Session-bound loopback WebSocket client with OS helper ui-ticket bootstrap
+// and simple mutual-secret endpoint proof (no custom crypto, no frame MACs).
+// Zero credentials in URLs, shared state, localStorage, or logs. No per-repaint exec.
+
+import { randomBytes } from "crypto";
+import { exec, home } from "herdr";
+import { WebSocket } from "websocket";
+
+export const PROTOCOL_VERSION = "maven-ui/1";
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length || a.length === 0) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function validateTicket(ticket) {
+  if (!ticket || typeof ticket !== "object") throw new Error("Bootstrap ticket is empty");
+  if (ticket.protocol !== PROTOCOL_VERSION) {
+    throw new Error(`Unsupported UI protocol: ${String(ticket.protocol)}`);
+  }
+  if (ticket.host !== "127.0.0.1") {
+    throw new Error("Refusing non-loopback UI endpoint");
+  }
+  if (!Number.isInteger(ticket.port) || ticket.port < 1 || ticket.port > 65535) {
+    throw new Error("Invalid UI endpoint port");
+  }
+  if (ticket.url !== `ws://127.0.0.1:${ticket.port}/ws`) {
+    throw new Error("Refusing unexpected or parameterized WebSocket URL");
+  }
+  if (typeof ticket.instance_id !== "string" || ticket.instance_id.length < 16) {
+    throw new Error("Invalid runtime instance_id");
+  }
+  if (typeof ticket.ticket_id !== "string" || ticket.ticket_id.length < 16) {
+    throw new Error("Invalid ticket_id");
+  }
+  if (typeof ticket.server_secret !== "string" || ticket.server_secret.length < 32) {
+    throw new Error("Invalid server_secret");
+  }
+  if (typeof ticket.client_secret !== "string" || ticket.client_secret.length < 32) {
+    throw new Error("Invalid client_secret");
+  }
+  if (ticket.owner_proof !== false) {
+    throw new Error("Refusing ticket claiming OS owner proof");
+  }
+  if (!Number.isInteger(ticket.expires_at) || ticket.expires_at <= Math.floor(Date.now() / 1000)) {
+    throw new Error("Bootstrap ticket already expired");
+  }
+  return ticket;
+}
+
+export function resolveRuntimeRoot(propRoot) {
+  if (typeof propRoot === "string" && propRoot.trim().startsWith("/")) {
+    return propRoot.trim();
+  }
+  try {
+    const saved = localStorage.getItem("maven.root");
+    if (saved && saved.trim().startsWith("/")) return saved.trim();
+  } catch {}
+  return `${home().replace(/\/+$/, "")}/.maven/local`;
+}
+
+export function makeRequestId(prefix = "ui") {
+  return `${prefix}-${Date.now().toString(36)}-${randomBytes(8).toString("hex")}`;
+}
+
+export class MavenClient {
+  constructor(options = {}) {
+    this.runtimeRoot = resolveRuntimeRoot(options.runtimeRoot);
+    this.helperBin = options.helperBin || "maven";
+    this.scope = options.scope || "ui.read_write";
+    this.boundProjectId = options.projectId ?? null;
+    this.onState = options.onState || (() => {});
+    this.onEvent = options.onEvent || (() => {});
+
+    this.status = "disconnected"; // disconnected | connecting | connected | error
+    this.lastError = null;
+    this.instanceId = null;
+    this.sessionId = null;
+    this.sequence = 0;
+
+    this._ws = null;
+    this._nextMsgId = 1;
+    this._pending = new Map();
+    this._closed = false;
+    this._connecting = false;
+  }
+
+  isConnected() {
+    return this.status === "connected" && this._ws !== null;
+  }
+
+  _setStatus(status, error = null) {
+    this.status = status;
+    this.lastError = error;
+    this.onState({
+      status: this.status,
+      error: this.lastError,
+      instanceId: this.instanceId,
+      sessionId: this.sessionId,
+      sequence: this.sequence,
+      ownerProof: false,
+    });
+  }
+
+  _dropConnection(reason = "Disconnected") {
+    const ws = this._ws;
+    this._ws = null;
+    this.sessionId = null;
+    // Never replay dropped input: reject all in-flight requests cleanly.
+    const pending = [...this._pending.values()];
+    this._pending.clear();
+    for (const p of pending) p.reject(new Error(reason));
+    if (ws) ws.close().catch(() => {});
+  }
+
+  async fetchTicket() {
+    const args = ["--root", this.runtimeRoot, "ui-ticket"];
+    if (this.scope === "ui.companion" && this.boundProjectId) {
+      args.push("--scope", "ui.companion", "--project", this.boundProjectId);
+    } else if (this.scope && this.scope !== "ui.read_write") {
+      args.push("--scope", this.scope);
+    }
+    const res = await exec(this.helperBin, args, { timeout: 10000 });
+    if (res.code !== 0) {
+      throw new Error((res.stderr || res.stdout || "ui-ticket helper failed").trim());
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      throw new Error("ui-ticket helper returned invalid JSON");
+    }
+    return validateTicket(parsed);
+  }
+
+  async connect(projections = []) {
+    if (this._closed || this._connecting || this.isConnected()) return;
+    this._connecting = true;
+    this._setStatus("connecting", null);
+
+    let ws = null;
+    try {
+      const ticket = await this.fetchTicket();
+      ws = await WebSocket.connect(ticket.url);
+
+      // Step 1: Send ONLY ticket_id (do not release client_secret yet).
+      await ws.write(JSON.stringify({
+        type: "auth.hello",
+        protocol: PROTOCOL_VERSION,
+        ticket_id: ticket.ticket_id,
+      }));
+
+      // Step 2: Verify server proves server_secret + instance_id BEFORE sending client_secret.
+      const rawServer = await ws.read();
+      if (typeof rawServer !== "string") throw new Error("Expected text auth.server frame");
+      const serverMsg = JSON.parse(rawServer);
+      if (serverMsg.type === "auth.error") {
+        throw new Error(`Auth rejected: ${serverMsg.code || "error"} (${serverMsg.message || ""})`);
+      }
+      if (serverMsg.type !== "auth.server" || serverMsg.protocol !== PROTOCOL_VERSION) {
+        throw new Error("Invalid server auth message");
+      }
+      if (serverMsg.instance_id !== ticket.instance_id) {
+        throw new Error("Endpoint instance mismatch (stale listener)");
+      }
+      if (!constantTimeEqual(serverMsg.server_secret, ticket.server_secret)) {
+        throw new Error("Server secret mismatch (untrusted listener)");
+      }
+
+      // Step 3: Release client_secret only after server is verified.
+      await ws.write(JSON.stringify({
+        type: "auth.client",
+        client_secret: ticket.client_secret,
+      }));
+
+      const rawOk = await ws.read();
+      if (typeof rawOk !== "string") throw new Error("Expected text auth.ok frame");
+      const okMsg = JSON.parse(rawOk);
+      if (okMsg.type === "auth.error") {
+        throw new Error(`Auth rejected: ${okMsg.code || "error"} (${okMsg.message || ""})`);
+      }
+      if (okMsg.type !== "auth.ok" || okMsg.protocol !== PROTOCOL_VERSION || okMsg.owner_proof !== false) {
+        throw new Error("Unexpected authentication confirmation");
+      }
+
+      this._ws = ws;
+      this.instanceId = ticket.instance_id;
+      this.sessionId = okMsg.session_id;
+      this.sequence = typeof okMsg.sequence === "number" ? okMsg.sequence : 0;
+      this._connecting = false;
+      this._setStatus("connected", null);
+
+      this._readLoop(ws);
+
+      if (projections.length) {
+        await this.subscribe(projections, this.boundProjectId);
+      }
+    } catch (err) {
+      this._connecting = false;
+      if (ws) ws.close().catch(() => {});
+      this._dropConnection("Connection failed");
+      this._setStatus("error", String(err?.message ?? err));
+    }
+  }
+
+  async _readLoop(ws) {
+    try {
+      while (!this._closed && this._ws === ws) {
+        const raw = await ws.read();
+        if (typeof raw !== "string") throw new Error("Unexpected binary frame");
+        const msg = JSON.parse(raw);
+        if (msg.type === "res" || msg.type === "pong") {
+          const entry = this._pending.get(msg.id);
+          if (entry) {
+            this._pending.delete(msg.id);
+            if (msg.type === "pong") entry.resolve(msg);
+            else if (msg.ok) entry.resolve(msg.result);
+            else entry.reject(new Error(msg.error?.message || msg.error?.code || "Operation rejected"));
+          }
+        } else if (msg.type === "event") {
+          if (typeof msg.sequence === "number") this.sequence = Math.max(this.sequence, msg.sequence);
+          this.onEvent(msg);
+        }
+      }
+    } catch (err) {
+      if (this._ws === ws) {
+        const reason = String(err?.message ?? err);
+        this._dropConnection(reason);
+        if (!this._closed) this._setStatus("disconnected", reason);
+      }
+    }
+  }
+
+  async _rpc(inner) {
+    if (!this.isConnected()) throw new Error("Not connected to local MAVEN runtime");
+    const id = `m-${this._nextMsgId++}`;
+    const message = { ...inner, id };
+    const promise = new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+    });
+    try {
+      await this._ws.write(JSON.stringify(message));
+    } catch (err) {
+      this._pending.delete(id);
+      throw err;
+    }
+    return promise;
+  }
+
+  async request(op, args = {}) {
+    return this._rpc({ type: "req", op, args });
+  }
+
+  async subscribe(projections, projectId = null) {
+    return this._rpc({
+      type: "subscribe",
+      projections,
+      sequence: this.sequence,
+      project_id: projectId,
+    });
+  }
+
+  async unsubscribe(projections = null) {
+    if (!this.isConnected()) return null;
+    return this._rpc({ type: "unsubscribe", projections });
+  }
+
+  async ping() {
+    return this._rpc({ type: "ping" });
+  }
+
+  async recoverOutcome(requestId) {
+    return this.request("ui.outcome.get", { request_id: requestId });
+  }
+
+  async close() {
+    this._closed = true;
+    this._dropConnection("Client closed");
+  }
+}

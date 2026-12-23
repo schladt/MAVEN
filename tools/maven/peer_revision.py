@@ -1,0 +1,156 @@
+"""Canonical revision objects. Transport position, receiver and clocks never enter a merge ID."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+
+from tools.memory.validation import MemoryError as CredentialError, reject_secrets
+
+
+MAX_REVISION = 1024 * 1024
+MAX_PARENTS = 128
+KEYS = ('project_id', 'kind', 'id')
+BODY = {*KEYS, 'parents', 'data', 'origin', 'request_id', 'rule'}
+MERGE = 'fields-v1'
+EDIT = 'edit-v1'
+_ABSENT = object()
+
+
+def canonical(value):
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ValueError('Expected finite JSON data') from exc
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def identifier(value):
+    if not isinstance(value, str) or not value.strip() or '\0' in value or len(value.encode()) > 4096:
+        raise ValueError('Expected a nonempty bounded identifier')
+    return value
+
+
+def revision_id(value):
+    if not isinstance(value, str) or not re.fullmatch('[a-f0-9]{64}', value):
+        raise ValueError('Expected a canonical revision digest')
+    return value
+
+
+def key(project_id, kind, record_id):
+    return digest(['record', identifier(project_id), identifier(kind), identifier(record_id)])
+
+
+def key_of(item):
+    return key(*(item[k] for k in KEYS))
+
+
+def public(item):
+    return {k: item[k] for k in (*KEYS, 'revision', 'data')}
+
+
+def make(project_id, kind, record_id, data, parents, origin=None, request_id=None):
+    body = dict(project_id=project_id, kind=kind, id=record_id, data=data, parents=sorted(parents),
+                origin=origin, request_id=request_id, rule=EDIT if origin is not None else MERGE)
+    return dict(body, revision=digest(body))
+
+
+def _json_types(value):
+    if isinstance(value, dict):
+        for name, child in value.items():
+            if not isinstance(name, str):
+                raise ValueError('JSON object keys must be strings')
+            _json_types(child)
+    elif isinstance(value, list):
+        for child in value:
+            _json_types(child)
+    elif type(value) not in (type(None), str, bool, int, float):
+        raise ValueError('Expected JSON values')
+
+
+def validate(item):
+    if not isinstance(item, dict) or item.keys() != BODY | {'revision'} or not isinstance(item['data'], dict):
+        raise ValueError('Invalid record revision')
+    key_of(item)
+    parents = item['parents']
+    if not isinstance(parents, list) or len(parents) > MAX_PARENTS or parents != sorted({revision_id(p) for p in parents}):
+        raise ValueError('Invalid revision parents')
+    if item['rule'] == EDIT:
+        identifier(item['origin'])
+        identifier(item['request_id'])
+    elif item['rule'] != MERGE or len(parents) < 2 or item['origin'] is not None or item['request_id'] is not None:
+        raise ValueError('Unsupported revision rule or author; check peer versions')
+    if item['revision'] != digest({k: item[k] for k in BODY}):
+        raise ValueError('Revision integrity check failed')
+    if len(canonical(item).encode()) > MAX_REVISION:
+        raise ValueError('Segment this record before storing it')
+    try:
+        _json_types(item['data'])
+        reject_secrets(item)
+    except (CredentialError, RecursionError) as exc:
+        raise ValueError('Refusing credential-shaped or deeply nested data') from exc
+
+
+def merge(graph, tips):
+    """Reduce a frontier of user edits, never a delivery-order-dependent chain of merges."""
+    if not 2 <= len(tips) <= MAX_PARENTS:
+        return None
+    reach = {}
+    for tip in tips:
+        seen, todo = set(), [tip]
+        while todo:
+            rev = todo.pop()
+            if rev in seen:
+                continue
+            if rev not in graph:
+                return None
+            seen.add(rev)
+            todo.extend(graph[rev]['parents'])
+        reach[tip] = seen
+    if any(other in reach[tip] for tip in tips for other in tips if other != tip):
+        return None
+    # A partial legacy import is evidence, not proof of a merge base.
+    if any(isinstance(node['data'].get('_legacy'), dict) and
+           node['data']['_legacy'].get('speculative_merge_prohibited') for node in graph.values()):
+        return None
+    if graph[tips[0]]['kind'] in ('decision', 'instruction', 'skill', 'rule', 'grant', 'effect_grant', 'effect'):
+        if len({canonical(graph[t]['data']) for t in tips}) > 1:
+            return None
+    common = set.intersection(*reach.values())
+    bases = common.difference(p for rev in common for p in graph[rev]['parents'])
+    if len(bases) != 1:
+        # Independent identical creations (e.g. the same native observation) lose no intent.
+        if common or any(graph[t]['parents'] for t in tips) or len({canonical(graph[t]['data']) for t in tips}) != 1:
+            return None
+        result = graph[tips[0]]['data']
+    else:
+        base = bases.pop()
+        result = graph[base]['data'].copy()
+        writes = {}
+        for tip, ancestry in reach.items():
+            # A revert is a real write even if the final value equals the common base.
+            touched = set()
+            for rev in ancestry - common:
+                node = graph[rev]
+                if node['rule'] == MERGE:
+                    continue
+                for parent in node['parents']:
+                    before, after = graph[parent]['data'], node['data']
+                    for field in before.keys() | after.keys():
+                        if field not in before or field not in after or canonical(before[field]) != canonical(after[field]):
+                            touched.add(field)
+            for field in touched:
+                value = graph[tip]['data'].get(field, _ABSENT)
+                encoded = None if value is _ABSENT else canonical(value)
+                if field in writes and writes[field] != encoded:
+                    return None
+                writes[field] = encoded
+                if value is _ABSENT:
+                    result.pop(field, None)
+                else:
+                    result[field] = value
+    first = graph[tips[0]]
+    return make(*(first[k] for k in KEYS), result, tips)

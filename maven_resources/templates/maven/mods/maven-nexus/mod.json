@@ -1,0 +1,51 @@
+{
+  "place": "none",
+  "title": "MAVEN // NEXUS",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "MAVEN // NEXUS: Toggle workspace panel",
+      "command": "layout.toggle",
+      "args": { "id": "nexus-workspace" },
+      "group": "MAVEN",
+      "words": "nexus workspace today inbox calendar tasks"
+    },
+    {
+      "title": "MAVEN // NEXUS: Toggle project companion",
+      "command": "layout.toggle",
+      "args": { "id": "companion" },
+      "group": "MAVEN",
+      "words": "project companion tasks knowledge files"
+    },
+    {
+      "title": "MAVEN // NEXUS: Refresh snapshot",
+      "command": "maven-nexus.refresh",
+      "group": "MAVEN",
+      "words": "sync snapshot reload"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Today",
+      "command": "maven-nexus.activity-today",
+      "group": "MAVEN",
+      "words": "plan priorities today"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Inbox",
+      "command": "maven-nexus.activity-inbox",
+      "group": "MAVEN",
+      "words": "mail messages communications review"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Calendar",
+      "command": "maven-nexus.activity-calendar",
+      "group": "MAVEN",
+      "words": "schedule meetings calendar"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Projects & Tasks",
+      "command": "maven-nexus.activity-projects",
+      "group": "MAVEN",
+      "words": "projects tasks backlog"
+    }
+  ]
+}
