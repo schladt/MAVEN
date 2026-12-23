@@ -2412,8 +2412,15 @@ def clean_machine_restore(
                 if restore_res.get("network_effects_enabled") or restore_res.get("jobs_enabled"):
                     raise ValueError("internal safety invariant failed: effects or jobs enabled after restore")
 
-                # Rebuild local search projection strictly over permitted, post-control, non-quarantined records.
-                clean_store.rebuild_search()
+                # This new Store indexed accepted heads during restore. Check the
+                # full projection without securely deleting and rewriting every term.
+                indexed = clean_store.db.execute("SELECT rowid FROM hm_search ORDER BY rowid")
+                expected = clean_store.db.execute(
+                    "SELECT min(seq) FROM hm_revisions WHERE visible=1 "
+                    "GROUP BY doc HAVING count(*)=1 ORDER BY min(seq)"
+                )
+                if not all(a[0] == b[0] for a, b in zip(indexed, expected, strict=True)):
+                    raise ValueError("restored search projection does not match visible heads")
 
             if tprof.exists() or tprof.is_symlink():
                 raise ValueError(f"target_profile appeared during staged restore: {tprof}")
