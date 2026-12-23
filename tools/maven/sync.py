@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import peer_identity as identity, peer_pickup, peer_routes, peer_stream, peer_transport
+from . import peer_herdr, peer_identity as identity, peer_integrity, peer_pickup, peer_routes, peer_stream, peer_transport
 from .peer_routes import run, tick
 from .peer_revision import digest, identifier
 
@@ -33,18 +33,31 @@ def _preview(store, public, fingerprint):
 
 
 def _status(store, selected=None):
+    with store.transaction(write=False):
+        return _snapshot(store, selected)
+
+
+def _snapshot(store, selected):
     peers = []
+    conflicts = len(store.conflicts())
     for peer in identity.peers(store):
         if selected is not None and peer['device_id'] != selected:
             continue
         state = peer_stream.status(store, peer['device_id'])
         if peer['revoked']:
             state.update(next_action='Review residual copies and rotate affected credentials; enroll a fresh identity')
-        peers.append({**peer, **state, 'route': peer_routes.status(store, peer['device_id'])})
+        route = peer_routes.status(store, peer['device_id'])
+        if route.get('transport') == 'herdr':
+            route.update(sent=state['received_by_peer'], remaining=state['remaining'])
+            route['complete'] = bool(route['verified'] and state['matched_at'] and not route['remaining']
+                                     and not state['delayed_gaps'] and not state['published_unconfirmed']
+                                     and not conflicts)
+        peers.append({**peer, **state, 'route': route})
     if selected is not None and not peers:
         raise ValueError('Unknown peer; verify identity before admission')
-    return dict(device_id=store.device_id, peers=peers, sequence=store.sequence(), conflicts=len(store.conflicts()),
-                projection_epoch=store.projection_epoch(), cleanup_pending=store.cleanup_pending())
+    return dict(device_id=store.device_id, peers=peers, sequence=store.sequence(), conflicts=conflicts,
+                projection_epoch=store.projection_epoch(), cleanup_pending=store.cleanup_pending(),
+                integrity=peer_integrity.status(store))
 
 
 def _exchange(store, op, args):
@@ -105,6 +118,8 @@ def handle(store, op: str, args: dict) -> dict:
         with store.transaction():
             result = identity.revoke(store, args['peer_id'])
             return dict(result, cleanup_verified=False, next_action='Review residual copies and rotate affected credentials')
+    if op in ('peer.herdr.preview', 'peer.herdr.configure'):
+        return peer_herdr.setup(store, op, args)
     if op == 'peer.configure':
         _fields(args, ('peer_id', 'host', 'port', 'server'), ('interval',))
         return peer_routes.configure(store, **args)

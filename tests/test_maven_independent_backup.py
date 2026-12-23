@@ -1688,7 +1688,7 @@ class IndependentBackupTests(unittest.TestCase):
                 key_resolver=self._resolver,
             )
 
-        # (e) Transition candidate not in 'compared' primary state is rejected by bootstrap_control_log.
+        # A partial comparison is never evidence of a usable primary.
         partial_prof = self.tmp / "boot_partial_prof"
         with closing(Store(partial_prof)) as s, s.transaction():
             s.db.execute(
@@ -1704,6 +1704,31 @@ class IndependentBackupTests(unittest.TestCase):
                 witness_path=self.tmp / "BootZeroWitness" / "partial.json",
                 key_resolver=self._resolver,
             )
+
+
+    def test_released_primary_bootstrap_requires_current_backup_authority(self):
+        from tests.test_maven_activation import advance, candidate
+
+        profile = self.tmp / "offline-live"
+        log = self.tmp / "BootZeroDrive" / "Controls" / "released.jsonl"
+        pin = self.tmp / "BootZeroWitness" / "released.json"
+        log.parent.mkdir(parents=True, mode=0o700)
+        pin.parent.mkdir(mode=0o700)
+
+        def bootstrap():
+            return ib.bootstrap_control_log(profile_root=profile, control_log_path=log,
+                                            control_key_ref=self.control_ref, witness_path=pin,
+                                            key_resolver=self._resolver)
+
+        with closing(Store(profile)) as store, closing(Store(self.tmp / "counterpart")) as peer:
+            candidate(store, peer, "primary")
+            with self.assertRaises(ValueError):
+                bootstrap()
+            self.assertFalse(log.exists() or pin.exists())
+            advance(store, "local")
+            self.assertTrue(bootstrap()["bootstrapped"])
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                bootstrap()
 
 
 if __name__ == "__main__":

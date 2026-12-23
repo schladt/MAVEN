@@ -141,6 +141,7 @@ class Policy:
                     self.db.execute('UPDATE hm_identities SET revoked=1 WHERE device_id=?', (device,))
                     self.db.execute('DELETE FROM hm_pending WHERE peer=?', (device,))
                     self.db.execute('DELETE FROM hm_routes WHERE peer=?', (device,))
+                    self.db.execute('DELETE FROM hm_herdr WHERE peer=?', (device,))
                     self._retire_parts(device)
                 else:
                     self.db.execute('INSERT OR IGNORE INTO hm_exposure VALUES(?,?)', (device, tag))

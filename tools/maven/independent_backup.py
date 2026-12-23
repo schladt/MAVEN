@@ -1220,10 +1220,15 @@ def bootstrap_control_log(
                     trow = store.db.execute(
                         "SELECT role, stage FROM hm_transition WHERE singleton=1"
                     ).fetchone()
-                    if not trow or trow["role"] != "primary" or trow["stage"] != "compared":
+                    if not trow or trow["role"] != "primary" or trow["stage"] not in ("compared", "verified"):
                         raise ValueError(
-                            "transition candidate must be a compared primary before control-log bootstrap"
+                            "control-log bootstrap requires a compared primary or a released backup-capable primary"
                         )
+                    if trow["stage"] == "verified":
+                        # An offline release may start without a cloud-era backup log.
+                        # Recheck the signed activation state, not just the transition label.
+                        from . import activation
+                        activation.guard(store, "recovery.backup.create", {})
                 device_id = store.device_id
                 controls = recovery._dedup_store_controls(store.controls())
 

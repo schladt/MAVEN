@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 
-from . import peer_identity as identity, peer_revision as rev, peer_policy as policy
+from . import peer_identity as identity, peer_integrity, peer_revision as rev, peer_policy as policy
 
 
 _MAX = 4 * 1024 * 1024
@@ -23,11 +23,17 @@ CREATE TABLE IF NOT EXISTS hm_batches(peer TEXT,stream TEXT,generation INTEGER,s
 CREATE TABLE IF NOT EXISTS hm_pending(peer TEXT PRIMARY KEY,batch TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hm_notices(peer TEXT,rule TEXT,PRIMARY KEY(peer,rule));
 CREATE INDEX IF NOT EXISTS hm_by_author ON hm_revisions(origin,doc);
-'''
+CREATE INDEX IF NOT EXISTS hm_peer_ready ON hm_revisions(seq,revision,doc) WHERE ready=1;
+CREATE INDEX IF NOT EXISTS hm_peer_visible ON hm_revisions(revision,doc) WHERE visible=1;
+CREATE INDEX IF NOT EXISTS hm_peer_unsigned ON hm_revisions(origin,doc) WHERE signature IS NULL AND origin IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hm_peer_incomplete ON hm_revisions(doc) WHERE ready=0;
+''' + peer_integrity.SCHEMA
 
 
 def require_exchange(store):
     from .recovery import held
+    if peer_integrity.failed(store):
+        raise ValueError('Local revision integrity failure; review the independent backup before exchange')
     if held(store, capability="network"):
         raise ValueError('Profile in recovery hold; review authority before exchanging data')
 
@@ -66,13 +72,20 @@ def _receipts(db, peer):
     return receipts
 
 
-def _candidates(db, peer, delayed, generation):
+def _candidates(db, peer, delayed, generation, *, count=False):
     # Received revisions prove possession too. Do not echo changes to their sender.
     # Publication suppresses only another copy in the same readable generation.
     # Across a disclosure fence, only an actual receipt can suppress a revision.
-    return db.execute('''SELECT r.seq,r.doc,r.revision,r.origin,r.body,r.signature FROM hm_revisions r
-        WHERE r.ready=1 AND r.doc NOT IN (
-          SELECT h.doc FROM hm_revisions h JOIN hm_identities i ON i.device_id=h.origin WHERE i.revoked
+    projection = 'count(*)' if count else 'r.seq,r.doc,r.revision,r.origin,r.body,r.signature'
+    # Test indexed receipt/possession first; don't repeatedly walk every label
+    # of every confirmed revision on a large, caught-up profile.
+    return db.execute(f'''SELECT {projection} FROM hm_revisions r INDEXED BY hm_peer_ready
+        WHERE r.ready=1
+        AND NOT EXISTS (SELECT 1 FROM hm_received x WHERE x.peer=? AND x.revision=r.revision)
+        AND NOT EXISTS (SELECT 1 FROM hm_delivery x WHERE x.peer=? AND x.revision=r.revision AND
+          (x.confirmed OR (? AND x.stream='delayed' AND x.published AND x.generation=?)))
+        AND r.doc NOT IN (
+          SELECT h.doc FROM hm_identities i CROSS JOIN hm_revisions h ON i.device_id=h.origin WHERE i.revoked
           AND NOT EXISTS (SELECT 1 FROM hm_received q WHERE q.peer=? AND q.revision=h.revision)
           AND NOT EXISTS (SELECT 1 FROM hm_delivery q WHERE q.peer=? AND q.revision=h.revision AND q.confirmed)
           UNION SELECT doc FROM hm_revisions WHERE signature IS NULL AND origin<>(SELECT device FROM hm_profile))
@@ -80,11 +93,8 @@ def _candidates(db, peer, delayed, generation):
           WHERE g.doc=r.doc AND d.target='*')
         AND NOT EXISTS (SELECT 1 FROM hm_labels l JOIN hm_denials d USING(tag)
           WHERE l.doc=r.doc AND d.target IN ('*',?,?))
-        AND NOT EXISTS (SELECT 1 FROM hm_received x WHERE x.peer=? AND x.revision=r.revision)
-        AND NOT EXISTS (SELECT 1 FROM hm_delivery x WHERE x.peer=? AND x.revision=r.revision AND
-          (x.confirmed OR (? AND x.stream='delayed' AND x.published AND x.generation=?)))
-        ORDER BY r.seq LIMIT ?''', (peer, peer, policy.target(peer), 'destination:delayed' if delayed else 'destination:direct',
-                                   peer, peer, delayed, generation, _CAP + 1))
+        ORDER BY r.seq LIMIT ?''', (peer, peer, delayed, generation, peer, peer, policy.target(peer),
+                                   'destination:delayed' if delayed else 'destination:direct', _CAP + 1))
 
 
 def _event(store, peer, stream, generation, row, sign):
@@ -218,10 +228,9 @@ def published(store, peer_id, batch):
 
 
 def _frontier(store, peer, stream):
-    return rev.digest([r[0] for r in store.db.execute('''SELECT revision FROM hm_revisions r WHERE visible=1
-         AND NOT EXISTS (SELECT 1 FROM hm_labels l JOIN hm_denials d USING(tag)
-             WHERE l.doc=r.doc AND d.target IN ('*',?,?)) ORDER BY revision''',
-         (policy.target(peer), 'destination:' + stream))])
+    return rev.digest([r[0] for r in store.db.execute('''SELECT revision FROM hm_revisions r INDEXED BY hm_peer_visible
+         WHERE visible=1 AND r.doc NOT IN (SELECT l.doc FROM hm_denials d CROSS JOIN hm_labels l USING(tag)
+             WHERE d.target IN ('*',?,?)) ORDER BY revision''', (policy.target(peer), 'destination:' + stream))])
 
 
 def _verify(store, peer, batch, stream):
@@ -336,13 +345,13 @@ def ingest(store, peer_id, batch, *, delayed=False):
 
 
 def _held(db):
-    return db.execute('''SELECT count(DISTINCT doc) FROM hm_revisions
-        WHERE ready=0 OR (signature IS NULL AND origin<>(SELECT device FROM hm_profile))''').fetchone()[0]
+    return db.execute('''SELECT count(*) FROM (SELECT doc FROM hm_revisions WHERE ready=0
+        UNION SELECT doc FROM hm_revisions WHERE signature IS NULL AND origin<>(SELECT device FROM hm_profile))''').fetchone()[0]
 
 
 def status(store, peer_id):
     db = store.db
-    with store.transaction():
+    with store.transaction(write=False):
         latest = db.execute('SELECT max(observed) FROM hm_batches WHERE peer=?', (peer_id,)).fetchone()[0]
         pending = db.execute('SELECT count(*) FROM hm_withdrawals WHERE peer=? AND NOT confirmed', (peer_id,)).fetchone()[0]
         published_count, received = db.execute('''SELECT count(*) FILTER (WHERE published AND NOT confirmed),
@@ -358,16 +367,17 @@ def status(store, peer_id):
             if low > last + 1:
                 gaps.append([last + 1, low - 1])
             last = high
-        unsent = next(iter(_candidates(db, peer_id, False, 0)), None) is not None
+        remaining = _candidates(db, peer_id, False, 0, count=True).fetchone()[0]
+        unsent = bool(remaining)
         held = _held(db)
         proof = db.execute("""SELECT observed,frontier FROM hm_batches WHERE peer=? AND stream='direct'
                               ORDER BY generation DESC,sequence DESC LIMIT 1""", (peer_id,)).fetchone()
         cleanup = store.cleanup_pending()
-        agreed = bool(proof and not (held or pending or unsent or cleanup)
+        agreed = bool(proof and not (held or pending or unsent or cleanup or peer_integrity.failed(store))
                       and proof['frontier'] == _frontier(store, peer_id, 'direct'))
         return dict(peer_id=peer_id, saved_sequence=store.sequence(), last_received=latest, published_unconfirmed=published_count,
                     matched_at=proof['observed'] if agreed else None, capability='records-v1' if latest else 'unobserved',
-                    received_by_peer=received, pending_changes=unsent, withdrawals_unconfirmed=pending, held=held,
+                    received_by_peer=received, remaining=remaining, pending_changes=unsent, withdrawals_unconfirmed=pending, held=held,
                     delayed_gaps=gaps, received_ranges=_receipts(db, peer_id),
                     cleanup_pending=cleanup,
                     next_action='Inspect changed profile copies before acknowledging cleanup' if cleanup else

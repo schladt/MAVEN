@@ -6,13 +6,13 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from . import peer_identity, peer_transport, recovery
+from . import peer_herdr, peer_identity, peer_integrity, peer_transport, recovery
 
 
 SCHEMA = '''CREATE TABLE IF NOT EXISTS hm_routes(
         peer TEXT PRIMARY KEY, configuration TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
         server INTEGER NOT NULL, interval INTEGER NOT NULL, due REAL NOT NULL DEFAULT 0,
-        failures INTEGER NOT NULL DEFAULT 0, verified REAL, error TEXT);'''
+        failures INTEGER NOT NULL DEFAULT 0, verified REAL, error TEXT);''' + peer_herdr.SCHEMA
 
 
 def configure(store, peer_id, host, port, server, interval=30):
@@ -22,6 +22,8 @@ def configure(store, peer_id, host, port, server, interval=30):
         raise ValueError('Choose a private route, TCP port, server flag and interval of 1 to 3600 seconds')
     with store.transaction():
         peer_identity.trusted(store, peer_id)
+        if store.db.execute('SELECT 1 FROM hm_herdr WHERE peer=?', (peer_id,)).fetchone():
+            raise ValueError('Disable the reviewed Herdr route before changing carriers')
         if server and store.db.execute('SELECT 1 FROM hm_routes WHERE peer<>? AND server AND host=? AND port=?',
                                        (peer_id, host, port)).fetchone():
             raise ValueError('Assign a distinct listener port to each pinned peer')
@@ -33,25 +35,31 @@ def configure(store, peer_id, host, port, server, interval=30):
 def disable(store, peer_id):
     with store.transaction():
         store.db.execute('DELETE FROM hm_routes WHERE peer=?', (peer_id,))
+        store.db.execute('DELETE FROM hm_herdr WHERE peer=?', (peer_id,))
         return {'enabled': False}
 
 
 def status(store, peer_id):
     row = store.db.execute('SELECT * FROM hm_routes WHERE peer=?', (peer_id,)).fetchone()
     if row is None:
-        return {'enabled': False}
+        return peer_herdr.status(store, peer_id)
     return dict(enabled=True, host=row['host'], port=row['port'], server=bool(row['server']), interval=row['interval'],
                 next_attempt=row['due'], failures=row['failures'], last_verified=row['verified'], error=row['error'])
 
 
-def tick(store, *, stop_event=None):
+def tick(store, *, stop_event=None, watches=None):
     """Claim dials before connecting. A listener's bound socket reserves its port."""
     if store.db.in_transaction:
         raise ValueError('Automatic exchange cannot run inside a transaction')
     if recovery.held(store, capability="network"):
         return {'attempts': [], 'held': True}
+    if watches is not None and (store.db.execute('SELECT 1 FROM hm_herdr LIMIT 1').fetchone()
+                                or peer_integrity.failed(store)):
+        peer_integrity.step(store)
+    if peer_integrity.failed(store):
+        return {'attempts': [], 'held': True}
     now = time.time()
-    results = []
+    results = peer_herdr.tick(store, stop_event, watches)
     for route in store.db.execute('SELECT * FROM hm_routes WHERE due<=? OR due>? ORDER BY due,peer',
                                   (now, now + 3600)).fetchall():
         if stop_event is not None and stop_event.is_set():
@@ -97,12 +105,21 @@ def tick(store, *, stop_event=None):
 
 def run(root, stop_event):
     from .store import Store
+    watches = {}
     with closing(Store(root)) as store:
-        while not stop_event.is_set():
-            result = tick(store, stop_event=stop_event)
-            if result.get('held'):
-                stop_event.wait(2)
-                continue
-            due = store.db.execute('SELECT min(due) FROM hm_routes').fetchone()[0]
-            minimum = 1 if any(a['state'] == 'idle' for a in result['attempts']) else 0.1
-            stop_event.wait(2 if due is None else min(2, max(minimum, due - time.time())))
+        try:
+            while not stop_event.is_set():
+                result = tick(store, stop_event=stop_event, watches=watches)
+                if result.get('held'):
+                    for watch in watches.values():
+                        watch.close()
+                    watches.clear()
+                    stop_event.wait(2)
+                    continue
+                due = store.db.execute('''SELECT min(due) FROM (
+                    SELECT due FROM hm_routes UNION ALL SELECT due FROM hm_herdr WHERE receiver=0)''').fetchone()[0]
+                minimum = 1 if any(a['state'] == 'idle' for a in result['attempts']) else 0.1
+                stop_event.wait(2 if due is None else min(2, max(minimum, due - time.time())))
+        finally:
+            for watch in watches.values():
+                watch.close()
