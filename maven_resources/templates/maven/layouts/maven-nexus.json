@@ -43,21 +43,17 @@
     "nexus_panel": {
       "kind": "choice",
       "label": "Nexus workspace panel",
-      "description": "Show the Nexus panel beside the native terminal, wider, or hidden for focused terminal work.",
+      "description": "Drag the divider between the terminal and Nexus to set the width. Herdr remembers your adjustment.",
       "default": "side",
       "choices": [
-        { "value": "side", "label": "Balanced" },
-        { "value": "wide", "label": "Wide Nexus" },
+        { "value": "side", "label": "Adjustable" },
+        { "value": "wide", "label": "Wide Nexus (fixed)" },
         { "value": "hidden", "label": "Terminal only" }
       ],
       "set": {
-        "side": {
-          "main": { "size": { "weight": 1 } },
-          "nexus-workspace": { "hidden": false, "size": { "weight": 1 } }
-        },
         "wide": {
           "main": { "size": { "weight": 1 } },
-          "nexus-workspace": { "hidden": false, "size": { "weight": 2 } }
+          "nexus-workspace": { "size": { "weight": 2 } }
         },
         "hidden": {
           "nexus-workspace": { "hidden": true }

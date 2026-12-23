@@ -59,6 +59,10 @@ function findNode(node, id) {
   return null;
 }
 
+function canShowWorkspace() {
+  return layoutOptions().nexus_panel !== "hidden" && findNode(layout(), "nexus-workspace")?.hidden;
+}
+
 function loadDraftBackup() {
   try {
     const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
@@ -418,6 +422,7 @@ export default class MavenNexus extends View {
 
   setActivity(activityId, cx) {
     setShared("maven.nexus.activity", activityId);
+    if (canShowWorkspace()) run("layout.show", { id: "nexus-workspace" });
     if (this.part === "workspace" && this.client.isConnected()) {
       cx.spawn(async (innerCx) => {
         try {
@@ -1664,11 +1669,16 @@ export default class MavenNexus extends View {
 
   renderNav(t, narrow) {
     const active = this.currentActivity();
-    const allSpaces = spaces();
+    const byMachine = new Map([[null, []]]);
+    const remoteSpaces = new Set();
+    for (const space of spaces()) {
+      if (!byMachine.has(space.machine)) byMachine.set(space.machine, []);
+      byMachine.get(space.machine).push(space);
+      if (space.machine) remoteSpaces.add(space.id);
+    }
     const allAgents = agents();
     const filteredAgents = allAgents.filter(a => {
-      const sp = allSpaces.find(s => s.id === a.space);
-      const isRemote = Boolean(sp?.machine);
+      const isRemote = remoteSpaces.has(a.space);
       if (this.machineFilter === "local") return !isRemote;
       if (this.machineFilter === "remote") return isRemote;
       return true;
@@ -1679,6 +1689,10 @@ export default class MavenNexus extends View {
 
     return v_flex().id("nx-nav").size_full().min_h(0).px(narrow ? 4 : 8).py(6).gap(6)
       .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
+      .when(canShowWorkspace(), el => el.child(
+        pillButton(t, "nx-show-workspace", narrow ? "»" : "Show Nexus",
+          () => run("layout.show", { id: "nexus-workspace" }), { hint: "Show Nexus workspace" })
+      ))
       .when(!narrow, el => el.child(div().px(6).text_size(10.5).font_semibold().text_color(t.dim).child("NEXUS")))
       .children(mainActs.map(act => {
         const isAct = active === act.id;
@@ -1711,26 +1725,38 @@ export default class MavenNexus extends View {
           .child(div().text_size(12).child(act.glyph))
           .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(12).child(act.label)));
       })))
-      .when(!narrow, el => el.child(div().h(1).my(4).bg(t.border)))
-      .when(!narrow, el => el.child(
-        h_flex().px(6).items_center().justify_between()
-          .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(`SPACES (${allSpaces.length})`))
-          .child(div().id("nx-new-space").px(5).rounded(4).text_size(12).text_color(t.dim)
-            .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-            .tooltip("New Herdr space").on_click(() => run("space.new")).child("+"))
-      ))
-      .children(allSpaces.map(sp =>
-        h_flex().id(`nx-space-${sp.id}`).h(26).px(narrow ? 0 : 8).gap(7).items_center()
-          .when(narrow, el => el.justify_center())
-          .rounded(6).when(sp.active, el => el.bg(t.raised))
-          .text_color(sp.active ? t.foreground : t.muted)
-          .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-          .tooltip(sp.machine ? `${sp.name} (${sp.machine})` : sp.name)
-          .on_click(() => run("space.select", { id: sp.id }))
-          .child(div().text_size(11).text_color(sp.active ? t.accent : t.dim).child(sp.machine ? "◇" : "●"))
-          .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(12).child(sp.name)))
-          .when(!narrow && Boolean(sp.machine), el => el.child(div().text_size(10).text_color(t.dim).child(sp.machine)))
-      ))
+      .when(!narrow, el => el.child(div().mt(6).px(6).text_size(10.5).font_semibold().text_color(t.dim).child("SPACES")))
+      .children(Array.from(byMachine, ([machine, group]) => {
+        const label = machine || (window()?.platform === "macos" ? "This Mac" : "This computer");
+        const foldKey = `maven.nexus.spaces.collapsed:${machine || ""}`;
+        const collapsed = shared(foldKey) === true;
+        return v_flex().flex_none().gap(3).border_t(1).border_color(t.border).pt(4)
+          .child(h_flex().px(narrow ? 0 : 6).h(23).items_center().gap(6)
+            .child(h_flex().id(`nx-fold-${machine || ""}`).flex_1().min_w(0).h(23).items_center()
+              .gap(narrow ? 2 : 6).px(narrow ? 0 : 4).rounded(4).text_color(t.muted)
+              .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+              .tooltip(`${collapsed ? "Expand" : "Collapse"} ${label} (${group.length})`)
+              .on_click(() => setShared(foldKey, !collapsed))
+              .child(div().text_size(11).child(collapsed ? "▸" : "▾"))
+              .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(11.5)
+                .child(narrow ? label.slice(0, 3) : label))
+              .when(!narrow, el => el.child(div().text_size(10.5).text_color(t.dim).child(String(group.length)))))
+            .when(!narrow, el => el.child(
+              div().id(`nx-new-space-${machine || ""}`).px(6).rounded(4).text_size(14).text_color(t.muted)
+                .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+                .tooltip(`New space on ${label}`).on_click(() => run("space.new", { machine: machine || "" })).child("+"))))
+          .children(collapsed ? [] : group.map(sp =>
+            h_flex().id(`nx-space-${sp.id}`).h(26).px(narrow ? 0 : 8).gap(7).items_center()
+              .when(narrow, el => el.justify_center())
+              .rounded(6).when(sp.active, el => el.bg(t.raised))
+              .text_color(sp.active ? t.foreground : t.muted)
+              .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+              .tooltip(`${sp.name} (${label})`)
+              .on_click(() => run("space.select", { id: sp.id }))
+              .child(div().text_size(11).text_color(sp.active ? t.accent : t.dim).child(machine ? "◇" : "●"))
+              .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(12).child(sp.name)))
+          ));
+      }))
       .when(!narrow, el => el.child(div().h(1).my(4).bg(t.border)))
       .when(!narrow, el => el.child(
         h_flex().px(6).items_center().justify_between()
@@ -1801,6 +1827,13 @@ export default class MavenNexus extends View {
     }
 
     return v_flex().id("nx-workspace").track_focus(this.handle)
+      .on_size_change(({ width }, cx) => {
+        const compact = width < 560;
+        if (this.compactHeader !== compact) {
+          this.compactHeader = compact;
+          cx.notify();
+        }
+      })
       .on_key_down((e, cx) => {
         if (e.key === "r" && e.modifiers?.control) { this.refreshSnapshot(cx); cx.stop_propagation(); }
         if (e.key === "escape" && this.editingTaskId) { this.editingTaskId = null; cx.notify(); cx.stop_propagation(); }
@@ -1808,8 +1841,8 @@ export default class MavenNexus extends View {
       .size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .child(h_flex().h(40).flex_none().px(m.pad).gap(8).items_center().justify_between()
         .bg(t.chrome).border_b(1).border_color(t.border)
-        .child(h_flex().gap(8).items_center()
-          .child(div().text_size(12.5).font_semibold().text_color(t.accent).child("MAVEN // NEXUS"))
+        .child(h_flex().flex_1().min_w(0).overflow_hidden().gap(8).items_center()
+          .child(div().flex_none().text_size(12.5).font_semibold().text_color(t.accent).child(this.compactHeader ? "NEXUS" : "MAVEN // NEXUS"))
           .child(this.client.isConnected() && (!this._fresh || this._subscribed !== activity)
             ? statusBadge(t, "partial", "REFRESHING")
             : statusBadge(t, this.client.status))
@@ -1822,12 +1855,15 @@ export default class MavenNexus extends View {
           .when(!this.client.isConnected() && retryInSec > 0, el => el.child(
             div().text_size(11).text_color(t.dim).child(`Retry in ${retryInSec}s`)
           )))
-        .child(h_flex().gap(6).items_center()
+        .child(h_flex().flex_none().gap(6).items_center()
           .when(!this.client.isConnected(), el => el.child(
             pillButton(t, "nx-reconnect", "Reconnect", (_e, cx) => this.reconnectNow(cx), { primary: true })
           ))
-          .child(pillButton(t, "nx-refresh", "Refresh", (_e, cx) => this.refreshSnapshot(cx)))
-          .child(pillButton(t, "nx-focus-term", "Focus terminal", () => run("pane.go", { direction: "left" }), { hint: "Return focus to native terminal pane" }))))
+          .when(this.client.isConnected() || !this.compactHeader, el => el.child(
+            pillButton(t, "nx-refresh", this.compactHeader ? "↻" : "Refresh", (_e, cx) => this.refreshSnapshot(cx), { hint: "Refresh Nexus" })
+          ))
+          .child(pillButton(t, "nx-focus-term", this.compactHeader ? "←" : "Focus terminal", () => run("pane.go", { direction: "left" }), { hint: "Return focus to native terminal pane" }))
+          .child(pillButton(t, "nx-hide-workspace", "Hide", () => run("layout.hide", { id: "nexus-workspace" }), { hint: "Hide Nexus · reopen from the sidebar" }))))
       .when(Boolean(this.statusNotice), el => el.child(
         h_flex().px(m.pad).py(5).bg(t.raised).border_b(1).border_color(t.border).justify_between().items_center()
           .child(div().text_size(11.5).text_color(t.foreground).child(this.statusNotice))
