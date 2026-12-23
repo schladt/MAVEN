@@ -1,0 +1,640 @@
+"""Focused disposable tests for tools.maven.harness_install (offline plan/edit/seal/apply/rollback)."""
+from __future__ import annotations
+
+from contextlib import closing, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from uuid import uuid4
+
+from tools.maven import harness_install as hi
+from tools.maven.hooks import adapters
+from tools.maven.runtime import Runtime
+from tools.maven.store import Store
+
+
+def _seed_legacy_profile(profile_home: Path, legacy_home: Path) -> dict[str, Path]:
+    """Seed realistic v0.1 OMP & AGY configs (double writers + retained Fleet + owner entries)."""
+    paths: dict[str, Path] = {}
+
+    # OMP global mcp.json (legacy maven-mcp double writer + unrelated owner server)
+    omp_mcp = profile_home / '.omp/agent/mcp.json'
+    omp_mcp.parent.mkdir(parents=True, exist_ok=True)
+    omp_mcp.write_text(json.dumps({
+        'ownerSetting': True,
+        'mcpServers': {
+            'other-tool': {'type': 'stdio', 'command': '/usr/local/bin/other', 'args': []},
+            'maven': {
+                'type': 'stdio',
+                'command': '/usr/bin/env',
+                'args': [
+                    'MAVEN_ROLE=${MAVEN_ROLE:-leader}',
+                    'MAVEN_MCP_TEAM_DIRECTORY=${MAVEN_TEAM_DIRECTORY:-}',
+                    'MAVEN_MCP_TERMINAL_ID=${HC_TERMINAL_ID:-}',
+                    str(legacy_home / 'venv/bin/maven-mcp'),
+                ],
+                'env': {'MAVEN_HOME': str(legacy_home), 'HOME': str(profile_home)},
+            },
+        },
+    }, indent=2) + '\n', encoding='utf-8')
+    omp_mcp.chmod(0o640)
+    paths['omp_mcp'] = omp_mcp
+
+    # OMP Fleet extension (MUST BE RETAINED!)
+    omp_fleet = profile_home / '.omp/agent/extensions/maven-fleet.js'
+    omp_fleet.parent.mkdir(parents=True, exist_ok=True)
+    omp_fleet.write_text('// Installed by MAVEN Fleet\nconst BIN = "/fixture/maven-fleet";\n', encoding='utf-8')
+    omp_fleet.chmod(0o600)
+    paths['omp_fleet'] = omp_fleet
+
+    # OMP retired legacy turn hook (removed at activate)
+    omp_turn = profile_home / '.omp/agent/extensions/maven-turn.js'
+    omp_turn.write_text('// Legacy turn hook using tools.turn_hook\n', encoding='utf-8')
+    omp_turn.chmod(0o600)
+    paths['omp_turn'] = omp_turn
+
+    # OMP AGENTS.md (owner rules + legacy MAVEN BEGIN..END double-writer block)
+    omp_agents = profile_home / '.omp/agent/AGENTS.md'
+    omp_agents.write_text(
+        'Owner custom OMP guidance.\n\n'
+        '<!-- MAVEN BEGIN -->\n'
+        '## MAVEN project memory\n'
+        'Follow the installed `maven` skill’s **Every turn** policy.\n'
+        '<!-- MAVEN END -->\n',
+        encoding='utf-8',
+    )
+    omp_agents.chmod(0o600)
+    paths['omp_agents'] = omp_agents
+
+    # AGY global mcp_config.json (legacy tools.fleet_agy_leader mcp double writer + unrelated owner server)
+    agy_mcp = profile_home / '.gemini/config/mcp_config.json'
+    agy_mcp.parent.mkdir(parents=True, exist_ok=True)
+    agy_mcp.write_text(json.dumps({
+        'mcpServers': {
+            'owner-mcp': {'command': '/owner/bin/tool', 'args': ['serve']},
+            'maven': {
+                'command': str(legacy_home / 'venv/bin/python'),
+                'args': ['-I', '-m', 'tools.fleet_agy_leader', 'mcp'],
+                'tools': {'maven_context': {'eager': True}},
+                'env': {'MAVEN_HOME': str(legacy_home)},
+            },
+        },
+    }, indent=2) + '\n', encoding='utf-8')
+    agy_mcp.chmod(0o640)
+    paths['agy_mcp'] = agy_mcp
+
+    # AGY global hooks.json (retained maven-leader Fleet hook + legacy maven-fleet + owner custom hook)
+    agy_hooks = profile_home / '.gemini/config/hooks.json'
+    agy_hooks.write_text(json.dumps({
+        'maven-leader': {
+            'SessionStart': [{'type': 'command', 'command': f'exec {legacy_home}/venv/bin/python -I -m tools.fleet_agy_leader hook', 'timeout': 15}],
+            'PreInvocation': [{'type': 'command', 'command': f'exec {legacy_home}/venv/bin/python -I -m tools.fleet_agy_leader hook', 'timeout': 15}],
+        },
+        'maven-fleet': {
+            'SessionStart': [{'type': 'command', 'command': f'exec {legacy_home}/venv/bin/python -I -m tools.fleet_agy SessionStart', 'timeout': 15}],
+        },
+        'owner-lint': {
+            'Stop': [{'type': 'command', 'command': '/owner/bin/lint', 'timeout': 10}],
+        },
+    }, indent=2) + '\n', encoding='utf-8')
+    agy_hooks.chmod(0o640)
+    paths['agy_hooks'] = agy_hooks
+
+    # AGY AGENTS.md (owner rules + legacy MAVEN BEGIN..END block)
+    agy_agents = profile_home / '.gemini/AGENTS.md'
+    agy_agents.write_text(
+        'Owner AGY standing note.\n'
+        '<!-- MAVEN BEGIN -->\n'
+        '## MAVEN project memory\n'
+        'Follow the installed `maven` skill’s **Every turn** policy.\n'
+        '<!-- MAVEN END -->\n',
+        encoding='utf-8',
+    )
+    agy_agents.chmod(0o600)
+    paths['agy_agents'] = agy_agents
+
+    return paths
+
+
+class TestHarnessInstallPlanSealApplyRollback(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix='mv-hi-')).resolve()
+        os.chmod(self.tmp, 0o700)
+        self.runtime_root = self.tmp / 'profile-v02'
+        self.runtime_root.mkdir(mode=0o700)
+        self.profile_home = self.tmp / 'user-home'
+        self.profile_home.mkdir(mode=0o700)
+        self.legacy_home = self.tmp / 'legacy-maven'
+        self.legacy_home.mkdir(mode=0o700)
+        self.ws_a = self.tmp / 'workspace-alpha'
+        self.ws_b = self.tmp / 'workspace-beta'
+        self.ws_a.mkdir(mode=0o700)
+        self.ws_b.mkdir(mode=0o700)
+        self.pid_a = str(uuid4())
+        self.pid_b = str(uuid4())
+        self.maven_bin = self.tmp / 'bin/maven'
+        self.maven_bin.parent.mkdir(mode=0o700)
+        self.maven_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        self.maven_bin.chmod(0o755)
+        self.legacy = _seed_legacy_profile(self.profile_home, self.legacy_home)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_stage_preserves_legacy_and_fleet_while_scoping_per_project_mcp(self) -> None:
+        # Planning is strictly read-only.
+        fleet_before = self.legacy['omp_fleet'].read_bytes()
+        agy_hooks_before = self.legacy['agy_hooks'].read_bytes()
+        omp_mcp_before = self.legacy['omp_mcp'].read_bytes()
+
+        plan = hi.plan_install(
+            runtime_root=self.runtime_root,
+            maven_bin=self.maven_bin,
+            python_bin=sys.executable,
+            profile_home=self.profile_home,
+            project_workspaces=[(self.pid_a, self.ws_a), (self.pid_b, self.ws_b)],
+            phase='stage',
+        )
+        # Zero disk mutation during plan_install.
+        self.assertFalse((self.ws_a / '.omp/mcp.json').exists())
+        self.assertFalse((self.ws_a / '.agents/mcp_config.json').exists())
+        self.assertFalse((self.profile_home / '.omp/agent/extensions/maven-continuity.js').exists())
+        self.assertEqual(self.legacy['agy_hooks'].read_bytes(), agy_hooks_before)
+
+        # All legacy double writers are detected and DEFERRED during stage.
+        self.assertTrue(len(plan['legacy_double_writers']) >= 5)
+        self.assertTrue(all(lw['disposition'] == 'deferred_until_activation' for lw in plan['legacy_double_writers']))
+        self.assertEqual(plan['conflicts'], [])
+        self.assertTrue(all(f['disposition'] == 'preserved' and f['present'] for f in plan['retained_fleet']))
+
+        # Apply requires exact confirm_digest.
+        rb_stage = self.tmp / 'rollback-stage.json'
+        with self.assertRaisesRegex(ValueError, 'confirm_digest'):
+            hi.apply_plan(plan, confirm_digest='0' * 64, rollback_path=rb_stage)
+        self.assertFalse(rb_stage.exists())
+
+        res = hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=rb_stage)
+        self.assertEqual(res['status'], 'applied')
+        self.assertTrue(rb_stage.is_file())
+        self.assertEqual(rb_stage.stat().st_mode & 0o777, 0o600)
+
+        # Per-project MCP files have exact `maven --root ABS mcp --project UUID` for each project!
+        for ws, pid in ((self.ws_a, self.pid_a), (self.ws_b, self.pid_b)):
+            omp_ws = json.loads((ws / '.omp/mcp.json').read_text(encoding='utf-8'))
+            self.assertEqual(omp_ws['mcpServers']['maven'], {
+                'type': 'stdio',
+                'command': str(self.maven_bin),
+                'args': ['--root', str(self.runtime_root), 'mcp', '--project', pid],
+            })
+            agy_ws = json.loads((ws / '.agents/mcp_config.json').read_text(encoding='utf-8'))
+            self.assertEqual(agy_ws['mcpServers']['maven'], {
+                'command': str(self.maven_bin),
+                'args': ['--root', str(self.runtime_root), 'mcp', '--project', pid],
+            })
+
+        # Global OMP continuity extension uses workspace mode (NEVER pins a single project UUID!).
+        omp_ext = (self.profile_home / '.omp/agent/extensions/maven-continuity.js').read_text(encoding='utf-8')
+        self.assertIn('const TARGET_KIND = "workspace";', omp_ext)
+        self.assertIn('const BOUND_PROJECT_ID = null;', omp_ext)
+        self.assertNotIn(self.pid_a, omp_ext)
+        self.assertNotIn(self.pid_b, omp_ext)
+
+        # Global AGY hooks.json adds "maven" (--workspace-scoped), preserves "maven-leader" (Fleet),
+        # preserves "owner-lint", and leaves legacy "maven-fleet" intact during stage.
+        agy_hooks_after = json.loads(self.legacy['agy_hooks'].read_text(encoding='utf-8'))
+        self.assertEqual(adapters.validate_agy_hooks_doc(agy_hooks_after), [])
+        self.assertIn('maven', agy_hooks_after)
+        self.assertIn('--workspace-scoped', agy_hooks_after['maven']['SessionStart'][0]['command'])
+        self.assertNotIn(self.pid_a, json.dumps(agy_hooks_after))
+        self.assertEqual(agy_hooks_after['maven-leader'], json.loads(agy_hooks_before)['maven-leader'])
+        self.assertEqual(agy_hooks_after['owner-lint'], json.loads(agy_hooks_before)['owner-lint'])
+        self.assertIn('maven-fleet', agy_hooks_after)
+        self.assertTrue((self.profile_home / '.gemini/config/skills/recall/SKILL.md').is_file())
+
+        # Fleet & legacy writers remained untouched during stage.
+        self.assertEqual(self.legacy['omp_fleet'].read_bytes(), fleet_before)
+        self.assertEqual(self.legacy['omp_mcp'].read_bytes(), omp_mcp_before)
+        self.assertTrue(self.legacy['omp_turn'].exists())
+
+    def test_controlled_activation_removes_legacy_double_writers_retains_fleet_and_rolls_back(self) -> None:
+        # Capture exact pre-activation snapshots of every legacy file.
+        orig_bytes = {k: p.read_bytes() for k, p in self.legacy.items()}
+        orig_modes = {k: p.stat().st_mode & 0o777 for k, p in self.legacy.items()}
+
+        plan = hi.plan_install(
+            runtime_root=self.runtime_root,
+            maven_bin=self.maven_bin,
+            python_bin=sys.executable,
+            profile_home=self.profile_home,
+            project_workspaces=[(self.pid_a, self.ws_a), (self.pid_b, self.ws_b)],
+            phase='activate',
+        )
+        self.assertEqual(plan['conflicts'], [])
+        self.assertTrue(all(lw['disposition'] == 'scheduled_for_removal' for lw in plan['legacy_double_writers']))
+
+        rb_path = self.tmp / 'rollback-activate.json'
+        applied = hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=rb_path)
+        self.assertEqual(applied['status'], 'applied')
+
+        # 1. Legacy double writers removed cleanly while preserving unrelated owner config!
+        omp_mcp_doc = json.loads(self.legacy['omp_mcp'].read_text(encoding='utf-8'))
+        self.assertNotIn('maven', omp_mcp_doc.get('mcpServers', {}))
+        self.assertIn('other-tool', omp_mcp_doc['mcpServers'])
+        self.assertTrue(omp_mcp_doc['ownerSetting'])
+        self.assertEqual(self.legacy['omp_mcp'].stat().st_mode & 0o777, orig_modes['omp_mcp'])
+
+        agy_mcp_doc = json.loads(self.legacy['agy_mcp'].read_text(encoding='utf-8'))
+        self.assertNotIn('maven', agy_mcp_doc.get('mcpServers', {}))
+        self.assertIn('owner-mcp', agy_mcp_doc['mcpServers'])
+        self.assertEqual(self.legacy['agy_mcp'].stat().st_mode & 0o777, orig_modes['agy_mcp'])
+
+        self.assertFalse(self.legacy['omp_turn'].exists())
+        self.assertEqual(self.legacy['omp_agents'].read_text(encoding='utf-8').strip(), 'Owner custom OMP guidance.')
+        self.assertEqual(self.legacy['agy_agents'].read_text(encoding='utf-8').strip(), 'Owner AGY standing note.')
+
+        agy_hooks_doc = json.loads(self.legacy['agy_hooks'].read_text(encoding='utf-8'))
+        self.assertNotIn('maven-fleet', agy_hooks_doc)
+        self.assertIn('maven', agy_hooks_doc)
+        self.assertIn('owner-lint', agy_hooks_doc)
+
+        # 2. Fleet access strictly RETAINED for BOTH OMP and AGY!
+        self.assertEqual(self.legacy['omp_fleet'].read_bytes(), orig_bytes['omp_fleet'])
+        self.assertEqual(agy_hooks_doc['maven-leader'], json.loads(orig_bytes['agy_hooks'])['maven-leader'])
+
+        # 3. Offline status reports clean=True, zero scope violations, zero remaining legacy writers!
+        st = hi.inspect_status(
+            runtime_root=self.runtime_root,
+            profile_home=self.profile_home,
+            project_workspaces=[(self.pid_a, self.ws_a), (self.pid_b, self.ws_b)],
+        )
+        self.assertTrue(st['clean'])
+        self.assertEqual(st['scope_violations'], [])
+        self.assertEqual(st['legacy_double_writers'], [])
+        self.assertEqual(len(st['workspaces']), 2)
+        for ws_rep in st['workspaces']:
+            self.assertEqual(ws_rep['harnesses']['omp']['state'], 'linked')
+            self.assertEqual(ws_rep['harnesses']['agy']['state'], 'linked')
+
+        # 4. Rollback restores EVERY modified/deleted file byte-for-byte with original modes
+        # and removes newly created files cleanly!
+        bundle = json.loads(rb_path.read_text(encoding='utf-8'))
+        rb_prev = hi.plan_rollback(bundle)
+        self.assertEqual(rb_prev['status'], 'ready')
+        rb_res = hi.apply_rollback(bundle, confirm_digest=rb_prev['rollback_digest'])
+        self.assertEqual(rb_res['status'], 'rolled_back')
+
+        for k, p in self.legacy.items():
+            self.assertEqual(p.read_bytes(), orig_bytes[k], k)
+            self.assertEqual(p.stat().st_mode & 0o777, orig_modes[k], k)
+        self.assertFalse((self.profile_home / '.omp/agent/extensions/maven-continuity.js').exists())
+        self.assertFalse((self.ws_a / '.omp/mcp.json').exists())
+        self.assertFalse((self.ws_b / '.agents/mcp_config.json').exists())
+
+    def test_editable_plan_seal_guards_block_global_uuid_pin_fleet_loss_and_stage_legacy_removal(self) -> None:
+        plan = hi.plan_install(
+            runtime_root=self.runtime_root,
+            maven_bin=self.maven_bin,
+            python_bin=sys.executable,
+            profile_home=self.profile_home,
+            project_workspaces=[(self.pid_a, self.ws_a)],
+            phase='stage',
+        )
+
+        # 1. Valid owner edit: disable workspace AGY MCP action & adjust AGY hook timeout to 25.
+        edited = json.loads(json.dumps(plan))
+        for act in edited['actions']:
+            if act['action_id'].startswith('agy:workspace:') and act['category'] == 'mcp':
+                act['enabled'] = False
+            if act['action_id'] == 'agy:profile:continuity_hooks':
+                doc = json.loads(act['after_content'])
+                doc['maven']['SessionStart'][0]['timeout'] = 25
+                act['after_content'] = json.dumps(doc, indent=2) + '\n'
+
+        # Applying edited plan WITHOUT re-sealing MUST fail!
+        with self.assertRaisesRegex(ValueError, 'without re-sealing'):
+            hi.apply_plan(edited, confirm_digest=plan['plan_digest'], rollback_path=self.tmp / 'rb-bad.json')
+
+        sealed = hi.validate_and_seal_plan(edited, check_disk=True)
+        self.assertNotEqual(sealed['plan_digest'], plan['plan_digest'])
+        hi.apply_plan(sealed, confirm_digest=sealed['plan_digest'], rollback_path=self.tmp / 'rb-edited.json')
+        self.assertFalse((self.ws_a / '.agents/mcp_config.json').exists())
+        self.assertEqual(
+            json.loads(self.legacy['agy_hooks'].read_text(encoding='utf-8'))['maven']['SessionStart'][0]['timeout'],
+            25,
+        )
+
+        # 2. Guard rejects editing global OMP extension to pin a project UUID!
+        bad_omp = json.loads(json.dumps(plan))
+        for act in bad_omp['actions']:
+            if act['action_id'] == 'omp:profile:continuity_extension':
+                act['after_content'] = act['after_content'].replace(
+                    'const BOUND_PROJECT_ID = null;',
+                    f'const BOUND_PROJECT_ID = "{self.pid_a}";',
+                )
+        with self.assertRaisesRegex(ValueError, 'globally pin project UUID'):
+            hi.validate_and_seal_plan(bad_omp, check_disk=False)
+
+        # 3. Guard rejects editing global AGY hooks.json to pin --project-id!
+        bad_agy_pin = json.loads(json.dumps(plan))
+        for act in bad_agy_pin['actions']:
+            if act['action_id'] == 'agy:profile:continuity_hooks':
+                act['after_content'] = act['after_content'].replace('--workspace-scoped', f'--project-id {self.pid_a}')
+        with self.assertRaisesRegex(ValueError, 'globally pin --project-id'):
+            hi.validate_and_seal_plan(bad_agy_pin, check_disk=False)
+
+        # 4. Guard rejects removing retained AGY maven-leader Fleet hook!
+        bad_fleet_agy = hi.plan_install(
+            runtime_root=self.runtime_root,
+            maven_bin=self.maven_bin,
+            python_bin=sys.executable,
+            profile_home=self.profile_home,
+            phase='activate',
+        )
+        for act in bad_fleet_agy['actions']:
+            if act['action_id'] == 'agy:profile:continuity_hooks':
+                doc = json.loads(act['after_content'])
+                del doc['maven-leader']
+                act['after_content'] = json.dumps(doc, indent=2) + '\n'
+        with self.assertRaisesRegex(ValueError, 'retained AGY Fleet hook'):
+            hi.validate_and_seal_plan(bad_fleet_agy, check_disk=True)
+
+        # 5. Guard rejects targeting OMP maven-fleet.js for deletion or modification!
+        bad_fleet_omp = json.loads(json.dumps(plan))
+        bad_fleet_omp['actions'].append({
+            'action_id': 'bad-fleet-delete',
+            'enabled': True,
+            'harness': 'omp',
+            'scope': 'profile',
+            'project_id': None,
+            'category': 'continuity_hook',
+            'path': str(self.legacy['omp_fleet']),
+            'operation': 'delete',
+            'before_exists': True,
+            'before_sha256': hi._sha256_bytes(self.legacy['omp_fleet'].read_bytes()),
+            'after_sha256': None,
+            'after_content': None,
+            'conflict': None,
+            'summary': 'Attempt to delete fleet extension',
+        })
+        with self.assertRaisesRegex(ValueError, 'retained OMP Fleet extension'):
+            hi.validate_and_seal_plan(bad_fleet_omp, check_disk=False)
+
+        # 6. Guard rejects globally pinning project UUID in global mcp.json!
+        bad_global_mcp = json.loads(json.dumps(plan))
+        bad_global_mcp['actions'].append({
+            'action_id': 'bad-global-mcp-pin',
+            'enabled': True,
+            'harness': 'omp',
+            'scope': 'profile',
+            'project_id': None,
+            'category': 'mcp',
+            'path': str(self.legacy['omp_mcp']),
+            'operation': 'update',
+            'before_exists': True,
+            'before_sha256': hi._sha256_bytes(self.legacy['omp_mcp'].read_bytes()),
+            'after_sha256': None,
+            'after_content': json.dumps({
+                'mcpServers': {'maven': adapters.render_mcp_server(self.maven_bin, self.runtime_root, self.pid_a, harness='omp')}
+            }),
+            'conflict': None,
+            'summary': 'Attempt to globally pin project UUID',
+        })
+        with self.assertRaisesRegex(ValueError, 'globally pin project UUID'):
+            hi.validate_and_seal_plan(bad_global_mcp, check_disk=False)
+
+        # 7. Guard rejects enabling legacy double-writer removal during phase='stage'!
+        bad_phase = json.loads(json.dumps(plan))
+        bad_phase['actions'].append({
+            'action_id': 'bad-stage-legacy-rm',
+            'enabled': True,
+            'harness': 'omp',
+            'scope': 'profile',
+            'project_id': None,
+            'category': 'legacy_double_writer_removal',
+            'path': str(self.legacy['omp_turn']),
+            'operation': 'delete',
+            'before_exists': True,
+            'before_sha256': hi._sha256_bytes(self.legacy['omp_turn'].read_bytes()),
+            'after_sha256': None,
+            'after_content': None,
+            'conflict': None,
+            'summary': 'Premature legacy removal',
+        })
+        with self.assertRaisesRegex(ValueError, 'blocked in phase'):
+            hi.validate_and_seal_plan(bad_phase, check_disk=False)
+
+        # 8. Guard rejects deleting legacy maven-fleet hook inside hooks.json during phase='stage'!
+        bad_stage_hook = hi.plan_install(
+            runtime_root=self.runtime_root,
+            maven_bin=self.maven_bin,
+            python_bin=sys.executable,
+            profile_home=self.profile_home,
+            phase='stage',
+        )
+        for act in bad_stage_hook['actions']:
+            if act['action_id'] == 'agy:profile:continuity_hooks':
+                doc = json.loads(act['after_content'])
+                del doc['maven-fleet']
+                act['after_content'] = json.dumps(doc, indent=2) + '\n'
+        with self.assertRaisesRegex(ValueError, 'blocked in phase'):
+            hi.validate_and_seal_plan(bad_stage_hook, check_disk=True)
+
+        # 9. Guard rejects editing AGY hooks.json to drop/alter an unrelated owner hook!
+        bad_owner_hook = hi.plan_install(
+            runtime_root=self.runtime_root,
+            maven_bin=self.maven_bin,
+            python_bin=sys.executable,
+            profile_home=self.profile_home,
+            phase='activate',
+        )
+        for act in bad_owner_hook['actions']:
+            if act['action_id'] == 'agy:profile:continuity_hooks':
+                doc = json.loads(act['after_content'])
+                del doc['owner-lint']
+                act['after_content'] = json.dumps(doc, indent=2) + '\n'
+        with self.assertRaisesRegex(ValueError, 'unrelated AGY hook'):
+            hi.validate_and_seal_plan(bad_owner_hook, check_disk=True)
+
+        # 10. Guard rejects editing global mcp.json to drop/alter an unrelated owner MCP server!
+        bad_owner_mcp = hi.plan_install(
+            runtime_root=self.runtime_root,
+            maven_bin=self.maven_bin,
+            python_bin=sys.executable,
+            profile_home=self.profile_home,
+            phase='activate',
+        )
+        for act in bad_owner_mcp['actions']:
+            if act['action_id'] == 'omp:profile:remove_legacy_mcp':
+                doc = json.loads(act['after_content'])
+                del doc['mcpServers']['other-tool']
+                act['after_content'] = json.dumps(doc, indent=2) + '\n'
+        with self.assertRaisesRegex(ValueError, 'unrelated MCP server'):
+            hi.validate_and_seal_plan(bad_owner_mcp, check_disk=True)
+
+        # 11. Guard rejects editing OMP continuity extension to collide with Fleet commands/tools!
+        bad_fleet_collision = json.loads(json.dumps(plan))
+        for act in bad_fleet_collision['actions']:
+            if act['action_id'] == 'omp:profile:continuity_extension':
+                act['after_content'] += "\npi.registerCommand('fleet', {});\n"
+        with self.assertRaisesRegex(ValueError, 'Fleet command/tool'):
+            hi.validate_and_seal_plan(bad_fleet_collision, check_disk=False)
+
+    def test_omp_fleet_and_agy_coexistence_preserves_fleet_inode_and_prints_clear_cli_help(self) -> None:
+        fleet_st_before = self.legacy['omp_fleet'].stat()
+        fleet_bytes_before = self.legacy['omp_fleet'].read_bytes()
+        leader_before = json.loads(self.legacy['agy_hooks'].read_text(encoding='utf-8'))['maven-leader']
+
+        plan = hi.plan_install(
+            runtime_root=self.runtime_root,
+            maven_bin=self.maven_bin,
+            python_bin=sys.executable,
+            profile_home=self.profile_home,
+            project_workspaces=[(self.pid_a, self.ws_a)],
+            phase='activate',
+        )
+        rb_path = self.tmp / 'rb-coexist.json'
+        hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=rb_path)
+
+        # Native OMP maven-fleet.js keeps exact same inode, mode, and bytes alongside maven-continuity.js!
+        fleet_st_after = self.legacy['omp_fleet'].stat()
+        self.assertEqual((fleet_st_after.st_dev, fleet_st_after.st_ino), (fleet_st_before.st_dev, fleet_st_before.st_ino))
+        self.assertEqual(self.legacy['omp_fleet'].read_bytes(), fleet_bytes_before)
+        self.assertTrue((self.profile_home / '.omp/agent/extensions/maven-continuity.js').is_file())
+
+        # AGY hooks.json coexists with maven-leader + maven + owner-lint.
+        hooks_after = json.loads(self.legacy['agy_hooks'].read_text(encoding='utf-8'))
+        self.assertEqual(hooks_after['maven-leader'], leader_before)
+        self.assertIn('maven', hooks_after)
+        self.assertIn('owner-lint', hooks_after)
+
+        # CLI --help includes clear coexistence and workflow instructions.
+        help_buf = io.StringIO()
+        with redirect_stdout(help_buf):
+            with self.assertRaises(SystemExit) as cm:
+                hi.main(['--help'])
+        self.assertEqual(cm.exception.code, 0)
+        help_text = help_buf.getvalue()
+        self.assertIn('maven --root ABS mcp --project UUID', help_text)
+        self.assertIn('maven-fleet.js', help_text)
+        self.assertIn('maven-leader', help_text)
+        self.assertIn('--confirm-digest', help_text)
+
+    def test_toctou_post_apply_drift_symlink_conflict_and_from_store_cli(self) -> None:
+        # Seed a real local v0.2 Store with two bound workspaces (no AWS!).
+        rt = Runtime(self.runtime_root)
+        for pid, ws_id, ws_dir in ((self.pid_a, 'ws-a', self.ws_a), (self.pid_b, 'ws-b', self.ws_b)):
+            rt.dispatch('project.save', {
+                'project_id': pid,
+                'id': pid,
+                'data': {'title': f'Project {ws_id}', 'state': 'active'},
+                'request_id': f'p-{ws_id}',
+            })
+            args = {
+                'project_id': pid,
+                'id': ws_id,
+                'request_id': f'b-{ws_id}',
+                'data': {'device_id': rt.device, 'path': str(ws_dir.resolve())},
+            }
+            prev = rt.dispatch('workspace.preview', args)['preview']
+            rt.dispatch('workspace.save', {**args, 'preview': prev}, channel='owner')
+
+        # Symlink target at workspace .omp/mcp.json -> recorded as conflict, never followed!
+        decoy = self.tmp / 'decoy.json'
+        decoy.write_text('{"decoy": true}\n', encoding='utf-8')
+        (self.ws_b / '.omp').mkdir(mode=0o700)
+        (self.ws_b / '.omp/mcp.json').symlink_to(decoy)
+
+        plan_file = self.tmp / 'cli-plan.json'
+        rb_file = self.tmp / 'cli-rb.json'
+
+        def run_cli(argv: list[str]) -> tuple[int, dict]:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = hi.main(argv)
+            return rc, json.loads(buf.getvalue())
+
+        rc, planned = run_cli([
+            'plan',
+            '--root', str(self.runtime_root),
+            '--maven-bin', str(self.maven_bin),
+            '--python-bin', sys.executable,
+            '--profile-home', str(self.profile_home),
+            '--from-store',
+            '--phase', 'activate',
+            '--out', str(plan_file),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(planned['conflict_count'], 1)
+        self.assertEqual(decoy.read_text(encoding='utf-8'), '{"decoy": true}\n')
+
+        # TOCTOU check: modify a target file after planning -> apply aborts with ZERO files changed!
+        self.legacy['agy_agents'].write_text(self.legacy['agy_agents'].read_text(encoding='utf-8') + '# drift\n', encoding='utf-8')
+        rc_fail, err_out = run_cli([
+            'apply',
+            '--plan', str(plan_file),
+            '--rollback-out', str(rb_file),
+            '--confirm-digest', planned['plan_digest'],
+        ])
+        self.assertEqual(rc_fail, 2)
+        self.assertIn('changed on disk', err_out['error'])
+        self.assertFalse(rb_file.exists())
+        self.assertFalse((self.ws_a / '.omp/mcp.json').exists())
+
+        # Remove symlink conflict and re-plan cleanly via CLI.
+        (self.ws_b / '.omp/mcp.json').unlink()
+        rc, planned2 = run_cli([
+            'plan',
+            '--root', str(self.runtime_root),
+            '--maven-bin', str(self.maven_bin),
+            '--python-bin', sys.executable,
+            '--profile-home', str(self.profile_home),
+            '--from-store',
+            '--phase', 'activate',
+            '--out', str(plan_file),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(planned2['conflict_count'], 0)
+
+        rc_seal, sealed_out = run_cli(['seal', '--plan', str(plan_file), '--in-place'])
+        self.assertEqual(rc_seal, 0)
+        self.assertEqual(sealed_out['plan_digest'], planned2['plan_digest'])
+
+        rc_apply, apply_out = run_cli([
+            'apply',
+            '--plan', str(plan_file),
+            '--rollback-out', str(rb_file),
+            '--confirm-digest', sealed_out['plan_digest'],
+        ])
+        self.assertEqual(rc_apply, 0)
+        self.assertEqual(apply_out['status'], 'applied')
+
+        rc_st, st_out = run_cli([
+            'status',
+            '--root', str(self.runtime_root),
+            '--profile-home', str(self.profile_home),
+            '--from-store',
+        ])
+        self.assertEqual(rc_st, 0)
+        self.assertTrue(st_out['clean'])
+        self.assertEqual(len(st_out['workspaces']), 2)
+
+        # Post-apply manual owner edit blocks rollback rather than clobbering the owner edit!
+        (self.ws_a / '.omp/mcp.json').write_text('{"owner": "edit"}\n', encoding='utf-8')
+        rc_rb_prev, prev_out = run_cli(['rollback', '--rollback', str(rb_file)])
+        self.assertEqual(rc_rb_prev, 0)
+        self.assertEqual(prev_out['status'], 'drift_detected')
+        rc_rb_deny, deny_out = run_cli([
+            'rollback', '--rollback', str(rb_file), '--confirm-digest', apply_out['rollback_digest'],
+        ])
+        self.assertEqual(rc_rb_deny, 2)
+        self.assertIn('changed after apply', deny_out['error'])
+        self.assertEqual((self.ws_a / '.omp/mcp.json').read_text(encoding='utf-8'), '{"owner": "edit"}\n')
+
+
+if __name__ == '__main__':
+    unittest.main()

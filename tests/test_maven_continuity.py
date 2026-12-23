@@ -1371,6 +1371,141 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
         finally:
             peer_b.close()
 
+    def test_workspace_scoped_omp_and_agy_hooks_resolve_per_project_without_global_pin(self) -> None:
+        import shutil
+        import subprocess
+        import sys
+        import threading
+
+        svc_dir = Path(tempfile.mkdtemp(prefix='hv-ws-'))
+        os.chmod(svc_dir, 0o700)
+        work_base = Path(tempfile.mkdtemp(prefix='hv-dirs-')).resolve()
+        os.chmod(work_base, 0o700)
+        ws_a = work_base / 'alpha-proj'
+        ws_b = work_base / 'beta-proj'
+        ws_unbound = work_base / 'unbound-proj'
+        ws_a_nested = ws_a / 'src' / 'pkg'
+        for d in (ws_a_nested, ws_b, ws_unbound):
+            d.mkdir(parents=True, mode=0o700)
+
+        rt = Runtime(svc_dir)
+        ready = threading.Event()
+        srv_thread = threading.Thread(
+            target=service.serve, args=(rt,), kwargs={'ready': lambda _: ready.set()}, daemon=True
+        )
+        srv_thread.start()
+        self.assertTrue(ready.wait(timeout=5))
+        try:
+            pid_a = _create_folderless_project(svc_dir, 'Workspace Alpha')
+            pid_b = _create_folderless_project(svc_dir, 'Workspace Beta')
+
+            for pid, wid, wdir in ((pid_a, 'ws-a', ws_a), (pid_b, 'ws-b', ws_b)):
+                args = {
+                    'project_id': pid,
+                    'id': wid,
+                    'request_id': f'bind-{wid}',
+                    'data': {'device_id': rt.device, 'path': str(wdir.resolve())},
+                }
+                prev = rt.dispatch('workspace.preview', args)['preview']
+                rt.dispatch('workspace.save', {**args, 'preview': prev}, channel='owner')
+
+            # Seed distinct turns into Alpha and Beta.
+            omp_sessions = self.profile / '.omp' / 'agent' / 'sessions'
+            omp_sessions.mkdir(parents=True, exist_ok=True)
+            log_a = omp_sessions / 'seed-a.jsonl'
+            log_b = omp_sessions / 'seed-b.jsonl'
+            log_a.write_text(json.dumps({'id': 'a1', 'type': 'message', 'message': {'role': 'user', 'content': 'ALPHA_ONLY_FACT'}}) + '\n', encoding='utf-8')
+            log_b.write_text(json.dumps({'id': 'b1', 'type': 'message', 'message': {'role': 'user', 'content': 'BETA_ONLY_FACT'}}) + '\n', encoding='utf-8')
+            service.request(svc_dir, 'turn.capture', {'project_id': pid_a, 'harness': 'omp', 'harness_session_id': 'sa', 'transcript_path': str(log_a)})
+            service.request(svc_dir, 'turn.capture', {'project_id': pid_b, 'harness': 'omp', 'harness_session_id': 'sb', 'transcript_path': str(log_b)})
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in ('MAVEN_PROJECT_ID', 'MAVEN_ROOT')}
+            repo_root = str(Path(__file__).resolve().parents[1])
+            inherited = [p for p in clean_env.get('PYTHONPATH', '').split(os.pathsep) if p]
+            if repo_root not in inherited:
+                inherited.insert(0, repo_root)
+            clean_env['PYTHONPATH'] = os.pathsep.join(inherited)
+
+            # 1. Single global AGY --workspace-scoped hook resolves Alpha (nested), Beta, and no-ops on unbound!
+            art_dir = self.profile / 'ws_agy_art'
+            art_dir.mkdir(exist_ok=True)
+            def run_agy(conv_id: str, cwd: Path, extra_env: dict[str, str] | None = None) -> dict:
+                env = dict(clean_env)
+                if extra_env:
+                    env.update(extra_env)
+                p = subprocess.run(
+                    [sys.executable, '-B', '-m', 'tools.maven.hooks.agy_hook_runner', '--root', str(svc_dir), '--workspace-scoped'],
+                    input=json.dumps({
+                        'hookEventName': 'SessionStart',
+                        'conversationId': conv_id,
+                        'cwd': str(cwd),
+                        'workspacePaths': [str(cwd)],
+                        'artifactDirectoryPath': str(art_dir),
+                        'modelName': 'model-200k',
+                        'currentTokens': 0,
+                    }),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                return json.loads(p.stdout)
+
+            out_a = run_agy('conv-a', ws_a_nested)
+            self.assertIn('ALPHA_ONLY_FACT', out_a['injectSteps'][0]['systemMessage']['systemMessage'])
+            self.assertNotIn('BETA_ONLY_FACT', out_a['injectSteps'][0]['systemMessage']['systemMessage'])
+
+            out_b = run_agy('conv-b', ws_b)
+            self.assertIn('BETA_ONLY_FACT', out_b['injectSteps'][0]['systemMessage']['systemMessage'])
+            self.assertNotIn('ALPHA_ONLY_FACT', out_b['injectSteps'][0]['systemMessage']['systemMessage'])
+
+            # Unbound directory fails closed (no-op, never guesses or pins a default).
+            self.assertEqual(run_agy('conv-u', ws_unbound), {})
+
+            # Conflicting MAVEN_PROJECT_ID inside ws_a fails closed (never leaks Project B into Alpha!).
+            self.assertEqual(run_agy('conv-mismatch', ws_a, extra_env={'MAVEN_PROJECT_ID': pid_b}), {})
+
+            # 2. Single global OMP workspace-scoped extension resolves Alpha, Beta, and no-ops on unbound!
+            maven_wrapper = self.profile / 'maven-ws'
+            maven_wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B -m tools.maven.cli "$@"\n', encoding='utf-8')
+            os.chmod(maven_wrapper, 0o700)
+            omp_ext = self.profile / 'omp_ws_ext.mjs'
+            omp_ext.write_text(adapters.render_omp_extension(maven_wrapper, svc_dir, None, target_kind='workspace'), encoding='utf-8')
+            driver = self.profile / 'drive_omp_ws.mjs'
+            driver.write_text(
+                f'''
+import ext from {json.dumps(str(omp_ext))};
+const handlers = new Map();
+ext({{ on(n, fn) {{ handlers.set(n, fn); }}, registerCommand() {{}} }});
+async function probe(sid, cwd) {{
+  const ctx = {{
+    cwd,
+    model: {{ contextWindow: 200000 }},
+    sessionManager: {{ getSessionId: () => sid, getSessionFile: () => null, getContextUsage: () => ({{ usedTokens: 0 }}) }},
+    ui: {{ notify() {{}} }},
+  }};
+  return await handlers.get('before_agent_start')({{ prompt: 'hi' }}, ctx);
+}}
+const a = await probe('omp-ws-a', {json.dumps(str(ws_a_nested))});
+const b = await probe('omp-ws-b', {json.dumps(str(ws_b))});
+const u = await probe('omp-ws-u', {json.dumps(str(ws_unbound))});
+console.log(JSON.stringify({{ a: a?.message || '', b: b?.message || '', u: u?.message || '' }}));
+''',
+                encoding='utf-8',
+            )
+            p_omp = subprocess.run(['node', str(driver)], capture_output=True, text=True, env=clean_env, check=True)
+            omp_res = json.loads(p_omp.stdout.strip())
+            self.assertIn('ALPHA_ONLY_FACT', omp_res['a'])
+            self.assertNotIn('BETA_ONLY_FACT', omp_res['a'])
+            self.assertIn('BETA_ONLY_FACT', omp_res['b'])
+            self.assertNotIn('ALPHA_ONLY_FACT', omp_res['b'])
+            self.assertEqual(omp_res['u'], '')
+        finally:
+            rt.stop.set()
+            srv_thread.join(timeout=3)
+            shutil.rmtree(svc_dir, ignore_errors=True)
+            shutil.rmtree(work_base, ignore_errors=True)
+
     def test_unknown_operation_and_bad_args_rejected(self) -> None:
         with self.assertRaises(ValueError):
             continuity.handle(self.store, 'turn.nonexistent', {})

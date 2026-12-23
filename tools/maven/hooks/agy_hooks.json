@@ -3,21 +3,21 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --project-id __MAVEN_PROJECT_ID__",
+        "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --workspace-scoped",
         "timeout": 15
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --project-id __MAVEN_PROJECT_ID__",
+        "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --workspace-scoped",
         "timeout": 15
       }
     ],
     "PostInvocation": [
       {
         "type": "command",
-        "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --project-id __MAVEN_PROJECT_ID__",
+        "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --workspace-scoped",
         "timeout": 15
       }
     ],
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --project-id __MAVEN_PROJECT_ID__",
+            "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --workspace-scoped",
             "timeout": 15
           }
         ]
@@ -36,7 +36,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --project-id __MAVEN_PROJECT_ID__",
+        "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --workspace-scoped",
         "timeout": 15
       }
     ]

@@ -715,6 +715,63 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
             self.assertEqual(row_omp_nx['status'], 'loaded')
             self.assertEqual(json.loads(row_omp_nx['receipt_json'])['row_numbers'], [42])
 
+        # 4. Workspace-scoped AGY runner (--workspace-scoped) delivers project discussion ONLY in bound workspace!
+        ws_dir = self.profile / 'bound-disc-ws'
+        ws_dir.mkdir(mode=0o700)
+        ws_args = {
+            'project_id': pid,
+            'id': 'ws-disc',
+            'request_id': 'bind-ws-disc',
+            'data': {'device_id': self.rt.device, 'path': str(ws_dir.resolve())},
+        }
+        ws_prev = self.rt.dispatch('workspace.preview', ws_args)['preview']
+        self.rt.dispatch('workspace.save', {**ws_args, 'preview': ws_prev}, channel='owner')
+        service.request(self.svc_dir, 'discussion.bind', {
+            'target_kind': 'project',
+            'project_id': pid,
+            'harness': 'agy',
+            'harness_session_id': 'agy-ws-disc',
+        }, review=True)
+        bindings_proj = self.rt.dispatch('discussion.bindings', {'target_kind': 'project', 'harness': 'agy'}, channel='owner')
+        self.assertTrue(any(b['harness_session_id'] == 'agy-ws-disc' for b in bindings_proj['bindings']))
+        prev_ws = self.rt.ui_call('ui.discuss.preview', {
+            'target_kind': 'project',
+            'project_id': pid,
+            'target_session_id': 'agy-ws-disc',
+            'selection_ids': ['task-101'],
+            'row_numbers': {'task-101': 7},
+            'note': 'Workspace-scoped AGY discussion.',
+        })
+        self.rt.ui_call('ui.discuss.request', {
+            'request_id': 'req-agy-ws-disc',
+            'expected_preview_digest': prev_ws['preview_digest'],
+            'target_kind': 'project',
+            'project_id': pid,
+            'target_session_id': 'agy-ws-disc',
+            'selection_ids': ['task-101'],
+            'row_numbers': {'task-101': 7},
+            'note': 'Workspace-scoped AGY discussion.',
+        })
+        repo_root = str(Path(__file__).resolve().parents[1])
+        inherited = [p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p]
+        if repo_root not in inherited:
+            inherited.insert(0, repo_root)
+        ws_env = {**env, 'PYTHONPATH': os.pathsep.join(inherited)}
+        p_ws = subprocess.run(
+            [sys.executable, '-B', '-m', 'tools.maven.hooks.agy_hook_runner', '--root', str(self.svc_dir), '--workspace-scoped'],
+            input=json.dumps({
+                'hookEventName': 'SessionStart',
+                'conversationId': 'agy-ws-disc',
+                'cwd': str(ws_dir.resolve()),
+                'workspacePaths': [str(ws_dir.resolve())],
+                'artifactDirectoryPath': str(art_dir),
+                'modelName': 'model-200k',
+            }),
+            text=True, capture_output=True, env=ws_env, check=True,
+        )
+        ws_out = json.loads(p_ws.stdout)
+        self.assertTrue(any('Row 7 [task:task-101' in s['systemMessage']['systemMessage'] for s in ws_out['injectSteps']))
+
 
 if __name__ == '__main__':
     unittest.main()

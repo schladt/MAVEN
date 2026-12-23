@@ -37,11 +37,14 @@ _DELIVERY_MARKER_RE = re.compile(r'delivery_id=([A-Za-z0-9._:-]+)')
 # Default relative locations within a harness profile root (synthetic or explicit).
 HARNESS_ADAPTER_PATHS: dict[str, dict[str, str]] = {
     'omp': {
+        'mcp': '.omp/agent/mcp.json',
         'extension': '.omp/agent/extensions/maven-continuity.js',
+        'fleet_extension': '.omp/agent/extensions/maven-fleet.js',
         'instructions': '.omp/agent/AGENTS.md',
         'skills': '.omp/agent/skills',
     },
     'agy': {
+        'mcp': '.gemini/config/mcp_config.json',
         'hooks': '.gemini/config/hooks.json',
         'recall': '.gemini/config/skills/recall/SKILL.md',
         'instructions': '.gemini/AGENTS.md',
@@ -49,6 +52,23 @@ HARNESS_ADAPTER_PATHS: dict[str, dict[str, str]] = {
         'skills': '.agents/skills',
     },
 }
+
+# Per-project workspace relative locations (never globally pin a project UUID in user MCP config).
+HARNESS_PROJECT_PATHS: dict[str, dict[str, str]] = {
+    'omp': {
+        'mcp': '.omp/mcp.json',
+    },
+    'agy': {
+        'mcp': '.agents/mcp_config.json',
+        'hooks': '.agents/hooks.json',
+        'recall': '.agents/skills/recall/SKILL.md',
+        'rules': '.agents/rules/maven-managed.md',
+    },
+}
+
+AGY_FLEET_LEADER_HOOK_KEY = 'maven-leader'
+AGY_LEGACY_FLEET_HOOK_KEY = 'maven-fleet'
+AGY_CONTINUITY_HOOK_KEY = 'maven'
 
 
 def sha256_text(text: str) -> str:
@@ -84,6 +104,158 @@ def _absolute_root(root_path: str | Path) -> str:
     return str(p)
 
 
+def mcp_argv(bin_path: str | Path, root_path: str | Path, project_id: str) -> list[str]:
+    """Build exact per-project stdio MCP argv: [bin_path, '--root', ABS_ROOT, 'mcp', '--project', UUID]."""
+    exe = str(bin_path).strip() if isinstance(bin_path, (str, Path)) else ''
+    if not exe or any(ch.isspace() or ord(ch) < 32 for ch in exe):
+        raise ValueError('bin_path must be a single executable path without whitespace or control characters')
+    p_exe = Path(exe)
+    if not p_exe.is_absolute() or '..' in p_exe.parts:
+        raise ValueError('bin_path must be an absolute executable path without parent traversal')
+    root_str = _absolute_root(root_path)
+    pid = _canonical_uuid(project_id)
+    return [str(p_exe), '--root', root_str, 'mcp', '--project', pid]
+
+
+def render_mcp_server(
+    bin_path: str | Path,
+    root_path: str | Path,
+    project_id: str,
+    *,
+    harness: str,
+) -> dict[str, Any]:
+    """Render a native per-project stdio MCP entry for OMP or AGY (never for global user MCP config)."""
+    if harness not in SUPPORTED_HARNESSES:
+        raise ValueError(f'Unsupported harness: {harness}')
+    argv = mcp_argv(bin_path, root_path, project_id)
+    entry: dict[str, Any] = {'command': argv[0], 'args': argv[1:]}
+    if harness == 'omp':
+        entry = {'type': 'stdio', **entry}
+    return entry
+
+
+def resolve_workspace_project(
+    cwd: str | Path | None,
+    workspaces: list[dict[str, Any]],
+    device_id: str,
+    *,
+    workspace_paths: list[str | Path] | None = None,
+    env_project_id: str | None = None,
+) -> str | None:
+    """Resolve a canonical project UUID from verified local (device_id, st_dev, st_ino) workspace bindings.
+
+    Fail-closed invariants:
+    - Never infers a project from directory basenames or picks a default project.
+    - Matches only active (`not detached`), locally owned (`device_id == local`) workspaces whose
+      canonical path on disk still matches its recorded `(device, inode)`.
+    - Returns None on unbound directories (unless a valid `env_project_id` is explicitly supplied for
+      a folderless project), on ambiguous multi-project bindings, or when `env_project_id` conflicts
+      with the bound workspace's project UUID.
+    """
+    env_pid: str | None = None
+    if env_project_id is not None and str(env_project_id).strip():
+        try:
+            env_pid = _canonical_uuid(str(env_project_id).strip())
+        except ValueError:
+            return None
+
+    if not isinstance(device_id, str) or not device_id.strip():
+        return None
+    local_dev_id = device_id.strip()
+
+    by_ino: dict[tuple[int, int], set[str]] = {}
+    for rec in workspaces or []:
+        if not isinstance(rec, dict):
+            continue
+        data = rec.get('data') if isinstance(rec.get('data'), dict) else rec
+        if not isinstance(data, dict) or data.get('detached'):
+            continue
+        if data.get('device_id') != local_dev_id:
+            continue
+        raw_pid = data.get('project_id') or rec.get('project_id')
+        try:
+            pid = _canonical_uuid(str(raw_pid))
+        except ValueError:
+            continue
+        raw_path = data.get('path')
+        dev = data.get('device')
+        ino = data.get('inode')
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path.strip()
+            or type(dev) is not int
+            or type(ino) is not int
+        ):
+            continue
+        p = Path(raw_path)
+        if not p.is_absolute() or '..' in p.parts:
+            continue
+        try:
+            resolved_p = p.resolve(strict=True)
+            if str(resolved_p) != raw_path or not resolved_p.is_dir():
+                continue
+            st = resolved_p.stat()
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) != (dev, ino):
+            continue
+        by_ino.setdefault((dev, ino), set()).add(pid)
+
+    def _match_dir(raw_dir: str | Path | None) -> tuple[str, str | None]:
+        if raw_dir is None:
+            return 'unbound', None
+        raw_s = str(raw_dir).strip()
+        if not raw_s or '\x00' in raw_s:
+            return 'unbound', None
+        cand_path = Path(raw_s)
+        if not cand_path.is_absolute() or '..' in cand_path.parts:
+            return 'unbound', None
+        try:
+            real_dir = cand_path.resolve(strict=True)
+            if not real_dir.is_dir():
+                return 'unbound', None
+        except OSError:
+            return 'unbound', None
+        for ancestor in (real_dir, *real_dir.parents):
+            try:
+                st = ancestor.stat()
+            except OSError:
+                break
+            pids = by_ino.get((st.st_dev, st.st_ino))
+            if pids:
+                if len(pids) == 1:
+                    return 'bound', next(iter(pids))
+                return 'ambiguous', None
+        return 'unbound', None
+
+    if cwd is not None and str(cwd).strip():
+        state, resolved = _match_dir(cwd)
+        if state == 'ambiguous':
+            return None
+        if state == 'bound':
+            if env_pid is not None and env_pid != resolved:
+                return None
+            return resolved
+
+    if workspace_paths:
+        matched_pids: set[str] = set()
+        for wp in workspace_paths:
+            state, resolved = _match_dir(wp)
+            if state == 'ambiguous':
+                return None
+            if state == 'bound' and resolved is not None:
+                matched_pids.add(resolved)
+        if len(matched_pids) > 1:
+            return None
+        if len(matched_pids) == 1:
+            resolved = next(iter(matched_pids))
+            if env_pid is not None and env_pid != resolved:
+                return None
+            return resolved
+
+    return env_pid
+
+
 def render_omp_extension(
     bin_path: str | Path,
     root_path: str | Path,
@@ -93,6 +265,13 @@ def render_omp_extension(
 ) -> str:
     """Render the OMP continuity/discussion extension bound to explicit executable, root, and target.
 
+    target_kind:
+    - 'project': single explicit project UUID (or MAVEN_PROJECT_ID env override).
+    - 'workspace': global per-workspace dynamic resolution via verified local `workspace.list`
+      device+inode bindings (never globally pins a project UUID; falls back to MAVEN_PROJECT_ID
+      only in unbound directories for folderless projects).
+    - 'nexus': dedicated global Nexus leader session (no project_id).
+
     Invokes `[bin_path, '--root', root_path, 'call', op]` as separate argv elements
     with no whitespace splitting and no environment command override.
     """
@@ -100,11 +279,15 @@ def render_omp_extension(
     if not exe or any(ch.isspace() for ch in exe):
         raise ValueError('bin_path must be a single executable path without whitespace')
     root_str = _absolute_root(root_path)
-    if target_kind not in ('project', 'nexus'):
-        raise ValueError("target_kind must be 'project' or 'nexus'")
+    if target_kind not in ('project', 'workspace', 'nexus'):
+        raise ValueError("target_kind must be 'project', 'workspace', or 'nexus'")
     if target_kind == 'nexus':
         if project_id is not None:
             raise ValueError('Global Nexus OMP extension must not specify project_id')
+        bound_pid = None
+    elif target_kind == 'workspace':
+        if project_id is not None:
+            raise ValueError('Workspace-scoped OMP extension must not globally pin a project_id')
         bound_pid = None
     else:
         bound_pid = _canonical_uuid(project_id) if project_id is not None else None
@@ -129,22 +312,27 @@ def render_agy_hooks(
     root_path: str | Path | None = None,
     project_id: str | None = None,
     nexus: bool = False,
+    workspace_scoped: bool = False,
     hook_key: str = 'maven',
     timeout: int = 15,
 ) -> dict[str, Any]:
-    """Render a valid AGY hooks.json entry bound to explicit runtime root and project UUID (or --nexus)."""
+    """Render a valid AGY hooks.json entry bound to explicit runtime root and project/workspace/nexus mode."""
     if not isinstance(hook_key, str) or not hook_key.strip():
         raise ValueError('hook_key must be a non-empty string')
     if type(timeout) is not int or timeout < 1 or timeout > 300:
         raise ValueError('timeout must be an integer between 1 and 300')
+    if sum(bool(flag) for flag in (nexus, workspace_scoped, project_id is not None)) > 1:
+        raise ValueError('Specify at most one of project_id, workspace_scoped=True, or nexus=True')
 
     extra_args: list[str] = []
     if nexus:
         if root_path is None:
             raise ValueError('root_path is required when nexus=True')
-        if project_id is not None:
-            raise ValueError('Do not pass project_id when nexus=True')
         extra_args = ['--root', _absolute_root(root_path), '--nexus']
+    elif workspace_scoped:
+        if root_path is None:
+            raise ValueError('root_path is required when workspace_scoped=True')
+        extra_args = ['--root', _absolute_root(root_path), '--workspace-scoped']
     elif root_path is not None or project_id is not None:
         if root_path is None or project_id is None:
             raise ValueError('Specify both root_path and project_id together when binding AGY hooks')
@@ -581,7 +769,12 @@ def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
     }
 
 
-def probe_harness_capabilities(harness: str, *, profile_root: str | Path | None = None) -> dict[str, Any]:
+def probe_harness_capabilities(
+    harness: str,
+    *,
+    profile_root: str | Path | None = None,
+    workspace_root: str | Path | None = None,
+) -> dict[str, Any]:
     """Report static adapter contract vs inspected profile state.
 
     Never claims native_build_verified=True from synthetic adapter inspection alone.
@@ -597,6 +790,10 @@ def probe_harness_capabilities(harness: str, *, profile_root: str | Path | None 
             'recall_command': 'registerCommand(/recall)_staged_non_user',
             'occupancy_reporting': 'conditional_on_context_stats_api',
             'delivery_confirmation': 'omp_transcript_verified_required',
+            'workspace_scoped_resolution': 'verified_device_inode_workspace_list',
+            'mcp_command_shape': 'maven --root ABS mcp --project UUID',
+            'project_mcp_path': HARNESS_PROJECT_PATHS['omp']['mcp'],
+            'fleet_retention_path': HARNESS_ADAPTER_PATHS['omp']['fleet_extension'],
         }
         limitations = [
             'Native OMP build verification requires live execution in a disposable OMP build; synthetic tests verify adapter contract only.',
@@ -610,6 +807,10 @@ def probe_harness_capabilities(harness: str, *, profile_root: str | Path | None 
             'recall_command': 'pre_invocation_lastUserInput_prefix_systemMessage',
             'occupancy_reporting': 'unknown_unless_reported_by_build',
             'delivery_confirmation': 'agy_transcript_verified_required',
+            'workspace_scoped_resolution': 'verified_device_inode_workspace_list',
+            'mcp_command_shape': 'maven --root ABS mcp --project UUID',
+            'project_mcp_path': HARNESS_PROJECT_PATHS['agy']['mcp'],
+            'fleet_retention_hook_key': AGY_FLEET_LEADER_HOOK_KEY,
         }
         limitations = [
             'Native AGY build verification requires live execution in a disposable AGY build; synthetic tests verify adapter contract only.',
@@ -653,6 +854,40 @@ def probe_harness_capabilities(harness: str, *, profile_root: str | Path | None 
             'instructions_present': instr_file.exists(),
         }
 
+    workspace_inspection: dict[str, Any] = {'inspected': False}
+    if workspace_root is not None:
+        ws_root = Path(workspace_root)
+        mcp_rel = HARNESS_PROJECT_PATHS[harness]['mcp']
+        mcp_file = ws_root / mcp_rel
+        mcp_valid = False
+        mcp_project_id = None
+        if mcp_file.exists() and mcp_file.is_file():
+            try:
+                doc = json.loads(mcp_file.read_text(encoding='utf-8'))
+                entry = (doc.get('mcpServers') or {}).get('maven') if isinstance(doc, dict) else None
+                args_list = entry.get('args') if isinstance(entry, dict) else None
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get('command'), str)
+                    and isinstance(args_list, list)
+                    and len(args_list) == 5
+                    and args_list[0] == '--root'
+                    and args_list[2] == 'mcp'
+                    and args_list[3] == '--project'
+                ):
+                    mcp_project_id = _canonical_uuid(args_list[4])
+                    mcp_valid = True
+            except (OSError, ValueError, json.JSONDecodeError):
+                mcp_valid = False
+        workspace_inspection = {
+            'inspected': True,
+            'workspace_root': str(ws_root),
+            'mcp_path': str(mcp_file),
+            'mcp_present': mcp_file.exists(),
+            'mcp_valid': mcp_valid,
+            'mcp_project_id': mcp_project_id,
+        }
+
     return {
         'harness': harness,
         'adapter_contract': adapter_contract,
@@ -661,6 +896,7 @@ def probe_harness_capabilities(harness: str, *, profile_root: str | Path | None 
         'verification_state': 'unverified_native_build',
         'limitations': limitations,
         'profile': profile_inspection,
+        'workspace': workspace_inspection,
     }
 
 

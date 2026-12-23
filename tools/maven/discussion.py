@@ -609,6 +609,12 @@ def _op_bindings(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     if args.get('harness'):
         query += ' AND harness = ?'
         params.append(str(args['harness']).lower())
+    if args.get('target_kind'):
+        tk = str(args['target_kind']).strip().lower()
+        if tk not in SUPPORTED_TARGET_KINDS:
+            raise ValueError("target_kind must be 'project' or 'nexus'")
+        query += ' AND target_kind = ?'
+        params.append(tk)
     if args.get('project_id'):
         query += ' AND project_id = ?'
         params.append(str(args['project_id']))

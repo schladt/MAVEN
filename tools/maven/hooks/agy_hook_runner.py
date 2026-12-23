@@ -29,6 +29,8 @@ from uuid import UUID
 
 
 PERMITTED_HOOK_OPS = frozenset({
+    'system.status',
+    'workspace.list',
     'turn.capture',
     'turn.compact',
     'memory.restore',
@@ -55,8 +57,9 @@ def _resolve_binding(
     cli_project_id: str | None,
     *,
     cli_nexus: bool = False,
+    cli_workspace_scoped: bool = False,
 ) -> tuple[Path, str, str | None] | None:
-    """Resolve explicit runtime root, target_kind, and canonical project UUID; never infer from cwd."""
+    """Resolve explicit runtime root and target mode; never infer from basenames or pick a default."""
     env_root = os.environ.get('MAVEN_ROOT', '').strip()
     arg_root = (cli_root or '').strip()
     if arg_root and env_root and Path(arg_root).expanduser().resolve() != Path(env_root).expanduser().resolve():
@@ -70,10 +73,16 @@ def _resolve_binding(
 
     env_pid = os.environ.get('MAVEN_PROJECT_ID', '').strip()
     arg_pid = (cli_project_id or '').strip()
+    if cli_nexus and cli_workspace_scoped:
+        return None
     if cli_nexus:
         if arg_pid or env_pid:
             return None
         return root, 'nexus', None
+    if cli_workspace_scoped:
+        if arg_pid:
+            return None
+        return root, 'workspace', None
 
     if arg_pid and env_pid and arg_pid != env_pid:
         return None
@@ -167,18 +176,37 @@ def process_hook_event(
     target_kind: str = 'project',
 ) -> dict[str, Any]:
     """Handle one AGY hook payload strictly through the local MAVEN service."""
+    event = str(payload.get('hookEventName') or '')
     if target_kind == 'project':
         pid = _canonical_uuid(project_id)
         if not pid:
             raise ValueError('Explicit canonical UUID project_id is required.')
+    elif target_kind == 'workspace':
+        if project_id is not None:
+            raise ValueError('Workspace-scoped mode must not pin a global project_id.')
+        from tools.maven.hooks import adapters
+
+        status = _call_service(requester, 'system.status', {})
+        device_id = str(status.get('device_id') or '')
+        ws_resp = _call_service(requester, 'workspace.list', {})
+        workspaces = list(ws_resp.get('items') or []) if isinstance(ws_resp, dict) else []
+        pid = adapters.resolve_workspace_project(
+            payload.get('cwd'),
+            workspaces,
+            device_id,
+            workspace_paths=payload.get('workspacePaths') if isinstance(payload.get('workspacePaths'), list) else None,
+            env_project_id=os.environ.get('MAVEN_PROJECT_ID'),
+        )
+        if not pid:
+            return {'decision': 'allow'} if event == 'Stop' else {}
+        target_kind = 'project'
     elif target_kind == 'nexus':
         if project_id is not None:
             raise ValueError('Global Nexus mode must not specify project_id.')
         pid = None
     else:
-        raise ValueError("target_kind must be 'project' or 'nexus'")
+        raise ValueError("target_kind must be 'project', 'workspace', or 'nexus'")
 
-    event = str(payload.get('hookEventName') or '')
     conversation_id = str(payload.get('conversationId') or '').strip()
     if not conversation_id:
         return {'decision': 'allow'} if event == 'Stop' else {}
@@ -471,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--root', default=None)
     parser.add_argument('--project-id', default=None)
     parser.add_argument('--nexus', action='store_true', default=False)
+    parser.add_argument('--workspace-scoped', action='store_true', default=False)
     options, _unknown = parser.parse_known_args(argv)
 
     raw = sys.stdin.read()
@@ -483,7 +512,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     default_out = {'decision': 'allow'} if payload.get('hookEventName') == 'Stop' else {}
-    binding = _resolve_binding(options.root, options.project_id, cli_nexus=bool(options.nexus))
+    binding = _resolve_binding(
+        options.root,
+        options.project_id,
+        cli_nexus=bool(options.nexus),
+        cli_workspace_scoped=bool(options.workspace_scoped),
+    )
     if binding is None:
         sys.stdout.write(json.dumps(default_out) + '\n')
         return 0

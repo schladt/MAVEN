@@ -1,0 +1,247 @@
+"""Focused disposable tests for tools.maven.agent stdio MCP and per-project scope enforcement."""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager, closing
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from uuid import uuid4
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from tools.maven import agent, continuity, service
+from tools.maven.runtime import Runtime
+from tools.maven.store import Store
+
+
+def _bind_workspace(rt: Runtime, project_id: str, ws_id: str, ws_dir: Path) -> None:
+    args = {
+        'project_id': project_id,
+        'id': ws_id,
+        'request_id': f'ws-{ws_id}',
+        'data': {'device_id': rt.device, 'path': str(ws_dir.resolve())},
+    }
+    preview = rt.dispatch('workspace.preview', args)['preview']
+    rt.dispatch('workspace.save', {**args, 'preview': preview}, channel='owner')
+
+
+class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.svc_dir = Path(tempfile.mkdtemp(prefix='mv-mcp-'))
+        os.chmod(self.svc_dir, 0o700)
+        self.work_base = Path(tempfile.mkdtemp(prefix='mv-ws-')).resolve()
+        os.chmod(self.work_base, 0o700)
+        self.ws_a = self.work_base / 'project-alpha'
+        self.ws_b = self.work_base / 'project-beta'
+        self.ws_unbound = self.work_base / 'unbound-dir'
+        for d in (self.ws_a, self.ws_b, self.ws_unbound):
+            d.mkdir(mode=0o700)
+
+        self.rt = Runtime(self.svc_dir)
+        self.ready = threading.Event()
+        self.srv_thread = threading.Thread(
+            target=service.serve,
+            args=(self.rt,),
+            kwargs={'ready': lambda _: self.ready.set()},
+            daemon=True,
+        )
+        self.srv_thread.start()
+        self.assertTrue(self.ready.wait(timeout=5))
+
+        self.pid_a = str(uuid4())
+        self.pid_b = str(uuid4())
+        self.pid_folderless = str(uuid4())
+        for pid, title in (
+            (self.pid_a, 'Synthetic Alpha'),
+            (self.pid_b, 'Synthetic Beta'),
+            (self.pid_folderless, 'Synthetic Folderless'),
+        ):
+            service.request(self.svc_dir, 'project.save', {
+                'project_id': pid,
+                'id': pid,
+                'data': {'title': title, 'state': 'active'},
+                'request_id': f'p-{pid[:8]}',
+            })
+        _bind_workspace(self.rt, self.pid_a, 'ws-a', self.ws_a)
+        _bind_workspace(self.rt, self.pid_b, 'ws-b', self.ws_b)
+
+        # Seed distinct turns into Alpha and Beta for continuity/recall linkage checks.
+        with closing(Store(self.svc_dir)) as st:
+            continuity.handle(st, 'turn.append', {
+                'project_id': self.pid_a,
+                'harness': 'omp',
+                'harness_session_id': 's-alpha',
+                'role': 'owner',
+                'content': 'Alpha milestone: keep sqlite WAL enabled locally.',
+                'created_at': '2026-12-22T01:00:00Z',
+            })
+            continuity.handle(st, 'turn.append', {
+                'project_id': self.pid_b,
+                'harness': 'agy',
+                'harness_session_id': 's-beta',
+                'role': 'owner',
+                'content': 'Beta secret marker: isolate beta metrics only.',
+                'created_at': '2026-12-22T02:00:00Z',
+            })
+
+    def tearDown(self) -> None:
+        self.rt.stop.set()
+        self.srv_thread.join(timeout=3)
+        shutil.rmtree(self.svc_dir, ignore_errors=True)
+        shutil.rmtree(self.work_base, ignore_errors=True)
+
+    @asynccontextmanager
+    async def _connect_mcp(self, project_id: str, *, cwd: Path, extra_env: dict[str, str] | None = None):
+        repo_root = str(Path(__file__).resolve().parents[1])
+        env = {k: v for k, v in os.environ.items() if k not in ('MAVEN_PROJECT_ID', 'MAVEN_ROOT')}
+        inherited = [p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p]
+        if repo_root not in inherited:
+            inherited.insert(0, repo_root)
+        env['PYTHONPATH'] = os.pathsep.join(inherited)
+        if extra_env:
+            env.update(extra_env)
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=['-B', '-m', 'tools.maven.cli', '--root', str(self.svc_dir), 'mcp', '--project', project_id],
+            env=env,
+            cwd=str(cwd),
+        )
+        async with stdio_client(params) as (rx, tx), ClientSession(rx, tx) as client:
+            await client.initialize()
+            yield client
+
+    async def _call(self, client: ClientSession, name: str, args: dict | None = None) -> dict:
+        res = await client.call_tool(name, args or {})
+        self.assertFalse(res.is_error, (name, res.content))
+        self.assertIsNotNone(res.structured_content, (name, 'expected MCP structuredContent'))
+        self.assertEqual(res.structured_content, json.loads(res.content[0].text))
+        return res.structured_content
+
+    async def test_stdio_mcp_end_to_end_tasks_propose_continuity_and_single_project_recall(self) -> None:
+        async with self._connect_mcp(self.pid_a, cwd=self.ws_a) as client:
+            tool_names = {t.name for t in (await client.list_tools()).tools}
+            self.assertTrue({
+                'maven_project_scope',
+                'maven_tasks',
+                'maven_search',
+                'maven_save_task',
+                'maven_propose',
+                'maven_receipt',
+                'maven_continuity_status',
+                'maven_recall',
+            } <= tool_names)
+
+            scope = await self._call(client, 'maven_project_scope')
+            self.assertEqual(scope['project_id'], self.pid_a)
+            self.assertEqual(scope['scope'], 'project_only')
+            self.assertTrue(scope['workspace_bound'])
+
+            saved = await self._call(client, 'maven_save_task', {
+                'id': 'task-a1',
+                'data': {'title': 'Verify local MCP task flow'},
+                'request_id': 'req-task-a1',
+            })
+            self.assertEqual(saved['id'], 'task-a1')
+
+            receipt = await self._call(client, 'maven_receipt', {'request_id': 'req-task-a1'})
+            self.assertEqual(receipt['status'], 'saved_here')
+
+            prop1 = await self._call(client, 'maven_propose', {
+                'id': 'know-a1',
+                'title': 'Local MCP design',
+                'body': 'Initial proposal body.',
+                'request_id': 'req-prop-1',
+            })
+            prop2 = await self._call(client, 'maven_propose', {
+                'id': 'know-a1',
+                'title': 'Local MCP design v2',
+                'body': 'Updated proposal body.',
+                'request_id': 'req-prop-2',
+                'expected': prop1['revision'],
+            })
+            self.assertNotEqual(prop1['revision'], prop2['revision'])
+
+            search = await self._call(client, 'maven_search', {'query': 'Updated proposal'})
+            self.assertEqual([i['id'] for i in search['items']], ['know-a1'])
+
+            st = await self._call(client, 'maven_continuity_status')
+            self.assertEqual(st['project_id'], self.pid_a)
+            self.assertEqual(st['captured_turn_count'], 1)
+
+            recalled = await self._call(client, 'maven_recall', {
+                'command': '/recall WAL',
+                'harness': 'omp',
+                'harness_session_id': 'mcp-s1',
+                'current_tokens': 1000,
+            })
+            self.assertEqual(recalled['source_project_id'], self.pid_a)
+            self.assertIn('keep sqlite WAL enabled locally', recalled['rendered_context'])
+            self.assertNotIn('Beta secret marker', recalled['rendered_context'])
+            self.assertFalse(recalled['confirmed_loaded'])
+
+            # Attempting cross-project recall via --project inside MCP MUST fail!
+            cross = await client.call_tool('maven_recall', {
+                'command': f'/recall --project {self.pid_b}',
+                'harness': 'omp',
+                'harness_session_id': 'mcp-s1',
+            })
+            self.assertTrue(cross.is_error)
+
+    async def test_per_project_isolation_and_folderless_project_support(self) -> None:
+        # Project B in ws_b sees ONLY Beta records and turns.
+        async with self._connect_mcp(self.pid_b, cwd=self.ws_b) as client_b:
+            scope_b = await self._call(client_b, 'maven_project_scope')
+            self.assertEqual(scope_b['project_id'], self.pid_b)
+            self.assertTrue(scope_b['workspace_bound'])
+            recalled_b = await self._call(client_b, 'maven_recall', {
+                'command': '/recall',
+                'current_tokens': 1000,
+            })
+            self.assertIn('Beta secret marker', recalled_b['rendered_context'])
+            self.assertNotIn('keep sqlite WAL enabled', recalled_b['rendered_context'])
+
+        # Folderless project works from an unbound directory.
+        async with self._connect_mcp(self.pid_folderless, cwd=self.ws_unbound) as client_fl:
+            scope_fl = await self._call(client_fl, 'maven_project_scope')
+            self.assertEqual(scope_fl['project_id'], self.pid_folderless)
+            self.assertFalse(scope_fl['workspace_bound'])
+
+    def test_cross_project_workspace_and_env_mismatch_refused_at_startup(self) -> None:
+        orig_cwd = os.getcwd()
+        try:
+            # Launching Project A's MCP server while cwd is inside Project B's bound workspace MUST fail!
+            os.chdir(self.ws_b)
+            with self.assertRaisesRegex(ValueError, 'bound to a different project'):
+                agent.server(self.svc_dir, self.pid_a)
+
+            # Launching Project A's MCP server with conflicting MAVEN_PROJECT_ID MUST fail!
+            os.chdir(self.ws_a)
+            old_env = os.environ.get('MAVEN_PROJECT_ID')
+            os.environ['MAVEN_PROJECT_ID'] = self.pid_b
+            try:
+                with self.assertRaisesRegex(ValueError, 'MAVEN_PROJECT_ID conflicts'):
+                    agent.server(self.svc_dir, self.pid_a)
+            finally:
+                if old_env is None:
+                    os.environ.pop('MAVEN_PROJECT_ID', None)
+                else:
+                    os.environ['MAVEN_PROJECT_ID'] = old_env
+
+            # Launching for a model-restricted project fails fast.
+            with closing(Store(self.svc_dir)) as st:
+                st.restrict('project', self.pid_folderless, destinations=['model'])
+            os.chdir(self.ws_unbound)
+            with self.assertRaisesRegex(ValueError, 'Project unavailable'):
+                agent.server(self.svc_dir, self.pid_folderless)
+        finally:
+            os.chdir(orig_cwd)
+
+
+if __name__ == '__main__':
+    unittest.main()

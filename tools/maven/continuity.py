@@ -2648,19 +2648,20 @@ def _op_memory_capabilities(store: Any, args: dict[str, Any]) -> dict[str, Any]:
 
     harness = args.get('harness')
     profile_root = args.get('profile_root')
+    workspace_root = args.get('workspace_root')
     if harness:
         return {
             'device_id': store.device_id,
             'capabilities': {
                 str(harness).lower(): adapters.probe_harness_capabilities(
-                    str(harness).lower(), profile_root=profile_root
+                    str(harness).lower(), profile_root=profile_root, workspace_root=workspace_root
                 )
             },
         }
     return {
         'device_id': store.device_id,
         'capabilities': {
-            h: adapters.probe_harness_capabilities(h, profile_root=profile_root)
+            h: adapters.probe_harness_capabilities(h, profile_root=profile_root, workspace_root=workspace_root)
             for h in adapters.SUPPORTED_HARNESSES
         },
     }

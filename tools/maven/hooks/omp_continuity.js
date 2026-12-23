@@ -1,11 +1,14 @@
 // MAVEN OMP native continuity & G7 discussion extension (template).
-// Rendered with an explicit executable, runtime root, target kind ('project' | 'nexus'),
+// Rendered with an explicit executable, runtime root, target kind ('project' | 'workspace' | 'nexus'),
 // and canonical project UUID (when target_kind === 'project').
 // Calls `maven --root PATH call OP` (which routes through tools.maven.service.request).
-// Never uses shell interpolation, whitespace splitting, env command override, or cwd inference.
+// Never uses shell interpolation, whitespace splitting, env command override, or basename inference.
+// In 'workspace' mode, resolves project scope dynamically from verified local (device_id, dev, ino)
+// workspace.list bindings without globally pinning a single project UUID.
 // Never caches rendered context bodies across turns; holds proof markers/digests only.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 
 const BIN = __MAVEN_BIN__;
 const ROOT = __MAVEN_ROOT__;
@@ -15,6 +18,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const DELIVERY_MARKER_RE = /delivery_id=([A-Za-z0-9._:-]+)/g;
 
 const PERMITTED_OPS = new Set([
+  'system.status',
+  'workspace.list',
   'turn.capture',
   'turn.compact',
   'memory.restore',
@@ -25,7 +30,7 @@ const PERMITTED_OPS = new Set([
   'discussion.received',
 ]);
 
-function resolveProjectId() {
+function resolveExplicitProjectId() {
   if (TARGET_KIND === 'nexus') return null;
   const envId = typeof process.env.MAVEN_PROJECT_ID === 'string' ? process.env.MAVEN_PROJECT_ID.trim() : '';
   const boundId = typeof BOUND_PROJECT_ID === 'string' ? BOUND_PROJECT_ID.trim() : '';
@@ -37,7 +42,8 @@ function resolveProjectId() {
 function hasValidBinding() {
   if (typeof BIN !== 'string' || !BIN.length || typeof ROOT !== 'string' || !ROOT.length) return false;
   if (TARGET_KIND === 'nexus') return BOUND_PROJECT_ID === null;
-  if (TARGET_KIND === 'project') return resolveProjectId() !== null;
+  if (TARGET_KIND === 'workspace') return BOUND_PROJECT_ID === null;
+  if (TARGET_KIND === 'project') return resolveExplicitProjectId() !== null;
   return false;
 }
 
@@ -157,6 +163,70 @@ function scanNexusTranscriptMarkers(transcriptPath) {
   return markers;
 }
 
+// Resolve project UUID strictly from verified local (device_id, dev, ino) workspace.list bindings.
+// Never infers from basenames or picks a default project.
+async function resolveWorkspaceProjectId(cwd) {
+  const rawEnv = typeof process.env.MAVEN_PROJECT_ID === 'string' ? process.env.MAVEN_PROJECT_ID.trim() : '';
+  let envPid = null;
+  if (rawEnv) {
+    if (!UUID_RE.test(rawEnv)) return null;
+    envPid = rawEnv;
+  }
+
+  const stRes = await runOp('system.status', {});
+  const deviceId = stRes.ok && typeof stRes.data?.device_id === 'string' ? stRes.data.device_id : null;
+  if (!deviceId) return null;
+
+  const wsRes = await runOp('workspace.list', {});
+  const items = wsRes.ok && Array.isArray(wsRes.data?.items) ? wsRes.data.items : [];
+  const byIno = new Map();
+  for (const rec of items) {
+    const data = rec?.data && typeof rec.data === 'object' ? rec.data : rec;
+    if (!data || data.detached || data.device_id !== deviceId) continue;
+    const pid = typeof data.project_id === 'string' ? data.project_id : rec?.project_id;
+    if (typeof pid !== 'string' || !UUID_RE.test(pid)) continue;
+    if (typeof data.path !== 'string' || !path.isAbsolute(data.path)) continue;
+    if (!Number.isSafeInteger(data.device) || !Number.isSafeInteger(data.inode)) continue;
+    try {
+      const realP = fs.realpathSync(data.path);
+      if (realP !== data.path) continue;
+      const st = fs.statSync(realP);
+      if (!st.isDirectory() || st.dev !== data.device || st.ino !== data.inode) continue;
+      const key = `${st.dev}:${st.ino}`;
+      const set = byIno.get(key) || new Set();
+      set.add(pid);
+      byIno.set(key, set);
+    } catch {
+      continue;
+    }
+  }
+
+  if (typeof cwd === 'string' && cwd.trim() && path.isAbsolute(cwd)) {
+    try {
+      let cur = fs.realpathSync(cwd);
+      const st0 = fs.statSync(cur);
+      if (st0.isDirectory()) {
+        while (true) {
+          const st = fs.statSync(cur);
+          const pids = byIno.get(`${st.dev}:${st.ino}`);
+          if (pids && pids.size) {
+            if (pids.size !== 1) return null;
+            const resolved = [...pids][0];
+            if (envPid && envPid !== resolved) return null;
+            return resolved;
+          }
+          const parent = path.dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      }
+    } catch {
+      // Unreadable or non-existent cwd cannot match a bound workspace.
+    }
+  }
+  return envPid;
+}
+
 export default function mavenContinuity(pi) {
   if (!hasValidBinding()) return;
 
@@ -165,13 +235,21 @@ export default function mavenContinuity(pi) {
   const pendingDeliveries = new Map();
   const pendingDiscussions = new Map();
 
-  function sessionInfo(ctx) {
-    const project_id = resolveProjectId();
+  async function sessionInfo(ctx) {
     const harness_session_id = ctx.sessionManager?.getSessionId?.();
-    if (TARGET_KIND === 'project' && !project_id) return null;
     if (typeof harness_session_id !== 'string' || !harness_session_id) return null;
+    let project_id = null;
+    let effective_target = TARGET_KIND;
+    if (TARGET_KIND === 'workspace') {
+      project_id = await resolveWorkspaceProjectId(ctx.cwd);
+      if (!project_id) return null;
+      effective_target = 'project';
+    } else if (TARGET_KIND === 'project') {
+      project_id = resolveExplicitProjectId();
+      if (!project_id) return null;
+    }
     return {
-      target_kind: TARGET_KIND,
+      target_kind: effective_target,
       project_id,
       harness: 'omp',
       harness_session_id,
@@ -205,7 +283,7 @@ export default function mavenContinuity(pi) {
   }
 
   pi.on('session_start', async (_event, ctx) => {
-    const info = sessionInfo(ctx);
+    const info = await sessionInfo(ctx);
     if (!info || !info.project_id) return;
     const st = await runOp('memory.status', {
       project_id: info.project_id,
@@ -221,7 +299,7 @@ export default function mavenContinuity(pi) {
 
   pi.on('before_agent_start', async (event, ctx) => {
     if (event.reason === 'revive') return;
-    const info = sessionInfo(ctx);
+    const info = await sessionInfo(ctx);
     if (!info) return;
     const blocks = [];
 
@@ -320,7 +398,7 @@ export default function mavenContinuity(pi) {
   });
 
   pi.on('agent_end', async (_event, ctx) => {
-    const info = sessionInfo(ctx);
+    const info = await sessionInfo(ctx);
     if (!info) return;
     const pending = pendingDeliveries.get(info.harness_session_id) || [];
     pendingDeliveries.delete(info.harness_session_id);
@@ -381,7 +459,7 @@ export default function mavenContinuity(pi) {
   });
 
   pi.on('session_before_compact', async (event, ctx) => {
-    const info = sessionInfo(ctx);
+    const info = await sessionInfo(ctx);
     if (!info || !info.project_id) return;
     const stats = await getContextStats(ctx, pi);
     if (info.transcript_path) {
@@ -415,9 +493,9 @@ export default function mavenContinuity(pi) {
   pi.registerCommand('recall', {
     description: 'Expand MAVEN project historical context (+30% default reserve-aware)',
     async handler(args, ctx) {
-      const info = sessionInfo(ctx);
+      const info = await sessionInfo(ctx);
       if (!info || !info.project_id) {
-        ctx.ui?.notify?.('MAVEN /recall requires explicit canonical MAVEN_PROJECT_ID binding.', 'warning');
+        ctx.ui?.notify?.('MAVEN /recall requires a bound project workspace or explicit canonical MAVEN_PROJECT_ID.', 'warning');
         return;
       }
       const cmd = `/recall ${args || ''}`.trim();
@@ -444,7 +522,7 @@ export default function mavenContinuity(pi) {
   pi.registerCommand('discuss-pull', {
     description: 'Check pending UI discussion handoffs for this verified session',
     async handler(_args, ctx) {
-      const info = sessionInfo(ctx);
+      const info = await sessionInfo(ctx);
       if (!info) {
         ctx.ui?.notify?.('MAVEN /discuss-pull requires explicit session binding.', 'warning');
         return;
@@ -459,9 +537,9 @@ export default function mavenContinuity(pi) {
   pi.registerCommand('memory-status', {
     description: 'Inspect MAVEN continuity capture, sync, and delivery status',
     async handler(_args, ctx) {
-      const info = sessionInfo(ctx);
+      const info = await sessionInfo(ctx);
       if (!info || !info.project_id) {
-        ctx.ui?.notify?.('MAVEN memory status requires explicit MAVEN_PROJECT_ID binding.', 'warning');
+        ctx.ui?.notify?.('MAVEN memory status requires a bound project workspace or explicit MAVEN_PROJECT_ID.', 'warning');
         return;
       }
       const res = await runOp('memory.status', {
