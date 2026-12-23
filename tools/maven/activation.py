@@ -15,15 +15,23 @@ from .peer_revision import canonical, digest, identifier, revision_id
 _CONSOLE = {'activation.status', 'activation.preview', 'activation.advance', 'activation.stop'}
 _NETWORK = {'network', 'converged', 'provider', 'active'}
 _PAIR = {'peer.identity', 'peer.preview', 'peer.admit'}
-_DIRECT = {'peer.configure', 'peer.sync', 'peer.listen', 'peer.disable', 'peer.object.pull', 'peer.object.serve'}
+_DIRECT = {'peer.configure', 'peer.sync', 'peer.listen', 'peer.disable', 'peer.object.pull', 'peer.object.serve',
+           'peer.herdr.preview', 'peer.herdr.configure'}
 _BACKUP = {'recovery.backup.create', 'recovery.backup.verify', 'recovery.backup.list'}
 _LOCAL = {f'{kind}.{action}' for kind in portfolio.KINDS for action in ('get', 'list', 'history', 'save')} | {
     'workspace.preview', 'task.move', 'activity.undo', 'knowledge.search', 'operation.lookup',
+    'local_cutover.status', 'local_cutover.review', 'local_cutover.apply', 'local_cutover.holds',
     'changes.read', 'view.snapshot', 'agent.tasks', 'agent.search', 'agent.task', 'agent.propose',
     'memory.restore', 'memory.recall', 'memory.confirm_delivery', 'memory.status', 'memory.list',
     'memory.capabilities', 'turn.capture', 'turn.compact', 'turn.list', 'turn.lineage', 'turn.workstreams',
     'ui.state.get', 'ui.state.save', 'ui.context.resolve', 'ui.templates.info',
-    'inventory.asset.list', 'inventory.project.view', 'inventory.health', 'inventory.global.view',
+    'inventory.asset.list', 'inventory.project.view', 'inventory.health', 'inventory.global.view', 'inventory.conflict.list',
+    'machine.status', 'machine.list', 'machine.health', 'machine.diagnose', 'machine.policy', 'machine.rollout.status',
+    'workforce.list', 'skill.list', 'rule.list', 'recovery.authority.status', 'recovery.protection.check',
+    'inbox.preview', 'ui.discuss.preview', 'discussion.pending', 'discussion.received',
+    'local_binding.capabilities', 'local_binding.plan', 'local_binding.readiness', 'local_binding.backups',
+    'local_binding.prepare', 'local_binding.revert', 'calendar_adapter.capabilities', 'calendar_adapter.sources',
+    'mail_adapter.capabilities', 'mail_adapter.binding_list', 'mail_adapter.binding_get', 'mail_adapter.readiness',
     'inbox.list', 'inbox.get', 'inbox.history', 'inbox.rule_list', 'collect.status',
     'vault.source_list', 'vault.gaps', 'vault.search', 'vault.recent',
     'planning.today', 'planning.week', 'planning.capacity', 'calendar.list', 'calendar.freshness',

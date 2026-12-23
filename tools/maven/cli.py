@@ -177,6 +177,13 @@ def main(argv=None):
     ticket.add_argument('--scope', choices=('ui.read', 'ui.read_write', 'ui.companion'), default='ui.read_write')
     ticket.add_argument('--project')
     commands.add_parser('status', help='Check local runtime identity and capabilities')
+    herdr = commands.add_parser('herdr', help='Manage the native Nexus and project companion overlay')
+    herdr.add_argument('action', choices=('status', 'install', 'upgrade', 'restore', 'uninstall'))
+    herdr.add_argument('--home', type=Path, help='Herdr app configuration directory')
+    herdr.add_argument('--project', help='Pin the companion to a project during installation')
+    herdr.add_argument('--backup-id', help='Specific overlay backup to restore')
+    herdr.add_argument('--dry-run', action='store_true')
+    herdr.add_argument('--verify', action='store_true', help='Verify installed assets with Herdr')
     stage = commands.add_parser('stage', help='Render isolated Herdr and harness files for review. Never install.')
     binding = stage.add_mutually_exclusive_group(required=True)
     binding.add_argument('--project', help='Pin both harnesses and companion to a project UUID')
@@ -195,6 +202,25 @@ def main(argv=None):
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, lambda *_: runtime.stop.set())
             serve(runtime, approve=review, ui=options.ui, ready=emit)
+        elif options.command == 'herdr':
+            from . import herdr_install as overlay
+            action = options.action
+            installing = action in ('install', 'upgrade')
+            if (options.project or options.verify) and not installing:
+                raise ValueError('Use --project and --verify only for install or upgrade.')
+            if options.backup_id and action != 'restore':
+                raise ValueError('Use --backup-id only with restore.')
+            if installing:
+                run = overlay.install_overlay if action == 'install' else overlay.upgrade_overlay
+                result = run(root, Path(sys.executable).with_name('maven'), options.home,
+                             project=options.project, dry_run=options.dry_run, verify=options.verify)
+            elif action == 'restore':
+                result = overlay.restore_overlay(options.home, backup_id=options.backup_id, dry_run=options.dry_run)
+            elif action == 'uninstall':
+                result = overlay.uninstall_overlay(options.home, dry_run=options.dry_run)
+            else:
+                result = overlay.status(options.home)
+            emit(result)
         elif options.command == 'stage':
             emit(_stage(root, options.project, options.destination, options.helper))
         elif options.command == 'call':

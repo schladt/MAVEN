@@ -7,6 +7,7 @@ import { exec, home } from "herdr";
 import { WebSocket } from "websocket";
 
 export const PROTOCOL_VERSION = "maven-ui/1";
+const DEFAULT_RPC_TIMEOUT_MS = 25000;
 
 function constantTimeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length || a.length === 0) {
@@ -75,6 +76,9 @@ export class MavenClient {
     this.helperBin = options.helperBin || "maven";
     this.scope = options.scope || "ui.read_write";
     this.boundProjectId = options.projectId ?? null;
+    this.rpcTimeoutMs = Number.isInteger(options.rpcTimeoutMs) && options.rpcTimeoutMs > 0
+      ? options.rpcTimeoutMs
+      : DEFAULT_RPC_TIMEOUT_MS;
     this.onState = options.onState || (() => {});
     this.onEvent = options.onEvent || (() => {});
 
@@ -83,6 +87,12 @@ export class MavenClient {
     this.instanceId = null;
     this.sessionId = null;
     this.sequence = 0;
+    this.connectedAt = null;
+    this.lastSyncAt = null;
+    this.lastLatencyMs = null;
+    this.lastFrameBytes = 0;
+    this.ticketFetchCount = 0;
+    this.reconnectAttempts = 0;
 
     this._ws = null;
     this._nextMsgId = 1;
@@ -95,17 +105,32 @@ export class MavenClient {
     return this.status === "connected" && this._ws !== null;
   }
 
-  _setStatus(status, error = null) {
-    this.status = status;
-    this.lastError = error;
+  inFlight() {
+    return this._pending.size;
+  }
+
+  _emitState() {
     this.onState({
       status: this.status,
       error: this.lastError,
       instanceId: this.instanceId,
       sessionId: this.sessionId,
       sequence: this.sequence,
+      inFlight: this._pending.size,
+      connectedAt: this.connectedAt,
+      lastSyncAt: this.lastSyncAt,
+      lastLatencyMs: this.lastLatencyMs,
+      lastFrameBytes: this.lastFrameBytes,
+      ticketFetchCount: this.ticketFetchCount,
+      reconnectAttempts: this.reconnectAttempts,
       ownerProof: false,
     });
+  }
+
+  _setStatus(status, error = null) {
+    this.status = status;
+    this.lastError = error;
+    this._emitState();
   }
 
   _dropConnection(reason = "Disconnected") {
@@ -115,7 +140,9 @@ export class MavenClient {
     // Never replay dropped input: reject all in-flight requests cleanly.
     const pending = [...this._pending.values()];
     this._pending.clear();
-    for (const p of pending) p.reject(new Error(reason));
+    for (const p of pending) {
+      p.reject(new Error(reason));
+    }
     if (ws) ws.close().catch(() => {});
   }
 
@@ -127,6 +154,7 @@ export class MavenClient {
       args.push("--scope", this.scope);
     }
     const res = await exec(this.helperBin, args, { timeout: 10000 });
+    this.ticketFetchCount += 1;
     if (res.code !== 0) {
       throw new Error((res.stderr || res.stdout || "ui-ticket helper failed").trim());
     }
@@ -142,6 +170,7 @@ export class MavenClient {
   async connect(projections = []) {
     if (this._closed || this._connecting || this.isConnected()) return;
     this._connecting = true;
+    this.reconnectAttempts += 1;
     this._setStatus("connecting", null);
 
     let ws = null;
@@ -193,6 +222,9 @@ export class MavenClient {
       this.instanceId = ticket.instance_id;
       this.sessionId = okMsg.session_id;
       this.sequence = typeof okMsg.sequence === "number" ? okMsg.sequence : 0;
+      this.connectedAt = Date.now();
+      this.lastSyncAt = this.connectedAt;
+      this.reconnectAttempts = 0;
       this._connecting = false;
       this._setStatus("connected", null);
 
@@ -209,22 +241,36 @@ export class MavenClient {
     }
   }
 
+  async forceReconnect(projections = []) {
+    if (this._closed) return;
+    this._dropConnection("Manual reconnect");
+    this._connecting = false;
+    this._setStatus("disconnected", null);
+    await this.connect(projections);
+  }
+
   async _readLoop(ws) {
     try {
       while (!this._closed && this._ws === ws) {
         const raw = await ws.read();
         if (typeof raw !== "string") throw new Error("Unexpected binary frame");
+        this.lastFrameBytes = raw.length;
         const msg = JSON.parse(raw);
         if (msg.type === "res" || msg.type === "pong") {
           const entry = this._pending.get(msg.id);
           if (entry) {
             this._pending.delete(msg.id);
+            this.lastLatencyMs = Math.max(0, Date.now() - entry.startedAt);
+            this.lastSyncAt = Date.now();
+            if (typeof msg.sequence === "number") this.sequence = Math.max(this.sequence, msg.sequence);
             if (msg.type === "pong") entry.resolve(msg);
             else if (msg.ok) entry.resolve(msg.result);
             else entry.reject(new Error(msg.error?.message || msg.error?.code || "Operation rejected"));
+            this._emitState();
           }
         } else if (msg.type === "event") {
           if (typeof msg.sequence === "number") this.sequence = Math.max(this.sequence, msg.sequence);
+          this.lastSyncAt = Date.now();
           this.onEvent(msg);
         }
       }
@@ -237,17 +283,36 @@ export class MavenClient {
     }
   }
 
+  expirePending(now = Date.now()) {
+    const expired = [];
+    for (const [id, entry] of this._pending.entries()) {
+      if (entry.deadlineAt <= now) expired.push([id, entry]);
+    }
+    if (!expired.length) return 0;
+    for (const [id, entry] of expired) {
+      if (this._pending.delete(id)) {
+        entry.reject(new Error(`Request timed out after ${this.rpcTimeoutMs}ms`));
+      }
+    }
+    this._emitState();
+    return expired.length;
+  }
+
   async _rpc(inner) {
     if (!this.isConnected()) throw new Error("Not connected to local MAVEN runtime");
     const id = `m-${this._nextMsgId++}`;
     const message = { ...inner, id };
+    const startedAt = Date.now();
+    const deadlineAt = startedAt + this.rpcTimeoutMs;
     const promise = new Promise((resolve, reject) => {
-      this._pending.set(id, { resolve, reject });
+      this._pending.set(id, { resolve, reject, startedAt, deadlineAt });
     });
+    this._emitState();
     try {
       await this._ws.write(JSON.stringify(message));
     } catch (err) {
       this._pending.delete(id);
+      this._emitState();
       throw err;
     }
     return promise;

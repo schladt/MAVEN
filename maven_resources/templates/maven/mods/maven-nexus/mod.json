@@ -46,6 +46,36 @@
       "command": "maven-nexus.activity-projects",
       "group": "MAVEN",
       "words": "projects tasks backlog"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Knowledge & Inventory",
+      "command": "maven-nexus.activity-knowledge",
+      "group": "MAVEN",
+      "words": "knowledge files inventory assets"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Machines & Transport",
+      "command": "maven-nexus.activity-machines",
+      "group": "MAVEN",
+      "words": "machines peers transport sync health"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Activity & Undo",
+      "command": "maven-nexus.activity-activity",
+      "group": "MAVEN",
+      "words": "activity history changes undo audit"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Settings",
+      "command": "maven-nexus.activity-settings",
+      "group": "MAVEN",
+      "words": "settings preferences profile capabilities"
+    },
+    {
+      "title": "MAVEN // NEXUS: Reconnect runtime",
+      "command": "maven-nexus.reconnect",
+      "group": "MAVEN",
+      "words": "reconnect socket runtime link"
     }
   ]
 }

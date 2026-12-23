@@ -997,7 +997,7 @@ def _install(args, handoff=None):
                 packaged_inputs = {**_checkout_files(package_source), **_packaging_inputs(package_source)}
                 if packaged_inputs != runtime_intent[1]['inputs']:
                     raise ValueError('Package inputs changed after the original installation intent; restore them before retrying.')
-                package = str(package_source) + '[ui,mcp]'
+                package = str(package_source) + '[cloud,ui,mcp]'
                 _install_command([str(python), '-I', '-m', 'pip', 'install', '--upgrade', package])
                 _verify_wheel_launcher(home)
                 record_package_inputs(home, package_source)

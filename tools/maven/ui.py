@@ -31,17 +31,35 @@ READ_OPS = frozenset({
     "view.snapshot",
     "project.list",
     "project.get",
+    "project.history",
+    "container.list",
+    "container.get",
+    "container.history",
     "task.list",
     "task.get",
     "task.history",
+    "knowledge.list",
+    "knowledge.get",
+    "knowledge.history",
+    "knowledge.search",
+    "workspace.list",
+    "workspace.get",
+    "workspace.history",
     "focus.list",
     "focus.get",
+    "focus.history",
     "changes.read",
     "operation.lookup",
+    "activity.undo",
     "system.status",
-    "knowledge.search",
+    "peer.status",
     "peer.conflicts",
     "machine.status",
+    "machine.list",
+    "machine.health",
+    "machine.diagnose",
+    "machine.policy",
+    "machine.rollout.status",
     "workforce.list",
     "calendar.list",
     "calendar.freshness",
@@ -53,6 +71,7 @@ READ_OPS = frozenset({
     "inbox.get",
     "inbox.history",
     "inbox.preview",
+    "inbox.reverse_preview",
     "inbox.rule_list",
     "planning.today",
     "planning.week",
@@ -61,8 +80,34 @@ READ_OPS = frozenset({
     "inventory.project.view",
     "inventory.health",
     "inventory.global.view",
+    "inventory.conflict.list",
+    "local_binding.capabilities",
+    "local_binding.readiness",
+    "calendar_adapter.capabilities",
+    "calendar_adapter.sources",
+    "mail_adapter.capabilities",
+    "mail_adapter.readiness",
     "skill.list",
     "rule.list",
+    "vault.source_list",
+    "vault.gaps",
+    "collect.status",
+    "recovery.authority.status",
+    "recovery.protection.check",
+    "recovery.backup.list",
+    "secret.os_store.status",
+    "secret.config.get",
+    "local_binding.capabilities",
+    "local_binding.readiness",
+    "calendar_adapter.capabilities",
+    "calendar_adapter.sources",
+    "mail_adapter.capabilities",
+    "mail_adapter.readiness",
+    "effect.list",
+    "job.list",
+    "job.exceptions",
+    "turn.workstreams",
+    "memory.capabilities",
     "ui.state.get",
     "ui.context.resolve",
     "ui.discuss.preview",
@@ -74,6 +119,7 @@ READ_OPS = frozenset({
 # only verified native receipt paths calling ui.handle(store, ...) may set it.
 WRITE_OPS = frozenset({
     "project.save",
+    "container.save",
     "task.save",
     "knowledge.save",
     "focus.save",
@@ -85,9 +131,76 @@ WRITE_OPS = frozenset({
 })
 COMPANION_FORBIDDEN_WRITE_OPS = frozenset({
     "project.save",
+    "container.save",
     "inbox.open",
     "inbox.decide",
     "inbox.analyze_request",
+})
+COMPANION_FORBIDDEN_READ_OPS = frozenset({
+    "inventory.global.view",
+    "inbox.list",
+    "inbox.get",
+    "inbox.history",
+    "inbox.preview",
+    "inbox.reverse_preview",
+    "inbox.rule_list",
+    "calendar.list",
+    "calendar.freshness",
+    "calendar.availability",
+    "calendar.source.list",
+    "calendar.conflicts",
+    "calendar.why_busy",
+    "planning.today",
+    "planning.week",
+    "planning.capacity",
+    "machine.list",
+    "machine.health",
+    "machine.diagnose",
+    "machine.policy",
+    "machine.rollout.status",
+    "peer.status",
+    "vault.source_list",
+    "vault.gaps",
+    "collect.status",
+    "recovery.authority.status",
+    "recovery.protection.check",
+    "recovery.backup.list",
+    "secret.os_store.status",
+    "secret.config.get",
+    "local_binding.capabilities",
+    "local_binding.readiness",
+    "calendar_adapter.capabilities",
+    "calendar_adapter.sources",
+    "mail_adapter.capabilities",
+    "mail_adapter.readiness",
+    "effect.list",
+    "job.list",
+    "job.exceptions",
+})
+COMPANION_PROJECT_SCOPED_OPS = frozenset({
+    "project.get",
+    "project.history",
+    "task.list",
+    "task.get",
+    "task.history",
+    "knowledge.list",
+    "knowledge.get",
+    "knowledge.history",
+    "knowledge.search",
+    "workspace.list",
+    "workspace.get",
+    "workspace.history",
+    "focus.list",
+    "focus.get",
+    "focus.history",
+    "view.snapshot",
+    "inventory.asset.list",
+    "inventory.project.view",
+    "inventory.health",
+    "inventory.conflict.list",
+    "peer.conflicts",
+    "workforce.list",
+    "activity.undo",
 })
 ALLOWED_OPS = READ_OPS | WRITE_OPS
 
@@ -104,14 +217,23 @@ VALID_PROJECTIONS = frozenset({
 
 KIND_TO_PROJECTION = {
     "project": "projects",
+    "container": "projects",
+    "knowledge": "projects",
+    "workspace": "projects",
     "task": "tasks",
     "assignment": "workers",
     "inbox": "inbox",
+    "inbox_row": "inbox",
     "message": "inbox",
     "calendar": "calendar",
     "event": "calendar",
     "focus": "plan",
     "plan": "plan",
+    "inventory.asset": "health",
+    "inventory.location": "health",
+    "inventory.conflict": "health",
+    "inventory.sync_rule": "health",
+    "machine_sample": "health",
 }
 
 FORBIDDEN_STATE_KEYS = frozenset({
@@ -986,11 +1108,17 @@ class _UIHub:
         self._store_seq: int = 0
         self._policy_epoch: int = 0
 
-    def _read_policy_epoch(self) -> int:
-        """Read live Store.projection_epoch() directly from the profile's Store (no fallback)."""
+    def _read_store_state(self) -> tuple[int, int]:
+        """Read live (projection_epoch, sequence) directly from the profile's Store."""
         from .store import Store
         with closing(Store(self.root)) as store:
-            return _store_epoch(store)
+            seq = int(store.sequence())
+            return _store_epoch(store), max(0, seq)
+
+    def _read_policy_epoch(self) -> int:
+        """Read live Store.projection_epoch() directly from the profile's Store (no fallback)."""
+        epoch, _seq = self._read_store_state()
+        return epoch
 
     def _sync_policy_epoch(self, epoch: int) -> bool:
         """If policy epoch advanced, purge all older outcome payloads while retaining request_id digests."""
@@ -1269,6 +1397,8 @@ class _UIHub:
             if current_seq < self._store_seq:
                 current_seq = self._store_seq
                 snapshot_required = True
+            elif current_seq > self._store_seq:
+                self._store_seq = current_seq
             session.delivered_sequence = current_seq
             session.filter_project_id = filter_pid
             session.projections = set(raw_projs)
@@ -1330,15 +1460,28 @@ class _UIHub:
         current_epoch = await asyncio.to_thread(self._read_policy_epoch)
         self._sync_policy_epoch(current_epoch)
 
+        # Never allow applying undo over the UI wire; only preview is permitted without owner console review.
+        if op == "activity.undo" and "preview" in args:
+            await session.send_json({
+                "type": "res",
+                "id": msg_id,
+                "ok": False,
+                "error": {
+                    "code": "owner_review_required",
+                    "message": "Applying activity.undo requires independent owner console review; UI supports preview only",
+                },
+            })
+            return
+
         # Enforce companion project isolation strictly on server side.
         if session.bound_project_id:
-            if op in COMPANION_FORBIDDEN_WRITE_OPS:
+            if op in COMPANION_FORBIDDEN_WRITE_OPS or op in COMPANION_FORBIDDEN_READ_OPS:
                 await session.send_json({"type": "res", "id": msg_id, "ok": False, "error": {"code": "scope_violation", "message": f"Operation {op!r} is not permitted in companion scope"}})
                 return
             if op in {"task.save", "focus.save", "knowledge.save"} and args.get("project_id") != session.bound_project_id:
                 await session.send_json({"type": "res", "id": msg_id, "ok": False, "error": {"code": "scope_violation", "message": "Companion session cannot modify records outside its bound project"}})
                 return
-            if op in {"task.list", "focus.list", "view.snapshot"}:
+            if op in COMPANION_PROJECT_SCOPED_OPS:
                 if args.get("project_id") is not None and args.get("project_id") != session.bound_project_id:
                     await session.send_json({"type": "res", "id": msg_id, "ok": False, "error": {"code": "scope_violation", "message": "Companion session cannot query another project"}})
                     return
@@ -1461,6 +1604,9 @@ class _UIHub:
             return
 
         if op == "view.snapshot":
+            snap_seq = result.get("sequence")
+            if isinstance(snap_seq, int) and snap_seq > self._store_seq:
+                self._store_seq = snap_seq
             result = {
                 **result,
                 "sequence": result.get("sequence", self._store_seq),
@@ -1515,7 +1661,10 @@ class _UIHub:
 
     async def watch_store_changes(self, stop_event: Any) -> None:
         """Watch real store log via dispatch('changes.read', {'sequence': n, 'wait': 1}) in worker thread."""
-        self._sync_policy_epoch(await asyncio.to_thread(self._read_policy_epoch))
+        epoch, live_seq = await asyncio.to_thread(self._read_store_state)
+        self._sync_policy_epoch(epoch)
+        if live_seq > self._store_seq:
+            self._store_seq = live_seq
         watcher_epoch = self._policy_epoch
         while not stop_event.is_set():
             if not any(s.projections for s in self._sessions.values()):
@@ -1652,6 +1801,9 @@ def serve(
         bound_port = int(server.sockets[0].getsockname()[1])
         expected_host = f"{BIND_HOST}:{bound_port}"
         hub = _UIHub(root=resolved, port=bound_port, instance_id=instance_id, dispatch=dispatch)
+        init_epoch, init_seq = await asyncio.to_thread(hub._read_store_state)
+        hub._policy_epoch = init_epoch
+        hub._store_seq = init_seq
 
         with _REGISTRY_LOCK:
             _ACTIVE_HUBS[resolved] = hub

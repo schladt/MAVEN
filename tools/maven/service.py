@@ -150,7 +150,17 @@ def _dispatch(runtime, message, approve):
                     'inbox.reverse_approve': ('inbox.reverse_preview', 'reversal_preview_digest'),
                     'job.activate': ('job.get', 'definition_digest')}
         preview = None
-        if op in previews:
+        if op == 'peer.herdr.configure':
+            review = {k: v for k, v in args.items() if k != 'preview'}
+            preview = runtime.dispatch('peer.herdr.preview', review)
+            if not args.get('preview') or args['preview'] != preview['preview']:
+                raise ValueError('The Herdr route changed. Review the exact identities and paths again.')
+        elif op == 'local_cutover.apply':
+            review = {k: v for k, v in args.items() if k != 'review_token'}
+            preview = runtime.dispatch('local_cutover.review', review, channel='owner')
+            if not args.get('review_token') or args['review_token'] != preview['review_token']:
+                raise ValueError('Workspace state changed. Review the local differences again.')
+        elif op in previews:
             read, field = previews[op]
             preview = runtime.dispatch(read, args)
             if not args.get(field) or args[field] != preview.get(field):
@@ -232,7 +242,7 @@ def serve(runtime, *, approve=None, ui=False, ready=None, services=None):
 
     with listener(runtime.root) as sock, concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         try:
-            from . import effects, sync
+            from . import daemon, effects, sync
             from contextlib import closing
             # Only the process which actually holds the profile lock may recover interrupted work.
             with closing(runtime.open(runtime.root)) as store:
@@ -241,6 +251,8 @@ def serve(runtime, *, approve=None, ui=False, ready=None, services=None):
                     effects.handle(store, 'effect.reconcile_local', {})
             start('exchange', lambda: sync.run(runtime.root, runtime.stop))
             start('scheduler', lambda: _schedule(runtime))
+            if os.environ.get('MAVEN_DAEMON_LOG_DIR'):
+                start('daemon_logs', lambda: daemon.run_log_maintenance(runtime.root, runtime.stop))
             if ui:
                 from .ui import serve as ui_serve
                 start('ui', lambda: ui_serve(runtime.root, runtime.ui_call, runtime.stop))

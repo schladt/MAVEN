@@ -62,6 +62,46 @@ class OwnerTransition(unittest.TestCase):
         self.assertTrue(recovery.held(a, capability='network'))
 
 
+    def test_herdr_configuration_reviews_live_endpoints_without_granting_wire_authority(self):
+        import sys
+        from unittest.mock import patch
+        from contextlib import nullcontext
+        from tests.maven_keys import MemoryKeys
+        from tests.test_maven_peer_transport import _pair
+        from tools.maven import peer_hc
+        from tools.maven.service import _dispatch
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        keys = MemoryKeys()
+
+        def factory(path):
+            return Store(path, key_store=keys)
+
+        a, b = [self.enterContext(closing(factory(root / name))) for name in ('host', 'passive')]
+        _pair(a, b)
+        runtime = Runtime(b.root, store_factory=factory)
+        route = dict(peer_id=a.device_id, local_core='a' * 32, remote_core='b' * 32, receiver=True,
+                     route='counterpart', remote_root=str(b.root), remote_python=sys.executable)
+        self.enterContext(patch.object(peer_hc, 'channel', return_value=nullcontext()))
+        args = dict(route, preview=runtime.dispatch('peer.herdr.preview', route)['preview'])
+        message = dict(op='peer.herdr.configure', args=args, protocol=1, review=True)
+        reviewed = []
+        def approve(op, args, preview):
+            reviewed.append(preview['review'])
+            return True
+        with self.assertRaises(ValueError):
+            _dispatch(runtime, dict(message, review=False), approve)
+        with self.assertRaises(ValueError):
+            _dispatch(runtime, dict(message, args=dict(args, remote_core='c' * 32)), approve)
+        self.assertFalse(reviewed)
+        self.assertFalse(runtime.dispatch('peer.status', {})['peers'][0]['route']['enabled'])
+        result = _dispatch(runtime, message, approve)
+        self.assertTrue(result['enabled'])
+        self.assertEqual(reviewed[0]['remote_core'], route['remote_core'])
+        self.assertEqual(reviewed[0]['peer_id'], a.device_id)
+        self.assertEqual(reviewed[0]['device_id'], b.device_id)
+
+
 class LocalWork(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir='/tmp')
@@ -94,6 +134,18 @@ class LocalWork(unittest.TestCase):
         self.assertEqual([r['data']['state'] for r in self.q('task.history', id='schedule')['items']],
                          ['open', 'in_progress', 'blocked', 'cancelled', 'open', 'completed', 'open'])
         self.assertEqual(self.q('changes.read', sequence=0)['items'][-1]['id'], 'schedule')
+
+    def test_landing_view_excludes_import_history_without_losing_it_on_edit(self):
+        history = [{'body': 'imported evidence' * 100}]
+        rev = self.save('legacy', title='Check correspondence', legacy_history=history)
+        for op, key in [('view.snapshot', 'tasks'), ('task.list', 'items'), ('agent.tasks', 'items')]:
+            row, = self.q(op)[key]
+            self.assertNotIn('legacy_history', row['data'])
+            self.assertEqual((row['id'], row['revision']), ('legacy', rev))
+        self.save('legacy', rev, state='completed')
+        saved = self.q('task.get', id='legacy')['record']
+        self.assertEqual(saved['data']['legacy_history'], history)
+        self.assertEqual(saved['data']['state'], 'completed')
 
     def test_graph_and_derived_blockers(self):
         a = self.save('a', title='A')

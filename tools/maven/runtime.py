@@ -27,7 +27,9 @@ READ = {'system.status', 'changes.read', 'view.snapshot', 'operation.lookup', 'k
         'recovery.authority.status', 'recovery.authority.check', 'recovery.quarantine.list',
         'recovery.protection.check', 'recovery.drill.list',
         'recovery.backup.list', 'recovery.retention.preview',
-        'inventory.asset.list', 'inventory.project.view', 'inventory.health', 'inventory.global.view',
+        'inventory.asset.list', 'inventory.project.view', 'inventory.health', 'inventory.global.view', 'inventory.conflict.list',
+        'peer.herdr.preview', 'local_binding.capabilities', 'local_binding.readiness',
+        'calendar_adapter.capabilities', 'calendar_adapter.sources', 'mail_adapter.capabilities', 'mail_adapter.readiness',
         'turn.list', 'turn.lineage', 'turn.workstreams', 'memory.list', 'memory.capabilities',
         'skill.list', 'rule.list', 'vault.source_list', 'vault.gaps', 'vault.search', 'vault.recent', 'collect.status',
         'inbox.list', 'inbox.get', 'inbox.history', 'inbox.preview', 'inbox.reverse_preview', 'inbox.rule_list',
@@ -37,7 +39,7 @@ READ = {'system.status', 'changes.read', 'view.snapshot', 'operation.lookup', 'k
 EDIT = {'project.save', 'task.save', 'knowledge.save', 'container.save', 'focus.save'}
 HOOKS = {'memory.restore', 'memory.recall', 'memory.confirm_delivery', 'memory.status', 'turn.capture', 'turn.compact',
          'discussion.pending', 'discussion.received'}
-UI = READ | EDIT | {'inbox.open', 'inbox.decide', 'inbox.analyze_request',
+UI = (READ - {'peer.herdr.preview'}) | EDIT | {'activity.undo', 'inbox.open', 'inbox.decide', 'inbox.analyze_request',
                     'ui.state.get', 'ui.state.save', 'ui.context.resolve', 'ui.discuss.preview',
                     'ui.discuss.request', 'ui.approval.preview', 'ui.templates.info'}
 AGENT_OPS = {'agent.tasks': 'task.list', 'agent.search': 'knowledge.search',
@@ -51,6 +53,15 @@ def _snapshot_read(store):
         yield
     finally:
         store.db.rollback()
+
+
+def _task_summaries(rows):
+    # Store returns fresh records. Keep full details available via task.get;
+    # saves merge changed fields against the exact revision, not this projection.
+    for row in rows:
+        for field in ('_legacy', 'legacy_history', 'legacy_provenance'):
+            row['data'].pop(field, None)
+    return rows
 
 
 def _agent(store, op, args):
@@ -76,7 +87,8 @@ def _agent(store, op, args):
         return {k: result[k] for k in ('id', 'revision', 'replayed') if k in result}
     items = (store.list(p, 'task') if op == 'agent.tasks'
              else portfolio.handle(store, action, args)['items'])
-    return {'items': [r for r in items if eligible(r) and not r['data'].get('moved_to')]}
+    visible = [r for r in items if eligible(r) and not r['data'].get('moved_to')]
+    return {'items': _task_summaries(visible) if op == 'agent.tasks' else visible}
 
 
 # A wire caller cannot upgrade human presence, supply an alternate service clock,
@@ -102,11 +114,11 @@ def _authorize(op, args, owner):
         return args
     if op in ('effect.approve', 'effect.grant.create', 'job.activate', 'inbox.approve', 'inbox.reverse_approve'):
         return dict(args, actor_channel='owner_direct')
-    if op == 'peer.admit':
+    if op in ('peer.admit', 'peer.herdr.configure'):
         return dict(args, approved=True)
     if op == 'activation.advance' and args.get('stage') == 'active':
         return dict(args, owner_confirmed=True)
-    if op in ('migration.authority.record', 'migration.rollback.apply', 'recovery.authority.release',
+    if op in ('local_cutover.apply', 'migration.authority.record', 'migration.rollback.apply', 'recovery.authority.release',
               'rule.put', 'rule.set_status', 'rule.rollback', 'rule.resolve_conflict'):
         return dict(args, owner_confirmed=True)
     if op in ('skill.register', 'skill.publish', 'skill.rollback', 'skill.repair', 'skill.activate', 'inbox.rule_upsert'):
@@ -159,6 +171,10 @@ class Runtime:
         self.extensions = extensions or {}
         self.open = store_factory
         self.instance = token_hex(16)
+        try:
+            self.version = metadata.version('maven-cloud-memory')
+        except metadata.PackageNotFoundError:
+            self.version = 'source'
         self.stop = Event()
         self.background = {}
         with closing(self.open(root)) as store:
@@ -169,12 +185,13 @@ class Runtime:
 
     def status(self):
         return {'protocol': PROTOCOL, 'instance': self.instance, 'device_id': self.device,
+                'version': self.version,
                 'extensions': sorted(self.extensions), 'services': dict(self.background),
                 'coverage': 'local_only_until_peer_receipt'}
 
     def _snapshot(self, store, args):
         p = args.get('project_id')
-        result = {'projects': store.list(p, 'project'), 'tasks': portfolio.task_view(store, p),
+        result = {'projects': store.list(p, 'project'), 'tasks': _task_summaries(portfolio.task_view(store, p)),
                   'health': self.status(), 'workers': store.list(p, 'assignment')}
         result['health']['conflicts'] = len(store.conflicts(p))
         for key, op in [('inbox', 'inbox.list'), ('calendar', 'calendar.list'), ('plan', 'planning.today')]:
@@ -229,7 +246,8 @@ class Runtime:
                         store.provider_pin = collector.provider_pin
                     elif op == 'collect.run' or args.get('stage') == 'provider':
                         raise ValueError('An installed collector with local binding review is required.')
-                if (prefix == 'activation' or op.startswith('peer.') or op == 'collect.run') and not owner:
+                if (prefix in ('activation', 'local_cutover') or op == 'collect.run' or
+                        (prefix == 'peer' and op not in ('peer.status', 'peer.conflicts', 'peer.herdr.preview'))) and not owner:
                     raise ValueError('Review activation and peer changes at the owner console.')
                 activation.guard(store, op, args)
             if op == 'changes.read':
@@ -247,8 +265,12 @@ class Runtime:
                     return _agent(store, op, args)
             if prefix in PORTFOLIO or op in ('view.snapshot', 'operation.lookup'):
                 mutate = op.endswith('.save') or op == 'task.move' or (op == 'activity.undo' and 'preview' in args)
+                if op == 'view.snapshot' and not args.get('project_id') and 'inbox' in args.get('visible', ('inbox',)):
+                    prepare = getattr(self.extensions.get('inbox'), 'prepare_snapshot', None)
+                    if prepare:
+                        prepare(store)
                 # Keep the watermark and the projection in the same snapshot, never around network I/O.
-                with store.transaction() if mutate or (op == 'view.snapshot' and self.extensions) else _snapshot_read(store):
+                with store.transaction() if mutate else _snapshot_read(store):
                     if op == 'view.snapshot':
                         result = self._snapshot(store, args)
                     elif op == 'operation.lookup':
@@ -257,6 +279,8 @@ class Runtime:
                         result = _apply(store, op, args, owner)
                     else:
                         result = portfolio.handle(store, op, args, owner=owner)
+                        if op == 'task.list':
+                            _task_summaries(result['items'])
                     return {**result, 'sequence': store.sequence()}
             if op in ('legacy.rehearse', 'legacy_vault.import', 'migration.manifest.create'):
                 with store.transaction():

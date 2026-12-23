@@ -1368,6 +1368,1288 @@ console.log("JS_UI_METHODS_OK");
             except ImportError:
                 pass
 
+    # ------------------------------------------------------------------
+    # 6. Machines/Transport Health, Inventory, Activity/Undo, Settings,
+    #    Companion Scope Guards & Disposable GPUI Spec Render
+    # ------------------------------------------------------------------
+
+    def test_machines_transport_inventory_activity_undo_settings_and_gpui_render(self) -> None:
+        proj_a = str(uuid4())
+        proj_b = str(uuid4())
+        task_a = str(uuid4())
+        captured: dict = {}
+
+        with _LiveServiceHarness(self.root):
+            service.request(self.root, "project.save", {
+                "project_id": proj_a, "id": proj_a, "data": {"title": "Ops Alpha", "state": "active"},
+                "expected": None, "request_id": f"pa-{uuid4()}",
+            })
+            service.request(self.root, "project.save", {
+                "project_id": proj_b, "id": proj_b, "data": {"title": "Ops Beta", "state": "active"},
+                "expected": None, "request_id": f"pb-{uuid4()}",
+            })
+            t0 = service.request(self.root, "task.save", {
+                "project_id": proj_a, "id": task_a,
+                "data": {"title": "Verify transport health", "state": "open", "priority": 1},
+                "expected": None, "request_id": f"t0-{uuid4()}",
+            })
+            t1_req = f"t1-{uuid4()}"
+            service.request(self.root, "task.save", {
+                "project_id": proj_a, "id": task_a,
+                "data": {"title": "Verify transport health v2", "state": "in_progress", "priority": 1},
+                "expected": t0["revision"], "request_id": t1_req,
+            })
+
+            # Seed an inventory asset directly in Store so project/global inventory views have real data
+            s_inv = Store(self.root)
+            try:
+                from tools.maven import inventory as inv_mod
+                asset_dir = self.root / "dummy-assets"
+                asset_dir.mkdir(mode=0o700)
+                sample_doc = asset_dir / "architecture.md"
+                sample_doc.write_text("# Architecture\n", encoding="utf-8")
+                loc = inv_mod.handle(s_inv, "inventory.location.register", {
+                    "project_id": proj_a,
+                    "location_type": "local_dir",
+                    "path_or_uri": str(asset_dir),
+                    "machine_id": s_inv.device_id,
+                })
+                inv_mod.handle(s_inv, "inventory.asset.upsert", {
+                    "project_id": proj_a,
+                    "name": "architecture.md",
+                    "asset_type": "document",
+                    "locations": [{
+                        "location_id": loc["location_id"],
+                        "machine_id": s_inv.device_id,
+                        "path_or_uri": str(sample_doc),
+                        "available": True,
+                    }],
+                })
+            finally:
+                s_inv.close()
+
+            async def _ops_flow() -> None:
+                tkt_nx = service.request(self.root, "ui.ticket", {})
+                tkt_comp = service.request(self.root, "ui.ticket", {"scope": "ui.companion", "project_id": proj_a})
+
+                async with ws_connect(tkt_nx["url"]) as ws_nx, ws_connect(tkt_comp["url"]) as ws_comp:
+                    await _auth_client(ws_nx, tkt_nx)
+                    await _auth_client(ws_comp, tkt_comp)
+
+                    # 1. Machines & Transport Health
+                    ml = await _rpc(ws_nx, {"type": "req", "id": "m1", "op": "machine.list", "args": {}})
+                    self.assertTrue(ml["ok"], f"machine.list failed: {ml}")
+                    self.assertEqual(len(ml["result"]["items"]), 1)
+                    local_dev = ml["result"]["items"][0]["device_id"]
+
+                    mh = await _rpc(ws_nx, {"type": "req", "id": "m2", "op": "machine.health", "args": {"device_id": local_dev}})
+                    self.assertTrue(mh["ok"], f"machine.health failed: {mh}")
+                    self.assertTrue(mh["result"]["local"])
+
+                    md = await _rpc(ws_nx, {"type": "req", "id": "m3", "op": "machine.diagnose", "args": {"device_id": local_dev}})
+                    self.assertTrue(md["ok"], f"machine.diagnose failed: {md}")
+                    self.assertIn("checks", md["result"])
+
+                    ps = await _rpc(ws_nx, {"type": "req", "id": "m4", "op": "peer.status", "args": {}})
+                    self.assertTrue(ps["ok"], f"peer.status failed: {ps}")
+                    self.assertEqual(ps["result"]["device_id"], local_dev)
+
+                    ms = await _rpc(ws_nx, {"type": "req", "id": "m5", "op": "machine.status", "args": {}})
+                    self.assertTrue(ms["ok"], f"machine.status failed: {ms}")
+
+                    # 2. Knowledge & Inventory
+                    ks = await _rpc(ws_nx, {
+                        "type": "req", "id": "k1", "op": "knowledge.save",
+                        "args": {
+                            "project_id": proj_a, "id": "know-1",
+                            "data": {"title": "Runbook Note", "body": "Verify peer routes before sync.", "status": "proposed"},
+                            "expected": None, "request_id": f"kn-{uuid4()}",
+                        },
+                    })
+                    self.assertTrue(ks["ok"], f"knowledge.save failed: {ks}")
+
+                    kl = await _rpc(ws_nx, {"type": "req", "id": "k2", "op": "knowledge.list", "args": {"project_id": proj_a}})
+                    self.assertTrue(kl["ok"])
+                    self.assertEqual(len(kl["result"]["items"]), 1)
+
+                    ig = await _rpc(ws_nx, {"type": "req", "id": "i1", "op": "inventory.global.view", "args": {}})
+                    self.assertTrue(ig["ok"])
+                    self.assertEqual(ig["result"]["unique_asset_count"], 1)
+
+                    ip = await _rpc(ws_nx, {"type": "req", "id": "i2", "op": "inventory.project.view", "args": {"project_id": proj_a}})
+                    self.assertTrue(ip["ok"])
+                    self.assertEqual(len(ip["result"]["assets"]), 1)
+
+                    ih = await _rpc(ws_nx, {"type": "req", "id": "i3", "op": "inventory.health", "args": {}})
+                    self.assertTrue(ih["ok"])
+
+                    # 3. Activity & Undo (wire MUST reject undo apply with 'preview' token!)
+                    ch = await _rpc(ws_nx, {"type": "req", "id": "a1", "op": "changes.read", "args": {"sequence": 0, "wait": 0}})
+                    self.assertTrue(ch["ok"])
+                    self.assertGreaterEqual(len(ch["result"]["items"]), 3)
+
+                    th = await _rpc(ws_nx, {"type": "req", "id": "a2", "op": "task.history", "args": {"project_id": proj_a, "id": task_a}})
+                    self.assertTrue(th["ok"])
+                    self.assertEqual(len(th["result"]["items"]), 2)
+
+                    undo_apply_blocked = await _rpc(ws_nx, {
+                        "type": "req", "id": "a3", "op": "activity.undo",
+                        "args": {
+                            "project_id": proj_a, "kind": "task", "id": task_a,
+                            "before": th["result"]["items"][0]["revision"],
+                            "after": th["result"]["items"][1]["revision"],
+                            "preview": "fake-token",
+                            "request_id": f"u-{uuid4()}",
+                        },
+                    })
+                    self.assertFalse(undo_apply_blocked["ok"])
+                    self.assertEqual(undo_apply_blocked["error"]["code"], "owner_review_required")
+
+                    op_look = await _rpc(ws_nx, {"type": "req", "id": "a4", "op": "operation.lookup", "args": {"request_id": t1_req}})
+                    self.assertTrue(op_look["ok"])
+                    self.assertEqual(op_look["result"]["status"], "saved_here")
+
+                    # 4. Settings & Read-only Security/Catalog Status
+                    sk = await _rpc(ws_nx, {"type": "req", "id": "s1", "op": "skill.list", "args": {}})
+                    rl = await _rpc(ws_nx, {"type": "req", "id": "s2", "op": "rule.list", "args": {}})
+                    ra = await _rpc(ws_nx, {"type": "req", "id": "s3", "op": "recovery.authority.status", "args": {}})
+                    ss = await _rpc(ws_nx, {"type": "req", "id": "s4", "op": "secret.os_store.status", "args": {}})
+                    ti = await _rpc(ws_nx, {"type": "req", "id": "s5", "op": "ui.templates.info", "args": {"kind": "all"}})
+                    self.assertTrue(all(r["ok"] for r in (sk, rl, ra, ss, ti)))
+
+                    pref_ok = await _rpc(ws_nx, {
+                        "type": "req", "id": "s6", "op": "ui.state.save",
+                        "args": {"view_id": "nexus", "filters": {"inboxPageSize": 25, "calHideMirrors": False}},
+                    })
+                    self.assertTrue(pref_ok["ok"])
+                    pref_bad = await _rpc(ws_nx, {
+                        "type": "req", "id": "s7", "op": "ui.state.save",
+                        "args": {"view_id": "nexus", "filters": {"api_key": "nope"}},
+                    })
+                    self.assertFalse(pref_bad["ok"])
+
+                    # 5. Companion Scope Guards on New Ops
+                    c_know_ok = await _rpc(ws_comp, {"type": "req", "id": "c1", "op": "knowledge.list", "args": {"project_id": proj_a}})
+                    self.assertTrue(c_know_ok["ok"])
+                    c_inv_ok = await _rpc(ws_comp, {"type": "req", "id": "c2", "op": "inventory.project.view", "args": {"project_id": proj_a}})
+                    self.assertTrue(c_inv_ok["ok"])
+                    for bad_op, bad_args in (
+                        ("knowledge.list", {"project_id": proj_b}),
+                        ("inventory.project.view", {"project_id": proj_b}),
+                        ("inventory.global.view", {}),
+                        ("machine.list", {}),
+                        ("peer.status", {}),
+                        ("secret.os_store.status", {}),
+                    ):
+                        bad_res = await _rpc(ws_comp, {"type": "req", "id": f"cb-{bad_op}", "op": bad_op, "args": bad_args})
+                        self.assertFalse(bad_res["ok"], f"Companion must not execute {bad_op} with {bad_args}")
+                        self.assertEqual(bad_res["error"]["code"], "scope_violation")
+
+                    snap = await _rpc(ws_nx, {"type": "req", "id": "sn", "op": "view.snapshot", "args": {}})
+                    captured.update({
+                        "snapshot": snap["result"],
+                        "machine_list": ml["result"]["items"],
+                        "machine_health": mh["result"],
+                        "machine_diagnose": md["result"],
+                        "machine_status": ms["result"],
+                        "peer_status": ps["result"],
+                        "knowledge_list": kl["result"]["items"],
+                        "inventory_global": ig["result"],
+                        "inventory_project": ip["result"],
+                        "inventory_health": ih["result"],
+                        "changes": ch["result"]["items"],
+                        "task_history": th["result"]["items"],
+                        "task_target": {"project_id": proj_a, "kind": "task", "id": task_a},
+                        "settings_data": {
+                            "skills": sk["result"].get("items", []),
+                            "rules": rl["result"].get("items", []),
+                            "recoveryAuthority": ra["result"],
+                            "secretStoreStatus": ss["result"],
+                            "templatesInfo": ti["result"],
+                        },
+                    })
+
+            asyncio.run(_ops_flow())
+
+        # Render ALL new views + MavenCompanion through isolated HERDR_APP_HOME herdr-app check --print-spec
+        herdr_bin = shutil.which("herdr-app")
+        if herdr_bin is None:
+            self.skipTest("herdr-app binary not installed")
+
+        info = ui._templates_info("all")
+        iso_home = self.root / "herdr-ops-spec"
+        shutil.copytree(Path(info["base_dir"]) / "mods", iso_home / "mods")
+        shutil.copytree(Path(info["base_dir"]) / "layouts", iso_home / "layouts")
+        shutil.copytree(Path(info["base_dir"]) / "themes", iso_home / "themes")
+        env = {**os.environ, "HERDR_APP_HOME": str(iso_home)}
+
+        nx_dir = iso_home / "mods" / "maven-nexus"
+        (nx_dir / "main.js").rename(nx_dir / "orig_main.js")
+        (nx_dir / "main.js").write_text(
+            f"""
+import {{ View }} from "gpui-kit";
+import {{ v_flex }} from "gpui-base";
+import {{ theme }} from "herdr";
+import MavenNexus from "./orig_main.js";
+import {{
+  densityMetrics,
+  renderKnowledgeView,
+  renderMachinesView,
+  renderActivityView,
+  renderSettingsView,
+}} from "./views.js";
+
+const DATA = {json.dumps(captured)};
+
+export default class OpsSpecCheck extends View {{
+  init(p, cx) {{
+    this.nx = new MavenNexus();
+    this.nx.init(p, cx);
+    this.nx.snapshot = DATA.snapshot;
+    this.nx.selectedProjectId = DATA.task_target.project_id;
+    this.nx.machineList = DATA.machine_list;
+    this.nx.selectedMachineId = DATA.machine_list[0].device_id;
+    this.nx.machineHealth = DATA.machine_health;
+    this.nx.machineDiagnose = DATA.machine_diagnose;
+    this.nx.machineLocalStatus = DATA.machine_status;
+    this.nx.peerStatus = DATA.peer_status;
+    this.nx.knowledgeResults = DATA.knowledge_list;
+    this.nx.inventoryGlobal = DATA.inventory_global;
+    this.nx.inventoryProjectView = DATA.inventory_project;
+    this.nx.inventoryHealth = DATA.inventory_health;
+    this.nx.recentChanges = DATA.changes;
+    this.nx.historyTarget = DATA.task_target;
+    this.nx.recordHistory = DATA.task_history;
+    this.nx.undoPreview = {{
+      ...DATA.task_target,
+      before: DATA.task_history[0].revision,
+      after: DATA.task_history[1].revision,
+      expected: DATA.task_history[1].revision,
+      restore: ["state", "title"],
+      held: [],
+      preview: "abc123def4567890",
+    }};
+    this.nx.settingsData = DATA.settings_data;
+  }}
+  render() {{
+    const t = theme();
+    const m = densityMetrics("comfortable");
+    return v_flex().size_full()
+      .child(renderKnowledgeView(this.nx, t, m))
+      .child(renderMachinesView(this.nx, t, m))
+      .child(renderActivityView(this.nx, t, m))
+      .child(renderSettingsView(this.nx, t, m, {{ density: "comfortable", nexus_panel: "side", sidebar_button: "rail" }}));
+  }}
+}}
+""",
+            encoding="utf-8",
+        )
+        spec_res = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(spec_res.returncode, 0, f"ops spec check failed:\n{spec_res.stdout}\n{spec_res.stderr}")
+        spec = spec_res.stdout
+        for needle in (
+            "GLOBAL INVENTORY & PROTECTION",
+            "architecture.md",
+            "Runbook Note",
+            "ENROLLED MACHINES",
+            "DIAGNOSTICS (READ-ONLY)",
+            "PEER TRANSPORT & REPLICATION",
+            "UNDO PREVIEW ONLY · OWNER CONSOLE REQUIRED",
+            "REVISION HISTORY",
+            "RECENT STORE ACTIVITY",
+            "RUNTIME CONNECTION",
+            "WORKSPACE PREFERENCES (LOCAL UI STATE)",
+            "SECURITY, RECOVERY & CATALOG (READ-ONLY)",
+        ):
+            self.assertIn(needle, spec)
+        self.assertNotIn("[object Object]", spec)
+        self.assertNotIn('{"', spec)
+        self.assertNotIn('["', spec)
+
+        # Verify MavenCompanion materialized GPUI spec across Tasks, Knowledge, and Inventory sections
+        cp_dir = iso_home / "mods" / "maven-companion"
+        (cp_dir / "main.js").rename(cp_dir / "orig_main.js")
+        (cp_dir / "main.js").write_text(
+            f"""
+import {{ View }} from "gpui-kit";
+import {{ v_flex }} from "gpui-base";
+import MavenCompanion from "./orig_main.js";
+
+const DATA = {json.dumps(captured)};
+
+export default class CompanionSpecCheck extends View {{
+  init(p, cx) {{
+    this.c1 = new MavenCompanion();
+    this.c1.init(p, cx);
+    this.c1.explicitPropProjectId = DATA.task_target.project_id;
+    this.c1.client.boundProjectId = DATA.task_target.project_id;
+    this.c1.client.status = "connected";
+    this.c1.projects = DATA.snapshot.projects;
+    this.c1.tasks = DATA.snapshot.tasks;
+    this.c1.knowledge = DATA.knowledge_list;
+    this.c1.inventory = DATA.inventory_project;
+    this.c1._fresh = true;
+    this.c1.section = "tasks";
+
+    this.c2 = new MavenCompanion();
+    this.c2.init(p, cx);
+    this.c2.explicitPropProjectId = DATA.task_target.project_id;
+    this.c2.client.boundProjectId = DATA.task_target.project_id;
+    this.c2.client.status = "connected";
+    this.c2.projects = DATA.snapshot.projects;
+    this.c2.knowledge = DATA.knowledge_list;
+    this.c2._fresh = true;
+    this.c2.section = "knowledge";
+
+    this.c3 = new MavenCompanion();
+    this.c3.init(p, cx);
+    this.c3.explicitPropProjectId = DATA.task_target.project_id;
+    this.c3.client.boundProjectId = DATA.task_target.project_id;
+    this.c3.client.status = "connected";
+    this.c3.projects = DATA.snapshot.projects;
+    this.c3.inventory = DATA.inventory_project;
+    this.c3._fresh = true;
+    this.c3.section = "inventory";
+  }}
+  render() {{
+    return v_flex().size_full()
+      .child(this.c1.render())
+      .child(this.c2.render())
+      .child(this.c3.render());
+  }}
+}}
+""",
+            encoding="utf-8",
+        )
+        cp_spec = subprocess.run([herdr_bin, "check", str(cp_dir), "--print-spec"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(cp_spec.returncode, 0, f"companion spec check failed:\n{cp_spec.stdout}\n{cp_spec.stderr}")
+        for needle in (
+            "COMPANION · Ops Alpha",
+            "Verify transport health v2",
+            "Runbook Note",
+            "architecture.md",
+            "coverage: complete",
+        ):
+            self.assertIn(needle, cp_spec.stdout)
+        self.assertNotIn("[object Object]", cp_spec.stdout)
+        self.assertNotIn('{"', cp_spec.stdout)
+        self.assertNotIn('["', cp_spec.stdout)
+
+        # Verify headless JS methods for machines, inventory, activity/undo, settings, reconnect, and companion tabs
+        node_bin = shutil.which("node")
+        if node_bin is not None:
+            with _LiveServiceHarness(self.root):
+                js_dir = self.root / "js-ops-harness"
+                js_dir.mkdir(mode=0o700)
+                helper_bin = js_dir / "maven"
+                helper_bin.write_text(
+                    f"#!/bin/sh\nexec {sys.executable!r} -B -m tools.maven.cli \"$@\"\n",
+                    encoding="utf-8",
+                )
+                os.chmod(helper_bin, 0o700)
+                base_mods = ui._templates_dir() / "mods"
+                (js_dir / "shim_herdr.mjs").write_text(
+                    """
+import { execFile } from "node:child_process";
+import os from "node:os";
+export function home() { return os.homedir(); }
+export function exec(cmd, args = [], opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: opts.timeout || 10000 }, (err, stdout, stderr) => {
+      if (err && typeof err.code !== "number") { reject(err); return; }
+      resolve({ code: err ? err.code : 0, stdout: String(stdout), stderr: String(stderr) });
+    });
+  });
+}
+export function checking() { return true; }
+export function agents() { return []; }
+export function spaces() { return []; }
+export function layout() { return {}; }
+export function layoutOptions() { return {}; }
+export function props() { return {}; }
+export function run() {}
+export function theme() { return {}; }
+export function window() { return { visible: true }; }
+const _shared = new Map();
+export function shared(k) { return _shared.get(k); }
+export function setShared(k, v) { _shared.set(k, v); }
+export function nextCommand() { return new Promise(() => {}); }
+""",
+                    encoding="utf-8",
+                )
+                (js_dir / "shim_ws.mjs").write_text(
+                    """
+export const WebSocket = {
+  connect(url) {
+    return new Promise((resolve, reject) => {
+      const ws = new globalThis.WebSocket(url);
+      const queue = [];
+      const waiters = [];
+      let closed = false;
+      ws.addEventListener("open", () => {
+        resolve({
+          read() {
+            if (queue.length) return Promise.resolve(queue.shift());
+            if (closed) return Promise.reject(new Error("WebSocket closed"));
+            return new Promise((res, rej) => waiters.push({ res, rej }));
+          },
+          write(data) { ws.send(data); return Promise.resolve(); },
+          close() { ws.close(); return Promise.resolve(); },
+        });
+      });
+      ws.addEventListener("message", (ev) => {
+        const data = typeof ev.data === "string" ? ev.data : String(ev.data);
+        if (waiters.length) waiters.shift().res(data);
+        else queue.push(data);
+      });
+      ws.addEventListener("close", () => {
+        closed = true;
+        while (waiters.length) waiters.shift().rej(new Error("WebSocket closed"));
+      });
+      ws.addEventListener("error", () => {
+        if (ws.readyState === globalThis.WebSocket.CONNECTING) reject(new Error("WebSocket connect failed"));
+      });
+    });
+  },
+};
+""",
+                    encoding="utf-8",
+                )
+                (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\n", encoding="utf-8")
+                (js_dir / "shim_base.mjs").write_text(
+                    "export function h_flex() { return {}; }\nexport function v_flex() { return {}; }\n"
+                    "export const ScrollHandle = { new: () => ({}) };\nexport const Input = { new: () => ({}) };\n"
+                    "export const InputState = { new: (o = {}) => ({ _v: o.value || '', value() { return this._v; }, on() {}, release() {} }) };\n",
+                    encoding="utf-8",
+                )
+                def _patch(src: str) -> str:
+                    return (
+                        src.replace('from "herdr"', 'from "./shim_herdr.mjs"')
+                        .replace('from "websocket"', 'from "./shim_ws.mjs"')
+                        .replace('from "crypto"', 'from "node:crypto"')
+                        .replace('from "gpui-kit"', 'from "./shim_kit.mjs"')
+                        .replace('from "gpui-base"', 'from "./shim_base.mjs"')
+                        .replace('from "./views.js"', 'from "./views.mjs"')
+                    )
+                (js_dir / "nx_protocol.mjs").write_text(_patch((base_mods / "maven-nexus" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
+                (js_dir / "cp_protocol.mjs").write_text(_patch((base_mods / "maven-companion" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
+                (js_dir / "views.mjs").write_text(_patch((base_mods / "maven-nexus" / "views.js").read_text(encoding="utf-8")), encoding="utf-8")
+                (js_dir / "main.mjs").write_text(
+                    _patch((base_mods / "maven-nexus" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./nx_protocol.mjs"'),
+                    encoding="utf-8",
+                )
+                (js_dir / "companion.mjs").write_text(
+                    _patch((base_mods / "maven-companion" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./cp_protocol.mjs"'),
+                    encoding="utf-8",
+                )
+                runner = js_dir / "run_ops.mjs"
+                runner.write_text(
+                    f"""
+import assert from "node:assert/strict";
+import MavenNexus from "./main.mjs";
+import MavenCompanion from "./companion.mjs";
+
+const root = {json.dumps(str(self.root))};
+const helperBin = {json.dumps(str(helper_bin))};
+const projA = {json.dumps(proj_a)};
+const taskA = {json.dumps(task_a)};
+
+const pending = [];
+const cx = {{
+  focus_handle: () => ({{ focus() {{}} }}),
+  notify: () => {{}},
+  spawn: (fn) => {{ const p = Promise.resolve().then(() => fn(cx)); pending.push(p); return p; }},
+  timer: {{ every: () => {{}} }},
+}};
+const drain = async () => {{ while (pending.length) await pending.shift(); }};
+
+const nx = new MavenNexus();
+nx.init({{}}, cx);
+nx.client.runtimeRoot = root;
+nx.client.helperBin = helperBin;
+await nx.client.connect(["projects", "tasks", "health"]);
+
+nx.selectedProjectId = projA;
+nx.loadMachinesAndTransport(cx);
+await drain();
+assert.equal(nx.machineList.length, 1);
+assert.equal(nx.machineHealth.local, true);
+nx.diagnoseMachine(nx.machineList[0].device_id, cx);
+await drain();
+assert.ok(Array.isArray(nx.machineDiagnose.checks));
+
+nx.loadKnowledgeAndInventory(cx);
+await drain();
+assert.equal(nx.inventoryGlobal.unique_asset_count, 1);
+assert.equal(nx.inventoryProjectView.assets.length, 1);
+assert.equal(nx.knowledgeResults.length, 1);
+
+nx.loadActivityView(cx);
+await drain();
+assert.ok(nx.recentChanges.length >= 3);
+nx.inspectRecordHistory(projA, "task", taskA, cx);
+await drain();
+assert.equal(nx.recordHistory.length, 2);
+nx.previewUndo({{ project_id: projA, kind: "task", id: taskA }}, nx.recordHistory[0], nx.recordHistory[1], cx);
+await drain();
+assert.ok(nx.undoPreview.restore.includes("state"));
+
+nx.loadSettingsView(cx);
+await drain();
+assert.equal(nx.settingsData.templatesInfo.exists.layout, true);
+nx.updateUiPreference("inboxPageSize", 25, cx);
+await drain();
+assert.equal(nx.inboxPageSize, 25);
+
+nx.pingRuntime(cx);
+await drain();
+assert.match(String(nx.statusNotice), /ping OK/i);
+
+const prevSess = nx.client.sessionId;
+nx.reconnectNow(cx);
+await drain();
+assert.equal(nx.client.isConnected(), true);
+assert.notEqual(nx.client.sessionId, prevSess);
+
+// Companion tabs & quick-add task
+const comp = new MavenCompanion();
+comp.init({{}}, cx);
+comp.explicitPropProjectId = projA;
+comp.client.runtimeRoot = root;
+comp.client.helperBin = helperBin;
+await comp.client.rebind(projA);
+await comp.client.connect();
+comp.reload(cx);
+await drain();
+assert.ok(comp.tasks.length >= 1);
+comp.newTaskTitle = "Companion added task";
+comp.quickAddTask(cx);
+await drain();
+assert.ok(comp.tasks.some(t => t.data.title === "Companion added task"));
+comp.setSection("knowledge", cx);
+await drain();
+assert.equal(comp.knowledge.length, 1);
+comp.setSection("inventory", cx);
+await drain();
+assert.equal(comp.inventory.assets.length, 1);
+
+await comp.close();
+await nx.close();
+console.log("JS_OPS_METHODS_OK");
+""",
+                    encoding="utf-8",
+                )
+                js_res = subprocess.run([node_bin, str(runner)], env=os.environ.copy(), capture_output=True, text=True, timeout=25)
+                self.assertEqual(js_res.returncode, 0, f"JS ops test failed:\nstdout={js_res.stdout}\nstderr={js_res.stderr}")
+                self.assertIn("JS_OPS_METHODS_OK", js_res.stdout)
+
+    # ------------------------------------------------------------------
+    # 7. Second Pass: Realistic Scale (3014 tasks, 2564 plan, 50 inbox, 22 cal),
+    #    10-view navigation/scroll/filter/pagination, coalesced cadence,
+    #    zero extra helper per refresh, and peer.status integrity + route progress
+    # ------------------------------------------------------------------
+
+    def test_realistic_scale_cadence_all_10_views_and_peer_transport_progress(self) -> None:
+        proj_a = str(uuid4())
+        task_a = str(uuid4())
+
+        # Seed store BEFORE starting service so _UIHub starts at non-zero sequence (no spurious reset gap!)
+        s_pre = Store(self.root)
+        try:
+            s_pre.put(proj_a, "project", proj_a, {"title": "Scale Ops", "state": "active"}, expected=None, request_id=f"sp-{uuid4()}")
+            r1 = s_pre.put(proj_a, "task", task_a, {"title": "Scale Target", "state": "open", "priority": 1}, expected=None, request_id=f"st1-{uuid4()}")
+            s_pre.put(proj_a, "task", task_a, {"title": "Scale Target v2", "state": "in_progress", "priority": 1}, expected=r1["revision"], request_id=f"st2-{uuid4()}")
+            pre_seq = s_pre.sequence()
+            self.assertGreaterEqual(pre_seq, 3)
+        finally:
+            s_pre.close()
+
+        # 1. Live service check: _UIHub starts at live sequence, peer.status includes integrity,
+        #    and live activity.undo preview returns server preview digest while apply stays rejected!
+        with _LiveServiceHarness(self.root):
+            async def _live_checks() -> None:
+                tkt = service.request(self.root, "ui.ticket", {})
+                async with ws_connect(tkt["url"]) as ws:
+                    ok = await _auth_client(ws, tkt)
+                    self.assertGreaterEqual(ok["sequence"], pre_seq)
+
+                    # Subscribe at live sequence -> MUST NOT trigger spurious sequence_gap/store_reset!
+                    sub = await _rpc(ws, {"type": "subscribe", "id": "sub1", "projections": ["tasks", "projects", "health"], "sequence": ok["sequence"]})
+                    self.assertTrue(sub["ok"])
+                    self.assertFalse(sub["result"]["snapshot_required"])
+
+                    ps = await _rpc(ws, {"type": "req", "id": "ps1", "op": "peer.status", "args": {}})
+                    self.assertTrue(ps["ok"])
+                    self.assertIn("integrity", ps["result"])
+                    self.assertEqual(ps["result"]["integrity"]["state"], "pending")
+
+                    th = await _rpc(ws, {"type": "req", "id": "th1", "op": "task.history", "args": {"project_id": proj_a, "id": task_a}})
+                    self.assertTrue(th["ok"])
+                    revs = th["result"]["items"]
+                    self.assertEqual(len(revs), 2)
+
+                    # Server-side activity.undo preview (no 'preview' token) now succeeds on UI wire!
+                    uprev = await _rpc(ws, {
+                        "type": "req", "id": "up1", "op": "activity.undo",
+                        "args": {
+                            "project_id": proj_a, "kind": "task", "id": task_a,
+                            "before": revs[0]["revision"], "after": revs[1]["revision"],
+                        },
+                    })
+                    self.assertTrue(uprev["ok"], f"activity.undo preview failed: {uprev}")
+                    self.assertEqual(len(uprev["result"]["preview"]), 64)
+                    self.assertIn("state", uprev["result"]["restore"])
+
+                    # Submitting with 'preview' token MUST STILL BE REJECTED on UI wire!
+                    uapply = await _rpc(ws, {
+                        "type": "req", "id": "up2", "op": "activity.undo",
+                        "args": {
+                            "project_id": proj_a, "kind": "task", "id": task_a,
+                            "before": revs[0]["revision"], "after": revs[1]["revision"],
+                            "preview": uprev["result"]["preview"],
+                            "request_id": f"ua-{uuid4()}",
+                        },
+                    })
+                    self.assertFalse(uapply["ok"])
+                    self.assertEqual(uapply["error"]["code"], "owner_review_required")
+
+            asyncio.run(_live_checks())
+
+            # 2. Node ESM live cadence, 10-view navigation, persistent scroll handles, & zero extra helper test
+            node_bin = shutil.which("node")
+            if node_bin is not None:
+                js_dir = self.root / "js-cadence"
+                js_dir.mkdir(mode=0o700)
+                helper_bin = js_dir / "maven"
+                helper_bin.write_text(
+                    f"#!/bin/sh\nexec {sys.executable!r} -B -m tools.maven.cli \"$@\"\n",
+                    encoding="utf-8",
+                )
+                os.chmod(helper_bin, 0o700)
+                base_mods = ui._templates_dir() / "mods"
+                (js_dir / "shim_herdr.mjs").write_text(
+                    """
+import { execFile } from "node:child_process";
+import os from "node:os";
+export function home() { return os.homedir(); }
+export function exec(cmd, args = [], opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: opts.timeout || 10000 }, (err, stdout, stderr) => {
+      if (err && typeof err.code !== "number") { reject(err); return; }
+      resolve({ code: err ? err.code : 0, stdout: String(stdout), stderr: String(stderr) });
+    });
+  });
+}
+export function checking() { return true; }
+export function agents() { return []; }
+export function spaces() { return []; }
+export function layout() { return {}; }
+export function layoutOptions() { return {}; }
+export function props() { return {}; }
+export function run() {}
+export function theme() { return {}; }
+export function window() { return { visible: true }; }
+const _shared = new Map();
+export function shared(k) { return _shared.get(k); }
+export function setShared(k, v) { _shared.set(k, v); }
+export function nextCommand() { return new Promise(() => {}); }
+""",
+                    encoding="utf-8",
+                )
+                (js_dir / "shim_ws.mjs").write_text(
+                    """
+export const WebSocket = {
+  connect(url) {
+    return new Promise((resolve, reject) => {
+      const ws = new globalThis.WebSocket(url);
+      const queue = [];
+      const waiters = [];
+      let closed = false;
+      ws.addEventListener("open", () => {
+        resolve({
+          read() {
+            if (queue.length) return Promise.resolve(queue.shift());
+            if (closed) return Promise.reject(new Error("WebSocket closed"));
+            return new Promise((res, rej) => waiters.push({ res, rej }));
+          },
+          write(data) { ws.send(data); return Promise.resolve(); },
+          close() { ws.close(); return Promise.resolve(); },
+        });
+      });
+      ws.addEventListener("message", (ev) => {
+        const data = typeof ev.data === "string" ? ev.data : String(ev.data);
+        if (waiters.length) waiters.shift().res(data);
+        else queue.push(data);
+      });
+      ws.addEventListener("close", () => {
+        closed = true;
+        while (waiters.length) waiters.shift().rej(new Error("WebSocket closed"));
+      });
+      ws.addEventListener("error", () => {
+        if (ws.readyState === globalThis.WebSocket.CONNECTING) reject(new Error("WebSocket connect failed"));
+      });
+    });
+  },
+};
+""",
+                    encoding="utf-8",
+                )
+                (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\n", encoding="utf-8")
+                (js_dir / "shim_base.mjs").write_text(
+                    "export function h_flex() { return {}; }\nexport function v_flex() { return {}; }\n"
+                    "let _shId = 0;\n"
+                    "export const ScrollHandle = { new: () => ({ _id: ++_shId }) };\n"
+                    "export const Input = { new: () => ({}) };\n"
+                    "export const InputState = { new: (o = {}) => ({ _v: o.value || '', value() { return this._v; }, on() {}, release() {} }) };\n",
+                    encoding="utf-8",
+                )
+                def _patch(src: str) -> str:
+                    return (
+                        src.replace('from "herdr"', 'from "./shim_herdr.mjs"')
+                        .replace('from "websocket"', 'from "./shim_ws.mjs"')
+                        .replace('from "crypto"', 'from "node:crypto"')
+                        .replace('from "gpui-kit"', 'from "./shim_kit.mjs"')
+                        .replace('from "gpui-base"', 'from "./shim_base.mjs"')
+                        .replace('from "./views.js"', 'from "./views.mjs"')
+                    )
+                (js_dir / "nx_protocol.mjs").write_text(_patch((base_mods / "maven-nexus" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
+                (js_dir / "views.mjs").write_text(_patch((base_mods / "maven-nexus" / "views.js").read_text(encoding="utf-8")), encoding="utf-8")
+                (js_dir / "main.mjs").write_text(
+                    _patch((base_mods / "maven-nexus" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./nx_protocol.mjs"'),
+                    encoding="utf-8",
+                )
+                runner = js_dir / "run_cadence.mjs"
+                runner.write_text(
+                    f"""
+import assert from "node:assert/strict";
+import MavenNexus from "./main.mjs";
+import {{ ACTIVITIES }} from "./views.mjs";
+
+const root = {json.dumps(str(self.root))};
+const helperBin = {json.dumps(str(helper_bin))};
+const projA = {json.dumps(proj_a)};
+const taskA = {json.dumps(task_a)};
+
+const pending = [];
+const cx = {{
+  focus_handle: () => ({{ focus() {{}} }}),
+  notify: () => {{}},
+  spawn: (fn) => {{ const p = Promise.resolve().then(() => fn(cx)); pending.push(p); return p; }},
+  timer: {{ every: () => {{}} }},
+}};
+const drain = async () => {{ while (pending.length) await pending.shift(); }};
+
+const nx = new MavenNexus();
+nx.init({{}}, cx);
+nx.client.runtimeRoot = root;
+nx.client.helperBin = helperBin;
+
+// Verify 10 distinct persistent ScrollHandles (one per activity)
+assert.equal(ACTIVITIES.length, 10);
+const initialScrollIds = Object.fromEntries(ACTIVITIES.map(a => [a.id, nx.wsScrolls[a.id]._id]));
+assert.equal(new Set(Object.values(initialScrollIds)).size, 10);
+
+// Connect ONCE (ticketFetchCount === 1)
+await nx.client.connect(["projects", "tasks", "plan", "calendar", "health"]);
+nx._subscribed = "today";
+await nx._loadInitial(cx, {{ mode: "snapshot" }});
+await drain();
+assert.equal(nx.client.ticketFetchCount, 1);
+assert.equal(nx.snapshotCount, 1);
+
+// Navigate across ALL 10 views via setActivity + _tick
+for (const act of ACTIVITIES) {{
+  nx.setActivity(act.id, cx);
+  nx._tick(cx);
+  await drain();
+}}
+// ZERO new helper executions across all 10 view switches!
+assert.equal(nx.client.ticketFetchCount, 1);
+// Only views needing new visible slices triggered snapshot (today + inbox = 2 total, NOT 10!)
+assert.ok(nx.snapshotCount <= 3, `Expected <=3 snapshots across 10 views, got ${{nx.snapshotCount}}`);
+
+// ScrollHandle identities unchanged across all switches & refreshes (no synthetic scroll jump)
+for (const act of ACTIVITIES) {{
+  assert.equal(nx.wsScrolls[act.id]._id, initialScrollIds[act.id]);
+}}
+
+// Rapid background 'changed' events on 'projects' MUST coalesce (no per-second snapshot serialization!)
+nx.setActivity("projects", cx);
+nx._tick(cx);
+await drain();
+const snapsBeforeBurst = nx.snapshotCount;
+for (let i = 0; i < 6; i++) {{
+  nx.client.onEvent({{ type: "event", kind: "changed", projections: ["tasks"], sequence: 100 + i }});
+  nx._tick(cx);
+  await drain();
+}}
+assert.equal(nx.snapshotCount, snapsBeforeBurst, "Rapid changed events must coalesce within minSnapshotIntervalMs");
+
+// On 'machines', background 'changed' events do NOT serialize view.snapshot at all!
+nx.setActivity("machines", cx);
+nx._tick(cx);
+await drain();
+const snapsOnMachines = nx.snapshotCount;
+nx._lastLightRefreshAt = 0;
+nx.client.onEvent({{ type: "event", kind: "changed", projections: ["health"], sequence: 200 }});
+nx._tick(cx);
+await drain();
+assert.equal(nx.snapshotCount, snapsOnMachines, "Machines view must use lightweight refresh, not view.snapshot");
+assert.equal(nx.client.ticketFetchCount, 1, "Refresh must never spawn a new helper");
+
+// Live activity.undo preview over WS returns real 64-char server preview digest!
+nx.inspectRecordHistory(projA, "task", taskA, cx);
+await drain();
+nx.previewUndo({{ project_id: projA, kind: "task", id: taskA }}, nx.recordHistory[0], nx.recordHistory[1], cx);
+await drain();
+assert.equal(nx.undoPreview.preview.length, 64);
+
+await nx.close();
+console.log("CADENCE_AND_10_VIEWS_OK");
+""",
+                    encoding="utf-8",
+                )
+                c_res = subprocess.run([node_bin, str(runner)], env=os.environ.copy(), capture_output=True, text=True, timeout=25)
+                self.assertEqual(c_res.returncode, 0, f"Cadence JS test failed:\nstdout={c_res.stdout}\nstderr={c_res.stderr}")
+                self.assertIn("CADENCE_AND_10_VIEWS_OK", c_res.stdout)
+
+        # 3. Realistic-scale GPUI render test (3014 tasks, 2564 plan, 50 inbox, 22 calendar + peer.status integrity/route progress)
+        herdr_bin = shutil.which("herdr-app")
+        if herdr_bin is None:
+            self.skipTest("herdr-app binary not installed")
+
+        info = ui._templates_info("all")
+        iso_home = self.root / "herdr-scale"
+        shutil.copytree(Path(info["base_dir"]) / "mods", iso_home / "mods")
+        shutil.copytree(Path(info["base_dir"]) / "layouts", iso_home / "layouts")
+        shutil.copytree(Path(info["base_dir"]) / "themes", iso_home / "themes")
+        env = {**os.environ, "HERDR_APP_HOME": str(iso_home)}
+
+        nx_dir = iso_home / "mods" / "maven-nexus"
+        (nx_dir / "main.js").rename(nx_dir / "orig_main.js")
+        (nx_dir / "main.js").write_text(
+            """
+import { View } from "gpui-kit";
+import { v_flex } from "gpui-base";
+import { theme } from "herdr";
+import MavenNexus from "./orig_main.js";
+import {
+  ACTIVITIES,
+  densityMetrics,
+  renderTodayView,
+  renderInboxView,
+  renderCalendarView,
+  renderProjectsView,
+  renderKnowledgeView,
+  renderWorkforceView,
+  renderMachinesView,
+  renderActivityView,
+  renderHealthView,
+  renderSettingsView,
+} from "./views.js";
+
+export default class ScaleSpecCheck extends View {
+  init(p, cx) {
+    this.nx = new MavenNexus();
+    this.nx.init(p, cx);
+    const pid = "11111111-1111-4111-8111-111111111111";
+    const tasks = Array.from({ length: 3014 }, (_, i) => ({
+      project_id: pid,
+      id: `task-${i + 1}`,
+      revision: `rev-${i + 1}`,
+      state: i % 5 === 0 ? "blocked" : i % 3 === 0 ? "in_progress" : "open",
+      data: { title: `Realistic Task ${i + 1}`, priority: (i % 4) + 1, state: i % 5 === 0 ? "blocked" : "open" },
+    }));
+    const plan = Array.from({ length: 2564 }, (_, i) => ({
+      row_type: i % 2 === 0 ? "focus_block" : "plan",
+      title: `Plan Block ${i + 1}`,
+      window: `09:00-10:00`,
+    }));
+    const inbox = Array.from({ length: 50 }, (_, i) => ({
+      key: `msg-${i + 1}`,
+      number: i + 1,
+      title: `Inbox Subject ${i + 1}`,
+      sender: `sender${i + 1}@example.org`,
+    }));
+    const calendar = Array.from({ length: 22 }, (_, i) => ({
+      row_id: `ev-${i + 1}`,
+      title: `Calendar Meeting ${i + 1}`,
+      start: "2026-12-23T10:00:00Z",
+      end: "2026-12-23T10:30:00Z",
+      availability: "busy",
+    }));
+    this.nx.snapshot = {
+      projects: [{ id: pid, project_id: pid, data: { title: "Production Core", state: "active" } }],
+      tasks,
+      plan,
+      inbox,
+      calendar,
+      workers: [],
+      health: { extensions: ["inbox", "calendar", "planning"], version: "0.2.0", services: { ui: "started", exchange: "started" }, conflicts: 0, coverage: "local_only_until_peer_receipt" },
+    };
+    this.nx.client.status = "connected";
+    this.nx.client.ticketFetchCount = 1;
+    this.nx.snapshotCount = 1;
+    this.nx.lastSnapshotBytes = 2450000;
+    this.nx._fresh = true;
+    this.nx.peerStatus = {
+      device_id: "dev-local-01",
+      sequence: 5000,
+      projection_epoch: 0,
+      cleanup_pending: false,
+      conflicts: 0,
+      integrity: {
+        state: "checking",
+        last_verified: 1766490000,
+        checked: 2048,
+        through_sequence: 5000,
+        next_check: 1766576400,
+        error: null,
+      },
+      peers: [
+        {
+          device_id: "dev-peer-02",
+          revoked: false,
+          matched_at: null,
+          route: {
+            enabled: true,
+            transport: "herdr",
+            route: "workstation-b",
+            receiver: false,
+            wake: "herdr-signed-opaque-v1",
+            sent: 80,
+            remaining: 20,
+            complete: false,
+            last_verified: 1766490100,
+            failures: 0,
+            error: null,
+            verified: true,
+          },
+        },
+        {
+          device_id: "dev-peer-03",
+          revoked: false,
+          matched_at: null,
+          route: {
+            enabled: true,
+            transport: "herdr",
+            route: "laptop-c",
+            receiver: true,
+            wake: "herdr-signed-opaque-v1",
+            sent: 40,
+            remaining: 0,
+            complete: false,
+            last_verified: 1766480000,
+            failures: 2,
+            error: "Check Herdr connection, reviewed pair and network authority",
+            verified: false,
+          },
+        },
+      ],
+    };
+    this.nx.machineList = [
+      { device_id: "dev-local-01", local: true, revoked: false, alias: "primary" },
+      { device_id: "dev-peer-02", local: false, revoked: false, alias: "workstation-b" },
+    ];
+  }
+  render() {
+    const t = theme();
+    const m = densityMetrics("comfortable");
+    return v_flex().size_full()
+      .child(renderTodayView(this.nx, t, m))
+      .child(renderInboxView(this.nx, t, m))
+      .child(renderCalendarView(this.nx, t, m))
+      .child(renderProjectsView(this.nx, t, m))
+      .child(renderKnowledgeView(this.nx, t, m))
+      .child(renderWorkforceView(this.nx, t, m, []))
+      .child(renderMachinesView(this.nx, t, m))
+      .child(renderActivityView(this.nx, t, m))
+      .child(renderHealthView(this.nx, t, m))
+      .child(renderSettingsView(this.nx, t, m, { density: "comfortable", nexus_panel: "side", sidebar_button: "rail" }));
+  }
+}
+""",
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        spec_res = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env, capture_output=True, text=True, timeout=20)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(spec_res.returncode, 0, f"Scale GPUI spec check failed ({elapsed:.2f}s):\n{spec_res.stdout}\n{spec_res.stderr}")
+        spec = spec_res.stdout
+        # Bounded pagination: 3014 tasks & 2564 plan blocks render ONLY their current page (NOT row 3014 / block 2564!)
+        self.assertIn("Showing 1–50 of 3014 tasks (Page 1 of 61)", spec)
+        self.assertIn("Showing 1–15 of 2564 plan blocks (Page 1 of 171)", spec)
+        self.assertNotIn("Realistic Task 3014", spec)
+        self.assertNotIn("Plan Block 2564", spec)
+        # Peer integrity & route progress fields wired cleanly
+        for needle in (
+            "LOCAL REVISION INTEGRITY",
+            "INTEGRITY: CHECKING",
+            "Checked: 2048 / seq 5000",
+            "herdr · sender",
+            "herdr · receiver",
+            "wake: herdr-signed-opaque-v1",
+            "Progress [████████░░] 80% · sent 80 · remaining 20 · complete: no",
+            "FAILURES (2)",
+            "Route error: Check Herdr connection, reviewed pair and network authority",
+            "Integrity: checking (2048 checked)",
+        ):
+            self.assertIn(needle, spec)
+        self.assertNotIn("[object Object]", spec)
+        self.assertNotIn('{"', spec)
+        self.assertNotIn('["', spec)
+
+    # ------------------------------------------------------------------
+    # 8. GPUI Substrate Simulation: throwing setTimeout/clearTimeout stub
+    #    for mod code only, tick deadline sweep even when hidden, and
+    #    direct Last error display in Settings
+    # ------------------------------------------------------------------
+
+    def test_gpui_no_settimeout_deadline_sweep_and_settings_error(self) -> None:
+        base_mods = ui._templates_dir() / "mods"
+        for js_file in base_mods.rglob("*.js"):
+            src = js_file.read_text(encoding="utf-8")
+            self.assertNotIn("setTimeout", src, f"{js_file} must not call setTimeout in GPUI")
+            self.assertNotIn("clearTimeout", src, f"{js_file} must not call clearTimeout in GPUI")
+
+        node_bin = shutil.which("node")
+        if node_bin is not None:
+            proj_a = str(uuid4())
+            with _LiveServiceHarness(self.root):
+                service.request(self.root, "project.save", {
+                    "project_id": proj_a, "id": proj_a, "data": {"title": "Timer Guard", "state": "active"},
+                    "expected": None, "request_id": f"tg-{uuid4()}",
+                })
+                js_dir = self.root / "js-gpui-timers"
+                js_dir.mkdir(mode=0o700)
+                helper_bin = js_dir / "maven"
+                helper_bin.write_text(
+                    f"#!/bin/sh\nexec {sys.executable!r} -B -m tools.maven.cli \"$@\"\n",
+                    encoding="utf-8",
+                )
+                os.chmod(helper_bin, 0o700)
+
+                (js_dir / "shim_herdr.mjs").write_text(
+                    """
+import { execFile } from "node:child_process";
+import os from "node:os";
+export function home() { return os.homedir(); }
+export function exec(cmd, args = [], opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: opts.timeout || 10000 }, (err, stdout, stderr) => {
+      if (err && typeof err.code !== "number") { reject(err); return; }
+      resolve({ code: err ? err.code : 0, stdout: String(stdout), stderr: String(stderr) });
+    });
+  });
+}
+export function checking() { return true; }
+export function agents() { return []; }
+export function spaces() { return []; }
+export function layout() { return {}; }
+export function layoutOptions() { return {}; }
+export function props() { return {}; }
+export function run() {}
+export function theme() { return {}; }
+export function window() { return { visible: globalThis.visible !== false }; }
+const _shared = new Map();
+export function shared(k) { return _shared.get(k); }
+export function setShared(k, v) { _shared.set(k, v); }
+export function nextCommand() { return new Promise(() => {}); }
+""",
+                    encoding="utf-8",
+                )
+                (js_dir / "shim_ws.mjs").write_text(
+                    """
+export const WebSocket = {
+  connect(url) {
+    return new Promise((resolve, reject) => {
+      const ws = new globalThis.WebSocket(url);
+      const queue = [];
+      const waiters = [];
+      let closed = false;
+      ws.addEventListener("open", () => {
+        resolve({
+          read() {
+            if (queue.length) return Promise.resolve(queue.shift());
+            if (closed) return Promise.reject(new Error("WebSocket closed"));
+            return new Promise((res, rej) => waiters.push({ res, rej }));
+          },
+          write(data) { ws.send(data); return Promise.resolve(); },
+          close() { ws.close(); return Promise.resolve(); },
+        });
+      });
+      ws.addEventListener("message", (ev) => {
+        const data = typeof ev.data === "string" ? ev.data : String(ev.data);
+        if (waiters.length) waiters.shift().res(data);
+        else queue.push(data);
+      });
+      ws.addEventListener("close", () => {
+        closed = true;
+        while (waiters.length) waiters.shift().rej(new Error("WebSocket closed"));
+      });
+      ws.addEventListener("error", () => {
+        if (ws.readyState === globalThis.WebSocket.CONNECTING) reject(new Error("WebSocket connect failed"));
+      });
+    });
+  },
+};
+""",
+                    encoding="utf-8",
+                )
+                (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\n", encoding="utf-8")
+                (js_dir / "shim_base.mjs").write_text(
+                    "export function h_flex() { return {}; }\nexport function v_flex() { return {}; }\n"
+                    "export const ScrollHandle = { new: () => ({}) };\nexport const Input = { new: () => ({}) };\n"
+                    "export const InputState = { new: (o = {}) => ({ _v: o.value || '', value() { return this._v; }, on() {}, release() {} }) };\n",
+                    encoding="utf-8",
+                )
+                # Inject throwing setTimeout/clearTimeout stub into mod code ONLY (simulating GPUI shell).
+                gpui_timer_guard = (
+                    'const setTimeout = () => { throw new Error("setTimeout is not available in the shell: use cx.timer.after(ms, callback)"); };\n'
+                    'const clearTimeout = () => { throw new Error("clearTimeout is not available in the shell"); };\n'
+                )
+                def _patch_mod(src: str) -> str:
+                    patched = (
+                        src.replace('from "herdr"', 'from "./shim_herdr.mjs"')
+                        .replace('from "websocket"', 'from "./shim_ws.mjs"')
+                        .replace('from "crypto"', 'from "node:crypto"')
+                        .replace('from "gpui-kit"', 'from "./shim_kit.mjs"')
+                        .replace('from "gpui-base"', 'from "./shim_base.mjs"')
+                        .replace('from "./views.js"', 'from "./views.mjs"')
+                    )
+                    return gpui_timer_guard + patched
+
+                (js_dir / "nx_protocol.mjs").write_text(_patch_mod((base_mods / "maven-nexus" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
+                (js_dir / "cp_protocol.mjs").write_text(_patch_mod((base_mods / "maven-companion" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
+                (js_dir / "views.mjs").write_text(_patch_mod((base_mods / "maven-nexus" / "views.js").read_text(encoding="utf-8")), encoding="utf-8")
+                (js_dir / "main.mjs").write_text(
+                    _patch_mod((base_mods / "maven-nexus" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./nx_protocol.mjs"'),
+                    encoding="utf-8",
+                )
+                (js_dir / "companion.mjs").write_text(
+                    _patch_mod((base_mods / "maven-companion" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./cp_protocol.mjs"'),
+                    encoding="utf-8",
+                )
+                runner = js_dir / "run_gpui_timer_test.mjs"
+                runner.write_text(
+                    f"""
+import assert from "node:assert/strict";
+import MavenNexus from "./main.mjs";
+import MavenCompanion from "./companion.mjs";
+
+const root = {json.dumps(str(self.root))};
+const helperBin = {json.dumps(str(helper_bin))};
+const projA = {json.dumps(proj_a)};
+
+const pending = [];
+const cx = {{
+  focus_handle: () => ({{ focus() {{}} }}),
+  notify: () => {{}},
+  spawn: (fn) => {{ const p = Promise.resolve().then(() => fn(cx)); pending.push(p); return p; }},
+  timer: {{ every: () => {{}} }},
+}};
+const drain = async () => {{ while (pending.length) await pending.shift(); }};
+
+// 1. Both Nexus and Companion connect + subscribe + RPC under throwing setTimeout/clearTimeout stub
+const nx = new MavenNexus();
+nx.init({{}}, cx);
+nx.client.runtimeRoot = root;
+nx.client.helperBin = helperBin;
+await nx.client.connect(["projects", "tasks", "health"]);
+assert.equal(nx.client.isConnected(), true);
+const snap = await nx.client.request("view.snapshot", {{ visible: [] }});
+assert.equal(snap.projects.length, 1);
+
+const comp = new MavenCompanion();
+comp.init({{}}, cx);
+comp.explicitPropProjectId = projA;
+comp.client.runtimeRoot = root;
+comp.client.helperBin = helperBin;
+await comp.client.rebind(projA);
+await comp.client.connect();
+assert.equal(comp.client.isConnected(), true);
+const plist = await comp.client.request("project.list", {{}});
+assert.equal(plist.items.length, 1);
+
+// 2. Sweep expired pending RPC deadlines at start of _tick EVEN WHEN HIDDEN (window().visible === false)
+nx.client.rpcTimeoutMs = 25;
+comp.client.rpcTimeoutMs = 25;
+const origNxWrite = nx.client._ws.write.bind(nx.client._ws);
+const origCpWrite = comp.client._ws.write.bind(comp.client._ws);
+nx.client._ws.write = async () => {{}};
+comp.client._ws.write = async () => {{}};
+
+const hungNx = nx.client.request("system.status", {{}}).then(() => "ok", (err) => String(err.message));
+const hungCp = comp.client.request("project.list", {{}}).then(() => "ok", (err) => String(err.message));
+assert.equal(nx.client.inFlight(), 1);
+assert.equal(comp.client.inFlight(), 1);
+
+await new Promise((r) => globalThis.setTimeout(r, 40));
+globalThis.visible = false;
+nx._tick(cx);
+comp._tick(cx);
+
+assert.match(await hungNx, /timed out after 25ms/i);
+assert.match(await hungCp, /timed out after 25ms/i);
+assert.equal(nx.client.inFlight(), 0);
+assert.equal(comp.client.inFlight(), 0);
+
+// 3. Restoring write & ensuring subsequent real RPC succeeds cleanly
+globalThis.visible = true;
+nx.client._ws.write = origNxWrite;
+comp.client._ws.write = origCpWrite;
+const pong = await nx.client.ping();
+assert.equal(pong.type, "pong");
+const cpPong = await comp.client.ping();
+assert.equal(cpPong.type, "pong");
+
+await comp.close();
+await nx.close();
+console.log("GPUI_NO_SETTIMEOUT_OK");
+""",
+                    encoding="utf-8",
+                )
+                res = subprocess.run([node_bin, str(runner)], env=os.environ.copy(), capture_output=True, text=True, timeout=20)
+                self.assertEqual(res.returncode, 0, f"GPUI timer guard test failed:\nstdout={res.stdout}\nstderr={res.stderr}")
+                self.assertIn("GPUI_NO_SETTIMEOUT_OK", res.stdout)
+
+        # 4. Verify Settings view displays direct client.lastError in GPUI spec render
+        herdr_bin = shutil.which("herdr-app")
+        if herdr_bin is None:
+            self.skipTest("herdr-app binary not installed")
+        info = ui._templates_info("all")
+        iso_home = self.root / "herdr-settings-err"
+        shutil.copytree(Path(info["base_dir"]) / "mods", iso_home / "mods")
+        shutil.copytree(Path(info["base_dir"]) / "layouts", iso_home / "layouts")
+        shutil.copytree(Path(info["base_dir"]) / "themes", iso_home / "themes")
+        env = {**os.environ, "HERDR_APP_HOME": str(iso_home)}
+        nx_dir = iso_home / "mods" / "maven-nexus"
+        (nx_dir / "main.js").rename(nx_dir / "orig_main.js")
+        (nx_dir / "main.js").write_text(
+            """
+import { View } from "gpui-kit";
+import { theme } from "herdr";
+import MavenNexus from "./orig_main.js";
+import { densityMetrics, renderSettingsView } from "./views.js";
+
+export default class SettingsErrCheck extends View {
+  init(p, cx) {
+    this.nx = new MavenNexus();
+    this.nx.init(p, cx);
+    this.nx.client.status = "error";
+    this.nx.client.lastError = "Start the local MAVEN service for this profile.";
+  }
+  render() {
+    return renderSettingsView(this.nx, theme(), densityMetrics("comfortable"), {});
+  }
+}
+""",
+            encoding="utf-8",
+        )
+        spec_res = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(spec_res.returncode, 0, f"Settings error spec check failed:\n{spec_res.stdout}\n{spec_res.stderr}")
+        self.assertIn("Last error: Start the local MAVEN service for this profile.", spec_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

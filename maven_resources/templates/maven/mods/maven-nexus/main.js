@@ -24,18 +24,31 @@ import {
   densityMetrics,
   normalizePriority,
   pillButton,
+  renderActivityView,
   renderCalendarView,
   renderDiscussBanner,
   renderHealthView,
   renderInboxView,
   renderKnowledgeView,
+  renderMachinesView,
   renderProjectsView,
+  renderSettingsView,
   renderTodayView,
   renderWorkforceView,
   statusBadge,
+  summarizeTransportProgress,
 } from "./views.js";
 
 const DRAFT_STORAGE_KEY = "maven.nexus.drafts.v1";
+const SNAPSHOT_COALESCE_MS = 5000;
+const LIGHT_COALESCE_MS = 1500;
+
+function visibleForActivity(activity) {
+  if (activity === "today") return ["plan", "calendar"];
+  if (activity === "inbox") return ["inbox"];
+  if (activity === "calendar") return ["calendar"];
+  return [];
+}
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -64,16 +77,79 @@ function saveDraftBackup(obj) {
   } catch {}
 }
 
+function makeUuidV4() {
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function todayIsoDate() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function shiftIsoDate(isoDate, deltaDays) {
+  const base = isoDate ? new Date(`${isoDate}T00:00:00Z`) : new Date();
+  if (Number.isNaN(base.getTime())) return todayIsoDate();
+  base.setUTCDate(base.getUTCDate() + deltaDays);
+  return base.toISOString().slice(0, 10);
+}
+
+function computeLocalUndoDiff(target, beforeRev, afterRev, currentRev) {
+  const a = beforeRev?.data || {};
+  const b = afterRev?.data || {};
+  const cur = currentRev?.data || b;
+  const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+  const restore = [];
+  const held = [];
+  for (const k of keys) {
+    if (JSON.stringify(a[k]) === JSON.stringify(b[k])) continue;
+    if (["_scope", "moved_to", "origin"].includes(k) || JSON.stringify(cur[k]) !== JSON.stringify(b[k])) {
+      held.push(k);
+    } else {
+      restore.push(k);
+    }
+  }
+  return {
+    project_id: target.project_id,
+    kind: target.kind,
+    id: target.id,
+    before: beforeRev.revision,
+    after: afterRev.revision,
+    expected: currentRev?.revision || afterRev.revision,
+    restore,
+    held,
+    preview: null,
+  };
+}
+
 export default class MavenNexus extends View {
   init(_props, cx) {
     const opts = props() ?? {};
     this.part = opts.part || "workspace";
     this.handle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
-    this.machineFilter = "all"; // all | local | remote | <machine>
-    this.systemCollapsed = true;
+    this.wsScroll = ScrollHandle.new();
+    this.wsScrolls = Object.fromEntries(ACTIVITIES.map(a => [a.id, ScrollHandle.new()]));
+    this.machineFilter = "all"; // all | local | remote
+    this.systemCollapsed = false;
 
     this.snapshot = null;
+    this.snapshotCount = 0;
+    this.lastSnapshotBytes = 0;
+    this._loadedVisible = new Set();
+    this._refreshInFlight = false;
+    this._lastSnapshotAt = 0;
+    this._lastLightRefreshAt = 0;
+    this.minSnapshotIntervalMs = SNAPSHOT_COALESCE_MS;
+    this.minLightRefreshIntervalMs = LIGHT_COALESCE_MS;
+    this._needsSnapshot = false;
+    this._needsLightReload = false;
+    this._forceNextRefresh = false;
+    this._pendingProjections = new Set();
+
     this.selectedProjectId = null;
     this.selectedIds = new Set();
     this.selectedRows = new Map();
@@ -82,18 +158,79 @@ export default class MavenNexus extends View {
     this.inboxReview = null;
     this.inboxPage = 1;
     this.inboxPageSize = 50;
+    this.inboxFilter = "all";
+    this.inboxMoveFolder = "";
+    this.inboxRules = [];
     this.inboxTargetProjectId = null;
     this.inboxEffectPreview = null;
+
     this.calendarRows = null;
     this.calendarSources = [];
+    this.calendarFreshness = null;
+    this.calendarConflicts = [];
     this.enabledCalendarSources = null;
     this.calHideMirrors = true;
     this.calIncludeHidden = false;
+    this.calViewMode = "day";
+    this.calDate = todayIsoDate();
+    this.calPage = 1;
+    this.calPageSize = 50;
+
+    this.planningCapacity = null;
+    this.planPage = 1;
+    this.planPageSize = 15;
+    this.todayTaskFilter = "active";
+    this.todayTaskPage = 1;
+    this.todayTaskPageSize = 20;
+    this.projectTaskFilter = "all";
+    this.projectTaskQuery = "";
+    this.tasksPage = 1;
+    this.tasksPageSize = 50;
+    this.showAllProjectChips = false;
+    this.invPage = 1;
+    this.knowPage = 1;
+    this.workforcePage = 1;
+    this.actPage = 1;
     this.focusItems = [];
     this.pinnedIds = new Set();
+
     this.editingTaskId = null;
     this.creatingTask = false;
+    this.creatingProject = false;
+    this.projectDraft = { title: "", state: "active" };
+    this.creatingKnowledge = false;
+    this.knowledgeDraft = { title: "", body: "" };
+    this.knowledgeQuery = "";
+    this.knowledgeResults = [];
+    this.workspaceBindings = [];
+    this.inventoryGlobal = null;
+    this.inventoryHealth = null;
+    this.inventoryProjectView = null;
+    this.inventoryConflicts = [];
+
+    this.machineList = [];
+    this.selectedMachineId = null;
+    this.machineHealth = null;
+    this.machineDiagnose = null;
+    this.machineLocalStatus = null;
+    this.peerStatus = null;
+    this.peerConflicts = [];
+
+    this.recentChanges = [];
+    this.historyTarget = null;
+    this.recordHistory = [];
+    this.undoPreview = null;
+    this.outcomeLookupQuery = "";
+    this.outcomeLookupResult = null;
+    this.recentEffects = [];
+    this.recentJobs = [];
+    this.recentJobExceptions = [];
+
+    this.settingsData = {};
+    this.runtimeRootDraft = "";
+
     this.savingTask = false;
+    this.busyAction = null;
     this.pendingMutationReqId = null;
     this.statusNotice = null;
     this.discussPreview = null;
@@ -101,6 +238,7 @@ export default class MavenNexus extends View {
     this.pausedForHidden = false;
     this._fresh = false;
     this.reconnectDelayMs = 1500;
+    this._nextReconnectAt = 0;
 
     const saved = loadDraftBackup();
     this.taskDraft = saved.taskDraft || { id: "", title: "", priority: 3, state: "open", due: "", blocker_note: "", blocked_by: [] };
@@ -108,20 +246,43 @@ export default class MavenNexus extends View {
     if (!this.taskDraft.state) this.taskDraft.state = "open";
     if (!Array.isArray(this.taskDraft.blocked_by)) this.taskDraft.blocked_by = [];
     if (Array.isArray(saved.pinnedIds)) this.pinnedIds = new Set(saved.pinnedIds);
-    this._bindTaskInputs();
 
     this.client = new MavenClient({
       runtimeRoot: opts.runtimeRoot,
       helperBin: opts.helperBin,
       scope: "ui.read_write",
       onState: () => {
-        this._fresh = false;
+        if (!this.client.isConnected()) this._fresh = false;
         this._dirty = true;
       },
       onEvent: (ev) => {
-        if (ev.kind === "gap" || ev.kind === "changed") this._needsReload = true;
+        if (ev.kind === "gap") {
+          this._needsSnapshot = true;
+          this._forceNextRefresh = true;
+          this._needsReload = true;
+          this._dirty = true;
+          return;
+        }
+        if (ev.kind === "changed") {
+          const projs = Array.isArray(ev.projections) ? ev.projections : [];
+          for (const p of projs) this._pendingProjections.add(p);
+          const act = this.currentActivity();
+          const snapshotViews = new Set(["today", "projects", "workforce"]);
+          const touchesCore = projs.some(p => p === "projects" || p === "tasks" || p === "plan" || p === "workers");
+          if (snapshotViews.has(act) && (touchesCore || projs.length === 0)) {
+            this._needsSnapshot = true;
+          } else if (act === "knowledge" && projs.includes("projects")) {
+            this._needsSnapshot = true;
+          } else {
+            this._needsLightReload = true;
+          }
+          this._dirty = true;
+        }
       },
     });
+    this.runtimeRootDraft = this.client.runtimeRoot;
+    this._bindTaskInputs();
+    this._bindAuxiliaryInputs();
 
     if (checking()) return;
 
@@ -133,6 +294,8 @@ export default class MavenNexus extends View {
           this.handle.focus();
         } else if (cmd === "refresh") {
           this.refreshSnapshot(innerCx);
+        } else if (cmd === "reconnect") {
+          this.reconnectNow(innerCx);
         } else if (cmd.startsWith("activity-")) {
           const next = cmd.slice("activity-".length);
           if (ACTIVITIES.some(a => a.id === next)) {
@@ -151,7 +314,19 @@ export default class MavenNexus extends View {
   }
 
   async close() {
-    for (const inp of [this.taskTitleInput, this.taskDueInput, this.taskBlockerInput]) {
+    for (const inp of [
+      this.taskTitleInput,
+      this.taskDueInput,
+      this.taskBlockerInput,
+      this.inboxFolderInput,
+      this.projectTitleInput,
+      this.projectTaskQueryInput,
+      this.knowledgeQueryInput,
+      this.knowledgeTitleInput,
+      this.knowledgeBodyInput,
+      this.outcomeLookupInput,
+      this.runtimeRootInput,
+    ]) {
       if (inp) {
         try { inp.release(); } catch {}
       }
@@ -162,6 +337,9 @@ export default class MavenNexus extends View {
   }
 
   _bindTaskInputs() {
+    for (const old of [this.taskTitleInput, this.taskDueInput, this.taskBlockerInput]) {
+      if (old) { try { old.release(); } catch {} }
+    }
     this.taskTitleInput = InputState.new({ value: String(this.taskDraft.title || "") });
     this.taskTitleInput.on("change", (_e, innerCx) => {
       this.taskDraft.title = this.taskTitleInput.value();
@@ -178,6 +356,50 @@ export default class MavenNexus extends View {
     this.taskBlockerInput.on("change", (_e, innerCx) => {
       this.taskDraft.blocker_note = this.taskBlockerInput.value();
       this._persistLocalDraft();
+      innerCx.notify();
+    });
+  }
+
+  _bindAuxiliaryInputs() {
+    this.inboxFolderInput = InputState.new({ value: String(this.inboxMoveFolder || "") });
+    this.inboxFolderInput.on("change", (_e, innerCx) => {
+      this.inboxMoveFolder = this.inboxFolderInput.value();
+      innerCx.notify();
+    });
+    this.projectTitleInput = InputState.new({ value: String(this.projectDraft.title || "") });
+    this.projectTitleInput.on("change", (_e, innerCx) => {
+      this.projectDraft.title = this.projectTitleInput.value();
+      innerCx.notify();
+    });
+    this.projectTaskQueryInput = InputState.new({ value: String(this.projectTaskQuery || "") });
+    this.projectTaskQueryInput.on("change", (_e, innerCx) => {
+      this.projectTaskQuery = this.projectTaskQueryInput.value();
+      this.tasksPage = 1;
+      innerCx.notify();
+    });
+    this.knowledgeQueryInput = InputState.new({ value: String(this.knowledgeQuery || "") });
+    this.knowledgeQueryInput.on("change", (_e, innerCx) => {
+      this.knowledgeQuery = this.knowledgeQueryInput.value();
+      innerCx.notify();
+    });
+    this.knowledgeTitleInput = InputState.new({ value: String(this.knowledgeDraft.title || "") });
+    this.knowledgeTitleInput.on("change", (_e, innerCx) => {
+      this.knowledgeDraft.title = this.knowledgeTitleInput.value();
+      innerCx.notify();
+    });
+    this.knowledgeBodyInput = InputState.new({ value: String(this.knowledgeDraft.body || "") });
+    this.knowledgeBodyInput.on("change", (_e, innerCx) => {
+      this.knowledgeDraft.body = this.knowledgeBodyInput.value();
+      innerCx.notify();
+    });
+    this.outcomeLookupInput = InputState.new({ value: String(this.outcomeLookupQuery || "") });
+    this.outcomeLookupInput.on("change", (_e, innerCx) => {
+      this.outcomeLookupQuery = this.outcomeLookupInput.value();
+      innerCx.notify();
+    });
+    this.runtimeRootInput = InputState.new({ value: String(this.runtimeRootDraft || "") });
+    this.runtimeRootInput.on("change", (_e, innerCx) => {
+      this.runtimeRootDraft = this.runtimeRootInput.value();
       innerCx.notify();
     });
   }
@@ -212,13 +434,32 @@ export default class MavenNexus extends View {
     cx.notify();
   }
 
+  reconnectNow(cx) {
+    this.reconnectDelayMs = 1500;
+    this._nextReconnectAt = 0;
+    this.busyAction = "Reconnecting…";
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      const activity = this.currentActivity();
+      const act = ACTIVITIES.find(a => a.id === activity) || ACTIVITIES[0];
+      await this.client.forceReconnect(act.projections);
+      if (this.client.isConnected()) {
+        this._subscribed = activity;
+        await this._loadInitial(innerCx);
+      }
+      this.busyAction = null;
+      innerCx.notify();
+    });
+  }
+
   _startSession(cx) {
     if (this.client.status === "connecting") return;
     this._nextReconnectAt = Date.now() + this.reconnectDelayMs;
     this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 15000);
     cx.spawn(async (innerCx) => {
       const activity = this.currentActivity();
-      await this.client.connect(ACTIVITIES.find(a => a.id === activity).projections);
+      const act = ACTIVITIES.find(a => a.id === activity) || ACTIVITIES[0];
+      await this.client.connect(act.projections);
       if (this.client.isConnected()) {
         this.reconnectDelayMs = 1500;
         this._nextReconnectAt = 0;
@@ -229,44 +470,125 @@ export default class MavenNexus extends View {
     });
   }
 
-  async _loadInitial(cx) {
-    const session = this.client.sessionId;
+  async _loadPersistedUiPreferences() {
     try {
-      const snap = await this.client.request("view.snapshot", {});
-      if (session !== this.client.sessionId) return;
-      this.snapshot = snap;
-      this._fresh = true;
-      if (typeof snap?.sequence === "number") this.client.sequence = Math.max(this.client.sequence, snap.sequence);
-      this.statusNotice = null;
-      try {
-        const focusRes = await this.client.request("focus.list", {});
-        this.focusItems = Array.isArray(focusRes?.items) ? focusRes.items : [];
-      } catch {}
-      if (Array.isArray(snap?.health?.extensions) && snap.health.extensions.includes("calendar")) {
-        await this._fetchCalendarData();
+      const st = await this.client.request("ui.state.get", { view_id: "nexus" });
+      const filters = st?.filters || {};
+      if ([25, 50, 100].includes(filters.inboxPageSize)) this.inboxPageSize = filters.inboxPageSize;
+      if ([25, 50, 100].includes(filters.tasksPageSize)) this.tasksPageSize = filters.tasksPageSize;
+      if (typeof filters.calHideMirrors === "boolean") this.calHideMirrors = filters.calHideMirrors;
+      if (typeof filters.calIncludeHidden === "boolean") this.calIncludeHidden = filters.calIncludeHidden;
+      if (["all", "local", "remote"].includes(filters.machineFilter)) this.machineFilter = filters.machineFilter;
+      if (Array.isArray(st?.pinned_ids) && st.pinned_ids.length && this.pinnedIds.size === 0) {
+        this.pinnedIds = new Set(st.pinned_ids);
       }
-      if (this.pendingMutationReqId) {
-        const outcome = await this.client.recoverOutcome(this.pendingMutationReqId);
-        if (outcome?.found) {
-          this.statusNotice = `Recovered outcome for ${this.pendingMutationReqId} (ok=${outcome.ok})`;
-          this.pendingMutationReqId = null;
+    } catch {}
+  }
+
+  async _loadActivityData(activity) {
+    if (activity === "knowledge") {
+      await this._fetchKnowledgeAndInventory();
+    } else if (activity === "machines") {
+      await this._fetchMachinesAndTransport();
+    } else if (activity === "activity") {
+      await this._fetchActivityData();
+    } else if (activity === "settings") {
+      await this._fetchSettingsData();
+    } else if (activity === "inbox" && Array.isArray(this.snapshot?.health?.extensions) && this.snapshot.health.extensions.includes("inbox")) {
+      try {
+        const rr = await this.client.request("inbox.rule_list", {});
+        this.inboxRules = Array.isArray(rr?.items) ? rr.items : (Array.isArray(rr?.rules) ? rr.rules : []);
+      } catch {}
+    }
+  }
+
+  async _loadInitial(cx, { mode = "snapshot" } = {}) {
+    if (this._refreshInFlight) return;
+    const session = this.client.sessionId;
+    const activity = this.currentActivity();
+    this._refreshInFlight = true;
+    this.busyAction = mode === "snapshot" ? "Syncing snapshot…" : `Refreshing ${activity}…`;
+    try {
+      if (mode === "snapshot" || !this.snapshot) {
+        const visible = visibleForActivity(activity);
+        const snap = await this.client.request("view.snapshot", { visible });
+        if (session !== this.client.sessionId) return;
+        const prev = this.snapshot || {};
+        this.snapshot = {
+          ...prev,
+          ...snap,
+          inbox: visible.includes("inbox") ? snap.inbox : (prev.inbox || snap.inbox || []),
+          calendar: visible.includes("calendar") ? snap.calendar : (prev.calendar || snap.calendar || []),
+          plan: visible.includes("plan") ? snap.plan : (prev.plan || snap.plan || []),
+        };
+        for (const v of visible) this._loadedVisible.add(v);
+        this.snapshotCount += 1;
+        this.lastSnapshotBytes = this.client.lastFrameBytes || 0;
+        this._lastSnapshotAt = Date.now();
+        this._fresh = true;
+        if (typeof snap?.sequence === "number") this.client.sequence = Math.max(this.client.sequence, snap.sequence);
+        this.statusNotice = null;
+        if (!this._prefsLoaded) {
+          this._prefsLoaded = true;
+          await this._loadPersistedUiPreferences();
         }
+        try {
+          const focusRes = await this.client.request("focus.list", {});
+          this.focusItems = Array.isArray(focusRes?.items) ? focusRes.items : [];
+        } catch {}
+        try {
+          this.peerStatus = await this.client.request("peer.status", {});
+        } catch {}
+        const exts = Array.isArray(snap?.health?.extensions) ? snap.health.extensions : [];
+        if (exts.includes("calendar") && (activity === "today" || activity === "calendar")) {
+          await this._fetchCalendarData();
+        }
+        if (exts.includes("planning") && activity === "today") {
+          try {
+            this.planningCapacity = await this.client.request("planning.capacity", {});
+          } catch {}
+        }
+        await this._loadActivityData(activity);
+        if (this.pendingMutationReqId) {
+          const outcome = await this.client.recoverOutcome(this.pendingMutationReqId);
+          if (outcome?.found) {
+            this.statusNotice = `Recovered outcome for ${this.pendingMutationReqId} (ok=${outcome.ok})`;
+            this.pendingMutationReqId = null;
+          }
+        }
+      } else {
+        // Lightweight view-scoped refresh: never re-serializes multi-MB view.snapshot.
+        this._lastLightRefreshAt = Date.now();
+        if (activity === "calendar") {
+          await this._fetchCalendarData();
+        } else if (activity === "health") {
+          try {
+            const st = await this.client.request("system.status", {});
+            if (this.snapshot) this.snapshot = { ...this.snapshot, health: { ...(this.snapshot.health || {}), ...st } };
+          } catch {}
+          try { this.peerStatus = await this.client.request("peer.status", {}); } catch {}
+        } else {
+          await this._loadActivityData(activity);
+        }
+        this._fresh = true;
       }
     } catch (err) {
       if (session !== this.client.sessionId) return;
       this._fresh = false;
       this.statusNotice = `Snapshot error: ${String(err?.message ?? err)}`;
+    } finally {
+      this._refreshInFlight = false;
+      this.busyAction = null;
     }
     cx.notify();
   }
 
   _tick(cx) {
+    this.client.expirePending();
     if (this._dirty) {
       this._dirty = false;
       cx.notify();
     }
-    // Coalesce invalidations while covered. A foreground snapshot is required
-    // even if a gap event was missed while the OS suspended the window.
     if (window()?.visible === false) {
       this.pausedForHidden = true;
       this._fresh = false;
@@ -275,42 +597,74 @@ export default class MavenNexus extends View {
     if (this.pausedForHidden) {
       this.pausedForHidden = false;
       this._nextReconnectAt = 0;
+      this._needsSnapshot = true;
+      this._forceNextRefresh = true;
       this._needsReload = true;
     }
     if (!this.client.isConnected()) {
       if (!(this._nextReconnectAt > Date.now())) this._startSession(cx);
       return;
     }
-    // The nav and workspace are separate mod instances. Only the workspace
-    // owns a socket, so observe the shared activity here, not only on click.
+    if (this._refreshInFlight) return;
+
     const activity = this.currentActivity();
     if (this._subscribed !== activity) {
       this._subscribed = activity;
-      this._fresh = false;
+      this._needsLightReload = false;
+      const neededVisible = visibleForActivity(activity);
+      const missingVisible = !this.snapshot || neededVisible.some(v => !this._loadedVisible.has(v));
+      const mode = (missingVisible || this._needsSnapshot || this._needsReload) ? "snapshot" : "activity";
+      this._needsSnapshot = false;
       this._needsReload = false;
+      this._forceNextRefresh = false;
       cx.spawn(async (innerCx) => {
         try {
-          await this.client.subscribe(ACTIVITIES.find(a => a.id === activity).projections);
-          if (activity === this.currentActivity()) await this._loadInitial(innerCx);
+          const act = ACTIVITIES.find(a => a.id === activity) || ACTIVITIES[0];
+          await this.client.subscribe(act.projections);
+          if (activity === this.currentActivity()) await this._loadInitial(innerCx, { mode });
         } catch (err) {
           this._subscribed = null;
           this.statusNotice = `Subscription error: ${String(err?.message ?? err)}`;
           innerCx.notify();
         }
       });
-    } else if (this._needsReload) {
-      this._needsReload = false;
-      this.refreshSnapshot(cx);
+      return;
+    }
+
+    const now = Date.now();
+    if (this._needsSnapshot || this._needsReload) {
+      if (this._forceNextRefresh || (now - this._lastSnapshotAt) >= this.minSnapshotIntervalMs) {
+        this._needsSnapshot = false;
+        this._needsReload = false;
+        this._needsLightReload = false;
+        this._forceNextRefresh = false;
+        this._pendingProjections.clear();
+        cx.spawn(async (innerCx) => {
+          await this._loadInitial(innerCx, { mode: "snapshot" });
+        });
+      }
+      return;
+    }
+
+    if (this._needsLightReload && (now - this._lastLightRefreshAt) >= this.minLightRefreshIntervalMs) {
+      this._needsLightReload = false;
+      this._pendingProjections.clear();
+      cx.spawn(async (innerCx) => {
+        await this._loadInitial(innerCx, { mode: "activity" });
+      });
     }
   }
 
   refreshSnapshot(cx) {
     if (!this.client.isConnected()) {
-      this._startSession(cx);
+      this.reconnectNow(cx);
       return;
     }
+    this._needsSnapshot = false;
+    this._needsReload = false;
+    this._forceNextRefresh = false;
     cx.spawn(async (innerCx) => {
-      await this._loadInitial(innerCx);
+      await this._loadInitial(innerCx, { mode: "snapshot" });
     });
   }
 
@@ -346,7 +700,21 @@ export default class MavenNexus extends View {
 
   selectProject(pid, cx) {
     this.selectedProjectId = pid;
+    this.tasksPage = 1;
     this.creatingTask = false;
+    cx.notify();
+  }
+
+  clearProjectTaskQuery(cx) {
+    this.projectTaskQuery = "";
+    this.tasksPage = 1;
+    if (this.projectTaskQueryInput) { try { this.projectTaskQueryInput.release(); } catch {} }
+    this.projectTaskQueryInput = InputState.new({ value: "" });
+    this.projectTaskQueryInput.on("change", (_e, innerCx) => {
+      this.projectTaskQuery = this.projectTaskQueryInput.value();
+      this.tasksPage = 1;
+      innerCx.notify();
+    });
     cx.notify();
   }
 
@@ -354,6 +722,51 @@ export default class MavenNexus extends View {
     setShared("maven.companion.selected_project", pid);
     run("layout.show", { id: "companion" });
     cx.notify();
+  }
+
+  // --- Projects & Tasks workflows ---
+
+  toggleNewProject(cx) {
+    this.creatingProject = !this.creatingProject;
+    if (this.creatingProject) {
+      this.projectDraft = { title: "", state: "active" };
+      if (this.projectTitleInput) { try { this.projectTitleInput.release(); } catch {} }
+      this.projectTitleInput = InputState.new({ value: "" });
+      this.projectTitleInput.on("change", (_e, innerCx) => {
+        this.projectDraft.title = this.projectTitleInput.value();
+        innerCx.notify();
+      });
+    }
+    cx.notify();
+  }
+
+  createProject(cx) {
+    const title = String(this.projectDraft?.title || "").trim();
+    if (!this.client.isConnected() || !title) return;
+    const pid = makeUuidV4();
+    const reqId = makeRequestId("proj");
+    this.busyAction = "Creating project…";
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        await this.client.request("project.save", {
+          project_id: pid,
+          id: pid,
+          data: { title, state: this.projectDraft.state || "active" },
+          expected: null,
+          request_id: reqId,
+        });
+        this.creatingProject = false;
+        this.selectedProjectId = pid;
+        this.statusNotice = `Created project ${title}`;
+        await this._loadInitial(innerCx);
+      } catch (err) {
+        this.statusNotice = `Project create rejected: ${String(err?.message ?? err)}`;
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
   }
 
   toggleEditTask(rec, cx) {
@@ -400,30 +813,37 @@ export default class MavenNexus extends View {
     cx.notify();
   }
 
-  reopenTask(rec, cx) {
+  quickTaskState(rec, nextState, cx) {
     if (!this.client.isConnected() || this.savingTask) return;
-    const reqId = makeRequestId("reopen");
+    const reqId = makeRequestId("tstate");
     this.pendingMutationReqId = reqId;
     this.savingTask = true;
+    this.busyAction = `Updating task ${rec.id}…`;
     cx.notify();
     cx.spawn(async (innerCx) => {
       try {
         await this.client.request("task.save", {
           project_id: rec.project_id,
           id: rec.id,
-          data: { ...(rec.data || {}), state: "open" },
+          data: { ...(rec.data || {}), state: nextState },
           expected: rec.revision ?? null,
           request_id: reqId,
         });
         this.pendingMutationReqId = null;
-        this.statusNotice = `Reopened task ${rec.id}`;
+        this.statusNotice = `Updated task ${rec.id} → ${nextState.replace(/_/g, " ")}`;
         await this._loadInitial(innerCx);
       } catch (err) {
-        this.statusNotice = `Reopen rejected: ${String(err?.message ?? err)}`;
+        this.statusNotice = `Update rejected: ${String(err?.message ?? err)}`;
+      } finally {
+        this.savingTask = false;
+        this.busyAction = null;
       }
-      this.savingTask = false;
       innerCx.notify();
     });
+  }
+
+  reopenTask(rec, cx) {
+    this.quickTaskState(rec, "open", cx);
   }
 
   pinFocusTask(rec, cx) {
@@ -470,6 +890,8 @@ export default class MavenNexus extends View {
     });
   }
 
+  // --- Inbox workflows ---
+
   toggleInboxRow(recordId, rowNumStr, cx) {
     if (this.selectedInboxNumbers.has(rowNumStr)) {
       this.selectedInboxNumbers.delete(rowNumStr);
@@ -499,10 +921,18 @@ export default class MavenNexus extends View {
     cx.notify();
   }
 
+  moveInboxToFolder(cx) {
+    const folder = String(this.inboxMoveFolder || "").trim();
+    if (!folder) return;
+    this.applyInboxDecision({ action: "move", folder }, cx);
+  }
+
   openFrozenInbox(cx) {
     if (!this.client.isConnected()) return;
     const args = { page: this.inboxPage, page_size: this.inboxPageSize };
     if (this.inboxReview?.review_id) args.review_id = this.inboxReview.review_id;
+    this.busyAction = "Opening frozen inbox…";
+    cx.notify();
     cx.spawn(async (innerCx) => {
       try {
         this.inboxReview = await this.client.request("inbox.open", args);
@@ -510,6 +940,8 @@ export default class MavenNexus extends View {
         this.statusNotice = `Frozen inbox ${this.inboxReview.review_id} (${(this.inboxReview.rows || this.inboxReview.items || []).length} rows on page ${this.inboxPage})`;
       } catch (err) {
         this.statusNotice = `Inbox open rejected: ${String(err?.message ?? err)}`;
+      } finally {
+        this.busyAction = null;
       }
       innerCx.notify();
     });
@@ -559,6 +991,8 @@ export default class MavenNexus extends View {
     if (!this.client.isConnected() || !this.inboxReview?.review_id || this.selectedInboxNumbers.size === 0) return;
     const reviewId = this.inboxReview.review_id;
     const numbers = [...this.selectedInboxNumbers];
+    this.busyAction = "Staging inbox decision…";
+    cx.notify();
     cx.spawn(async (innerCx) => {
       try {
         await this.client.request("inbox.decide", {
@@ -572,6 +1006,8 @@ export default class MavenNexus extends View {
         this.statusNotice = `Staged decision for row(s) ${numbers.map(n => `#${n}`).join(", ")}`;
       } catch (err) {
         this.statusNotice = `Decision rejected: ${String(err?.message ?? err)}`;
+      } finally {
+        this.busyAction = null;
       }
       innerCx.notify();
     });
@@ -597,13 +1033,20 @@ export default class MavenNexus extends View {
     cx.notify();
   }
 
+  // --- Calendar workflows ---
+
   async _fetchCalendarData() {
     try {
       const srcRes = await this.client.request("calendar.source.list", {});
       this.calendarSources = Array.isArray(srcRes?.sources) ? srcRes.sources : (Array.isArray(srcRes?.items) ? srcRes.items : []);
     } catch {}
     try {
-      const args = { hide_mirrors: this.calHideMirrors, include_hidden: this.calIncludeHidden };
+      const args = {
+        date: this.calDate,
+        view: this.calViewMode,
+        hide_mirrors: this.calHideMirrors,
+        include_hidden: this.calIncludeHidden,
+      };
       if (this.enabledCalendarSources) args.source_ids = [...this.enabledCalendarSources];
       const calRes = await this.client.request("calendar.list", args);
       this.calendarRows = Array.isArray(calRes?.rows) ? calRes.rows : (Array.isArray(calRes?.events) ? calRes.events : []);
@@ -611,14 +1054,43 @@ export default class MavenNexus extends View {
         this.calendarSources = calRes.calendars;
       }
     } catch {}
+    try {
+      this.calendarFreshness = await this.client.request("calendar.freshness", {});
+    } catch {}
+    try {
+      const cf = await this.client.request("calendar.conflicts", { date: this.calDate, view: this.calViewMode });
+      this.calendarConflicts = Array.isArray(cf?.conflicts) ? cf.conflicts : (Array.isArray(cf?.items) ? cf.items : []);
+    } catch {}
   }
 
   loadCalendarView(cx) {
     if (!this.client.isConnected()) return;
+    this.busyAction = "Loading calendar…";
+    cx.notify();
     cx.spawn(async (innerCx) => {
-      await this._fetchCalendarData();
+      try {
+        await this._fetchCalendarData();
+      } finally {
+        this.busyAction = null;
+      }
       innerCx.notify();
     });
+  }
+
+  setCalendarMode(mode, cx) {
+    this.calViewMode = mode === "week" ? "week" : "day";
+    this.loadCalendarView(cx);
+  }
+
+  shiftCalendarDate(step, cx) {
+    const delta = this.calViewMode === "week" ? step * 7 : step;
+    this.calDate = shiftIsoDate(this.calDate, delta);
+    this.loadCalendarView(cx);
+  }
+
+  resetCalendarDate(cx) {
+    this.calDate = todayIsoDate();
+    this.loadCalendarView(cx);
   }
 
   toggleCalendarOption(opt, cx) {
@@ -638,6 +1110,399 @@ export default class MavenNexus extends View {
     cx.notify();
   }
 
+  // --- Knowledge & Inventory workflows ---
+
+  async _fetchKnowledgeAndInventory() {
+    try {
+      this.inventoryGlobal = await this.client.request("inventory.global.view", {});
+    } catch {}
+    try {
+      this.inventoryHealth = await this.client.request("inventory.health", {});
+    } catch {}
+    try {
+      const cf = await this.client.request("inventory.conflict.list", { status: "unresolved" });
+      this.inventoryConflicts = Array.isArray(cf?.conflicts) ? cf.conflicts : [];
+    } catch {}
+    try {
+      const wsRes = await this.client.request("workspace.list", {});
+      this.workspaceBindings = Array.isArray(wsRes?.items) ? wsRes.items : [];
+    } catch {}
+    if (this.selectedProjectId) {
+      try {
+        this.inventoryProjectView = await this.client.request("inventory.project.view", { project_id: this.selectedProjectId });
+      } catch {}
+    }
+    try {
+      if (String(this.knowledgeQuery || "").trim()) {
+        const sr = await this.client.request("knowledge.search", {
+          query: this.knowledgeQuery.trim(),
+          project_id: this.selectedProjectId,
+        });
+        this.knowledgeResults = Array.isArray(sr?.items) ? sr.items : [];
+      } else {
+        const kr = await this.client.request("knowledge.list", this.selectedProjectId ? { project_id: this.selectedProjectId } : {});
+        this.knowledgeResults = Array.isArray(kr?.items) ? kr.items : [];
+      }
+    } catch {}
+  }
+
+  loadKnowledgeAndInventory(cx) {
+    if (!this.client.isConnected()) return;
+    this.busyAction = "Loading knowledge & inventory…";
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        await this._fetchKnowledgeAndInventory();
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
+  }
+
+  inspectProjectInventory(pid, cx) {
+    this.selectedProjectId = pid;
+    this.loadKnowledgeAndInventory(cx);
+  }
+
+  runKnowledgeSearch(cx) {
+    this.loadKnowledgeAndInventory(cx);
+  }
+
+  clearKnowledgeSearch(cx) {
+    this.knowledgeQuery = "";
+    if (this.knowledgeQueryInput) { try { this.knowledgeQueryInput.release(); } catch {} }
+    this.knowledgeQueryInput = InputState.new({ value: "" });
+    this.knowledgeQueryInput.on("change", (_e, innerCx) => {
+      this.knowledgeQuery = this.knowledgeQueryInput.value();
+      innerCx.notify();
+    });
+    this.loadKnowledgeAndInventory(cx);
+  }
+
+  toggleNewKnowledge(cx) {
+    this.creatingKnowledge = !this.creatingKnowledge;
+    if (this.creatingKnowledge) {
+      this.knowledgeDraft = { title: "", body: "" };
+      if (this.knowledgeTitleInput) { try { this.knowledgeTitleInput.release(); } catch {} }
+      if (this.knowledgeBodyInput) { try { this.knowledgeBodyInput.release(); } catch {} }
+      this.knowledgeTitleInput = InputState.new({ value: "" });
+      this.knowledgeTitleInput.on("change", (_e, innerCx) => {
+        this.knowledgeDraft.title = this.knowledgeTitleInput.value();
+        innerCx.notify();
+      });
+      this.knowledgeBodyInput = InputState.new({ value: "" });
+      this.knowledgeBodyInput.on("change", (_e, innerCx) => {
+        this.knowledgeDraft.body = this.knowledgeBodyInput.value();
+        innerCx.notify();
+      });
+    }
+    cx.notify();
+  }
+
+  saveKnowledgeProposal(cx) {
+    const title = String(this.knowledgeDraft?.title || "").trim();
+    const body = String(this.knowledgeDraft?.body || "").trim();
+    if (!this.client.isConnected() || !this.selectedProjectId || !title || !body) return;
+    const reqId = makeRequestId("know");
+    this.busyAction = "Saving knowledge proposal…";
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        await this.client.request("knowledge.save", {
+          project_id: this.selectedProjectId,
+          id: `know-${Date.now().toString(36)}`,
+          data: { title, body, status: "proposed" },
+          expected: null,
+          request_id: reqId,
+        });
+        this.creatingKnowledge = false;
+        this.statusNotice = `Saved proposed knowledge: ${title}`;
+        await this._fetchKnowledgeAndInventory();
+      } catch (err) {
+        this.statusNotice = `Knowledge save rejected: ${String(err?.message ?? err)}`;
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
+  }
+
+  // --- Machines & Transport Health workflows ---
+
+  async _fetchMachinesAndTransport() {
+    try {
+      const ml = await this.client.request("machine.list", {});
+      this.machineList = Array.isArray(ml?.items) ? ml.items : [];
+    } catch {}
+    try {
+      this.machineLocalStatus = await this.client.request("machine.status", {});
+    } catch {}
+    try {
+      this.peerStatus = await this.client.request("peer.status", {});
+    } catch {}
+    try {
+      const pc = await this.client.request("peer.conflicts", {});
+      this.peerConflicts = Array.isArray(pc?.items) ? pc.items : [];
+    } catch {}
+    try {
+      this.inventoryHealth = await this.client.request("inventory.health", {});
+    } catch {}
+    const targetId = this.selectedMachineId
+      || this.machineList.find(m => m.local)?.device_id
+      || this.machineLocalStatus?.device_id
+      || null;
+    if (targetId) {
+      this.selectedMachineId = targetId;
+      try {
+        this.machineHealth = await this.client.request("machine.health", { device_id: targetId });
+      } catch {}
+    }
+  }
+
+  loadMachinesAndTransport(cx) {
+    if (!this.client.isConnected()) return;
+    this.busyAction = "Loading machines & transport…";
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        await this._fetchMachinesAndTransport();
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
+  }
+
+  inspectMachine(deviceId, cx) {
+    if (!this.client.isConnected() || !deviceId) return;
+    this.selectedMachineId = deviceId;
+    this.machineDiagnose = null;
+    this.busyAction = `Inspecting ${deviceId.slice(0, 10)}…`;
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        this.machineHealth = await this.client.request("machine.health", { device_id: deviceId });
+      } catch (err) {
+        this.statusNotice = `Machine health failed: ${String(err?.message ?? err)}`;
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
+  }
+
+  diagnoseMachine(deviceId, cx) {
+    if (!this.client.isConnected() || !deviceId) return;
+    this.busyAction = "Running read-only diagnostics…";
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        this.machineDiagnose = await this.client.request("machine.diagnose", { device_id: deviceId });
+      } catch (err) {
+        this.statusNotice = `Machine diagnose failed: ${String(err?.message ?? err)}`;
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
+  }
+
+  // --- Activity & Undo workflows ---
+
+  async _fetchActivityData() {
+    try {
+      const seq = Math.max(0, (this.client.sequence || 0) - 50);
+      const ch = await this.client.request("changes.read", { sequence: seq, wait: 0 });
+      const items = Array.isArray(ch?.items) ? ch.items : [];
+      this.recentChanges = [...items].reverse();
+    } catch {}
+    try {
+      const fx = await this.client.request("effect.list", {});
+      this.recentEffects = Array.isArray(fx?.items) ? fx.items : (Array.isArray(fx?.effects) ? fx.effects : []);
+    } catch {}
+    try {
+      const jb = await this.client.request("job.list", {});
+      this.recentJobs = Array.isArray(jb?.items) ? jb.items : (Array.isArray(jb?.jobs) ? jb.jobs : []);
+    } catch {}
+    try {
+      const je = await this.client.request("job.exceptions", {});
+      this.recentJobExceptions = Array.isArray(je?.items) ? je.items : (Array.isArray(je?.exceptions) ? je.exceptions : []);
+    } catch {}
+  }
+
+  loadActivityView(cx) {
+    if (!this.client.isConnected()) return;
+    this.busyAction = "Loading activity log…";
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        await this._fetchActivityData();
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
+  }
+
+  inspectRecordHistory(projectId, kind, id, cx) {
+    if (!this.client.isConnected() || !kind || !id) return;
+    const op = `${kind}.history`;
+    this.historyTarget = { project_id: projectId, kind, id };
+    this.undoPreview = null;
+    setShared("maven.nexus.activity", "activity");
+    this.busyAction = `Loading ${kind} history…`;
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        const res = await this.client.request(op, { project_id: projectId, id });
+        this.recordHistory = Array.isArray(res?.items) ? res.items : [];
+      } catch (err) {
+        this.recordHistory = [];
+        this.statusNotice = `History load failed: ${String(err?.message ?? err)}`;
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
+  }
+
+  previewUndo(target, beforeRev, afterRev, cx) {
+    if (!this.client.isConnected() || !target || !beforeRev || !afterRev) return;
+    this.busyAction = "Previewing undo…";
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        // Request server-side field-level undo preview (NEVER passes 'preview' token).
+        this.undoPreview = await this.client.request("activity.undo", {
+          project_id: target.project_id,
+          kind: target.kind,
+          id: target.id,
+          before: beforeRev.revision,
+          after: afterRev.revision,
+        });
+      } catch {
+        // Fallback to exact local read-only field diff if runtime UI channel hasn't enabled activity.undo preview yet.
+        const currentRev = this.recordHistory[this.recordHistory.length - 1] || afterRev;
+        this.undoPreview = computeLocalUndoDiff(target, beforeRev, afterRev, currentRev);
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
+  }
+
+  lookupOperationId(cx) {
+    const reqId = String(this.outcomeLookupQuery || "").trim();
+    if (!this.client.isConnected() || !reqId) return;
+    cx.spawn(async (innerCx) => {
+      try {
+        this.outcomeLookupResult = await this.client.request("operation.lookup", { request_id: reqId });
+      } catch (err) {
+        this.outcomeLookupResult = { status: "error", message: String(err?.message ?? err) };
+      }
+      innerCx.notify();
+    });
+  }
+
+  // --- Settings workflows ---
+
+  async _fetchSettingsData() {
+    const data = {};
+    try {
+      const sk = await this.client.request("skill.list", {});
+      data.skills = Array.isArray(sk?.items) ? sk.items : (Array.isArray(sk?.skills) ? sk.skills : []);
+    } catch {}
+    try {
+      const rl = await this.client.request("rule.list", {});
+      data.rules = Array.isArray(rl?.items) ? rl.items : (Array.isArray(rl?.rules) ? rl.rules : []);
+    } catch {}
+    try {
+      const vs = await this.client.request("vault.source_list", {});
+      data.vaultSources = Array.isArray(vs?.sources) ? vs.sources : (Array.isArray(vs?.items) ? vs.items : []);
+    } catch {}
+    try { data.collectStatus = await this.client.request("collect.status", {}); } catch {}
+    try { data.recoveryAuthority = await this.client.request("recovery.authority.status", {}); } catch {}
+    try { data.secretStoreStatus = await this.client.request("secret.os_store.status", {}); } catch {}
+    try { data.localBindingReadiness = await this.client.request("local_binding.readiness", {}); } catch {}
+    try { data.mailAdapterReadiness = await this.client.request("mail_adapter.readiness", {}); } catch {}
+    try { data.templatesInfo = await this.client.request("ui.templates.info", { kind: "all" }); } catch {}
+    this.settingsData = data;
+  }
+
+  loadSettingsView(cx) {
+    if (!this.client.isConnected()) return;
+    this.busyAction = "Loading settings…";
+    cx.notify();
+    cx.spawn(async (innerCx) => {
+      try {
+        await this._fetchSettingsData();
+      } finally {
+        this.busyAction = null;
+      }
+      innerCx.notify();
+    });
+  }
+
+  pingRuntime(cx) {
+    if (!this.client.isConnected()) return;
+    cx.spawn(async (innerCx) => {
+      try {
+        await this.client.ping();
+        this.statusNotice = `Runtime ping OK (${this.client.lastLatencyMs ?? 0}ms, seq ${this.client.sequence})`;
+      } catch (err) {
+        this.statusNotice = `Ping failed: ${String(err?.message ?? err)}`;
+      }
+      innerCx.notify();
+    });
+  }
+
+  applyRuntimeRoot(cx) {
+    const next = String(this.runtimeRootDraft || "").trim();
+    if (!next.startsWith("/")) {
+      this.statusNotice = "Profile root must be an absolute path starting with /";
+      cx.notify();
+      return;
+    }
+    this.client.runtimeRoot = next;
+    if (!checking()) {
+      try { localStorage.setItem("maven.root", next); } catch {}
+    }
+    this.statusNotice = `Switched profile root to ${next}`;
+    this.reconnectNow(cx);
+  }
+
+  updateUiPreference(key, value, cx) {
+    if (key === "inboxPageSize") this.inboxPageSize = value;
+    if (key === "tasksPageSize") { this.tasksPageSize = value; this.tasksPage = 1; }
+    if (key === "calHideMirrors") this.calHideMirrors = Boolean(value);
+    if (key === "calIncludeHidden") this.calIncludeHidden = Boolean(value);
+    if (key === "machineFilter") this.machineFilter = value;
+    if (this.client.isConnected()) {
+      cx.spawn(async (innerCx) => {
+        try {
+          await this.client.request("ui.state.save", {
+            view_id: "nexus",
+            filters: {
+              inboxPageSize: this.inboxPageSize,
+              tasksPageSize: this.tasksPageSize,
+              calHideMirrors: this.calHideMirrors,
+              calIncludeHidden: this.calIncludeHidden,
+              machineFilter: this.machineFilter,
+            },
+          });
+          this.statusNotice = `Saved UI preference: ${key}`;
+        } catch (err) {
+          this.statusNotice = `Preference save failed: ${String(err?.message ?? err)}`;
+        }
+        innerCx.notify();
+      });
+    }
+    cx.notify();
+  }
+
+  // --- Task editor & Discuss ---
+
   setDraftField(field, value, cx) {
     this.taskDraft[field] = value;
     this._persistLocalDraft();
@@ -649,6 +1514,7 @@ export default class MavenNexus extends View {
     const reqId = makeRequestId("task");
     this.pendingMutationReqId = reqId;
     this.savingTask = true;
+    this.busyAction = "Saving task…";
     this.statusNotice = null;
     const nextData = {
       ...(rec.data || {}),
@@ -685,8 +1551,10 @@ export default class MavenNexus extends View {
         await this._loadInitial(innerCx);
       } catch (err) {
         this.statusNotice = `Save rejected: ${String(err?.message ?? err)}`;
+      } finally {
+        this.savingTask = false;
+        this.busyAction = null;
       }
-      this.savingTask = false;
       innerCx.notify();
     });
   }
@@ -778,6 +1646,8 @@ export default class MavenNexus extends View {
     const width = sidebar?.size?.px ?? 268;
     run("layout.resize", { id: "sidebar", px: width < 140 ? 268 : 54 });
   }
+
+  // --- Chrome & Layout Parts ---
 
   renderTop(t, narrow) {
     const mac = window()?.platform === "macos" && !window()?.fullscreen;
@@ -892,11 +1762,29 @@ export default class MavenNexus extends View {
   }
 
   renderWorkspace(t) {
-    const density = layoutOptions().density || "comfortable";
+    const lOpts = layoutOptions() || {};
+    const density = lOpts.density || "comfortable";
     const m = densityMetrics(density);
     const activity = this.currentActivity();
     const liveAgents = agents();
     const discussBanner = renderDiscussBanner(this, t, m);
+    const inFlight = this.client.inFlight();
+    const progressText = this.busyAction || (inFlight > 0 ? `${inFlight} request(s) in flight…` : null);
+    const tProg = summarizeTransportProgress(this.peerStatus);
+    const transportPill = !tProg
+      ? null
+      : tProg.integrityState === "failed"
+        ? { status: "failed", label: "INTEGRITY FAILED" }
+        : tProg.integrityState === "checking"
+          ? { status: "connecting", label: `INTEGRITY ${tProg.integrityChecked}${tProg.integrityThrough ? `/${tProg.integrityThrough}` : ""}` }
+          : tProg.failedRoutes > 0
+            ? { status: "held", label: `ROUTE ERR (${tProg.failedRoutes})` }
+            : tProg.remaining > 0
+              ? { status: "connecting", label: `SYNC ${tProg.pct}% (${tProg.remaining} left)` }
+              : null;
+    const retryInSec = !this.client.isConnected() && this._nextReconnectAt > Date.now()
+      ? Math.max(1, Math.ceil((this._nextReconnectAt - Date.now()) / 1000))
+      : 0;
 
     let body;
     switch (activity) {
@@ -905,7 +1793,10 @@ export default class MavenNexus extends View {
       case "projects": body = renderProjectsView(this, t, m); break;
       case "knowledge": body = renderKnowledgeView(this, t, m); break;
       case "workforce": body = renderWorkforceView(this, t, m, liveAgents); break;
+      case "machines": body = renderMachinesView(this, t, m); break;
+      case "activity": body = renderActivityView(this, t, m); break;
       case "health": body = renderHealthView(this, t, m); break;
+      case "settings": body = renderSettingsView(this, t, m, lOpts); break;
       default: body = renderTodayView(this, t, m); break;
     }
 
@@ -919,10 +1810,22 @@ export default class MavenNexus extends View {
         .bg(t.chrome).border_b(1).border_color(t.border)
         .child(h_flex().gap(8).items_center()
           .child(div().text_size(12.5).font_semibold().text_color(t.accent).child("MAVEN // NEXUS"))
-          .child(this.client.isConnected() && (!this._fresh || this._needsReload || this._subscribed !== activity)
+          .child(this.client.isConnected() && (!this._fresh || this._subscribed !== activity)
             ? statusBadge(t, "partial", "REFRESHING")
-            : statusBadge(t, this.client.status)))
+            : statusBadge(t, this.client.status))
+          .when(Boolean(transportPill), el => el.child(
+            statusBadge(t, transportPill.status, transportPill.label)
+          ))
+          .when(Boolean(progressText), el => el.child(
+            div().px(7).py(2).rounded(5).bg(t.raised).text_size(11).text_color(t.working).child(`◐ ${progressText}`)
+          ))
+          .when(!this.client.isConnected() && retryInSec > 0, el => el.child(
+            div().text_size(11).text_color(t.dim).child(`Retry in ${retryInSec}s`)
+          )))
         .child(h_flex().gap(6).items_center()
+          .when(!this.client.isConnected(), el => el.child(
+            pillButton(t, "nx-reconnect", "Reconnect", (_e, cx) => this.reconnectNow(cx), { primary: true })
+          ))
           .child(pillButton(t, "nx-refresh", "Refresh", (_e, cx) => this.refreshSnapshot(cx)))
           .child(pillButton(t, "nx-focus-term", "Focus terminal", () => run("pane.go", { direction: "left" }), { hint: "Return focus to native terminal pane" }))))
       .when(Boolean(this.statusNotice), el => el.child(
@@ -931,7 +1834,7 @@ export default class MavenNexus extends View {
           .child(pillButton(t, "nx-notice-dismiss", "×", (_e, cx) => { this.statusNotice = null; cx.notify(); }))
       ))
       .child(v_flex().id("nx-ws-scroll").flex_1().min_h(0).p(m.pad).gap(m.gap + 2)
-        .overflow_y_scrollbar().mode("hover")
+        .overflow_y_scrollbar().mode("hover").track_scroll(this.wsScrolls[activity] || this.wsScroll)
         .when(Boolean(discussBanner), el => el.child(discussBanner))
         .child(body));
   }
