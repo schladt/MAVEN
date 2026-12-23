@@ -251,6 +251,10 @@ def serve(runtime, *, approve=None, ui=False, ready=None, services=None):
                     effects.handle(store, 'effect.reconcile_local', {})
             start('exchange', lambda: sync.run(runtime.root, runtime.stop))
             start('scheduler', lambda: _schedule(runtime))
+            # The installed collector revalidates local opt-in and provider pins on every run.
+            collect = getattr(runtime.extensions.get('collect'), 'background', None)
+            if collect is not None:
+                start('collection', lambda: collect(runtime.root, runtime.stop))
             if os.environ.get('MAVEN_DAEMON_LOG_DIR'):
                 start('daemon_logs', lambda: daemon.run_log_maintenance(runtime.root, runtime.stop))
             if ui:
