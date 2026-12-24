@@ -28,12 +28,15 @@ def _omp_worker(pid):
     argv = info.get('argv')
     if argv is not None:
         command = argv[1] if len(argv) > 1 else ''
+        subcommand = argv[2] if len(argv) > 2 else None
     else:
         # Darwin ps flattens argv. Consume the first launcher, not a later /omp in a prompt.
-        match = re.match(r'(?:/.*?/)?omp(?:\s+(\S+)|$)', info['cmdline'])
+        match = re.match(r'(?:/.*?/)?omp(?:\s+(\S+)(?:\s+(\S+))?|$)', info['cmdline'])
         if not match:
             return 'unknown'
-        command = match[1] or ''
+        command, subcommand = match[1] or '', match[2]
+    if command == 'browser-relay' and subcommand == 'native-host':
+        return 'browser-relay'
     return command if command.startswith('__omp_worker_') else None
 
 

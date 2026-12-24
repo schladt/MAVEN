@@ -114,6 +114,19 @@ class SessionInventoryTests(unittest.TestCase):
         self.assertNotIn('/reload', ' '.join(host['actions']))
         self.assertNotIn('--prompt', json.dumps(report))
 
+    def test_browser_relay_native_hosts_are_not_sessions_or_prompt_filters(self):
+        commands = {
+            20: dict(uid=os.getuid(), argv=['/bin/omp', 'browser-relay', 'native-host', 'chrome-extension://example']),
+            21: dict(uid=os.getuid(), cmdline='/Applications/Some App/omp browser-relay native-host'),
+            22: dict(uid=os.getuid(), argv=['omp', '--prompt', 'browser-relay', 'native-host']),
+            23: dict(uid=os.getuid(), cmdline='omp --prompt explain browser-relay native-host'),
+            24: dict(uid=os.getuid(), cmdline='omp browser-relay native-hosting'),
+        }
+        table = {pid: (1, 'start', 'omp') for pid in commands}
+        report = self.inspect(table, commands)
+        self.assertEqual([row['pid'] for row in report['sessions']], [22, 23, 24])
+        self.assertFalse(report['issues'])
+
     def test_unobserved_workers_never_prove_absence_or_own_mcp(self):
         table = {20: (1, 'a', 'omp'), 21: (20, 'b', 'Python')}
         report = self.inspect(table, {20: None, 21: self.server()})
