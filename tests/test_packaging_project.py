@@ -35,6 +35,37 @@ class ProjectPackagingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resource_path(value)
 
+    def test_offline_skill_release_verifies_and_rejects_tampering_without_cloud_sdk(self):
+        checkout = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run([sys.executable, '-I', '-S', '-B', '-c', '''
+import hashlib
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from tools.memory.errors import MemoryClientError
+from tools.memory.skills import prepare_bundle, _verified
+
+source = Path('skill')
+source.mkdir()
+body = b'Local skill'
+(source / 'SKILL.md').write_bytes(body)
+manifest = dict(format_version=1, slug='offline', version='1', files=[
+    dict(path='SKILL.md', size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())])
+archive = Path('bundle.zip')
+bundle = prepare_bundle(source, manifest, archive)
+bundle.pop('output')
+bundle['load_policy'] = 'on-demand'
+raw = archive.read_bytes()
+assert _verified(raw, bundle, 'offline') == manifest
+try:
+    _verified(raw[:-1], bundle, 'offline')
+except MemoryClientError as exc:
+    assert exc.code == 'skill_bundle_invalid'
+else:
+    raise AssertionError('accepted a truncated offline bundle')
+''', str(checkout)], cwd=directory, check=True)
+
     def test_installed_wheel_provisions_complete_bundle_outside_checkout(self):
         checkout = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:

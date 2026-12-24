@@ -21,8 +21,7 @@ import uuid
 import zipfile
 import zlib
 
-from .client import MemoryClientError
-
+from .errors import MemoryClientError
 from .validation import MemoryError, validate
 
 MAX_BUNDLE = 268435456

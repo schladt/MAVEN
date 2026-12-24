@@ -21,6 +21,7 @@ from botocore import exceptions as aws_exceptions
 from botocore.session import Session as BotocoreSession
 import requests
 
+from .errors import MemoryClientError
 from .validation import CLIENT_PROTOCOL, MUTATION_ROUTES, ROUTES, SCHEMA_VERSION, handoff_mutation, portfolio_mutation
 
 REGION = 'us-east-1'
@@ -39,18 +40,6 @@ DEFINITIVE_MUTATION_ERRORS = frozenset({
     'reference_unavailable', 'session_unavailable', 'context_stale',
     'database_statement_rejected', 'workspace_conflict',
 })
-
-
-class MemoryClientError(Exception):
-    """A deliberately content-free error, safe to return through agent tools.
-
-    `detail` names only offending fields/kinds (never values), bounded by the service.
-    """
-    def __init__(self, code: str, *, request_key: str | None = None, detail: str | None = None):
-        super().__init__(code)
-        self.code = code
-        self.request_key = request_key
-        self.detail = detail
 
 
 AUTHENTICATION_CODES = frozenset({'authentication_required', 'selected_login_unavailable_or_expired',
