@@ -1043,7 +1043,8 @@ def _install(args, handoff=None):
                 _notify(f'Inactive integration staged under {integration_home}; live harness configuration unchanged. '
                         'Review and install against the selected profile after affected harnesses stop.')
             else:
-                _notify('Restart affected harnesses to load local project orientation and the maven skill.')
+                _notify('Restart affected harnesses to load local project orientation and the maven-core, '
+                        'maven-recall, maven-review and maven-approver skills.')
         elif deferred:
             _notify('Harness integration is pending. Stage with --stage-harnesses, or rerun after closing '
                     'affected harnesses with --harness-stopped.')

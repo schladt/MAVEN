@@ -22,12 +22,15 @@ class ProjectPackagingTests(unittest.TestCase):
         self.assertTrue(resource_path('templates/harness/maven-fleet.js').is_file())
         self.assertFalse((resource_path('templates/harness') / 'maven-turn.js').exists())
         skills = resource_path('templates/skills')
-        self.assertEqual(list(skills.rglob('SKILL.md')), [skills / 'maven/SKILL.md'])
-        router = (skills / 'maven/SKILL.md').read_text()
+        names = {'maven-core', 'maven-recall', 'maven-review', 'maven-approver'}
+        self.assertEqual(set(skills.rglob('SKILL.md')), {skills / name / 'SKILL.md' for name in names})
+        for name in names:
+            self.assertIn(f'name: {name}', (skills / name / 'SKILL.md').read_text().splitlines())
+        router = (skills / 'maven-core/SKILL.md').read_text()
         for name in ('project', 'reconcile', 'secrets', 'update', 'addressing', 'team'):
             relative = f'references/{name}.md'
             self.assertIn(relative, router)
-            self.assertTrue((skills / 'maven' / relative).read_text().strip())
+            self.assertTrue((skills / 'maven-core' / relative).read_text().strip())
         for value in ('../pyproject.toml', '/etc/passwd', ''):
             with self.assertRaises(ValueError):
                 resource_path(value)
@@ -80,14 +83,15 @@ assert all(find_spec('tools.' + name) is None for name in ('turn_hook', 'turn_na
 root = Path('custom profile/skills').resolve()
 for target, body, expected in skill_plan([root]):
     write_skill(target, body, expected)
-files = {'maven/SKILL.md', *('maven/references/' + name + '.md'
-                             for name in ('project', 'reconcile', 'secrets', 'update', 'addressing', 'team'))}
+files = {'maven-core/SKILL.md', 'maven-recall/SKILL.md', 'maven-review/SKILL.md', 'maven-approver/SKILL.md',
+         *('maven-core/references/' + name + '.md'
+           for name in ('project', 'reconcile', 'secrets', 'update', 'addressing', 'team'))}
 for tree in (packaged, root):
     assert {p.relative_to(tree).as_posix() for p in tree.rglob('*') if p.is_file()} == files
 for name in files:
     assert (root / name).read_bytes() == (packaged / name).read_bytes()
-    if name != 'maven/SKILL.md':
-        assert name.removeprefix('maven/') in (root / 'maven/SKILL.md').read_text()
+    if name.startswith('maven-core/references/'):
+        assert name.removeprefix('maven-core/') in (root / 'maven-core/SKILL.md').read_text()
 '''], cwd=root, check=True)
 
     def test_git_destinations_cannot_embed_credentials(self):
@@ -201,7 +205,7 @@ for name in files:
         from tools.harness import skill_plan
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            target = root / 'maven/SKILL.md'
+            target = root / 'maven-approver/SKILL.md'
             target.parent.mkdir()
             target.write_text('existing owner instructions')
             with self.assertRaises(ValueError):

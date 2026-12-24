@@ -24,4 +24,4 @@ maven-fleet permissions --cwd "$ROOT" --session "$SESSION" --set yolo
 
 Use `--set safe` to restore Review or `--set auto` for sandboxed Auto. Omit `--set` to inspect the preset. A lost response is not permission to start another worker.
 
-Use [Fleet supervision](../maven_resources/templates/skills/maven/references/team.md) to read startup, resolve any prompts, follow up and close the individual worker, not the shared tab. Closing a finished worker does not delete its native conversation. Legacy AGY workers retain their original bridge and resume contract; a plain worker does not retrofit that protocol.
+Use [Fleet supervision](../maven_resources/templates/skills/maven-core/references/team.md) to read startup, resolve any prompts, follow up and close the individual worker, not the shared tab. Closing a finished worker does not delete its native conversation. Legacy AGY workers retain their original bridge and resume contract; a plain worker does not retrofit that protocol.

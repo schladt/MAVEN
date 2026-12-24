@@ -15,6 +15,8 @@ const intake = 'maven_fleet_intake';
 const promptDigest = text => createHash('sha256').update(text).digest('hex');
 const intakeReminder = `When the plan is ready, use ${intake} for the marked delegation, or explain what owner input is still needed. Keep identifiers private.`;
 
+const restricted = text => /^(?:MAVEN request: )?\/(?:chat|plan)-only(?:\s|$)|(?:^|\s)\/(?:chat|plan)-only\s*$/.test(text.trim());
+
 function marker(input) {
   const text = input.trim();
   if (agentNotice.test(text)) return;
@@ -586,9 +588,13 @@ export default function fleet(pi) {
     }, 0);
   }
   pi.registerCommand('fleet', {description:'Configure workers, or /fleet <prompt> to use the saved worker',
-    handler(args,ctx) { enqueue(ctx, marker(`/fleet ${args}`)); }});
+    handler(args,ctx) {
+      if (restricted(`/fleet ${args}`)) return pi.sendUserMessage(`MAVEN request: /fleet ${args}`, {deliverAs:'followUp'});
+      enqueue(ctx, marker(`/fleet ${args}`));
+    }});
   pi.on('input', (event,ctx) => {
     if (event.source !== 'interactive' || ctx.agent.kind !== 'main' || active?.role === 'worker') return;
+    if (restricted(event.text)) return;
     const parsed = marker(event.text);
     if (!parsed) return;
     enqueue(ctx, parsed, event.images);
@@ -598,6 +604,11 @@ export default function fleet(pi) {
     if (!current(ctx) || active.role !== 'leader') return;
     const a = active;
     if (event.reason === 'revive') return;
+    if (restricted(event.prompt)) {
+      a.fleetTurn = false;
+      a.batch.clear();
+      return;
+    }
     a.fleetTurn = agentNotice.test(event.prompt);
     a.intakeReminded = false;
     a.handbackUnavailable = false;

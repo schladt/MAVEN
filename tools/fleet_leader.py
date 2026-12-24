@@ -100,7 +100,7 @@ def integration_status(args):
             paths = _skill_roots(name, config, context)
             recorded = [path for path in paths if path in targets['skill_roots']]
             roots = [{'path': str(path), 'present': path.is_dir(), 'recorded': path in recorded,
-                      'public_skill_present': (path / 'maven' / 'SKILL.md').is_file()} for path in paths]
+                      'public_skill_present': any(harness.public_skill_entries(path))} for path in paths]
             # Custom-profile installations can explicitly record one skill root;
             # do not claim it is discovered from a guessed native layout.
             skill = 'unverified'

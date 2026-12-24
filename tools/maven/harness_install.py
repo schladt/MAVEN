@@ -38,6 +38,7 @@ from typing import Any
 from uuid import UUID
 
 from maven_resources import resource_path
+from tools.harness import agy_skill_roots, skill_bodies
 
 from .hooks import adapters
 
@@ -609,6 +610,110 @@ def _build_next_steps(plan: dict[str, Any], plan_path: str = '<PLAN_JSON>', roll
     return steps
 
 
+# Digest of concatenated file SHA-256 hex strings in relative-path order.
+# Only retire intact public bundles; never infer ownership from front matter.
+_LEGACY_MAVEN_DIGESTS = {
+    '8cb08c4711c868fc0ab379faee7d70d48505ea8d45136f471fb5a20f07ee8f44',  # v0.2.0
+    '0e7c32407ca57b02c3aeaf457d1f74bc1824bce7245706d5915136ac21cf070a',  # 632ba34
+    '9a1783922c7c97e92b6d017e024c1757a02d1f2aedee846be5608c1bd6f7fb06',  # a8c5e6a
+}
+_LEGACY_RECALL_SHA256 = '3bc63a51b1a7ce68d83c1f415f65ed91db505c65d40f07a5152ad476ebe263b2'
+
+
+def _skill_files(harness: str, bodies: dict[str, bytes], *, workspace: bool = False):
+    """Yield the same relative paths and bytes for isolated staging and guarded installation."""
+    paths = adapters.HARNESS_ADAPTER_PATHS[harness]
+    if not workspace:
+        for name, body in bodies.items():
+            yield Path(paths['skills']) / name, body
+    if harness == 'agy':
+        # AGY must recognize a slash command before it will invoke the hook.
+        recall = (adapters.HARNESS_PROJECT_PATHS['agy'] if workspace else paths)['recall']
+        root = Path(recall).parent.parent
+        for alias in ('recall', 'review', 'approver'):
+            body = bodies[f'maven-{alias}/SKILL.md']
+            header = f'---\nname: maven-{alias}\n'.encode()
+            if not body.startswith(header):
+                raise ValueError(f'Unexpected skill name for maven-{alias}')
+            yield root / alias / 'SKILL.md', body.replace(header, f'---\nname: {alias}\n'.encode(), 1)
+
+
+def _legacy_skill_files(directory: Path) -> dict[Path, bytes]:
+    _validate_safe_path(directory, expect_file=False)
+    if not directory.exists():
+        return {}
+    refs = directory / 'references'
+    _validate_safe_path(refs, expect_file=False)
+    names = ('addressing', 'project', 'reconcile', 'secrets', 'team', 'update')
+    files = [directory / 'SKILL.md', *(refs / f'{name}.md' for name in names)]
+    entries = set(directory.iterdir())
+    if not entries or (entries == {refs} and not any(refs.iterdir())):
+        return {}  # Empty directories left by a prior activation.
+    if (entries != {files[0], refs} or not refs.is_dir()
+            or set(refs.iterdir()) != set(files[1:])):
+        raise ValueError(f'Incomplete or customized legacy skill preserved: {directory}')
+    contents = {}
+    for path in files:
+        body, _ = _read_safe_bytes(path)
+        if body is None:
+            raise ValueError(f'Legacy skill changed during planning: {path}')
+        contents[path] = body
+    if _sha256_text(''.join(map(_sha256_bytes, contents.values()))) not in _LEGACY_MAVEN_DIGESTS:
+        raise ValueError(f'Edited or unrecognized legacy skill preserved: {directory}')
+    return contents
+
+
+def _plan_skills(actions, base, harness, bodies, phase, project_id=None):
+    workspace = project_id is not None
+    scope = 'workspace' if workspace else 'profile'
+    prefix = f'{harness}:{scope}:' + (f'{project_id[:8]}:' if workspace else '')
+
+    def add(path, before, after, conflict=None, *, retire=False):
+        actions.append(_make_action(
+            action_id=f'{prefix}skill:{path.relative_to(base)}', harness=harness,
+            scope=scope, project_id=project_id, category='legacy_skill_removal' if retire else 'skill',
+            path=path, before_bytes=before, after_text=after.decode() if after is not None else None,
+            summary=f'{"Retire legacy" if retire else "Install"} {harness.upper()} skill file {path.relative_to(base)}.',
+            conflict=conflict,
+        ))
+
+    start = len(actions)
+    for relative, body in _skill_files(harness, bodies, workspace=workspace):
+        path = base / relative
+        try:
+            before, _ = _read_safe_bytes(path)
+        except (OSError, ValueError) as exc:
+            add(path, None, None, str(exc))
+            continue
+        if before is not None and before != body and not (
+            relative.parent.name == 'recall' and _sha256_bytes(before) == _LEGACY_RECALL_SHA256
+        ):
+            add(path, before, None, f'Edited or unrecognized skill file preserved: {path}')
+        else:
+            add(path, before, body)
+
+    # Never fill in a partial replacement around an owner's edited core skill.
+    paths = adapters.HARNESS_ADAPTER_PATHS[harness]
+    core = base / paths['skills'] / 'maven-core'
+    if any(a['conflict'] and Path(a['path']).is_relative_to(core) for a in actions[start:]):
+        for action in actions[start:]:
+            if Path(action['path']).is_relative_to(core):
+                action['enabled'] = False
+        return
+    if workspace or phase != 'activate':
+        return
+    roots = (agy_skill_roots(base / paths['mcp'], base / paths['instructions'])
+             if harness == 'agy' else [base / paths['skills']])
+    for root in roots:
+        try:
+            old = _legacy_skill_files(root / 'maven')
+        except (OSError, ValueError) as exc:
+            add(root / 'maven/SKILL.md', None, None, str(exc), retire=True)
+            continue
+        for path, before in old.items():
+            add(path, before, None, retire=True)
+
+
 def plan_install(
     *,
     runtime_root: str | Path,
@@ -661,7 +766,7 @@ def plan_install(
     actions: list[dict[str, Any]] = []
     legacy_writers: list[dict[str, Any]] = []
     retained_fleet = _inspect_retained_fleet(prof, selected)
-    recall_body = (adapters.hooks_dir() / 'recall' / 'SKILL.md').read_text(encoding='utf-8')
+    bodies = skill_bodies() if prof is not None or (per_project_hooks and 'agy' in selected) else {}
 
     # --- 1. Global Profile Scope (NEVER globally pin a single project UUID!) ---
     if prof is not None:
@@ -892,41 +997,7 @@ def plan_install(
                     conflict=str(exc),
                 ))
 
-            # 2b. AGY /recall skill (required so AGY accepts /recall slash command before PreInvocation).
-            agy_recall_path = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['recall']
-            try:
-                before_b, _ = _read_safe_bytes(agy_recall_path)
-                conflict = None
-                if before_b is not None and before_b.decode('utf-8', errors='replace') != recall_body:
-                    if 'name: recall' not in before_b.decode('utf-8', errors='replace'):
-                        conflict = f'Unrecognized existing recall SKILL.md preserved: {agy_recall_path}'
-                actions.append(_make_action(
-                    action_id='agy:profile:recall_skill',
-                    harness='agy',
-                    scope='profile',
-                    project_id=None,
-                    category='recall_skill',
-                    path=agy_recall_path,
-                    before_bytes=before_b,
-                    after_text=recall_body,
-                    summary='Install/update AGY /recall skill so AGY routes /recall to the local MAVEN hook.',
-                    conflict=conflict,
-                ))
-            except ValueError as exc:
-                actions.append(_make_action(
-                    action_id='agy:profile:recall_skill',
-                    harness='agy',
-                    scope='profile',
-                    project_id=None,
-                    category='recall_skill',
-                    path=agy_recall_path,
-                    before_bytes=None,
-                    after_text=None,
-                    summary='Install/update AGY /recall skill.',
-                    conflict=str(exc),
-                ))
-
-            # 2c. AGY global mcp_config.json: inspect for legacy double writer; NEVER pin a project UUID globally!
+            # 2b. AGY global mcp_config.json: inspect for legacy double writer; NEVER pin a project UUID globally!
             agy_global_mcp = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['mcp']
             try:
                 before_b, _ = _read_safe_bytes(agy_global_mcp)
@@ -985,7 +1056,7 @@ def plan_install(
                     conflict=str(exc),
                 ))
 
-            # 2d. AGY AGENTS.md: remove legacy Every-turn double-writer block at activate; optional v0.2 managed rules.
+            # 2c. AGY AGENTS.md: remove legacy Every-turn double-writer block at activate; optional v0.2 managed rules.
             agy_instr = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['instructions']
             _plan_instructions_file(
                 actions=actions,
@@ -995,6 +1066,9 @@ def plan_install(
                 phase=phase,
                 include_managed_rules=include_managed_rules,
             )
+
+        for harness in selected:
+            _plan_skills(actions, prof, harness, bodies, phase)
 
     # --- 2. Per-Project Workspace Scope (exact `maven --root ABS mcp --project UUID`) ---
     for pid, ws_dir in ws_pairs:
@@ -1060,33 +1134,7 @@ def plan_install(
                         summary=f'Install/update project-scoped AGY hooks.json for project {pid}.',
                         conflict=str(exc),
                     ))
-                ws_recall = ws_dir / adapters.HARNESS_PROJECT_PATHS['agy']['recall']
-                try:
-                    before_b, _ = _read_safe_bytes(ws_recall)
-                    actions.append(_make_action(
-                        action_id=f'agy:workspace:{short_id}:recall_skill',
-                        harness='agy',
-                        scope='workspace',
-                        project_id=pid,
-                        category='recall_skill',
-                        path=ws_recall,
-                        before_bytes=before_b,
-                        after_text=recall_body,
-                        summary=f'Install/update workspace AGY /recall skill for project {pid}.',
-                    ))
-                except ValueError as exc:
-                    actions.append(_make_action(
-                        action_id=f'agy:workspace:{short_id}:recall_skill',
-                        harness='agy',
-                        scope='workspace',
-                        project_id=pid,
-                        category='recall_skill',
-                        path=ws_recall,
-                        before_bytes=None,
-                        after_text=None,
-                        summary=f'Install/update workspace AGY /recall skill for project {pid}.',
-                        conflict=str(exc),
-                    ))
+                _plan_skills(actions, ws_dir, 'agy', bodies, phase, project_id=pid)
 
     plan: dict[str, Any] = {
         'schema': SCHEMA_VERSION,
@@ -1293,6 +1341,7 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
         raise ValueError('Plan actions must be a list.')
 
     seen_paths: set[str] = set()
+    retirements: dict[Path, set[Path]] = {}
     sealed_actions: list[dict[str, Any]] = []
     for raw_act in actions:
         if not isinstance(raw_act, dict):
@@ -1315,6 +1364,11 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
             raise ValueError(f'Cannot enable a conflicting action: {target}')
         if op not in ('create', 'update', 'delete'):
             raise ValueError(f'Enabled action must be create, update, or delete (got {op!r} for {target})')
+        if act.get('category') == 'legacy_skill_removal':
+            if phase != 'activate' or op != 'delete':
+                raise ValueError(f'Legacy skill removal requires activation and deletion: {target}')
+            directory = target.parent if target.name == 'SKILL.md' else target.parent.parent
+            retirements.setdefault(directory, set()).add(target)
         if act.get('category') == 'legacy_double_writer_removal' and phase != 'activate':
             raise ValueError(f'Legacy double-writer removal is blocked in phase={phase!r}: {target}')
 
@@ -1415,8 +1469,8 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
                         f'Refusing to globally pin project UUID {pinned} in global OMP continuity extension; '
                         'use target_kind="workspace" or "nexus".'
                     )
-                if 'sendUserMessage' in after_text:
-                    raise ValueError(f'OMP continuity extension must not call sendUserMessage: {target}')
+                if not adapters.valid_omp_command_dispatch(after_text):
+                    raise ValueError(f'Unsafe OMP command dispatch: {target}')
                 for fleet_marker in ("registerCommand('fleet'", 'registerCommand("fleet"', "registerCommand('fleet-pending'", 'registerCommand("fleet-pending"', 'maven_fleet_intake'):
                     if fleet_marker in after_text:
                         raise ValueError(
@@ -1424,6 +1478,11 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
                         )
 
         sealed_actions.append(act)
+
+    if check_disk:
+        for directory, targets in retirements.items():
+            if directory.name != 'maven' or targets != set(_legacy_skill_files(directory)):
+                raise ValueError(f'Cannot partially retire a legacy MAVEN skill: {directory}')
 
     sealed = dict(plan)
     sealed['actions'] = sealed_actions
@@ -1824,7 +1883,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument('--from-store', action='store_true', help='Also load verified active local workspaces from --root Store (read-only)')
     p_plan.add_argument('--phase', choices=SUPPORTED_PHASES, default='stage', help='stage preserves legacy writers; activate removes recognized legacy double writers')
     p_plan.add_argument('--nexus', action='store_true', help='Configure dedicated global Nexus profile hooks instead of workspace-scoped project hooks')
-    p_plan.add_argument('--per-project-hooks', action='store_true', help='Also stage per-project AGY .agents/hooks.json and recall skill')
+    p_plan.add_argument('--per-project-hooks', action='store_true', help='Also stage per-project AGY .agents/hooks.json and /recall, /review, /approver aliases')
     p_plan.add_argument('--include-managed-rules', action='store_true', help='Write v0.2 managed rules block in profile AGENTS.md')
     p_plan.add_argument('--hook-timeout', type=int, default=15, help='AGY hook timeout in seconds (1-300)')
     p_plan.add_argument('--out', type=Path, default=None, help='Write plan JSON to this private file (mode 0600)')

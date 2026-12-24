@@ -8,7 +8,7 @@ publication, durable records or concurrency before changing their contracts.
 
 For first-time use, follow the [guided installer](README.md#install-and-set-up):
 `python3 install.py` creates its own private environment and offers instance setup.
-Project enablement is separate: review the intended root and cloud identity in the harness. Work from the local brief and use the [reconcile procedure](maven_resources/templates/skills/maven/references/reconcile.md) for synchronization. Memory work never implicitly publishes source.
+Project enablement is separate: review the intended root and cloud identity in the harness. Work from the local brief and use the [reconcile procedure](maven_resources/templates/skills/maven-core/references/reconcile.md) for synchronization. Memory work never implicitly publishes source.
 
 No preexisting `.venv` or project `.maven` directory is required. The MAVEN source
 checkout is not automatically a development project: explicitly choose/approve that
@@ -59,7 +59,7 @@ work using system Python without importing Textual or AWS packages.
 
 - No dead ends: every user-visible failure must include a concrete next action in the same result. Supply the specific remedy when you know it; use `tools.recovery` at the presentation boundary when you don't. Never turn an uncertain write into an automatic retry. Test what the user sees, not just the exception.
 - Preserve offline orientation and durable local capture. Do not add a work-session lifecycle, implicit project selection or cloud dependency on harness open/exit.
-- Keep semantic reasoning in the installed `maven` skill’s reconcile procedure. Compare whole-project views, fetch details selectively, guard writes on both sides, and verify convergence. Preserve competing evidence and never resurrect erased content.
+- Keep semantic reasoning in the installed `maven-core` skill’s reconcile procedure. Compare whole-project views, fetch details selectively, guard writes on both sides, and verify convergence. Preserve competing evidence and never resurrect erased content.
 - Keep record ownership clear: a project skill carries steps **or** a repository link; a link does not authorize reading secrets, uploading the file, running code or publishing.
 - Keep service/schema rollout and sensitive external approvals separate from local implementation. Preserve pending setup, Git and removal recovery evidence.
 - Keep instance setup separate from additional-project setup. Noninteractive

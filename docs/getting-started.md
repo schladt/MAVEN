@@ -284,9 +284,9 @@ destination. Prefer closing the affected harnesses before updating them. Only pa
 `--harness-stopped` if they are actually stopped. Running clients keep their loaded
 skills and can overwrite configuration when they save; restart them and verify
 discovery after the update. Conflicting files are preserved and reported.
-Start a new harness afterward to discover the `maven` skill.
+Start a new harness afterward to discover `maven-core`, `maven-recall`, `maven-review` and `maven-approver`. See [prompt controls](workflow.md#prompt-controls).
 
-The installer ships one [MAVEN skill](../maven_resources/templates/skills/maven/SKILL.md) covering project selection, reconcile, secrets, updates, addressing and Fleet. Ask for project or memory work in plain language; use `/fleet` only for explicit delegation. Edited or shared copies are preserved. A client-launched stdio MCP entry and standing guidance complement the skill. Review conflicts rather than overwriting unrelated configuration. See the [integration matrix](integrations.md#harness-capability-matrix); hosted clients are not covered by local stdio installation.
+The installer ships a [core skill](../maven_resources/templates/skills/maven-core/SKILL.md) covering project selection, reconcile, secrets, updates, addressing and Fleet. Ask for project or memory work in plain language; use `/fleet` only for explicit delegation. Edited or shared copies are preserved. A client-launched stdio MCP entry and standing guidance complement the skill. Review conflicts rather than overwriting unrelated configuration. See the [integration matrix](integrations.md#harness-capability-matrix); hosted clients are not covered by local stdio installation.
 
 To stage selected integrations without live writes, use `--stage-harnesses PATH`.
 Keep any explicit skill destination inside that inactive directory.
@@ -381,7 +381,7 @@ resource disposal requires separate review and approval.
 
 ## Existing-instance upgrade
 
-Ask **“Update MAVEN”** or choose **Update** in `python3 install.py`. Select **Update local software only** to refresh the installed package and recorded integrations without AWS sign-in. A headless refresh uses `python3 install.py --local-only --home "$MAVEN_HOME" --refresh-integrations` after activation, followed by the same command with the reviewed digest. A package-only reinstall does not refresh the OMP extension. The [update procedure](../maven_resources/templates/skills/maven/references/update.md) describes the resumable operation. Review the selected checkout and installation, run any local software handoff in a separate terminal, then restart the affected harness and resume the same operation. Installation updates preserve modified or shared skills rather than replacing them silently.
+Ask **“Update MAVEN”** or choose **Update** in `python3 install.py`. Select **Update local software only** to refresh the installed package and recorded integrations without AWS sign-in. A headless refresh uses `python3 install.py --local-only --home "$MAVEN_HOME" --refresh-integrations` after activation, followed by the same command with the reviewed digest. A package-only reinstall does not refresh the OMP extension. The [update procedure](../maven_resources/templates/skills/maven-core/references/update.md) describes the resumable operation. Review the selected checkout and installation, run any local software handoff in a separate terminal, then restart the affected harness and resume the same operation. Installation updates preserve modified or shared skills rather than replacing them silently.
 
 If any skill file has been edited, replaced, or is shared, the installer names the skipped skill folder and leaves its whole bundle alone. Review the listed conflict before retrying; reinstalling the software does not resolve it. A filesystem device-number change alone does not block an update.
 

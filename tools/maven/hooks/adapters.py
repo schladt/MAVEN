@@ -256,6 +256,31 @@ def resolve_workspace_project(
     return env_pid
 
 
+def prompt_mode(prompt: Any) -> str | None:
+    """Recognize only complete control tokens at the edges of this request."""
+    if not isinstance(prompt, str):
+        return None
+    text = prompt.strip().removeprefix('MAVEN request: ').strip()
+    if text.startswith('<USER_REQUEST>') and '</USER_REQUEST>' in text:
+        text = text.removeprefix('<USER_REQUEST>').rpartition('</USER_REQUEST>')[0].strip()
+    mode = None
+    while text:
+        match = re.search(r'^/(chat-only|plan-only)(?=\s|$)|(?:^|\s)/(chat-only|plan-only)$', text)
+        if not match:
+            break
+        mode = match[1] or match[2]
+        if mode == 'chat-only':
+            break
+        text = (text[:match.start()] or text[match.end():]).strip()
+    return mode
+
+
+def valid_omp_command_dispatch(body: str) -> bool:
+    """Only forward freshly typed slash arguments, never restored or recalled content."""
+    dispatch = "return pi.sendUserMessage(`MAVEN request: /${command} ${args}`.trimEnd(), {deliverAs: 'followUp'});"
+    return body.count('sendUserMessage') == 1 and dispatch in body
+
+
 def render_omp_extension(
     bin_path: str | Path,
     root_path: str | Path,
@@ -355,6 +380,7 @@ def render_agy_hooks(
             'SessionStart': [dict(handler)],
             'PreInvocation': [dict(handler)],
             'PostInvocation': [dict(handler)],
+            'PreToolUse': [{'matcher': '*', 'hooks': [dict(handler)]}],
             'PostToolUse': [{'matcher': '*', 'hooks': [dict(handler)]}],
             'Stop': [dict(handler)],
         }
@@ -544,6 +570,14 @@ def _read_validated_transcript(path: str | Path, harness: str) -> bytes:
         os.close(fd)
 
 
+def _capture_boundary(previous: int | None, body: str, start: int) -> int | None:
+    # Leave the cursor at the first omitted request until a normal prompt arrives.
+    # A partial log can otherwise backfill its answer on the next incremental read.
+    if prompt_mode(body):
+        return previous if previous is not None else start
+    return None
+
+
 def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str, Any]:
     """Incrementally parse an OMP JSONL session transcript from byte_offset."""
     raw = _read_validated_transcript(path, 'omp')
@@ -555,6 +589,7 @@ def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
     confirmed_deliveries: list[str] = []
     unsupported_entries = 0
     consumed = 0
+    omitted = None
 
     for line in chunk.splitlines(keepends=True):
         if not line.endswith(b'\n'):
@@ -579,6 +614,8 @@ def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
         created_at = obj.get('timestamp') or obj.get('created_at')
 
         if entry_type in ('compaction', 'session_compaction', 'compact'):
+            if omitted is not None:
+                continue
             summary, _ = _extract_text_blocks(obj.get('summary') or obj.get('content') or '')
             compactions.append({
                 'native_compaction_id': entry_id or sha256_text(text)[:16],
@@ -597,6 +634,10 @@ def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
             continue
 
         body, excluded = _extract_text_blocks(msg.get('content') if 'content' in msg else msg.get('text', ''))
+        if role_raw in ('user', 'owner'):
+            omitted = _capture_boundary(omitted, body, byte_offset + consumed - len(line))
+        if omitted is not None:
+            continue
         for match in _DELIVERY_MARKER_RE.finditer(body):
             confirmed_deliveries.append(match.group(1))
         if role_raw in ('system', 'injected') or RESTORE_BEGIN_MARKER in body or DISCUSSION_BEGIN_MARKER in body:
@@ -636,7 +677,7 @@ def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
         'events': events,
         'compactions': compactions,
         'confirmed_deliveries': list(dict.fromkeys(confirmed_deliveries)),
-        'next_byte_offset': byte_offset + consumed,
+        'next_byte_offset': byte_offset + consumed if omitted is None else omitted,
         'unsupported_entries': unsupported_entries,
     }
 
@@ -652,6 +693,7 @@ def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
     confirmed_deliveries: list[str] = []
     unsupported_entries = 0
     consumed = 0
+    omitted = None
 
     for line in chunk.splitlines(keepends=True):
         if not line.endswith(b'\n'):
@@ -675,6 +717,8 @@ def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
         branch_id = obj.get('branchId') or obj.get('branch_id')
         created_at = obj.get('timestamp') or obj.get('created_at')
 
+        if omitted is not None and step_type not in ('user', 'owner', 'user_input', 'usermessage'):
+            continue
         if step_type in ('systemmessage', 'system_message', 'system'):
             meta = obj.get('metadata') if isinstance(obj.get('metadata'), dict) else {}
             if isinstance(meta.get('maven_delivery_id'), str) and meta['maven_delivery_id']:
@@ -722,6 +766,10 @@ def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
                 unsupported_entries += 1
                 continue
             body = request.strip()
+        if step_type in ('user', 'owner', 'user_input', 'usermessage'):
+            omitted = _capture_boundary(omitted, body, byte_offset + consumed - len(line))
+            if omitted is not None:
+                continue
         # A quoted delivery ID in a user, model or tool turn is not proof.
         if RESTORE_BEGIN_MARKER in body or DISCUSSION_BEGIN_MARKER in body:
             continue
@@ -764,7 +812,7 @@ def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
         'events': events,
         'compactions': compactions,
         'confirmed_deliveries': list(dict.fromkeys(confirmed_deliveries)),
-        'next_byte_offset': byte_offset + consumed,
+        'next_byte_offset': byte_offset + consumed if omitted is None else omitted,
         'unsupported_entries': unsupported_entries,
     }
 
@@ -841,7 +889,7 @@ def probe_harness_capabilities(
                     'export default function' in body
                     and 'before_agent_start' in body
                     and "'--root'" in body
-                    and 'sendUserMessage' not in body
+                    and valid_omp_command_dispatch(body)
                 )
         profile_inspection = {
             'inspected': True,

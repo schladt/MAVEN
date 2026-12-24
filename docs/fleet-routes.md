@@ -12,4 +12,4 @@ maven-fleet settings --cwd "$ROOT" --session "$SESSION" --plain --harness agy \
   --operator --revision "$REVISION" --preset "$OPTION_ID"
 ```
 
-The selected ID and revision come from the first response. Change `--harness` to `omp` for OMP. The second command must run in a registered interactive leader terminal; it cannot confer authority on an automated model choice. Leave the old worker selection in place if the advertised options change while choosing. See [planning, dispatch and recovery](../maven_resources/templates/skills/maven/references/team.md#route-new-work).
+The selected ID and revision come from the first response. Change `--harness` to `omp` for OMP. The second command must run in a registered interactive leader terminal; it cannot confer authority on an automated model choice. Leave the old worker selection in place if the advertised options change while choosing. See [planning, dispatch and recovery](../maven_resources/templates/skills/maven-core/references/team.md#route-new-work).

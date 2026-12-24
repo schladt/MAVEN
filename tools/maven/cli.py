@@ -105,6 +105,8 @@ def _reviewer():
 def _stage(root, project, destination, executable):
     """Prepare a reviewable new overlay, without changing a running harness or GUI."""
     import shutil
+    from tools.harness import skill_bodies
+    from .harness_install import _skill_files
     from .hooks import adapters as hooks
     from .portfolio import uid
     from .ui import _templates_dir
@@ -145,14 +147,15 @@ def _stage(root, project, destination, executable):
                     bind(child)
         bind(tree)
         layout.write_text(json.dumps(tree, indent=2) + '\n', encoding='utf-8')
-        # AGY rejects unknown slash commands before invoking the project hook.
-        recall = (hooks.hooks_dir() / 'recall' / 'SKILL.md').read_text(encoding='utf-8')
-        for rel, contents in ((hooks.HARNESS_ADAPTER_PATHS['omp']['extension'], extension),
-                              (hooks.HARNESS_ADAPTER_PATHS['agy']['hooks'], json.dumps(events, indent=2)),
-                              (hooks.HARNESS_ADAPTER_PATHS['agy']['recall'], recall)):
-            output = target / 'harness' / rel
+        bodies = skill_bodies()
+        for harness, key, contents in (('omp', 'extension', extension), ('agy', 'hooks', json.dumps(events, indent=2))):
+            output = target / 'harness' / hooks.HARNESS_ADAPTER_PATHS[harness][key]
             output.parent.mkdir(parents=True)
             output.write_text(contents, encoding='utf-8')
+            for relative, body in _skill_files(harness, bodies):
+                skill = target / 'harness' / relative
+                skill.parent.mkdir(parents=True, exist_ok=True)
+                skill.write_bytes(body)
     except (OSError, ValueError):
         shutil.rmtree(target)
         raise

@@ -496,10 +496,10 @@ with using(object()):
             self.assertFalse((user / '.omp').exists())
             config = staged / HARNESS_PATHS['omp'][0]
             self.assertEqual(json.loads(_read(config))['mcpServers']['maven']['args'][-1], str(launcher))
-            from tools.harness import AGY_HOOKS, AGY_HOOK_KEY, SKILL_FILES, TURN_PATHS, remove_integrations
+            from tools.harness import AGY_HOOKS, AGY_HOOK_KEY, SKILL_ENTRIES, SKILL_FILES, TURN_PATHS, remove_integrations
             for name, (_, _, skill_root) in HARNESS_PATHS.items():
                 root = staged / skill_root
-                self.assertEqual(list(root.rglob('SKILL.md')), [root / 'maven/SKILL.md'])
+                self.assertEqual(set(root.rglob('SKILL.md')), {root / leaf for leaf in SKILL_ENTRIES})
                 for relative in SKILL_FILES:
                     skill = root / relative
                     self.assertEqual(skill.stat().st_mode & 0o777, 0o600)
@@ -871,7 +871,8 @@ class HarnessFinishTests(unittest.TestCase):
         self.assertIn(notice, terminal.getvalue().splitlines())
         self.assertIn('skill update incomplete', terminal.getvalue())
         self.assertNotIn(f'Skipped skill root (conflict): {ready}', terminal.getvalue())
-        self.assertTrue((ready / 'maven/SKILL.md').is_file())
+        self.assertTrue((ready / 'maven-core/SKILL.md').is_file())
+        self.assertFalse((root / 'maven-core').exists())
         self.assertFalse(any('Local-only installation complete' in call.args[0]
                              for call in ui.message.call_args_list))
         self.assertEqual(owner_file.read_text(), 'Owner guidance\n')

@@ -236,9 +236,9 @@ class LocalUninstallTests(unittest.TestCase):
         plan = skill_plan([root], self.home)
         references = [target for target, _, _ in plan]
         apply_owned_skills(self.home, self.source, plan, references)
-        shared = root / 'maven/references/secrets.md'
-        modified = root / 'maven/references/project.md'
-        unrelated = root / 'maven/references/my-notes'
+        shared = root / 'maven-core/references/secrets.md'
+        modified = root / 'maven-core/references/project.md'
+        unrelated = root / 'maven-core/references/my-notes'
         modified.write_text('owner edits')
         unrelated.write_text('owner notes')
         other = self.base / 'second instance'

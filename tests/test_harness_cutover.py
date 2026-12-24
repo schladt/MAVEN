@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from fleet_install_fixture import install_fleet_launcher
 from tools.harness import (
-    AGY_HOOKS, AGY_HOOK_KEY, FLEET_PATH, HARNESS_PATHS, LIFECYCLE_PATHS, TURN_PATHS,
+    AGY_HOOKS, AGY_HOOK_KEY, FLEET_PATH, HARNESS_PATHS, LIFECYCLE_PATHS, SKILL_ENTRIES, SKILL_FILES, TURN_PATHS,
     apply_integration, apply_reviewed_integration, integration_plan, validate_default_profiles,
 )
 from tools.uninstall.common import read_private
@@ -252,6 +252,9 @@ class HarnessIntegrationTests(unittest.TestCase):
         target[AGY_HOOK_KEY]['enabled'] = False
         custom_hook.write_text(json.dumps(target))
         staged_hook.unlink()
+        shadow = stage / '.gemini/config/skills/maven-recall/SKILL.md'
+        shadow.parent.mkdir(parents=True)
+        shadow.write_text('different recall')
         targets = installed_targets(self.home)
         self.assertEqual(targets['unresolved'], [])
         self.assertEqual(targets['adapters'][('agy', config, context)], staged_hook)
@@ -259,6 +262,8 @@ class HarnessIntegrationTests(unittest.TestCase):
         with patch('tools.update._git', return_value={}):
             report = local_report(self.home, self.source)
         self.assertIn(str(staged_hook), report['integration_changes'])
+        self.assertIn(str(shadow), report['skills']['stale'])
+        self.assertNotIn(str(shadow), report['skills']['retire'])
         self.assertIn(str(stage / '.agents/skills'), next(
             item['recognized_skill_roots'] for item in report['agy_profiles'] if item['config'] == str(config)))
         self.assertEqual([item['target'] for item in report['preserved']
@@ -267,6 +272,7 @@ class HarnessIntegrationTests(unittest.TestCase):
             apply_reviewed_integration(self.home, self.source, change)
         self.assertIn(AGY_HOOK_KEY, json.loads(staged_hook.read_text()))
         self.assertEqual(json.loads(custom_hook.read_text()), target)
+        self.assertEqual(shadow.read_text(), 'different recall')
         self.assertFalse((self.user / AGY_HOOKS).exists())
         removal = plan_machine(self.home, offline=True)
         self.assertTrue(any(entry['path'] == str(custom_hook) for entry in removal['retained']))
@@ -292,7 +298,7 @@ class HarnessIntegrationTests(unittest.TestCase):
         self.assertEqual(result['selected'], ['agy'])
         self.assertTrue(config.is_file())
         self.assertTrue(context.is_file())
-        self.assertEqual(list(public.rglob('SKILL.md')), [public / 'maven/SKILL.md'])
+        self.assertEqual(set(public.rglob('SKILL.md')), {public / leaf for leaf in SKILL_ENTRIES})
         self.assertEqual(private.read_text(), 'private skill body')
         details = ui.review.call_args.kwargs['details']
         self.assertIn(str(private.parents[1]), details)
@@ -484,7 +490,8 @@ class HarnessIntegrationTests(unittest.TestCase):
         for name, (config, context, skills) in HARNESS_PATHS.items():
             self.assertTrue((inactive / config).exists())
             self.assertTrue((inactive / context).exists())
-            self.assertTrue((inactive / skills / 'maven/SKILL.md').exists())
+            self.assertEqual(set((inactive / skills).rglob('SKILL.md')),
+                             {inactive / skills / leaf for leaf in SKILL_ENTRIES})
             self.assertFalse((self.user / config).exists())
             if name == 'gemini':
                 self.assertNotIn('hooks', json.loads((inactive / config).read_text()))
@@ -494,7 +501,7 @@ class HarnessIntegrationTests(unittest.TestCase):
                 self.assertFalse((inactive / TURN_PATHS[name]).exists())
 
     def test_native_drift_inventory_is_independent_of_pointer_and_skill_drift(self):
-        from tools.harness import SKILL_FILES, skill_plan
+        from tools.harness import skill_plan
         from tools.update import apply_owned_skills, local_report
         custom = self.user / 'inactive custom profile'
         config, pointer = custom / 'mcp.json', custom / 'AGENTS.md'
@@ -698,7 +705,7 @@ class HarnessIntegrationTests(unittest.TestCase):
             result = configure_harnesses(ui, self.home)
         self.assertEqual(result['status'], 'written', result)
         self.assertFalse(skills.exists())
-        self.assertTrue((self.user / HARNESS_PATHS['claude'][2] / 'maven/SKILL.md').is_file())
+        self.assertTrue((self.user / HARNESS_PATHS['claude'][2] / 'maven-core/SKILL.md').is_file())
         config = json.loads((self.user / HARNESS_PATHS['claude'][0]).read_text())
         self.assertNotIn('AWS_CA_BUNDLE', config['mcpServers']['maven']['env'])
 
@@ -775,6 +782,13 @@ class HarnessIntegrationTests(unittest.TestCase):
                 target.write_text('installer-owned ' + name)
                 target.chmod(0o600)
                 previous.append(target)
+            references = root / 'maven/references'
+            references.mkdir()
+            for name in ('project', 'reconcile', 'secrets', 'update', 'addressing', 'team'):
+                target = references / f'{name}.md'
+                target.write_text('previous procedure')
+                target.chmod(0o600)
+                previous.append(target)
             (root / 'maven-update/owner-note').write_text('not installer-owned')
         record_installation(self.home, self.source, previous, previous)
         ui = Mock()
@@ -784,20 +798,56 @@ class HarnessIntegrationTests(unittest.TestCase):
             result = configure_harnesses(ui, self.home)
             self.assertEqual(result['status'], 'written', result)
             for root in roots:
-                self.assertEqual(list(root.rglob('SKILL.md')), [root / 'maven/SKILL.md'])
-                for leaf in ('SKILL.md', 'references/project.md', 'references/reconcile.md',
-                             'references/secrets.md', 'references/update.md', 'references/addressing.md',
-                             'references/team.md'):
-                    self.assertEqual((root / 'maven' / leaf).read_bytes(),
-                                     resource_path('templates/skills/maven/' + leaf).read_bytes())
+                self.assertEqual(set(root.rglob('SKILL.md')), {root / leaf for leaf in SKILL_ENTRIES})
+                self.assertFalse((root / 'maven').exists())
+                for leaf in SKILL_FILES:
+                    self.assertEqual((root / leaf).read_bytes(), resource_path('templates/skills/' + leaf).read_bytes())
                 self.assertEqual((root / 'maven-update/owner-note').read_text(), 'not installer-owned')
+            receipt = read_private(self.home / MANIFEST)
+            self.assertTrue(set(map(str, previous)).isdisjoint(receipt['owned']))
+            self.assertTrue(set(map(str, previous)).isdisjoint(receipt['skill_references']))
             self.assertEqual(configure_harnesses(ui, self.home)['status'], 'unchanged')
             ui.review.assert_called_once()
+
+    def test_edited_legacy_reference_blocks_only_its_root_and_is_rechecked_before_cutover(self):
+        from tools.harness import skill_cutover_plan
+        from tools.update import install_skill_bundle
+        root, other = self.user / 'skills', self.user / 'other'
+        router, ref = root / 'maven/SKILL.md', root / 'maven/references/project.md'
+        ref.parent.mkdir(parents=True)
+        router.write_text('previous skill')
+        ref.write_text('previous procedure')
+        record_installation(self.home, self.source, [router, ref], [router, ref])
+        writes, retired, ready = skill_cutover_plan(self.home, [root], conflicts=[])
+        self.assertEqual({path for path, _ in retired}, {router, ref})
+        ref.write_text('owner edit')
+        with self.assertRaisesRegex(ValueError, 'preserved'):
+            install_skill_bundle(self.home, self.source, ready, writes, retired)
+        conflicts = []
+        writes, retired, ready = skill_cutover_plan(self.home, [root, other], conflicts=conflicts)
+        self.assertEqual([item['target'] for item in conflicts], [str(ref)])
+        self.assertEqual(ready, [other])
+        self.assertEqual({path for path, _, _ in writes}, {other / leaf for leaf in SKILL_FILES})
+        self.assertEqual(retired, [])
+        self.assertFalse((root / 'maven-core').exists())
+        self.assertEqual(router.read_text(), 'previous skill')
+        self.assertEqual(ref.read_text(), 'owner edit')
+
+    def test_nonempty_new_skill_folder_is_not_adopted(self):
+        from tools.harness import skill_plan
+        root = self.user / 'custom skills'
+        notes = root / 'maven-review/notes'
+        notes.parent.mkdir(parents=True)
+        notes.write_text('owner notes')
+        conflicts = []
+        self.assertEqual(skill_plan([root], self.home, conflicts=conflicts), [])
+        self.assertEqual([c['target'] for c in conflicts], [str(notes.parent / 'SKILL.md')])
+        self.assertEqual(notes.read_text(), 'owner notes')
 
     def test_skill_conflict_names_the_file_and_preserves_its_bytes(self):
         from tools.harness import skill_plan
         root = self.user / 'custom skills'
-        target = root / 'maven/SKILL.md'
+        target = root / 'maven-core/SKILL.md'
         target.parent.mkdir(parents=True)
         target.write_text('owner skill')
         target.chmod(0o600)
@@ -822,7 +872,7 @@ class HarnessIntegrationTests(unittest.TestCase):
         ui.review.return_value = True
         with patch.dict(os.environ, {}, clear=True):
             configure_harnesses(ui, self.home)
-        target = self.user / HARNESS_PATHS['omp'][2] / 'maven/SKILL.md'
+        target = self.user / HARNESS_PATHS['omp'][2] / 'maven-core/SKILL.md'
         pending = self.home / 'runtime/skill-installations/original.json'
         save_private(pending, {'schema': 1, 'home': str(self.home), 'source': str(self.source),
                               'target': str(target), 'body': base64.b64encode(target.read_bytes()).decode(),

@@ -597,7 +597,8 @@ class TestNativeHookAdaptersInSyntheticProfiles(unittest.TestCase):
         omp_ext.parent.mkdir(parents=True, exist_ok=True)
         rendered_omp = adapters.render_omp_extension('/usr/local/bin/maven', self.store.root, pid)
         self.assertIn("'--root'", rendered_omp)
-        self.assertNotIn('sendUserMessage', rendered_omp)
+        self.assertTrue(adapters.valid_omp_command_dispatch(rendered_omp))
+        self.assertFalse(adapters.valid_omp_command_dispatch(rendered_omp + '\npi.sendUserMessage(history);'))
         self.assertNotIn('MAVEN_CMD', rendered_omp)
         omp_ext.write_text(rendered_omp, encoding='utf-8')
 

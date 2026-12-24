@@ -30,23 +30,20 @@ class LocalUpdateTests(unittest.TestCase):
         self.checkout = self.base / 'checkout'
         for relative, text in {'install.py': '', 'tools/__init__.py': '', 'tools/kept.py': 'same\n',
                                'tools/changed.py': 'new\n', 'tools/added.py': 'added\n',
-                               'maven_resources/__init__.py': '',
-                               'maven_resources/templates/skills/maven/SKILL.md': 'skill v2\n'}.items():
+                               'maven_resources/__init__.py': ''}.items():
             path = self.checkout / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         (self.checkout / 'pyproject.toml').write_text(
-            '[tool.setuptools.package-data]\nmaven_resources = ["templates/skills/maven/SKILL.md", '
-            '"templates/skills/maven/references/*.md"]\n')
+            '[tool.setuptools.package-data]\nmaven_resources = ["templates/skills/*/SKILL.md", '
+            '"templates/skills/maven-core/references/*.md"]\n')
         installed = {'tools/__init__.py': b'', 'tools/kept.py': b'same\n', 'tools/changed.py': b'old\n',
-                     'tools/removed.py': b'gone\n', 'maven_resources/__init__.py': b'',
-                     'maven_resources/templates/skills/maven/SKILL.md': b'skill v2\n'}
-        for leaf in SKILL_FILES[1:]:
-            name = Path(leaf).stem
+                     'tools/removed.py': b'gone\n', 'maven_resources/__init__.py': b''}
+        for leaf in SKILL_FILES:
             relative = 'maven_resources/templates/skills/' + leaf
             path = self.checkout / relative
-            path.parent.mkdir(exist_ok=True)
-            path.write_text(name + ' procedure\n')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(leaf + ' procedure\n')
             installed[relative] = path.read_bytes()
         dist = self.home / 'venv/lib/python3.14/site-packages/maven_cloud_memory-0.1.0.dist-info'
         dist.mkdir(parents=True)
@@ -183,7 +180,7 @@ class LocalUpdateTests(unittest.TestCase):
         before = environment.read_bytes()
         changes = integration_plan(self.home, ['omp'], user_home=self.base,
                                    paths={'omp': (config, context)})
-        references = [skills / 'maven/SKILL.md']
+        references = [skills / 'maven-core/SKILL.md']
         for change in changes:
             local.record_installation(self.home, self.checkout, [], references, integrations=[change.receipt])
             apply_integration(change)
@@ -198,7 +195,7 @@ class LocalUpdateTests(unittest.TestCase):
         (self.checkout / 'tools/changed.py').write_text('old\n')
         (self.checkout / 'tools/added.py').unlink()
         (self.checkout / 'tools/removed.py').write_text('gone\n')
-        target = self.base / 'custom-skills/maven/SKILL.md'
+        target = self.base / 'custom-skills/maven-core/SKILL.md'
         target.parent.mkdir(parents=True)
         target.write_text('Owner-customized skill\n')
         local.record_installation(self.home, self.checkout, [], [target])
@@ -206,6 +203,20 @@ class LocalUpdateTests(unittest.TestCase):
         self.assertFalse(report['current'])
         self.assertFalse(report['skills_current'])
         self.assertEqual(report['skills']['stale'], [str(target)])
+
+    def test_legacy_reference_receipt_recovers_root_for_replacement_without_adopting_owner_notes(self):
+        root = self.base / 'custom-skills'
+        ref = root / 'maven/references/team.md'
+        ref.parent.mkdir(parents=True)
+        ref.write_text('installed procedure')
+        notes = ref.with_name('notes.md')
+        notes.write_text('unrelated notes')
+        local.record_installation(self.home, self.checkout, [ref], [ref])
+        report = update.local_report(self.home, self.checkout)
+        self.assertEqual(report['unresolved_integration_targets'], [])
+        self.assertEqual(report['skills']['retire'], [str(ref)])
+        self.assertEqual(set(report['skills']['missing']), {str(root / name) for name in SKILL_FILES})
+        self.assertEqual(notes.read_text(), 'unrelated notes')
 
     def test_report_compares_recorded_nested_procedure_with_checkout_not_loaded_package(self):
         root = self.base / 'custom-skills'
@@ -217,7 +228,7 @@ class LocalUpdateTests(unittest.TestCase):
             targets.append(target)
         local.record_installation(self.home, self.checkout, targets, targets)
         self.assertTrue(update.local_report(self.home, self.checkout)['skills_current'])
-        relative = 'maven/references/project.md'
+        relative = 'maven-core/references/project.md'
         (shipped / relative).write_text('checkout revision\n')
         report = update.local_report(self.home, self.checkout)
         self.assertFalse(report['skills_current'])

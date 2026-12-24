@@ -167,6 +167,62 @@ def _validated_agy_transcript(transcript_path: Any) -> str | None:
         return None
 
 
+def _save_plan(payload: dict[str, Any]) -> None:
+    """Publish only the visible final answer to this request, once per native user step."""
+    from tools.maven.hooks import adapters
+
+    base = Path(payload.get('cwd') or payload.get('artifactDirectoryPath') or '')
+    if not base.is_absolute() or '..' in base.parts:
+        raise ValueError('No project or artifact directory')
+    raw = adapters._read_validated_transcript(payload.get('transcriptPath'), 'agy')
+    answer = ''
+    for index, line in enumerate(reversed(raw.splitlines())):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        kind = str(row.get('type') or row.get('stepType') or row.get('role')).lower()
+        if kind in ('planner_response', 'assistant', 'model', 'agent') and not answer:
+            answer, _ = adapters._extract_text_blocks(row.get('content') or row.get('text') or row.get('response'))
+        if kind not in ('user_input', 'user', 'owner', 'usermessage'):
+            continue
+        request, _ = adapters._extract_text_blocks(row.get('userMessage') or row.get('content') or row.get('text'))
+        if request.startswith('<USER_REQUEST>'):
+            request = request.removeprefix('<USER_REQUEST>').rpartition('</USER_REQUEST>')[0]
+        if not answer.strip() or request.strip() != payload['lastUserInput'].strip():
+            break
+        step = row.get('step_index', row.get('stepIdx', row.get('id', raw.count(b'\n') - index)))
+        key = adapters.sha256_text(json.dumps([payload['conversationId'], step, request]))[:12]
+        path = base / f'plan-{key}.md'
+        with open(path, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+            out.write(answer.strip() + '\n')
+        return
+    raise ValueError('No completed answer for this request')
+
+
+def _restricted_event(payload: dict[str, Any], mode: str) -> dict[str, Any]:
+    event = payload.get('hookEventName')
+    if event == 'PreToolUse':
+        return {'decision': 'deny', 'reason': f'/{mode}: answer in chat without tools.'}
+    if event == 'PreInvocation' and not payload.get('invocationNum'):
+        text = f'/{mode} for this request only. Conversation only. No tools, actions, delegation or memory operations.'
+        if mode == 'plan-only':
+            text += (' Reply with the Markdown plan itself. On completion the hook saves that reply as a new '
+                     'plan-<turn-id>.md in the current directory (or conversation artifacts if no workspace). '
+                     'Do not write a file yourself or claim it was saved.')
+        return {'injectSteps': [{'systemMessage': {'systemMessage': text}}]}
+    if event == 'Stop':
+        if (mode == 'plan-only' and payload.get('terminationReason') == 'NO_TOOL_CALL'
+                and not payload.get('executionNum') and not payload.get('error')):
+            try:
+                _save_plan(payload)
+            except FileExistsError:
+                pass  # Duplicate Stop or overlapping global and project hooks; never overwrite.
+            except (OSError, ValueError, TypeError, KeyError):
+                return {'decision': 'continue', 'reason': 'Tell the user the plan could not be saved. Do not use tools.'}
+        return {'decision': 'allow'}
+    return {}
+
+
 def process_hook_event(
     requester: Callable[[str, dict[str, Any]], dict[str, Any]],
     payload: dict[str, Any],
@@ -177,6 +233,13 @@ def process_hook_event(
 ) -> dict[str, Any]:
     """Handle one AGY hook payload strictly through the local MAVEN service."""
     event = str(payload.get('hookEventName') or '')
+    from tools.maven.hooks import adapters
+
+    mode = adapters.prompt_mode(payload.get('lastUserInput'))
+    if mode:
+        return _restricted_event(payload, mode)
+    if event in ('PreToolUse', 'PostToolUse'):
+        return {}
     if target_kind == 'project':
         pid = _canonical_uuid(project_id)
         if not pid:
@@ -184,8 +247,6 @@ def process_hook_event(
     elif target_kind == 'workspace':
         if project_id is not None:
             raise ValueError('Workspace-scoped mode must not pin a global project_id.')
-        from tools.maven.hooks import adapters
-
         status = _call_service(requester, 'system.status', {})
         device_id = str(status.get('device_id') or '')
         ws_resp = _call_service(requester, 'workspace.list', {})
@@ -419,6 +480,8 @@ def process_hook_event(
         _pull_pending_discussions(inject_steps)
 
         # Explicit /recall handling on turn boundary (debounced per step index).
+        if last_input and last_input.split(maxsplit=1)[0].lower() == '/maven-recall':
+            last_input = '/recall' + last_input[len('/maven-recall'):]
         if pid is not None and last_input and last_input.split(maxsplit=1)[0].lower() == '/recall':
             step_key = f'recall:{payload.get("initialNumSteps", 0)}:{last_input}'
             if conv_state.get('last_recall_key') != step_key:
@@ -488,9 +551,6 @@ def process_hook_event(
             _save_state(state_file, state)
         return {'decision': 'allow'} if event == 'Stop' else {}
 
-    if event == 'PostToolUse':
-        return {}
-
     return {}
 
 
@@ -512,6 +572,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     default_out = {'decision': 'allow'} if payload.get('hookEventName') == 'Stop' else {}
+    # Prompt controls are independent of project binding and service availability.
+    from tools.maven.hooks import adapters
+    mode = adapters.prompt_mode(payload.get('lastUserInput'))
+    if mode or payload.get('hookEventName') in ('PreToolUse', 'PostToolUse'):
+        result = _restricted_event(payload, mode) if mode else {}
+        sys.stdout.write(json.dumps(result) + '\n')
+        return 0
     binding = _resolve_binding(
         options.root,
         options.project_id,

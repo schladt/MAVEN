@@ -129,13 +129,19 @@ class LeaderTests(unittest.TestCase):
         rows = fleet_leader.integration_status(Namespace(harness=None))['harnesses']
         self.assertEqual(rows['agy']['profiles'][0]['components']['native-hook'], 'current')
         self.assertEqual(rows['omp']['profiles'][0]['components']['extension'], 'current')
-        shadow = base / '.gemini/antigravity-cli/skills/maven/SKILL.md'
-        shadow.parent.mkdir(parents=True)
-        shadow.write_text('Unowned shadow')
+        self.assertEqual(rows['agy']['profiles'][0]['public_skill'], 'current')
+        for name in ('maven', 'maven-core', 'maven-review', 'maven-approver', 'maven-recall'):
+            shadow = base / '.gemini/antigravity-cli/skills' / name / 'SKILL.md'
+            shadow.parent.mkdir(parents=True)
+            shadow.write_text('Unowned shadow')
+            with self.subTest(name=name):
+                agy = fleet_leader.integration_status(Namespace(harness='agy'))['harnesses']['agy']
+                self.assertEqual(agy['profiles'][0]['public_skill'], 'shadowed')
+                self.assertEqual(shadow.read_text(), 'Unowned shadow')
+            shadow.unlink()
         hook = base / harness.AGY_HOOKS
         hook.write_text('{"maven-leader": {"enabled": false}}')
         agy = fleet_leader.integration_status(Namespace(harness='agy'))['harnesses']['agy']
         self.assertEqual(agy['status'], 'review_required')
         self.assertEqual(agy['profiles'][0]['components']['native-hook'], 'conflict')
-        self.assertEqual(agy['profiles'][0]['public_skill'], 'shadowed')
-        self.assertEqual(shadow.read_text(), 'Unowned shadow')
+        self.assertEqual(agy['profiles'][0]['public_skill'], 'current')

@@ -53,10 +53,9 @@ maven_resources = [
   "templates/maven/*", "templates/maven/**/*",
   "config/*.json", "templates/*.example", "templates/harness/*.md", "templates/harness/maven-fleet.js",
   "infra/memory/*.json",
-  "templates/skills/maven/SKILL.md",
-  "templates/skills/maven/references/project.md", "templates/skills/maven/references/reconcile.md",
-  "templates/skills/maven/references/secrets.md", "templates/skills/maven/references/update.md",
-  "templates/skills/maven/references/addressing.md", "templates/skills/maven/references/team.md",
+  "templates/skills/maven-core/SKILL.md", "templates/skills/maven-recall/SKILL.md",
+  "templates/skills/maven-approver/SKILL.md", "templates/skills/maven-review/SKILL.md",
+  "templates/skills/maven-core/references/*.md",
 ]
 "tools.memory" = ["migrations/*.sql"]
 "tools.maven" = ["hooks/*", "hooks/**/*"]

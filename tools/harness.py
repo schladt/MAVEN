@@ -27,14 +27,17 @@ HARNESS_PATHS = {
     'gemini': ('.gemini/settings.json', '.gemini/GEMINI.md', '.gemini/skills'),
     'agy': ('.gemini/config/mcp_config.json', '.gemini/AGENTS.md', '.agents/skills'),
 }
-SKILL_FILES = ('maven/SKILL.md', 'maven/references/project.md', 'maven/references/reconcile.md',
-               'maven/references/secrets.md', 'maven/references/update.md',
-               'maven/references/addressing.md', 'maven/references/team.md')
+SKILL_ENTRIES = ('maven-core/SKILL.md', 'maven-recall/SKILL.md', 'maven-review/SKILL.md',
+                 'maven-approver/SKILL.md')
+_CORE_REFERENCES = ('project', 'reconcile', 'secrets', 'update', 'addressing', 'team')
+SKILL_FILES = SKILL_ENTRIES + tuple(f'maven-core/references/{name}.md' for name in _CORE_REFERENCES)
 RETIRED_SKILLS = ('maven-setup', 'maven-connect', 'maven-skill-use', 'maven-start-work',
                   'maven-checkpoint', 'maven-stop-work', 'maven-maintenance',
-                  'maven-reconcile', 'maven-secrets', 'maven-update')
-_SKILL_SUFFIXES = tuple(Path(name) for name in SKILL_FILES) + tuple(
-    Path(name, 'SKILL.md') for name in RETIRED_SKILLS)
+                  'maven-reconcile', 'maven-secrets', 'maven-update', 'maven')
+# Retire nested leaves first so the final SKILL.md can leave an empty directory.
+_RETIRED_SKILL_FILES = (tuple(f'maven/references/{name}.md' for name in _CORE_REFERENCES)
+                        + tuple(f'{name}/SKILL.md' for name in RETIRED_SKILLS))
+_SKILL_SUFFIXES = tuple(Path(name) for name in SKILL_FILES + _RETIRED_SKILL_FILES)
 FLEET_PATH = '.omp/agent/extensions/maven-fleet.js'
 FLEET_BIN = 'venv/bin/maven-fleet'
 CLAUDE_SETTINGS = '.claude/settings.json'
@@ -129,8 +132,16 @@ def agy_skill_roots(config, context):
                                      '.gemini/config/skills', HARNESS_PATHS['agy'][2])]
 
 
+def public_skill_entries(root: Path):
+    """Check only known entry points, including the former public router, without reading skill contents."""
+    for name in (*SKILL_ENTRIES, 'maven/SKILL.md'):
+        target = root / name
+        if target.is_file():
+            yield target
+
+
 def skill_root(target: Path) -> Path | None:
-    """Recognize only shipped bundle leaves and explicit historical entry points."""
+    """Recognize only shipped bundle leaves and explicit historical leaves."""
     if target.is_absolute() and '..' not in target.parts:
         for suffix in _SKILL_SUFFIXES:
             if target.parts[-len(suffix.parts):] == suffix.parts:
@@ -216,7 +227,7 @@ def skill_plan(roots: list[Path], home: Path | None = None, *,
                 elif expected is not None:
                     raise ValueError(f'Previously owned skill is missing; preserved: {target}')
                 else:
-                    if name == SKILL_FILES[0] and target.parent.exists() and any(target.parent.iterdir()):
+                    if name in SKILL_ENTRIES and target.parent.exists() and any(target.parent.iterdir()):
                         raise ValueError(f'Existing nonempty skill directory; not creating {target}')
                     candidates.append((target, body, None))
             except (OSError, ValueError) as error:
@@ -270,10 +281,10 @@ def write_skill(target: Path, body: bytes, expected: dict | None, *, publishing=
 
 
 def retired_skill_plan(home: Path, roots: list[Path], *, conflicts: list[dict] | None = None):
-    """Retire only exact installer-owned CLI-ritual skills during cutover."""
+    """Retire only exact installer-owned legacy skills and references during cutover."""
     from tools.uninstall.local import _shared_skills, inventory
     prior = _active_manifest(home)
-    candidates = [root / name / 'SKILL.md' for root in dict.fromkeys(roots) for name in RETIRED_SKILLS]
+    candidates = (root / name for root in dict.fromkeys(roots) for name in _RETIRED_SKILL_FILES)
     existing = [path for path in candidates if path.exists() or path.is_symlink()
                 or str(path) in prior.get('owned', {})]
     if not existing:
@@ -330,7 +341,7 @@ def retire_skills(home, plan) -> None:
     from tools.uninstall.local import MANIFEST, _shared_skills, _sharing_locks, inventory
     for path, expected in plan:
         root = skill_root(path)
-        if root is None or path.parent.name not in RETIRED_SKILLS:
+        if root is None or path.relative_to(root).as_posix() not in _RETIRED_SKILL_FILES:
             raise ValueError(f'Not an explicit retired skill: {path}')
         with _sharing_locks(home, []):
             # Check every leaf, including unchanged files that had no write in the review.

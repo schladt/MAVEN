@@ -1,6 +1,6 @@
 # Architecture and storage
 
-The harness runs the agent; its local `maven-mcp` process provides deterministic helpers over stdio. There is no MAVEN model loop or mandatory background service. The [reconcile procedure](../maven_resources/templates/skills/maven/references/reconcile.md) tells the agent how to reason about records. The helpers select the project, read inventories, perform conditional writes and verify the result. They do not decide what a proposal means or grant permission to act on it.
+The harness runs the agent; its local `maven-mcp` process provides deterministic helpers over stdio. There is no MAVEN model loop or mandatory background service. The [reconcile procedure](../maven_resources/templates/skills/maven-core/references/reconcile.md) tells the agent how to reason about records. The helpers select the project, read inventories, perform conditional writes and verify the result. They do not decide what a proposal means or grant permission to act on it.
 
 ## Storage and identity
 

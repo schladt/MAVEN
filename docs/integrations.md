@@ -8,7 +8,7 @@ so client PATH differences cannot select another installation. Do not put creden
 in MCP configuration. Preserve unrelated entries and use the selected profile/custom
 destination. No public endpoint, listening port or mandatory OMP plugin is needed.
 
-All six clients use one standing instruction and the same [MAVEN skill](../maven_resources/templates/skills/maven/SKILL.md) for ordinary memory. [MAVEN Fleet](../maven_resources/templates/skills/maven/references/team.md) supports native OMP and Antigravity CLI leaders in Herdr. Only a registered interactive leader routes owner work; ordinary memory remains available without registering. Restart or resume the affected native client after a reviewed upgrade. Agent notices are labelled: terminal typing alone does not prove a person's identity or approval.
+All six clients use one standing instruction and the same [MAVEN skill](../maven_resources/templates/skills/maven-core/SKILL.md) for ordinary memory. [MAVEN Fleet](../maven_resources/templates/skills/maven-core/references/team.md) supports native OMP and Antigravity CLI leaders in Herdr. Only a registered interactive leader routes owner work; ordinary memory remains available without registering. Restart or resume the affected native client after a reviewed upgrade. Agent notices are labelled: terminal typing alone does not prove a person's identity or approval.
 
 | Client | MCP config | Standing instruction |
 | --- | --- | --- |
@@ -27,7 +27,9 @@ For each stopped legacy worker the installer lists, supply `--legacy-case ABSOLU
 
 ### Installation and update boundaries
 
-The normal local installation includes the official Python MCP SDK on Python 3.11+. The installer tracks its MCP entries, guidance blocks, the standard OMP Fleet extension and the complete `maven` skill bundle for safe removal. Stage/review conflicts
+The native continuity profile installs [prompt controls](workflow.md#prompt-controls) in OMP and AGY. Install the reviewed hooks as well as the skills: standing instructions alone are guidance, not enforcement. OMP registers slash commands in its extension. AGY validates slash names before the hook runs, so its installer also exposes three deliberate bare command aliases (`recall`, `review`, `approver`) for the corresponding prefixed skills. Use `/maven-core` for the core skill. The Maven CLI and MCP server remain `maven`. Review conflicting or locally changed copies rather than replacing them.
+
+The normal local installation includes the official Python MCP SDK on Python 3.11+. The installer tracks its MCP entries, guidance blocks, the standard OMP Fleet extension and the complete `maven-` skill bundle for safe removal. Stage/review conflicts
 instead of replacing unrelated configuration. Approve exact writes and acknowledge
 running-harness configuration risk separately from any required writer quiescence.
 
@@ -56,7 +58,7 @@ skills in their approved native discovery roots; the public installer neither
 copies nor synchronizes them. Inspect `/skills` in AGY to confirm what it loads.
 `maven-fleet integration-status [--harness omp|agy]` checks recorded ownership,
 expected bytes, launcher integrity and skill discovery paths offline. A second
-public `maven` skill in another known AGY root requires review, not automatic
+public `maven-core` skill in another known AGY root requires review, not automatic
 cleanup. The command does not launch either client, check cloud/catalog versions,
 or prove that the active client reloaded its configuration.
 
@@ -152,7 +154,7 @@ commands never update Nexus.
 
 ### Nexus secret catalog
 
-The installed [secrets procedure](../maven_resources/templates/skills/maven/references/secrets.md) describes explicit credential requests. It does not grant access. The secret catalog is separate from ordinary Nexus or project memory and is not copied by reconcile.
+The installed [secrets procedure](../maven_resources/templates/skills/maven-core/references/secrets.md) describes explicit credential requests. It does not grant access. The secret catalog is separate from ordinary Nexus or project memory and is not copied by reconcile.
 
 `maven_secrets` provides `list`, `lookup`, `store_and_catalog`, `retry_catalog` and `resolve_catalog`.
 `list` returns paged names/metadata only. `lookup(name=...)` uses the narrow exact

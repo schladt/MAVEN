@@ -87,7 +87,7 @@ class OmpTests(unittest.TestCase):
         untouched = git_state()
         templates = HERE.parent / 'maven_resources/templates'
         shutil.copyfile(templates / 'harness/startup.md', self.profile / 'AGENTS.md')
-        shutil.copytree(templates / 'skills/maven', self.profile / 'skills/maven')
+        shutil.copytree(templates / 'skills', self.profile / 'skills')
         provider = self.root / 'fixture-provider.js'
         shutil.copyfile(HERE / 'test_turn_omp_provider.js', provider)
         (self.profile / 'config.yml').write_text('mcp:\n  shared: false\n  startupTimeoutMs: 0\n')

@@ -321,6 +321,8 @@ idle = false;
 for(const msg of ['[agent via Herdr: a] do this', '<hc from="t5">go</hc>', '[collective] foo', '/exit'])
  assert.equal(await input(msg),undefined);
 assert.equal(await input('do work /fleet','rpc'),undefined);
+assert.equal(await input('/fleet do work /chat-only'),undefined);
+assert.equal(await input('/plan-only do work /fleet'),undefined);
 assert.equal(hooks.before_agent_start({prompt:`[MAVEN Fleet request ${randomUUID()}]`},ctx),undefined);
 assert.equal(await hooks.input({text:'new work /fleet',source:'interactive'},{...ctx,agent:{kind:'sub'}}),undefined);
 const a = await input('repair the fixture /fleet');

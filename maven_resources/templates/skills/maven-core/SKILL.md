@@ -1,11 +1,15 @@
 ---
-name: maven
-description: Use local project memory every turn. Handle context, recall, capture, project selection, approved secret consumers, updates, addressing and Fleet supervision.
+name: maven-core
+description: Use local project memory on ordinary turns. Handle context, recall, capture, project selection, approved secret consumers, updates, addressing and Fleet supervision.
 ---
 
 # MAVEN
 
 ## Every turn
+
+**Check the current prompt first.** A final standalone `/chat-only` or `/plan-only` (also accepted first) takes precedence over every workflow below. No tools, execution, delegation, saves or status calls. Answer from the conversation alone. For `/plan-only`, make the answer the Markdown plan; the native hook saves it. Without a native writer, use only a direct create of one new project-appropriate `.md` plan, never shell or overwrite. `/chat-only` wins if combined.
+
+For `/review`, follow `maven-review` and return findings to the requester without edits or memory writes. For `/approver` or a request to an appointed approver, follow `maven-approver`. Only the user can delegate; distinguish delegated decisions from personal approval.
 
 **Plain Fleet worker?** Follow the private brief once, without MAVEN. Report results, paths, checks and blockers and leave the terminal open. The leader handles memory and approvals.
 

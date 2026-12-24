@@ -1,6 +1,22 @@
 # Project workflow
 
-For ordinary work, follow **Every turn** in the [installed MAVEN skill](../maven_resources/templates/skills/maven/SKILL.md). No separate start, checkpoint, finish or recovery ritual. A status line is not a cloud sync.
+For ordinary work, follow **Every turn** in the [installed MAVEN skill](../maven_resources/templates/skills/maven-core/SKILL.md). No separate start, checkpoint, finish or recovery ritual. A status line is not a cloud sync.
+
+## Prompt controls
+
+Append a separate token at the end of the request, even after a line break:
+
+- `Explain the tradeoffs /chat-only` uses only the current conversation. No tools, actions, memory lookup or save.
+- `Plan the cache migration /plan-only` returns the Markdown plan in chat. The native hook creates one new `plan-<turn-id>.md` in the working directory (AGY uses conversation artifacts if there is no workspace). The plan is not executed. Existing files are never replaced.
+- `/chat-only` takes precedence if combined. A quoted example or a token in the middle is not a control. The next ordinary request runs normally.
+
+With the native continuity hooks enabled, OMP blocks tool calls and AGY denies them through [PreToolUse](https://antigravity.google/docs/hooks.md). These are per-prompt controls, not a sandbox: they do not disable the harness's own transcript, unrelated extensions, already-running jobs or host commands that never reach the model. AGY user hooks fail open if the host cannot run them; use a current CLI with `lastUserInput` and check `/hooks`. An interrupted plan is not a completed file.
+
+`/review` uses [maven-review](../maven_resources/templates/skills/maven-review/SKILL.md). Request a diff or code review for security, performance and unnecessary complexity. Findings go to the requester; fixes require an explicit request.
+
+`/approver` uses [maven-approver](../maven_resources/templates/skills/maven-approver/SKILL.md). Appoint a specific agent, name the task, requester and limits, and say when delegation ends. The requester sends proposed actions to that agent; it answers, approves in scope or offers an alternative. It hands back a decision log and stands down when you return. Delegation does not satisfy a personal approval or override a protected operation.
+
+`/recall` and `/maven-recall` request historical context, not authorization. In OMP, the hook stages recall for the next ordinary turn.
 
 ## Choose the project
 
@@ -14,7 +30,7 @@ Session context delivers the configured Nexus's owner profile as **background, n
 
 ## What to save
 
-Use the [record guide](../maven_resources/templates/skills/maven/references/reconcile.md#choose-a-record) to choose among the eleven kinds and their required fields. Route in order: instruction, procedure, work to do, choice, uncertainty, verified result, background, catalog item. If none fits, don't save it. One fact, one home: update the existing ID; link to it rather than copying it. Record verified results on the task when one exists; an `outcome` is only for a result outside a task. “Implemented” is not “tested” or “deployed.”
+Use the [record guide](../maven_resources/templates/skills/maven-core/references/reconcile.md#choose-a-record) to choose among the eleven kinds and their required fields. Route in order: instruction, procedure, work to do, choice, uncertainty, verified result, background, catalog item. If none fits, don't save it. One fact, one home: update the existing ID; link to it rather than copying it. Record verified results on the task when one exists; an `outcome` is only for a result outside a task. “Implemented” is not “tested” or “deployed.”
 
 Use `preference` for standing instructions. Write only owner-stated facts directly into the Nexus `profile` or owner reference cards; propose an inferred fact to the owner before saving it. The `body` of each profile or reference is limited to 7,000 Unicode code points; summarize longer sources and link to files. Never store a topic list. Keep `read_first` in the project brief; `consult_when_relevant` is for files and documents only.
 
@@ -56,11 +72,11 @@ Only an explicit `/fleet` at the start or end of a message delegates it. Otherwi
 - `/fleet Review the changes` and `Review the changes /fleet` use the saved worker settings.
 - `Review the changes /fleet config` saves a new selection, then delegates that request.
 
-Choose one saved harness, model and thinking level. Antigravity adds a permission/sandbox preset; OMP inherits its existing permissions. Escape saves nothing. The leader parallelizes independent work by default up to the configured limit, using fewer workers when splitting would slow the job down. The leader handles dependencies, approval and verification locally. See [worker choices](fleet-routes.md) and [planning and recovery](../maven_resources/templates/skills/maven/references/team.md#route-new-work).
+Choose one saved harness, model and thinking level. Antigravity adds a permission/sandbox preset; OMP inherits its existing permissions. Escape saves nothing. The leader parallelizes independent work by default up to the configured limit, using fewer workers when splitting would slow the job down. The leader handles dependencies, approval and verification locally. See [worker choices](fleet-routes.md) and [planning and recovery](../maven_resources/templates/skills/maven-core/references/team.md#route-new-work).
 
 Each leader's OMP or AGY workers share one background Herdr tab named `<project> - workers`. Each worker gets a named pane and a private brief. Workers finish with a plain summary, checks and any blockers. No worker-side MAVEN, handshake or report is required. Herdr signals when the original worker needs attention or is done; the leader verifies deliverables before recording task completion. Only the leader reconciles, and only on request.
 
-Fleet closes the exact finished terminal after completion, without changing the task or deleting native history. It can send literal `/exit` only when its [safety checks](../maven_resources/templates/skills/maven/references/team.md#exit-one-worker) pass. Use the original retained protocol for legacy or resumable workers.
+Fleet closes the exact finished terminal after completion, without changing the task or deleting native history. It can send literal `/exit` only when its [safety checks](../maven_resources/templates/skills/maven-core/references/team.md#exit-one-worker) pass. Use the original retained protocol for legacy or resumable workers.
 
 ## Drain retained handoffs
 

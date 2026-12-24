@@ -61,7 +61,7 @@ Open the intended folder and ask **“Enable MAVEN for this project.”** Review
 | “Remember why we chose this.” | Updates the relevant local record, keeping evidence and distinguishing a proposal from an accepted decision. |
 | “Reconcile this project.” | Compares both inventories, reconciles compatible work, and verifies what reached both sides. A disputed decision is reported separately; unrelated work can still converge. |
 
-The [MAVEN skill](maven_resources/templates/skills/maven/SKILL.md) loads local project context and Nexus preferences once, saves qualifying work before answering, and ends each enabled reply with one status line. A no-change follow-up needs no MAVEN call. The [reconcile procedure](maven_resources/templates/skills/maven/references/reconcile.md) syncs knowledge **only on request**, not source files, transcripts or secrets. **Git publication, secret use, deployment and policy activation require separate approvals.**
+[`maven-core`](maven_resources/templates/skills/maven-core/SKILL.md) handles ordinary project memory. Append `/chat-only` for a conversation-only reply or `/plan-only` for a Markdown plan. See [prompt controls, review and delegated approvals](docs/workflow.md#prompt-controls). The [reconcile procedure](maven_resources/templates/skills/maven-core/references/reconcile.md) syncs knowledge **only on request**, not source files, transcripts or secrets. **Git publication, secret use, deployment and policy activation require separate approvals.**
 
 ## Setup, update and removal
 

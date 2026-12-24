@@ -30,7 +30,7 @@ from .context import expected_identity, serving_build
 # Captured once: a still-running stdio connection must not adopt a replacement wheel's identity.
 SERVING_BUILD = serving_build(Path(__file__).resolve().parents[2])
 
-INSTRUCTIONS = ('Use the installed maven skill. Load maven_context once per workspace context and reuse it '
+INSTRUCTIONS = ('Use the installed maven-core skill. Load maven_context once per workspace context and reuse it '
                 'while retained. Capture meaningful changes with maven_local_write before replying. '
                 'If anything fails, explain the next recovery action in the same reply. '
                 'Workers can capture directly and use ordinary tools under the same owner approvals and '
