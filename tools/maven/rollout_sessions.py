@@ -1,5 +1,6 @@
 """Observe this user's local harnesses before/after rollout. Never send terminal input."""
 import argparse
+import hashlib
 from datetime import datetime
 import json
 import os
@@ -8,7 +9,7 @@ import re
 import subprocess
 from uuid import UUID
 
-from tools import fleet_agy_leader, fleet_identity, team_launch
+from tools import fleet_agy_leader, fleet_agy_runtime, fleet_identity, team_launch
 from .daemon import _default_inspect_process
 
 
@@ -66,6 +67,27 @@ def _terminal_pid(pid, root, app, processes, workers):
     return None
 
 
+def _workspace(row):
+    fg = row['foreground']
+    directory = fg.get('cwd') or (row.get('cwd') if fg['pid'] == row.get('pid') else None)
+    actual = Path(fleet_agy_leader._process_cwd(fg['pid'])).resolve(strict=True)
+    if not directory or not Path(directory).is_absolute() or Path(directory).resolve(strict=True) != actual:
+        raise ValueError('Foreground workspace not verified')
+    info = actual.stat()
+    return hashlib.sha256(os.fsencode(f'{info.st_dev}:{info.st_ino}:{actual}')).hexdigest()
+
+
+def _foreground(row, app):
+    fg = row.get('foreground') or {}
+    pid = fg.get('pid')
+    if fg.get('name') != app or Path(fleet_agy_runtime.executable(pid)).name != app:
+        return {}
+    tty, uid, group, front = fleet_agy_runtime._fields(pid, 'tty=,uid=,pgid=,tpgid=').split()
+    if tty in ('?', '??', '-') or int(uid) != os.getuid() or group != front or int(front) <= 0:
+        return {}
+    return dict(birth=fleet_agy_leader.process_birth(pid), workspace=_workspace(row))
+
+
 def _terminals(processes, workers):
     # `hc connect` alone can start a stopped core. Check first, then pin the connection.
     status = subprocess.check_output(['hc', 'server', 'status', '--json'], timeout=5, stderr=subprocess.DEVNULL)
@@ -90,18 +112,25 @@ def _terminals(processes, workers):
                 yield dict(terminal=address, created_ms=row['created_ms'], harness=app, pid=None,
                            foreground_pid=foreground, activity=activity or 'unknown', identity='unverified')
                 continue
-            session = None
+            session = instance = None
+            witness = {}
             try:
                 proof = (fleet_identity.observe(pid) if app == 'omp'
                          else fleet_agy_leader.proof(call, address))
                 if proof and proof['terminal'] == address and proof['pid'] == pid:
-                    session = proof['session_id']
+                    session, instance = proof['session_id'], proof.get('instance')
                     if proof.get('can_receive') is False and activity in ('done', 'idle'):
                         activity = 'not_ready'
             except _OBSERVATION_ERRORS:
                 pass  # Proof is optional; retain the terminal, never guess a resume ID.
+            if pid == foreground and type(row.get('turn')) is int:
+                try:
+                    witness = _foreground(row, app)
+                except _OBSERVATION_ERRORS:
+                    pass
             yield dict(terminal=address, created_ms=row['created_ms'], harness=app, pid=pid,
-                       activity=activity or 'unknown', session_id=session)
+                       activity=activity or 'unknown', session_id=session, core=core, instance=instance,
+                       turn=row.get('turn'), **witness)
 
 
 def _processes():
@@ -268,8 +297,8 @@ def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: d
                                  started=old.get('started'), created_ms=old.get('created_ms'),
                                  session_id=str(UUID(old_id)) if old_id else None, activity='dead_or_replaced', mcp=[]))
     for row in rows:
-        # Neither TUI offers an external, atomic idle + command control. Even a clean
-        # Fleet snapshot cannot guarantee that no input arrived before a keystroke.
+        # This entry point is also used by read-only verify. Only activation
+        # may request a guarded refresh, and only against its prior snapshot.
         row.update(status='manual_reload_required', loaded_components='unverified', actions=_instructions(row))
         states = {server['status'] for server in row['mcp']}
         row['mcp_status'] = ('not_observed' if not states else next(iter(states)) if len(states) == 1 else 'mixed')

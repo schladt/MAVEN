@@ -1363,6 +1363,11 @@ def _plan_workspace_mcp(
                 ))
                 return
         updated = json.loads(json.dumps(doc))
+        if isinstance(servers.get('maven'), dict):
+            # Updating a launcher must not opt a disabled workspace back in.
+            for flag, disabled in (('enabled', False), ('disabled', True)):
+                if servers['maven'].get(flag) is disabled:
+                    server_entry = {**server_entry, flag: disabled}
         updated.setdefault('mcpServers', {})['maven'] = server_entry
         actions.append(_make_action(
             action_id=action_id,

@@ -375,6 +375,20 @@ class TestHarnessInstallPlanSealApplyRollback(unittest.TestCase):
                 hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=rb)
         self.assertTrue(all(path.read_bytes() == body for path, body in old.items()))
 
+    def test_updating_launchers_does_not_enable_disabled_workspace_servers(self):
+        for app, rel, flag, value in [('omp', '.omp/mcp.json', 'enabled', False),
+                                      ('agy', '.agents/mcp_config.json', 'disabled', True)]:
+            config = self.ws_a / rel
+            config.parent.mkdir(exist_ok=True)
+            server = adapters.render_mcp_server(self.maven_bin, self.runtime_root, self.pid_a, harness=app)
+            config.write_text(json.dumps({'mcpServers': {'maven': dict(server, command='/old/bin/maven', **{flag:value})}}))
+            actions = []
+            hi._plan_workspace_mcp(actions=actions, harness=app, project_id=self.pid_a, action_id='test',
+                                   path=config, server_entry=server)
+            updated = json.loads(actions[0]['after_content'])['mcpServers']['maven']
+            self.assertEqual(updated['command'], str(self.maven_bin))
+            self.assertIs(updated[flag], value)
+
     def test_stage_preserves_legacy_and_fleet_while_scoping_per_project_mcp(self) -> None:
         # Planning is strictly read-only.
         fleet_before = self.legacy['omp_fleet'].read_bytes()
