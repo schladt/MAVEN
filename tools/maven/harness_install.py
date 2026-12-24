@@ -671,6 +671,7 @@ _LEGACY_MAVEN_DIGESTS = {
     '0e7c32407ca57b02c3aeaf457d1f74bc1824bce7245706d5915136ac21cf070a',  # 632ba34
     '9a1783922c7c97e92b6d017e024c1757a02d1f2aedee846be5608c1bd6f7fb06',  # a8c5e6a
 }
+# Bootstrap only paths predating the local receipt. Never fall back over a recorded owner edit.
 _PRIOR_SKILL_FILES = {
     'recall/SKILL.md': {'3bc63a51b1a7ce68d83c1f415f65ed91db505c65d40f07a5152ad476ebe263b2'},
     'maven-core/SKILL.md': {
@@ -680,6 +681,7 @@ _PRIOR_SKILL_FILES = {
     },
     'maven-core/references/update.md': {
         '99b0ff31262fe232fd45d55946f31d9e64cc522c04e266499c80cda920b1dc8d',
+        'b49590035e6780b7079c387f7cfd754134233cc7019b0216d362efb77fc1e6c0',  # f1e7b4a8
         '89409f504daee60621baa5a26c5c0934650f1bec9e13d99305664ca3899a1f39',
     },
 }
@@ -790,7 +792,48 @@ def _legacy_directories(profile: Path, harness: str) -> list[Path]:
     return [root / 'maven' for root in roots]
 
 
-def _plan_skills(actions, base, harness, bodies, phase, project_id=None):
+_SKILL_RECEIPT = 'harness-skills.json'
+
+
+def _skill_receipt(root: Path) -> tuple[bytes | None, dict[str, str]]:
+    path = root / _SKILL_RECEIPT
+    raw, mode = _read_safe_bytes(path)
+    if raw is None:
+        return None, {}
+    owned = _load_json_doc(raw, path)
+    if mode != 0o600 or not raw.strip() or any(
+        not Path(name).is_absolute() or not isinstance(pin, str) or not re.fullmatch('[0-9a-f]{64}', pin)
+        for name, pin in owned.items()
+    ):
+        raise ValueError(f'Invalid or non-private skill receipt: {path}')
+    return raw, owned
+
+
+def _owned_skill(owned, path, digest):
+    if str(path) in owned:
+        return owned[str(path)] == digest
+    return any(path.match(name) and digest in pins for name, pins in _PRIOR_SKILL_FILES.items())
+
+
+def _append_skill_receipt(actions, root, raw, owned):
+    # Last ordinary action: covered by the plan digest, preflight, atomic writes and rollback.
+    changed = False
+    for act in actions:
+        if act['category'] != 'skill' or not (act['enabled'] or act['operation'] == 'noop'):
+            continue
+        target, pin = act['path'], act['after_sha256']
+        if owned.get(target) != pin:
+            owned[target] = pin
+            changed = True
+    if changed:
+        actions.append(_make_action(
+            action_id='runtime:skill_receipt', harness='shared', scope='runtime', project_id=None,
+            category='skill_receipt', path=root / _SKILL_RECEIPT, before_bytes=raw, after_text=_encode_json(owned),
+            summary='Record exact installed skill files for future upgrades.',
+        ))
+
+
+def _plan_skills(actions, base, harness, bodies, phase, owned, project_id=None):
     workspace = project_id is not None
     scope = 'workspace' if workspace else 'profile'
     prefix = f'{harness}:{scope}:' + (f'{project_id[:8]}:' if workspace else '')
@@ -812,12 +855,12 @@ def _plan_skills(actions, base, harness, bodies, phase, project_id=None):
         except (OSError, ValueError) as exc:
             add(path, None, None, str(exc))
             continue
-        if before is not None and before != body and not any(
-            relative.match(name) and _sha256_bytes(before) in pins for name, pins in _PRIOR_SKILL_FILES.items()
-        ):
-            add(path, before, None, f'Edited or unrecognized skill file preserved: {path}')
-        else:
-            add(path, before, body)
+        if before is not None and before != body:
+            digest = _sha256_bytes(before)
+            if not _owned_skill(owned, path, digest):
+                add(path, before, None, f'Edited or unrecognized skill file preserved: {path} (sha256={digest})')
+                continue
+        add(path, before, body)
 
     # Never fill in a partial replacement around an owner's edited core skill.
     paths = adapters.HARNESS_ADAPTER_PATHS[harness]
@@ -893,6 +936,7 @@ def plan_install(
     legacy_writers: list[dict[str, Any]] = []
     retained_fleet = _inspect_retained_fleet(prof, selected)
     bodies = skill_bodies() if prof is not None or (per_project_hooks and 'agy' in selected) else {}
+    receipt, owned = _skill_receipt(root) if bodies else (None, {})
 
     # --- 1. Global Profile Scope (NEVER globally pin a single project UUID!) ---
     if prof is not None:
@@ -1194,7 +1238,7 @@ def plan_install(
             )
 
         for harness in selected:
-            _plan_skills(actions, prof, harness, bodies, phase)
+            _plan_skills(actions, prof, harness, bodies, phase, owned)
 
     # --- 2. Per-Project Workspace Scope (exact `maven --root ABS mcp --project UUID`) ---
     for pid, ws_dir in ws_pairs:
@@ -1260,7 +1304,9 @@ def plan_install(
                         summary=f'Install/update project-scoped AGY hooks.json for project {pid}.',
                         conflict=str(exc),
                     ))
-                _plan_skills(actions, ws_dir, 'agy', bodies, phase, project_id=pid)
+                _plan_skills(actions, ws_dir, 'agy', bodies, phase, owned, project_id=pid)
+
+    _append_skill_receipt(actions, root, receipt, owned)
 
     plan: dict[str, Any] = {
         'schema': SCHEMA_VERSION,
@@ -1463,7 +1509,7 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
     phase = plan.get('phase')
     if phase not in SUPPORTED_PHASES:
         raise ValueError(f'Unsupported plan phase: {phase!r}')
-    _abs_path(plan.get('runtime_root', ''), 'runtime_root')
+    root = _abs_path(plan.get('runtime_root', ''), 'runtime_root')
     _abs_path(plan.get('maven_bin', ''), 'maven_bin')
     _abs_path(plan.get('python_bin', ''), 'python_bin')
 
@@ -1477,6 +1523,17 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
                    for directory in _legacy_directories(profile, harness)}
     retirements: dict[Path, dict[Path, str]] = {}
     sealed_actions: list[dict[str, Any]] = []
+    receipt_path = root / _SKILL_RECEIPT
+    has_skills = any(isinstance(a, dict) and a.get('category') == 'skill' for a in actions)
+    if has_skills:
+        receipt, owned = _skill_receipt(root)
+        bodies = skill_bodies()
+        packaged = {profile / rel: body for h in plan['harnesses'] if profile
+                    for rel, body in _skill_files(h, bodies)}
+        if 'agy' in plan['harnesses']:
+            for rel, body in _skill_files('agy', bodies, workspace=True):
+                for ws in plan['project_workspaces']:
+                    packaged[Path(ws['workspace']) / rel] = body
     for raw_act in actions:
         if not isinstance(raw_act, dict):
             raise ValueError('Each plan action must be a JSON object.')
@@ -1485,6 +1542,23 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
         act['path'] = str(target)
         op = act.get('operation')
         enabled = bool(act.get('enabled', False))
+
+        # Never take ownership claims from editable JSON. Rebuild them from the selected
+        # package files, including identical pre-receipt files that need no write.
+        if target == receipt_path or act.get('category') == 'skill_receipt':
+            if not has_skills or target != receipt_path or act.get('category') != 'skill_receipt':
+                raise ValueError(f'Reserved skill receipt path: {target}')
+            continue
+        if act.get('category') == 'skill' and (enabled or op == 'noop'):
+            body = packaged.get(target)
+            if body is None or act.get('after_content') != body.decode():
+                raise ValueError(f'Expected a packaged skill at {target}; disable the action to preserve custom content.')
+            if op == 'noop':
+                act['after_sha256'] = _sha256_bytes(body)
+                if owned.get(str(target)) != act['after_sha256'] and _read_safe_bytes(target)[0] != body:
+                    raise ValueError(f'Skill changed on disk before ownership could be recorded: {target}')
+            elif act.get('before_exists') and not _owned_skill(owned, target, act['before_sha256']):
+                raise ValueError(f'Skill ownership changed; re-plan before updating: {target}')
 
         if not enabled:
             sealed_actions.append(act)
@@ -1623,6 +1697,8 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
         if any(pin != proof for pin in targets.values()):
             raise ValueError(f'Legacy skill ownership changed; re-plan before retirement: {directory}')
 
+    if has_skills:
+        _append_skill_receipt(sealed_actions, root, receipt, owned)
     sealed = dict(plan)
     sealed['actions'] = sealed_actions
     sealed['conflicts'] = [a for a in sealed_actions if a.get('operation') == 'conflict']
@@ -1660,7 +1736,7 @@ def apply_plan(
 
     rb_path = _abs_path(rollback_path, 'rollback_path')
     _validate_safe_path(rb_path, expect_file=True)
-    if rb_path.exists():
+    if rb_path == Path(sealed['runtime_root']) / _SKILL_RECEIPT or rb_path.exists():
         raise ValueError(f'Choose a new rollback bundle path; refusing to overwrite existing file: {rb_path}')
 
     enabled_actions = [a for a in sealed['actions'] if a.get('enabled')]
