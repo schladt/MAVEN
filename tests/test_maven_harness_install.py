@@ -1,7 +1,9 @@
 """Focused disposable tests for tools.maven.harness_install (offline plan/edit/seal/apply/rollback)."""
 from __future__ import annotations
 
+import base64
 from contextlib import closing, redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -12,6 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
+import zlib
 
 from tools.harness import skill_bodies
 from tools.maven import cli
@@ -196,6 +199,101 @@ class TestHarnessInstallPlanSealApplyRollback(unittest.TestCase):
         self.assertFalse((self.ws_a / '.agents/skills/review/SKILL.md').exists())
         self.assertEqual(old_recall.read_text(), original)
 
+    def _skill_plan(self):
+        return hi.plan_install(
+            runtime_root=self.runtime_root, maven_bin=self.maven_bin, profile_home=self.profile_home,
+            project_workspaces=[(self.pid_a, self.ws_a)], per_project_hooks=True, phase='activate',
+        )
+
+    def _apply_skills(self, label):
+        plan = self._skill_plan()
+        self.assertEqual(plan['conflicts'], [])
+        rollback = self.tmp / f'{label}.json'
+        hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=rollback)
+        again = self._skill_plan()
+        self.assertEqual(again['conflicts'], [])
+        self.assertFalse(any(a['enabled'] for a in again['actions']))
+        return json.loads(rollback.read_text())
+
+    def test_exact_f1e7b4a8_reference_bootstraps_both_profiles_and_rolls_back(self):
+        self.assertEqual(hashlib.sha256(_F1E7_UPDATE).hexdigest(),
+                         'b49590035e6780b7079c387f7cfd754134233cc7019b0216d362efb77fc1e6c0')
+        name = 'maven-core/references/update.md'
+        targets = [self.profile_home / root / name for root in ('.omp/agent/skills', '.agents/skills')]
+        for path in targets:
+            path.parent.mkdir(parents=True)
+            path.write_bytes(_F1E7_UPDATE)
+        current = skill_bodies()[name]
+        self.assertNotEqual(current, _F1E7_UPDATE)
+        saved = self._apply_skills('bootstrap')
+        for path in targets:
+            self.assertEqual(path.read_bytes(), current)
+        hi.apply_rollback(saved, confirm_digest=saved['rollback_digest'])
+        for path in targets:
+            self.assertEqual(path.read_bytes(), _F1E7_UPDATE)
+        self.assertFalse(self._skill_plan()['conflicts'])
+
+    def test_ownership_survives_unchanged_files_aliases_and_arbitrary_release_rollback(self):
+        # The initial profile already contains exact matches, not new file writes.
+        # None of these synthetic versions can be identified by historical release pins.
+        first = {name: body + b'\nFirst release.\n' for name, body in skill_bodies().items()}
+        second = dict(first)
+        second['maven-core/SKILL.md'] += b'\nSecond release.\n'
+        third = {name: body + b'\nThird release.\n' for name, body in second.items()}
+
+        def expected(bodies):
+            files = {self.profile_home / root / name: body
+                     for root in ('.omp/agent/skills', '.agents/skills') for name, body in bodies.items()}
+            for root in (self.profile_home / '.gemini/config/skills', self.ws_a / '.agents/skills'):
+                for alias in ('recall', 'approver', 'review'):
+                    body = bodies[f'maven-{alias}/SKILL.md']
+                    files[root / alias / 'SKILL.md'] = body.replace(b'name: maven-', b'name: ', 1)
+            return files
+
+        for path, content in expected(first).items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        for label, bodies in [('first', first), ('second', second), ('third', third)]:
+            with patch.object(hi, 'skill_bodies', return_value=bodies):
+                saved = self._apply_skills(label)
+            for path, content in expected(bodies).items():
+                self.assertEqual(path.read_bytes(), content, path)
+        hi.apply_rollback(saved, confirm_digest=saved['rollback_digest'])
+        for path, content in expected(second).items():
+            self.assertEqual(path.read_bytes(), content, path)
+        with patch.object(hi, 'skill_bodies', return_value=second):
+            restored = self._skill_plan()
+            self.assertFalse(restored['conflicts'])
+            self.assertFalse(any(a['enabled'] for a in restored['actions']))
+        with patch.object(hi, 'skill_bodies', return_value=third):
+            self._apply_skills('third-again')
+
+    def test_saved_ownership_blocks_owner_edits_even_when_content_matches_bootstrap(self):
+        self._apply_skills('original')
+        changed = {
+            self.profile_home / '.omp/agent/skills/maven-core/references/update.md': _F1E7_UPDATE,
+            self.profile_home / '.agents/skills/maven-review/SKILL.md': b'Owner review procedure\n',
+            self.profile_home / '.gemini/config/skills/recall/SKILL.md': b'Owner recall alias\n',
+            self.ws_a / '.agents/skills/approver/SKILL.md': b'Owner workspace alias\n',
+        }
+        for path, content in changed.items():
+            path.write_bytes(content)
+        future = {name: body + b'\nNext version.\n' for name, body in skill_bodies().items()}
+        with patch.object(hi, 'skill_bodies', return_value=future):
+            plan = self._skill_plan()
+            conflicts = {Path(action['path']): action for action in plan['conflicts']}
+            for path, content in changed.items():
+                self.assertIn(path, conflicts)
+                observed = hashlib.sha256(content).hexdigest()
+                self.assertEqual(conflicts[path]['before_sha256'], observed)
+                self.assertIn(observed, conflicts[path]['conflict'])
+                self.assertFalse(conflicts[path]['enabled'])
+            hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=self.tmp / 'partial.json')
+            for path, content in changed.items():
+                self.assertEqual(path.read_bytes(), content)
+            # Applying unrelated actions must not silently adopt the edited bytes.
+            self.assertTrue(set(changed) <= {Path(a['path']) for a in self._skill_plan()['conflicts']})
+
     def test_migrate_managed_hooks_only_and_preserve_disabled_and_owner_handlers(self):
         old_python = self.tmp / 'old/bin/python'
         command = [str(old_python), '-B', '-m', 'tools.maven.hooks.agy_hook_runner']
@@ -334,8 +432,9 @@ class TestHarnessInstallPlanSealApplyRollback(unittest.TestCase):
                 hi.validate_and_seal_plan(plan)
             deletion['enabled'] = True
             deletion['category'] = 'skill'
-            with self.assertRaisesRegex(ValueError, 'Legacy skill removal'):
+            with self.assertRaises(ValueError) as rejected:
                 hi.validate_and_seal_plan(plan)
+            self.assertIn(deletion['path'], str(rejected.exception))
             plan = self._activation()
             hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=self.tmp / 'old.json')
             self.assertFalse(any(path.exists() for path in old))
@@ -934,6 +1033,59 @@ class TestHarnessInstallPlanSealApplyRollback(unittest.TestCase):
         self.assertEqual(rc_rb_deny, 2)
         self.assertIn('changed after apply', deny_out['error'])
         self.assertEqual((self.ws_a / '.omp/mcp.json').read_text(encoding='utf-8'), '{"owner": "edit"}\n')
+
+
+# Frozen f1e7b4a8 maven-core/references/update.md, not the current template.
+# Reproduce with base64.b64encode(zlib.compress(original_bytes, 9)).
+_F1E7_UPDATE = zlib.decompress(base64.b64decode(
+    b'eNqVWcty20YW3fMruiqL2C6Qrnku7JoFLTG2MrakkmynUqmU0ASaJCKwgaABScwqq/mA2U3VzM/5S+ac2w+Asmcms7EpsNF9+z7O'
+    b'OffyK/WhLXVv1Lvlx9X5bHZh64PSVpmHtq6Kqled+Xkwrld9owa/srKu13VtSv+Ocs2mv9edUXjc9U41HV5yw9441e8q/N2aTvdV'
+    b'Yxfq06//DMfJN+uuMptPv/5L4bNWdVPoWu3NvukOypRVv1Ar/FvZLb4sdqa4bYZelQ32tU2v9NDvmq76JRkkZ2TKme6uKgze0HZr'
+    b'XKa2nbberNK0dXPYG9svZrOvvlJXTV0rbhouD/PiI1q1N9ryDka1uupw387URjujGqtwnioaa03R44u9LnaVhWHPnmlbPnum7nRd'
+    b'lWIQrFPmzuBK8INVO91hnVuoD87I1s29Nd2nX//hVNtVd3RN0TRdWVndN10mN+WysnJt4/S6RqT8YeoE9zCdqvV66uKzjRqsvtNV'
+    b'zcUZbG6bzu+xr5yjN/1q+KNvmhoPXsKpcpAb1q6v+gFGaMWltZmXRrwZfAy//W6BW76moZuqc/0Ct/2ma/YqFyfOwy1y1Q1W5e0B'
+    b'QbJq/krN9/DSnbE31jwMbtHBz/T8lhvN57TSqeWr65vL5dXq/H2u9FbzTDG80LaxFbPDVWtaHA7DKlt+dnBMFTj5VdPv1H7ANmuJ'
+    b'Wr7HpnmmCsTRqieVLc1Dpu6b7rbvDJw12L7TxS0iuqlqhJPbwyn7phzw51MsrbChRSnYTWUrt8PK1yiS5H95481qeapQNrAXVaPV'
+    b'BuWwU/kWC2uHq+4bmtlsVI783cIgCX/emY17vjO6dM/FzIW64H4HtUEwB6mvpn2h8qvgup2ukXsvfDFIOpaMU6hKGnLkGBZZ0ez3'
+    b'Vc+M5dftwAsscnVmi3oofT5KJKqeNcg1HRKeaXXOHA7vZ/Im/2WtSLWbXm2YUNhgQAEu1JWRMKg1I7A2+NJ4VED0FrPfM4cucRRh'
+    b'Q5zc662RVOLl7tWkEv0tBCWsL8Zwnyu4+d3Kh0QOFmThtZAjBZKmA7zQlN+UiG2w5vNcxKPK4gXxyeXV2cfl+9XNt9cX5/iCb8ZH'
+    b'l2+X54uf4K2c1x9c9OddZe5hli+k5wU9kfbLmNs6+LqtgCel2jXIV0CVQXbaojLI4/eClkNVlx6PtnJRHw0gXGnqCuFxqcLvd8bU'
+    b'IX2BWYJRbmiJBPi0HmzJ7GZyRhAtJ2hGA7CrxETO24dU6IfOEqlhc1kJjLe1RnIs48uCd8fwHGDpysNQs9mgfqXS9rovWD9Im2h2'
+    b'ZVsp22/wTDiocgL/PMXHGQRTbXQBONc1UrM8MCnwdcEt4fFcjP5yEGWXz4Ml0IataKNr6jsjNXfsjVSCIZNhAXOQN5v9gbm8bFvw'
+    b'Zoo1t+wG8YdjVscCI5kKk7jbCtkdApFFVlDtDvTi47bXlgAC01oHBAHAChI2iPMY+oW6BiYQ2YIL6dhbC06hWwfb+Rs9MigUs3kw'
+    b'xSB8w71QAI0zC/XaWGIZE7ZC+OlpXFgi2mIJiM3RU7yoWCQOnyyG6ek23h/uJT+Rls0Y0rQZCbvnI/8uy3ENCMb9QW6Vrn9r/WqJ'
+    b'wP8V+IZah7AV7hDo3T1CL9cMHRgQ1eli/A0oWDlkZLFLFSxsmMklwiq6BzSBKMLdZVX0Y7iOkgoWeLFSTs8ClVvXIgcJeEFT1b0b'
+    b'wbTvDuJJSgz4qhtaKXMkzGL2RybllfHM461FRBB9JKPmHgDZDO8xLbmJ115hjSPsugr5+gZ2Q4Q4RJRJV1dALUSMaAPQcQUgSrQV'
+    b'L+3TM0gX7hl2g0CBSlCXMQVorGUigrMO1DXUKaU83noSxdVPgyDBAerWHES95btCHuS8gZ6KFcZQKx57RxtA4g3y5rudEcLojMck'
+    b'5fSGGQhfMSZhHfQh34rM5YXSpPYWsz95Xwp+mYfCtGIjHLk+ROGXKWy6Z6izdG3YdHl2mgUGFRchY3vBjpFRU+hEhWT0B0sZ10F9'
+    b'7NtenoDKwNiq7PSm577Q2VswriZZE/uoaLm+EGUp6IlgoZzLZA1uiwT1IOK0QELJMPSHx+z80rvTCnzgeqI5JV+7UBWRgeROAeex'
+    b'zz39LR2D8MRi9mc67iOqeHPwcg4+ExTP7+Rhgl7RQlLAQp2wtYD8GlW157GYmyBGTxvhiuXQMd0CECzUiRgZmSIiExypobxs4GHZ'
+    b'05eHSFtLBuEzKRZoV8s9351cemm+OzjRn7UeLJzQeb7uGspE6LR3l4qgte0aILpEkmwcgTPmhiNThlryxsjmOAQNBtwSmBP2kfiZ'
+    b'k7r35V1WeMaU9CWIctUlQ4jbBv8KoZBJmuYW/7X1sCVeiQrE/mxCeDE4ZBgLPdFy8LSC+qyJeJRCCDDhkcxDOOjJ+XSz4eHA9Eja'
+    b'yVyYnw9WQluZMs9CS1FIVs5mPi090JC65wK/MaeiXBqby9hsSYWAQPDvi5EH9tK8uIVQQSSBm5Qk89C3zKtSna4+np2sbj58ODsl'
+    b'PzSwCvSAj/LufA3fXL75/vrsZPn2JrQVT5o2IVQOAiGRNYMjiVxcifbLR052em9CVj0FaPeh5XIRRnzBO+8PhBMV04DdIFGRfmyZ'
+    b'F+qvxrTptaBvqfo8OUtaPoDusYP9xXSNVCjAGwBRmz6oAuqeY9KP3gjNrgmaRmqQlCmk49vrdSXRnc0+pDj01J842NK5xme1a3Uo'
+    b'HVpDmYEa+Il7IskW6o2+mzS1ylc5my74eep63Lof3HGPF1V9KKpsWqfCN7FMI8DBLcLaod/PwjnzUOb+jOOAm4dWNF1saieZEdpG'
+    b'l8YHPBcSV6+Zg74ufERGPwifdSlEzP/PrrovWiqQ4KXLq4tvVyfvw4mD1I8nnJ4FuJ2kv1dnBN/UnrOjBu8xjmU8HBp+fWi1MAb1'
+    b'xCjkRZzOvtPV2JqFhMgkeo/5m6r3mOhlczi+JMZdM7bCQI6c5pUye5QjNSc7TbnGd7ioguS2LIbYw7qeZKo6O03Uzxa9U+h72Cbh'
+    b'InNwCXD2BTgkf+5BSLFpz2GM4LhxQumg2CyhYQjNiIMkUxbLwVcjxYCVkwU3VZiJBBKNoiytcr7HeB7qNpdBUKLTOjn4JWmwmAoz'
+    b'3zH45JEZjecuJC1qWFQrB2bqenV9fXZxfoPsiGnOfIBqsV4lhYmbj703hhnWpdqWBKRhBGTWKAVQCqhM6aiCENlk20J8u4QYgP66'
+    b'A5N7H3sfBrwHmvekdzkuV5/+9vdkUh6ODEbxK8ol8dCzZyBHJEnM81ZbA0CsG2tSnzii4NTnKR6ByTKxG3Asjgv9qEzUvKLQW4p/'
+    b'eIF9sB/FsMSeTHMR+D8uni51QBjX50+jdpBa8aVAWqcIRVrQT6Hx4bgl3v9YuCK0QNOO2RnyEjEf6nKaCnYalDShC3UaSANuKGXS'
+    b'hZ13IkuRTsFTIq69eQGtCPEfp2h7ExDnBunemidPw6TMf9drd+v4TCiMARglgR+y6H6sV2nvQ1QiBsdG1gUJFQqPS++7BuZ5gM0i'
+    b'PWRJLbC8PE2tk1byaGqNQaH+ELStbx1/fBI2WOzLp4FA1XaAqSIQkvhNQiZ0pLUQZ4s0s/2ovKnnX+Kj4CZn2hDwUelp3oE12MlA'
+    b'Qt/6h/dQtsbz5wU5bZ5afD9tyhRTOVIVreurvZEh6WUYVwUdk0163zXQcxi5TpEtsuSzL3GAyyYoNM64vUyh3jMwHOqzP5om+O1d'
+    b'Nno5aGmZPoAAeunVJHFTf+a5m/N37htYObXlaWThm1Jj7yoEfB/9rFXUf4JJMvemth1hvWlRe0hdNh8kDOlsJZC+5xFFzQHhmXfD'
+    b'8RAtikLpThE++b+yacga7Z3a9WQiGtuqjf5VXy9+EDX649dTMZfGZdKJP03aLAxuvH6dMALzDD5c1+bzudUjieIB+0ilhJ9UHqmU'
+    b'GHV1vvrOS9L/JV7SEPRoBBV/FIl58kLErIxHRX3noXOePBpTqztWJjktiGx5vny3yoOvHqWPDM8GsPY+bRU7zSmSIDsMZ5a+80lw'
+    b'EjsPn8vhNo8Vn0wlFJOr1oc4ZfqC9trJuqEFOpf0cdkd5qj3PE3x7HT+mY8LQ3s6mVvxVlHEtZWf+sXxTIhorLovCc/w6nxEO4bt'
+    b'L5xSnZ5d5eI+uQQ7SdbR8vX34CR7S1HvOev4EBlp/YdmZpo0//1gLthJOYWpqYyz3y7PpQ1vjQ6/G0HeMQWYLNJFpuZgQhKBGc0D'
+    b'e+4AOwIlboeai7IQadZP54Hf1MZ45GDfUvuxtmRPmhwvN/2IR499TeaKAz7YLaP6uaDJVBf6H9A4BsB2MieUVD+ql3HG/OiMOFic'
+    b'HhJUxdxvqk7PXq+u30s8PEyKI199OD99u8qTa8ah8bTB9kfGQIQ1Jj9usnB0lkS2HzEKDscpEmtBqApu5C+3aKs4Y0AW9zILPAkq'
+    b'6At9RpB5o0UvUWlHaRaEGg5vNpzUePYI3l1M+kqO5dbNnVdnvq33cOnbp2zU5/xQ2YFTI2lug5TyBJbIPBmZjQKXf8TsKUPiyFEy'
+    b'DjF72Ax/2KY08vPZ9KezOCEShpXKDT8Rh2HOFEZS9BPxjcGNgR1h5DANaMgNM86yA4eELvcxa8afaqd+T0elX7sp/eSwsd9N3SlV'
+    b'cuL/xezfRS5y/g=='
+))
 
 
 if __name__ == '__main__':
