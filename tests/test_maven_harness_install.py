@@ -196,6 +196,55 @@ class TestHarnessInstallPlanSealApplyRollback(unittest.TestCase):
         self.assertFalse((self.ws_a / '.agents/skills/review/SKILL.md').exists())
         self.assertEqual(old_recall.read_text(), original)
 
+    def test_migrate_managed_hooks_only_and_preserve_disabled_and_owner_handlers(self):
+        old_python = self.tmp / 'old/bin/python'
+        command = [str(old_python), '-B', '-m', 'tools.maven.hooks.agy_hook_runner']
+        workspace = self.ws_a / adapters.HARNESS_PROJECT_PATHS['agy']['hooks']
+        workspace.parent.mkdir(parents=True, exist_ok=True)
+        profile = self.legacy['agy_hooks']
+        owner = [{'matcher': 'owner-read', 'hooks': [{'command': '/owner/bin/audit'}]}]
+        originals = {}
+        for path, options in ((workspace, dict(project_id=self.pid_a)), (profile, dict(workspace_scoped=True))):
+            doc = json.loads(path.read_text()) if path.exists() else {}
+            spec = adapters.render_agy_hooks(command, root_path=self.runtime_root, **options)['maven']
+            doc['maven'] = dict(spec, PreToolUse=spec['PostToolUse'], enabled=False)
+            doc['owner'] = {'PreToolUse': owner}
+            path.write_text(json.dumps(doc))
+            originals[path] = path.read_bytes()
+        ext = self.profile_home / adapters.HARNESS_ADAPTER_PATHS['omp']['extension']
+        ext.write_text(adapters.render_omp_extension('/old/bin/maven', self.runtime_root, target_kind='workspace'))
+        args = dict(runtime_root=self.runtime_root, maven_bin=self.maven_bin, profile_home=self.profile_home,
+                    project_workspaces=[(self.pid_a, self.ws_a)], per_project_hooks=True)
+        plan = hi.plan_install(**args)
+        self.assertFalse(plan['conflicts'])
+        rollback = self.tmp / 'previous.json'
+        hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=rollback)
+        self.assertEqual(ext.read_text(), adapters.render_omp_extension(self.maven_bin, self.runtime_root, target_kind='workspace'))
+        for path in originals:
+            doc = json.loads(path.read_text())
+            self.assertNotIn('PreToolUse', doc['maven'])
+            self.assertIs(doc['maven']['enabled'], False)
+            self.assertEqual(doc['owner']['PreToolUse'], owner)
+            self.assertIn(sys.executable, doc['maven']['Stop'][0]['command'])
+        again = hi.plan_install(**args)
+        self.assertFalse(again['conflicts'])
+        self.assertFalse(any(a['enabled'] for a in again['actions']))
+        saved = json.loads(rollback.read_text())
+        hi.apply_rollback(saved, confirm_digest=saved['rollback_digest'])
+        for path, content in originals.items():
+            self.assertEqual(path.read_bytes(), content)
+
+        for path in originals:
+            doc = json.loads(path.read_text())
+            doc['maven']['PreToolUse'] = owner
+            path.write_text(json.dumps(doc))
+        ext.write_text(ext.read_text() + '\n// local customization\n')
+        protected = {p: p.read_bytes() for p in (*originals, ext)}
+        conflict = hi.plan_install(**args)
+        self.assertEqual({Path(a['path']) for a in conflict['conflicts']}, set(protected))
+        hi.apply_plan(conflict, confirm_digest=conflict['plan_digest'], rollback_path=self.tmp / 'protected.json')
+        self.assertEqual({p: p.read_bytes() for p in protected}, protected)
+
     def test_cannot_reseal_extension_dispatching_hook_content_as_user_input(self) -> None:
         plan = hi.plan_install(runtime_root=self.runtime_root, maven_bin=self.maven_bin,
                                profile_home=self.profile_home, harnesses=['omp'])
@@ -570,6 +619,14 @@ class TestHarnessInstallPlanSealApplyRollback(unittest.TestCase):
             json.loads(self.legacy['agy_hooks'].read_text(encoding='utf-8'))['maven']['SessionStart'][0]['timeout'],
             25,
         )
+
+        # A per-event timeout override is not the generated hook set. A subsequent
+        # upgrade must preserve it. Restore the baseline for independent seal checks.
+        changed = hi.plan_install(runtime_root=self.runtime_root, maven_bin=self.maven_bin,
+                                  profile_home=self.profile_home, phase='activate')
+        self.assertIn(str(self.legacy['agy_hooks']), {a['path'] for a in changed['conflicts']})
+        prior = json.loads((self.tmp / 'rb-edited.json').read_text())
+        hi.apply_rollback(prior, confirm_digest=prior['rollback_digest'])
 
         # 2. Guard rejects editing global OMP extension to pin a project UUID!
         bad_omp = json.loads(json.dumps(plan))

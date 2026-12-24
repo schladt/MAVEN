@@ -7,7 +7,6 @@
 // workspace.list bindings without globally pinning a single project UUID.
 // Never caches rendered context bodies across turns; holds proof markers/digests only.
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -228,38 +227,8 @@ async function resolveWorkspaceProjectId(cwd) {
   return envPid;
 }
 
-function promptMode(prompt) {
-  let text = (prompt || '').trim().replace(/^MAVEN request: /, '');
-  let mode;
-  for (;;) {
-    const match = /^\/(chat-only|plan-only)(?=\s|$)|(?:^|\s)\/(chat-only|plan-only)$/.exec(text);
-    if (!match) return mode;
-    mode = match[1] || match[2];
-    if (mode === 'chat-only') return mode;
-    text = (match.index ? text.slice(0, match.index) : text.slice(match[0].length)).trim();
-  }
-}
-
-function savePlan(event, ctx) {
-  const last = event.messages?.at(-1);
-  if (last?.role !== 'assistant' || last.stopReason !== 'stop') return;
-  const answer = typeof last.content === 'string' ? last.content :
-    last.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
-  if (!answer.trim()) return;
-  const file = `plan-${randomUUID().slice(0, 12)}.md`;
-  try {
-    fs.writeFileSync(path.join(ctx.cwd, file), answer.trim() + '\n', {flag: 'wx', mode: 0o600});
-    ctx.ui?.notify?.(`Plan saved: ${file}`, 'info');
-  } catch {
-    ctx.ui?.notify?.('Plan not saved. The Markdown plan is in chat.', 'warning');
-  }
-}
-
 export default function mavenContinuity(pi) {
   if (!hasValidBinding()) return;
-
-  const restricted = new Map();
-  const session = ctx => ctx.sessionManager?.getSessionId?.();
 
   // Never re-submit recalled history, tool output or injected context as owner input.
   function submitCommand(command, args) {
@@ -271,11 +240,6 @@ export default function mavenContinuity(pi) {
       handler: args => submitCommand(command, args || ''),
     });
   }
-
-  pi.on('tool_call', (_event, ctx) => {
-    const mode = restricted.get(session(ctx));
-    if (mode) return {block: true, reason: `/${mode}: answer in chat without tools.`};
-  });
 
   const sessionRestored = new Set();
   const pendingRecallCommands = new Map();
@@ -345,17 +309,7 @@ export default function mavenContinuity(pi) {
   });
 
   pi.on('before_agent_start', async (event, ctx) => {
-    const id = session(ctx);
-    const mode = promptMode(event.prompt) || (event.reason === 'revive' && restricted.get(id));
-    if (mode) {
-      restricted.set(id, mode);
-      const policy = `/${mode} for this request only. Conversation only. No tools, actions, delegation or memory operations.` +
-        (mode === 'plan-only' ? ' Reply with the Markdown plan itself. The hook saves the final reply as a new project .md; do not write it yourself or claim success.' : '');
-      const system = event.systemPrompt ?? ctx.getSystemPrompt?.();
-      return {systemPrompt: Array.isArray(system) ? [...system, policy] : system ? [system, policy] : [policy]};
-    }
     if (event.reason === 'revive') return;
-    restricted.delete(id);
     const role = /^(?:MAVEN request: )?\/(?:maven-)?(review|approver)(?=\s|$)/.exec(event.prompt || '')?.[1];
     const blocks = [];
     if (role) blocks.push(`Follow the installed maven-${role} skill for this request. ` +
@@ -458,14 +412,7 @@ export default function mavenContinuity(pi) {
     return { message: blocks.join('\n\n') };
   });
 
-  pi.on('agent_end', async (event, ctx) => {
-    const id = session(ctx);
-    const mode = restricted.get(id);
-    if (mode) {
-      restricted.delete(id);
-      if (mode === 'plan-only') savePlan(event, ctx);
-      return;
-    }
+  pi.on('agent_end', async (_event, ctx) => {
     const info = await sessionInfo(ctx);
     if (!info) return;
     const pending = pendingDeliveries.get(info.harness_session_id) || [];
@@ -527,7 +474,6 @@ export default function mavenContinuity(pi) {
   });
 
   pi.on('session_before_compact', async (event, ctx) => {
-    if (restricted.has(session(ctx))) return;
     const info = await sessionInfo(ctx);
     if (!info || !info.project_id) return;
     const stats = await getContextStats(ctx, pi);
@@ -562,7 +508,6 @@ export default function mavenContinuity(pi) {
   const recall = {
     description: 'Expand MAVEN project historical context (+30% default reserve-aware)',
     async handler(args, ctx) {
-      if (promptMode(`/recall ${args}`)) return submitCommand('recall', args);
       const info = await sessionInfo(ctx);
       if (!info || !info.project_id) {
         ctx.ui?.notify?.('MAVEN /recall requires a bound project workspace or explicit canonical MAVEN_PROJECT_ID.', 'warning');
@@ -593,8 +538,7 @@ export default function mavenContinuity(pi) {
 
   pi.registerCommand('discuss-pull', {
     description: 'Check pending UI discussion handoffs for this verified session',
-    async handler(args, ctx) {
-      if (promptMode(`/discuss-pull ${args}`)) return submitCommand('discuss-pull', args);
+    async handler(_args, ctx) {
       const info = await sessionInfo(ctx);
       if (!info) {
         ctx.ui?.notify?.('MAVEN /discuss-pull requires explicit session binding.', 'warning');
@@ -609,8 +553,7 @@ export default function mavenContinuity(pi) {
 
   pi.registerCommand('memory-status', {
     description: 'Inspect MAVEN continuity capture, sync, and delivery status',
-    async handler(args, ctx) {
-      if (promptMode(`/memory-status ${args}`)) return submitCommand('memory-status', args);
+    async handler(_args, ctx) {
       const info = await sessionInfo(ctx);
       if (!info || !info.project_id) {
         ctx.ui?.notify?.('MAVEN memory status requires a bound project workspace or explicit MAVEN_PROJECT_ID.', 'warning');

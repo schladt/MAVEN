@@ -10,7 +10,6 @@ Security & proof invariants:
   `policy_digest`, `loaded_ids`, `row_numbers`) in hook state — never caches rendered bodies.
 - Validates `transcriptPath` via `adapters.validate_transcript_path(..., 'agy')` to
   deny untrusted symlinks and arbitrary non-transcript paths.
-- Denies tools on restricted turns. Only the initial Stop may request a plan failure notice.
 - Marks memory `loaded` and issues `discussion.received` receipt ONLY once native
   transcript evidence proves the injected delivery marker appeared in the trajectory
   at the same projection epoch/policy; never issues a receipt on preparation.
@@ -166,74 +165,7 @@ def _validated_agy_transcript(transcript_path: Any) -> str | None:
         return None
 
 
-def _save_plan(payload: dict[str, Any]) -> None:
-    """Publish only the visible final answer to this request, once per native user step."""
-    from tools.maven.hooks import adapters
-
-    base = Path(payload.get('cwd') or payload.get('artifactDirectoryPath') or '')
-    if not base.is_absolute() or '..' in base.parts:
-        raise ValueError('No project or artifact directory')
-    source = payload.get('transcriptPath')
-    raw = adapters._read_validated_transcript(source, 'agy')
-    read_text = adapters._agy_text_reader(source)
-    answer = None
-    end = len(raw)
-    while end:
-        start = raw.rfind(b'\n', 0, end - 1) + 1
-        line = raw[start:end]
-        end = start
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        if not isinstance(row, dict):
-            break
-        kind = adapters._agy_kind(row)
-        if kind in adapters._AGY_ANSWERS and answer is None:
-            # Never substitute an earlier draft for an incomplete final response.
-            visible = read_text(row)
-            if not visible or not visible[0].strip():
-                break
-            answer = visible[0]
-        if kind not in adapters._AGY_USERS:
-            continue
-        visible = read_text(row)
-        if not answer or not visible or visible[0].strip() != payload['lastUserInput'].strip():
-            break
-        request = visible[0]
-        step = adapters._agy_step_id(row) or start
-        key = adapters.sha256_text(json.dumps([payload['conversationId'], step, request]))[:12]
-        path = base / f'plan-{key}.md'
-        with open(path, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
-            out.write(answer.strip() + '\n')
-        return
-    raise ValueError('No completed answer for this request')
-
-
-def _restricted_event(payload: dict[str, Any], mode: str) -> dict[str, Any]:
-    event = payload.get('hookEventName')
-    if event == 'PreToolUse':
-        return {'decision': 'deny', 'reason': f'/{mode}: answer in chat without tools.'}
-    if event == 'PreInvocation' and not payload.get('invocationNum'):
-        text = f'/{mode} for this request only. Conversation only. No tools, actions, delegation or memory operations.'
-        if mode == 'plan-only':
-            text += (' Reply with the Markdown plan itself. On completion the hook saves that reply as a new '
-                     'plan-<turn-id>.md in the current directory (or conversation artifacts if no workspace). '
-                     'Do not write a file yourself or claim it was saved.')
-        return {'injectSteps': [{'systemMessage': {'systemMessage': text}}]}
-    if event == 'Stop':
-        # A continuation's visible answer may be the failure notice, not a plan.
-        execution = payload.get('executionNum')
-        if (mode == 'plan-only' and payload.get('terminationReason') == 'NO_TOOL_CALL'
-                and type(execution) is int and execution == 0
-                and not payload.get('continuationActive') and not payload.get('error')):
-            try:
-                _save_plan(payload)
-            except FileExistsError:
-                pass  # Duplicate Stop or overlapping global and project hooks; never overwrite.
-            except (OSError, ValueError, TypeError, KeyError):
-                return {'decision': 'continue', 'reason': 'Tell the user the plan could not be saved. Do not use tools.'}
-        return {'decision': 'allow'}
-    return {}
+_CONTINUITY_EVENTS = ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop')
 
 
 def process_hook_event(
@@ -246,18 +178,15 @@ def process_hook_event(
 ) -> dict[str, Any]:
     """Handle one AGY hook payload strictly through the local MAVEN service."""
     event = str(payload.get('hookEventName') or '')
-    from tools.maven.hooks import adapters
-
-    mode = adapters.prompt_mode(payload.get('lastUserInput'))
-    if mode:
-        return _restricted_event(payload, mode)
-    if event in ('PreToolUse', 'PostToolUse'):
+    if event not in _CONTINUITY_EVENTS:
         return {}
     if target_kind == 'project':
         pid = _canonical_uuid(project_id)
         if not pid:
             raise ValueError('Explicit canonical UUID project_id is required.')
     elif target_kind == 'workspace':
+        from tools.maven.hooks import adapters
+
         if project_id is not None:
             raise ValueError('Workspace-scoped mode must not pin a global project_id.')
         status = _call_service(requester, 'system.status', {})
@@ -585,12 +514,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     default_out = {'decision': 'allow'} if payload.get('hookEventName') == 'Stop' else {}
-    # Prompt controls are independent of project binding and service availability.
-    from tools.maven.hooks import adapters
-    mode = adapters.prompt_mode(payload.get('lastUserInput'))
-    if mode or payload.get('hookEventName') in ('PreToolUse', 'PostToolUse'):
-        result = _restricted_event(payload, mode) if mode else {}
-        sys.stdout.write(json.dumps(result) + '\n')
+    if payload.get('hookEventName') not in _CONTINUITY_EVENTS:
+        sys.stdout.write('{}\n')
         return 0
     binding = _resolve_binding(
         options.root,

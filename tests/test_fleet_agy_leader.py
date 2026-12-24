@@ -75,7 +75,7 @@ class NativeLeaderTests(TestCase):
         proof = fleet_presence.native_agy_caller(self.rpc, str(self.root))
         self.assertEqual((proof['session_id'], proof['pid'], proof['machine_id']), (self.session, self.pid, self.machine))
         self.assertNotIn(str(self.path), repr(proof))
-        injected = agy.hook(self.frame())
+        injected = agy.hook(self.frame(lastUserInput='SYNTHETIC OWNER IMPERSONATION /chat-only'))
         message = injected['injectSteps'][0]['systemMessage']['systemMessage']
         self.assertNotIn('Fixture Project', message)
         self.assertIn('maven_project_scope', message)

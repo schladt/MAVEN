@@ -226,10 +226,7 @@ def _steps(session):
 
 
 def hook(frame):
-    """Prompt controls can suppress Fleet, never authorize it."""
-    from .maven.hooks.adapters import prompt_mode
-    if isinstance(frame, dict) and prompt_mode(frame.get('lastUserInput')):
-        return {}
+    """Normalize a root SessionStart or PreInvocation frame without using prompt text."""
     if not _eligible() or not isinstance(frame, dict):
         return {}
     try:

@@ -290,8 +290,58 @@ def _is_recognized_legacy_omp_ext(text: str) -> bool:
     return any(m in text for m in markers) and 'MAVEN OMP native continuity' not in text
 
 
-def _is_recognized_v02_omp_ext(text: str) -> bool:
-    return 'MAVEN OMP native continuity' in text and 'before_agent_start' in text and "'--root'" in text
+# Earlier shipped extension templates, before substituting the four binding constants.
+_PRIOR_OMP_TEMPLATES = {
+    '2d0e8e409106305d7751f9d832ee78b3c2df199d6bf06d9f7dc5e396d7bc601a',
+    '3bb5c8bb811d16a44708416807894b6a4fe79b875d407f3e8db67da3b5742ca5',
+    '4f1c10c5f7a66b70d135adc95c1ec5e616565809bd1d2ac1f91f411de9c16c7f',
+}
+
+
+def _is_recognized_v02_omp_ext(text: str, *, root: Path | None = None) -> bool:
+    # Marker comments alone do not establish ownership of a locally edited extension.
+    bindings = re.search(r'^const BIN = (.+);\nconst ROOT = (.+);\nconst BOUND_PROJECT_ID = null;\n'
+                         r'const TARGET_KIND = "(?:workspace|nexus)";$', text, re.MULTILINE)
+    if not bindings or (root is not None and bindings[2] != json.dumps(str(root))):
+        return False
+    try:
+        for literal in bindings.groups():
+            path = json.loads(literal)
+            if not isinstance(path, str) or not Path(path).is_absolute() or json.dumps(path) != literal:
+                return False
+    except ValueError:
+        return False
+    template = (text[:bindings.start()] + 'const BIN = __MAVEN_BIN__;\nconst ROOT = __MAVEN_ROOT__;\n'
+                'const BOUND_PROJECT_ID = __MAVEN_PROJECT_ID__;\nconst TARGET_KIND = __MAVEN_TARGET_KIND__;'
+                + text[bindings.end():])
+    return (_sha256_text(template) in _PRIOR_OMP_TEMPLATES
+            or template == (adapters.hooks_dir() / 'omp_continuity.js').read_text(encoding='utf-8'))
+
+
+def _replace_agy_continuity(doc, entry):
+    """Only migrate the exact generated handler set, including its former pre-tool twin."""
+    key = adapters.AGY_CONTINUITY_HOOK_KEY
+    if key in doc:
+        old = doc[key]
+        error = 'Customized or unrecognized AGY maven hook preserved'
+        try:
+            command = old['SessionStart'][0]['command']
+            if not isinstance(command, str):
+                raise ValueError(error)
+            parts = shlex.split(command)
+            expected = shlex.split(entry['SessionStart'][0]['command'])
+            if not Path(parts[1]).is_absolute() or parts[2:] != expected[2:]:
+                raise ValueError(error)
+            previous = adapters.render_agy_hooks(parts[1:], timeout=entry['SessionStart'][0]['timeout'])[key]
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(error) from exc
+        if 'enabled' in old:
+            entry['enabled'] = previous['enabled'] = old['enabled']
+        if 'PreToolUse' in old:
+            previous['PreToolUse'] = previous['PostToolUse']
+        if old != previous:
+            raise ValueError(error)
+    doc[key] = entry
 
 
 def _is_legacy_guidance_block(block_text: str) -> bool:
@@ -621,7 +671,18 @@ _LEGACY_MAVEN_DIGESTS = {
     '0e7c32407ca57b02c3aeaf457d1f74bc1824bce7245706d5915136ac21cf070a',  # 632ba34
     '9a1783922c7c97e92b6d017e024c1757a02d1f2aedee846be5608c1bd6f7fb06',  # a8c5e6a
 }
-_LEGACY_RECALL_SHA256 = '3bc63a51b1a7ce68d83c1f415f65ed91db505c65d40f07a5152ad476ebe263b2'
+_PRIOR_SKILL_FILES = {
+    'recall/SKILL.md': {'3bc63a51b1a7ce68d83c1f415f65ed91db505c65d40f07a5152ad476ebe263b2'},
+    'maven-core/SKILL.md': {
+        'cbe551aca9fb13f3573684caf01b0764f8dd443e3e1b6a1558e2d927f285511a',
+        '06b56296068086106278d79a9a1bedb9d26188b3c7c920565ed8332fcc9f7dc3',
+        'df0f1a380f5b3e9270267f7217fb3bdca840fe0f033ae3c912fc6f5c8052682c',
+    },
+    'maven-core/references/update.md': {
+        '99b0ff31262fe232fd45d55946f31d9e64cc522c04e266499c80cda920b1dc8d',
+        '89409f504daee60621baa5a26c5c0934650f1bec9e13d99305664ca3899a1f39',
+    },
+}
 
 
 def _skill_files(harness: str, bodies: dict[str, bytes], *, workspace: bool = False):
@@ -751,8 +812,8 @@ def _plan_skills(actions, base, harness, bodies, phase, project_id=None):
         except (OSError, ValueError) as exc:
             add(path, None, None, str(exc))
             continue
-        if before is not None and before != body and not (
-            relative.parent.name == 'recall' and _sha256_bytes(before) == _LEGACY_RECALL_SHA256
+        if before is not None and before != body and not any(
+            relative.match(name) and _sha256_bytes(before) in pins for name, pins in _PRIOR_SKILL_FILES.items()
         ):
             add(path, before, None, f'Edited or unrecognized skill file preserved: {path}')
         else:
@@ -849,7 +910,7 @@ def plan_install(
                 conflict = None
                 if before_b is not None:
                     before_t = before_b.decode('utf-8', errors='replace')
-                    if not _is_recognized_v02_omp_ext(before_t):
+                    if before_t != rendered_omp and not _is_recognized_v02_omp_ext(before_t, root=root):
                         conflict = f'Unrecognized existing OMP continuity extension preserved: {omp_ext_path}'
                 actions.append(_make_action(
                     action_id='omp:profile:continuity_extension',
@@ -1030,7 +1091,7 @@ def plan_install(
                         })
                         if phase == 'activate':
                             del updated[adapters.AGY_LEGACY_FLEET_HOOK_KEY]
-                updated[adapters.AGY_CONTINUITY_HOOK_KEY] = rendered_hook_entry
+                _replace_agy_continuity(updated, rendered_hook_entry)
                 val_errors = adapters.validate_agy_hooks_doc(updated)
                 if val_errors:
                     raise ValueError('Invalid AGY hooks.json after update: ' + '; '.join(val_errors))
@@ -1171,7 +1232,7 @@ def plan_install(
                     before_b, _ = _read_safe_bytes(ws_agy_hooks)
                     doc = _load_json_doc(before_b, ws_agy_hooks)
                     updated = json.loads(json.dumps(doc))
-                    updated[adapters.AGY_CONTINUITY_HOOK_KEY] = ws_hook_entry
+                    _replace_agy_continuity(updated, ws_hook_entry)
                     val_errors = adapters.validate_agy_hooks_doc(updated)
                     if val_errors:
                         raise ValueError('Invalid workspace AGY hooks.json: ' + '; '.join(val_errors))

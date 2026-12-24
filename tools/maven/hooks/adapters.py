@@ -8,7 +8,6 @@ harness build proof.
 from __future__ import annotations
 
 import hashlib
-from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -257,25 +256,6 @@ def resolve_workspace_project(
     return env_pid
 
 
-def prompt_mode(prompt: Any) -> str | None:
-    """Recognize only complete control tokens at the edges of this request."""
-    if not isinstance(prompt, str):
-        return None
-    text = prompt.strip().removeprefix('MAVEN request: ').strip()
-    if text.startswith('<USER_REQUEST>') and '</USER_REQUEST>' in text:
-        text = text.removeprefix('<USER_REQUEST>').rpartition('</USER_REQUEST>')[0].strip()
-    mode = None
-    while text:
-        match = re.search(r'^/(chat-only|plan-only)(?=\s|$)|(?:^|\s)/(chat-only|plan-only)$', text)
-        if not match:
-            break
-        mode = match[1] or match[2]
-        if mode == 'chat-only':
-            break
-        text = (text[:match.start()] or text[match.end():]).strip()
-    return mode
-
-
 def valid_omp_command_dispatch(body: str) -> bool:
     """Only forward freshly typed slash arguments, never restored or recalled content."""
     dispatch = "return pi.sendUserMessage(`MAVEN request: /${command} ${args}`.trimEnd(), {deliverAs: 'followUp'});"
@@ -381,7 +361,6 @@ def render_agy_hooks(
             'SessionStart': [dict(handler)],
             'PreInvocation': [dict(handler)],
             'PostInvocation': [dict(handler)],
-            'PreToolUse': [{'matcher': '*', 'hooks': [dict(handler)]}],
             'PostToolUse': [{'matcher': '*', 'hooks': [dict(handler)]}],
             'Stop': [dict(handler)],
         }
@@ -510,8 +489,7 @@ def validate_transcript_path(path: str | Path, harness: str) -> Path:
             raise ValueError('Unsupported OMP transcript path: expected a .jsonl file under a sessions directory')
     elif harness == 'agy':
         parent_parts = file_path.parent.parts
-        # Both native log variants must pass the same checks, including
-        # the full sibling used to resolve a truncated compact step.
+        # Accept either native log only when supplied by the hook. Never seek a sibling.
         if file_path.name not in ('transcript.jsonl', 'transcript_full.jsonl') or parent_parts[-2:] != ('.system_generated', 'logs'):
             raise ValueError('Unsupported AGY transcript path: expected a native transcript under .system_generated/logs')
 
@@ -571,11 +549,6 @@ def _read_validated_transcript(path: str | Path, harness: str) -> bytes:
         os.close(fd)
 
 
-def _capture_boundary(body: str, start: int) -> int | None:
-    # Re-read just the latest restricted request so a later answer stays omitted.
-    return start if prompt_mode(body) else None
-
-
 def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str, Any]:
     """Incrementally parse an OMP JSONL session transcript from byte_offset."""
     raw = _read_validated_transcript(path, 'omp')
@@ -587,7 +560,6 @@ def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
     confirmed_deliveries: list[str] = []
     unsupported_entries = 0
     consumed = 0
-    omitted = None
 
     for line in chunk.splitlines(keepends=True):
         if not line.endswith(b'\n'):
@@ -612,8 +584,6 @@ def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
         created_at = obj.get('timestamp') or obj.get('created_at')
 
         if entry_type in ('compaction', 'session_compaction', 'compact'):
-            if omitted is not None:
-                continue
             summary, _ = _extract_text_blocks(obj.get('summary') or obj.get('content') or '')
             compactions.append({
                 'native_compaction_id': entry_id or sha256_text(text)[:16],
@@ -632,10 +602,6 @@ def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
             continue
 
         body, excluded = _extract_text_blocks(msg.get('content') if 'content' in msg else msg.get('text', ''))
-        if role_raw in ('user', 'owner'):
-            omitted = _capture_boundary(body, byte_offset + consumed - len(line))
-        if omitted is not None:
-            continue
         for match in _DELIVERY_MARKER_RE.finditer(body):
             confirmed_deliveries.append(match.group(1))
         if role_raw in ('system', 'injected') or RESTORE_BEGIN_MARKER in body or DISCUSSION_BEGIN_MARKER in body:
@@ -675,83 +641,14 @@ def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
         'events': events,
         'compactions': compactions,
         'confirmed_deliveries': list(dict.fromkeys(confirmed_deliveries)),
-        'next_byte_offset': byte_offset + consumed if omitted is None else omitted,
+        'next_byte_offset': byte_offset + consumed,
         'unsupported_entries': unsupported_entries,
     }
-
-
-_AGY_USERS = ('user', 'owner', 'user_input', 'usermessage')
-_AGY_ANSWERS = ('assistant', 'model', 'planner_response', 'agent')
-
-
-def _agy_kind(row):
-    return str(row.get('type') or row.get('stepType') or row.get('role') or '').lower()
-
-
-def _agy_step_id(row):
-    step = row.get('step_index', row.get('stepIdx', row.get('id', row.get('turn_id'))))
-    return str(step) if type(step) in (str, int) else ''
-
-
-def _agy_full_steps(path):
-    """Index only unambiguous native steps, never borrow the sibling's byte offsets."""
-    path = Path(path)
-    if path.name != 'transcript.jsonl':
-        return {}
-    try:
-        raw = _read_validated_transcript(path.with_name('transcript_full.jsonl'), 'agy')
-    except (ValueError, OSError):
-        return {}
-    steps = {}
-    for line in BytesIO(raw):
-        if not line.endswith(b'\n'):
-            break
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(row, dict) or not (key := _agy_step_id(row)):
-            continue
-        kind = _agy_kind(row)
-        if key in steps or row.get('truncated_fields') or kind not in _AGY_USERS + _AGY_ANSWERS:
-            steps[key] = None
-            continue
-        visible = _agy_text(row)
-        steps[key] = (kind, visible) if visible and visible[0].strip() else None
-    return steps
-
-
-def _agy_text(row):
-    body, excluded = _extract_text_blocks(row.get('userMessage', row.get('content', row.get('text', row.get('response', '')))))
-    if _agy_kind(row) in _AGY_USERS and body.startswith('<USER_REQUEST>'):
-        # Native settings and metadata after the closing tag aren't owner input.
-        request, end, _ = body.removeprefix('<USER_REQUEST>').rpartition('</USER_REQUEST>')
-        if not end:
-            return None
-        body = request.strip()
-    return body, excluded
-
-
-def _agy_text_reader(path):
-    """Resolve marked rows lazily, once per read. Never use a truncated preview as text."""
-    full = None
-
-    def read(row):
-        nonlocal full
-        if not row.get('truncated_fields'):
-            return _agy_text(row)
-        if full is None:
-            full = _agy_full_steps(path)
-        match = full.get(_agy_step_id(row))
-        return match[1] if match and match[0] == _agy_kind(row) else None
-
-    return read
 
 
 def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str, Any]:
     """Incrementally parse visible AGY turns from the native hook transcript."""
     raw = _read_validated_transcript(path, 'agy')
-    read_text = _agy_text_reader(path)
     if byte_offset < 0 or byte_offset > len(raw):
         byte_offset = 0
     chunk = raw[byte_offset:]
@@ -760,7 +657,6 @@ def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
     confirmed_deliveries: list[str] = []
     unsupported_entries = 0
     consumed = 0
-    omitted = None
 
     for line in chunk.splitlines(keepends=True):
         if not line.endswith(b'\n'):
@@ -778,17 +674,17 @@ def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
             unsupported_entries += 1
             continue
 
-        step_type = _agy_kind(obj)
-        step_id = _agy_step_id(obj)
+        # A compact preview cannot prove a delivery or stand in for a complete turn.
+        if obj.get('truncated_fields'):
+            unsupported_entries += 1
+            continue
+        step_type = str(obj.get('type') or obj.get('stepType') or obj.get('role') or '').lower()
+        step = obj.get('step_index', obj.get('stepIdx', obj.get('id', obj.get('turn_id'))))
+        step_id = str(step) if type(step) in (str, int) else ''
         parent_id = obj.get('parentId') or obj.get('parent_turn_id')
         branch_id = obj.get('branchId') or obj.get('branch_id')
         created_at = obj.get('timestamp') or obj.get('created_at')
 
-        if omitted is not None and step_type not in _AGY_USERS:
-            continue
-        if obj.get('truncated_fields') and step_type not in _AGY_USERS + _AGY_ANSWERS:
-            unsupported_entries += 1
-            continue
         if step_type in ('systemmessage', 'system_message', 'system'):
             meta = obj.get('metadata') if isinstance(obj.get('metadata'), dict) else {}
             if isinstance(meta.get('maven_delivery_id'), str) and meta['maven_delivery_id']:
@@ -819,19 +715,16 @@ def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
         if step_type in ('thought', 'thinking', 'reasoning'):
             continue
 
-        visible = read_text(obj)
-        if visible is None:
-            # A missing suffix could hide a restriction. Suppress the whole turn,
-            # including future appends, until another complete user request.
-            if step_type in _AGY_USERS:
-                omitted = byte_offset + consumed - len(line)
-            unsupported_entries += 1
-            continue
-        body, excluded = visible
-        if step_type in _AGY_USERS:
-            omitted = _capture_boundary(body, byte_offset + consumed - len(line))
-            if omitted is not None:
+        body, excluded = _extract_text_blocks(
+            obj.get('userMessage', obj.get('content', obj.get('text', obj.get('response', ''))))
+        )
+        if step_type in ('user', 'owner', 'user_input', 'usermessage') and body.startswith('<USER_REQUEST>'):
+            # Host settings and metadata following the request are not owner statements.
+            request, end, _ = body.removeprefix('<USER_REQUEST>').rpartition('</USER_REQUEST>')
+            if not end:
+                unsupported_entries += 1
                 continue
+            body = request.strip()
         # A quoted delivery ID in a user, model or tool turn is not proof.
         if RESTORE_BEGIN_MARKER in body or DISCUSSION_BEGIN_MARKER in body:
             continue
@@ -874,7 +767,7 @@ def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str,
         'events': events,
         'compactions': compactions,
         'confirmed_deliveries': list(dict.fromkeys(confirmed_deliveries)),
-        'next_byte_offset': byte_offset + consumed if omitted is None else omitted,
+        'next_byte_offset': byte_offset + consumed,
         'unsupported_entries': unsupported_entries,
     }
 

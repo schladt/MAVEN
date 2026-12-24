@@ -21,18 +21,6 @@
         "timeout": 15
       }
     ],
-    "PreToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "exec python3 -B -m tools.maven.hooks.agy_hook_runner --root __MAVEN_ROOT__ --workspace-scoped",
-            "timeout": 15
-          }
-        ]
-      }
-    ],
     "PostToolUse": [
       {
         "matcher": "*",
