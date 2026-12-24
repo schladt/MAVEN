@@ -9,11 +9,13 @@ from tempfile import TemporaryDirectory
 import threading
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from tests.maven_keys import MemoryKeys
 from tests.test_maven_activation import advance, candidate
 from tests.test_maven_peer_transport import _pair
-from tools.maven import peer_hc, peer_herdr, peer_integrity, peer_stream, sync
+from tools.maven import peer_hc, peer_herdr, peer_identity, peer_integrity, peer_stream, sync
+from tools.maven.peer_revision import canonical
 from tools.maven.store import Store
 
 
@@ -24,6 +26,7 @@ class HerdrExchange(unittest.TestCase):
         self.a, self.b = self.open('sender'), self.open('receiver')
         _pair(self.a, self.b)
         self.rows = [dict(name='other', id='b' * 32, state='connected')]
+        self.receiver_python = sys.executable
         self.packets = []
         self.sessions = []
         self.response = None
@@ -61,7 +64,8 @@ class HerdrExchange(unittest.TestCase):
         self.assertEqual(method, 'machine.exec')
         self.assertEqual(params['on'], 'other')
         self.assertNotIn('line', params)
-        self.assertEqual(params['argv'], [sys.executable, '-IB', '-m', 'tools.maven.peer_herdr', 'receive', str(self.b.root)])
+        self.assertEqual(params['argv'], [self.receiver_python, '-IB', '-m', 'tools.maven.peer_herdr', 'receive',
+                                          str(self.b.root)])
         packet = base64.b64decode(params['input'], validate=True)
         self.assertNotIn(b'private payload', packet)
         self.packets.append(packet)
@@ -97,6 +101,86 @@ class HerdrExchange(unittest.TestCase):
 
     def add(self, node, key):
         return node.put('p', 'note', key, {'body': 'private payload'}, expected=None, request_id=key)
+
+    def activate(self, name):
+        prefix = self.root / 'releases-v0.2'
+        venv = prefix / 'releases' / name / 'venv'
+        (venv / 'bin').mkdir(parents=True)
+        (venv / 'bin/python').symlink_to(Path(sys.executable).resolve())
+        (venv / 'pyvenv.cfg').touch()
+        (venv / 'peer_herdr.py').touch()
+        (prefix / 'next').symlink_to(venv.parent.relative_to(prefix), target_is_directory=True)
+        (prefix / 'next').replace(prefix / 'current')
+        self.receiver_python = str(prefix / 'current/venv/bin/python')
+        return venv
+
+    @contextmanager
+    def receiver(self, venv):
+        with patch.object(sys, 'executable', self.receiver_python), patch.object(sys, 'prefix', str(venv)), \
+                patch.object(peer_herdr, '__file__', str(venv / 'peer_herdr.py')):
+            yield
+
+    def pin_physical(self, store, receiver, venv):
+        args = dict(self.args(receiver), interval=60, remote_python=str(venv / 'bin/python'))
+        config = str(uuid4())
+        with store.transaction(write=False):
+            review = peer_herdr._proof(store, args)
+        signature = peer_identity.sign(store, peer_herdr._approval(review, config))
+        store.db.execute('INSERT INTO hm_herdr(peer,configuration,review,signature,receiver) VALUES(?,?,?,?,?)',
+                         (args['peer_id'], config, canonical(review), signature, receiver))
+
+    def test_enrolled_physical_pins_follow_two_switches_without_resigning(self):
+        first = self.activate('one')
+        self.pin_physical(self.a, False, first)
+        self.pin_physical(self.b, True, first)
+        def evidence():
+            return [tuple(s.db.execute('SELECT configuration,review,signature FROM hm_herdr').fetchone())
+                    for s in (self.a, self.b)]
+        original = evidence()
+        for release in ('two', 'three'):
+            active = self.activate(release)
+            with self.receiver(active):
+                self.add(self.a, release)
+                self.add(self.b, 'remote-' + release)
+                self.assertEqual(self.step(), 'exchanged')
+                self.assertEqual(self.a.list(), self.b.list())
+                self.assertEqual(evidence(), original)
+
+    def test_equivalent_launch_does_not_authorize_modified_signed_path(self):
+        first = self.activate('one')
+        self.pin_physical(self.a, False, first)
+        self.a.db.execute("UPDATE hm_herdr SET review=json_set(review,'$.remote_python',?)",
+                          (self.receiver_python,))
+        self.assertEqual(self.step(), 'unconfirmed')
+        self.assertFalse(self.packets)
+
+    def test_stable_and_physical_reviews_share_wakes_but_not_another_virtualenv(self):
+        old = self.activate('one')
+        self.pin_physical(self.a, False, old)
+        active = self.activate('two')
+        with self.receiver(active):
+            self.configure(True)
+            self.assertEqual(self.poll(self.a)[0]['state'], 'exchanged')
+            self.add(self.b, 'wake')
+            self.poll(self.b)
+            self.assertEqual(self.poll(self.a)[0]['state'], 'exchanged')
+            self.assertEqual(self.a.list(), self.b.list())
+            self.add(self.a, 'pending')
+            for obj, attr, wrong in ((sys, 'executable', old / 'bin/python'), (sys, 'prefix', old),
+                                     (peer_herdr, '__file__', old / 'peer_herdr.py')):
+                with self.subTest(attr=attr), patch.object(obj, attr, str(wrong)):
+                    self.due()
+                    self.assertEqual(self.step(), 'unconfirmed')
+                    self.assertIsNone(self.b.get('p', 'note', 'pending'))
+            self.due()
+            self.assertEqual(self.step(), 'exchanged')
+            self.assertEqual(self.a.list(), self.b.list())
+
+    def test_only_exact_release_layout_follows_current(self):
+        for path in ('/opt/v1/venv/bin/python', '/opt/releases/id/bin/python', '/opt/releases/id/venv/bin/python3',
+                     '/opt/releases/id/nested/venv/bin/python', '/opt/releases/../venv/bin/python'):
+            with self.subTest(path=path):
+                self.assertEqual(peer_herdr.receiver_python(path), path)
 
     def test_exact_native_review_is_required_on_both_sides(self):
         args = self.args(False)

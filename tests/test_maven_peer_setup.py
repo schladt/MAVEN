@@ -25,7 +25,7 @@ class PeerSetup(unittest.TestCase):
         _pair(self.local, self.peer)
         self.args = dict(peer_id=self.peer.device_id, local_core='a' * 32, remote_core='b' * 32,
                          route='counterpart', receiver=False, remote_root=str(self.peer.root),
-                         remote_python='/opt/releases/v2/venv/bin/python', interval=60)
+                         remote_python='/opt/current/venv/bin/python', interval=60)
         self.enterContext(patch.object(peer_hc, 'channel', self.channel))
 
     def open(self, name):
@@ -101,6 +101,17 @@ class PeerSetup(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.proposed()
 
+    def test_physical_pin_and_new_release_share_one_installed_route(self):
+        proposed, _ = self.proposed()
+        old = dict(proposed['review'], remote_python='/opt/releases/v1/venv/bin/python')
+        config = self.fixture(self.local.db, old)
+        before = self.local.db.total_changes
+        self.assertEqual(self.proposed(), (proposed, config))
+        self.assertEqual(self.proposed(remote_python='/opt/releases/v2/venv/bin/python'), (proposed, config))
+        self.assertEqual(self.local.db.total_changes, before)
+        with self.assertRaisesRegex(ValueError, 'Route already installed'):
+            self.proposed(remote_python='/other/releases/v1/venv/bin/python')
+
     def test_rerun_preserves_receipts_and_only_explicit_rotation_is_reviewable(self):
         proposed, _ = self.proposed()
         config = self.fixture(self.local.db, proposed['review'])
@@ -108,7 +119,7 @@ class PeerSetup(unittest.TestCase):
         before = self.local.db.total_changes
         self.assertEqual(self.proposed(), (proposed, config))
         self.assertEqual(self.local.db.total_changes, before)
-        new = '/opt/releases/v3/venv/bin/python'
+        new = '/other/current/venv/bin/python'
         for replace in (None, str(uuid4())):
             with self.assertRaises(ValueError):
                 self.proposed(replace, remote_python=new)
@@ -132,7 +143,7 @@ class PeerSetup(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'Stale route'):
             self.fixture(self.local.db, proposed['review'])
         self.local = self.open('local')
-        rotation, _ = self.proposed(old, remote_python='/opt/releases/v3/venv/bin/python')
+        rotation, _ = self.proposed(old, remote_python='/other/current/venv/bin/python')
         peer_setup._guard(self.local, self.peer.device_id, rotation)
         newer = self.fixture(other.db, proposed['review'])
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'Stale route'):
@@ -146,14 +157,16 @@ class PeerSetup(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.proposed()
 
-    def test_physical_venv_allows_leaf_symlink_not_moving_release_or_module_swap(self):
+    def test_receiver_allows_only_current_slot_and_virtualenv_python_leaf_symlink(self):
         prefix = self.root / 'releases/v2/venv'
         (prefix / 'bin').mkdir(parents=True)
         (prefix / 'pyvenv.cfg').touch()
-        exe = prefix / 'bin/python'
-        exe.symlink_to(Path(sys.executable).resolve())
+        (prefix / 'bin/python').symlink_to(Path(sys.executable).resolve())
         module = prefix / 'receiver.py'
         module.touch()
+        current = self.root / 'current'
+        current.symlink_to('releases/v2', target_is_directory=True)
+        exe = current / 'venv/bin/python'
         args = dict(self.args, receiver=True, remote_python=str(exe))
         with patch.object(sys, 'prefix', str(prefix)), patch.object(sys, 'executable', str(exe)), \
                 patch.object(peer_herdr, '__file__', str(module)):
@@ -163,8 +176,15 @@ class PeerSetup(unittest.TestCase):
             os.chmod(module, 0o666)
             with self.assertRaisesRegex(ValueError, 'permissions'):
                 peer_setup._release(args)
-        current = self.root / 'current'
-        current.symlink_to(prefix, target_is_directory=True)
+            prefix.rename(self.root / 'outside')
+            prefix.symlink_to(self.root / 'outside', target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'outside the active release'):
+                peer_setup._release(args)
+            current.unlink()
+            current.symlink_to('outside', target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'installed release'):
+                peer_setup._release(args)
         for receiver in (False, True):
-            with self.assertRaisesRegex(ValueError, 'physical'):
-                peer_setup._release(dict(args, receiver=receiver, remote_python=str(current / 'bin/python')))
+            for alias in ('current/bin/python', 'latest/venv/bin/python', 'active/venv/bin/python'):
+                with self.subTest(alias=alias, receiver=receiver), self.assertRaises(ValueError):
+                    peer_setup._release(dict(args, receiver=receiver, remote_python=str(self.root / alias)))

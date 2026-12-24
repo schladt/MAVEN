@@ -27,6 +27,37 @@ def _require(ok, message='Herdr route evidence changed; review this device and i
         raise ValueError(message)
 
 
+def receiver_python(remote_python: str) -> str:
+    """Only an installed release pin implies the current slot of that same prefix."""
+    path = Path(remote_python)
+    if (path.parts[-3:] == ('venv', 'bin', 'python') and path.parts[-5:-4] == ('releases',)
+            and path.is_absolute() and '..' not in path.parts and str(path) == remote_python):
+        return str(path.parents[4] / 'current/venv/bin/python')
+    return remote_python
+
+
+def _receiver_venv(path, *, installed=False):
+    # Resolve directories, never the python leaf: distinct virtualenvs commonly
+    # symlink that leaf to the very same system interpreter.
+    venv = path.parent.parent
+    if path.parts[-4:] == ('current', 'venv', 'bin', 'python'):
+        current = venv.parent
+        release = current.resolve(strict=True)
+        _require(current.is_symlink() and release.parent == current.parent / 'releases',
+                 'Receiver current must point to an installed release under this prefix')
+        venv = release / 'venv'
+        installed = True
+    _require(sys.executable in (str(path), str(venv / 'bin' / path.name)),
+             'Receiver interpreter differs from this installation')
+    if installed:
+        _require(path.parent.resolve(strict=True) == venv / 'bin'
+                 and Path(sys.prefix).resolve(strict=True) == venv
+                 and (venv / 'pyvenv.cfg').is_file()
+                 and Path(__file__).resolve(strict=True).is_relative_to(venv),
+                 'Receiver virtualenv or module is outside the active release')
+    return venv
+
+
 def _proof(store, args, *, wake=True):
     from . import activation
     peer_stream.require_exchange(store)
@@ -70,9 +101,10 @@ def _review(store, args):
     _require(re.fullmatch(r'python(?:3(?:\.\d+)?)?', Path(args['remote_python']).name)
              and Path(args['remote_python']).parent.name == 'bin' and args['remote_root'] != '/',
              'Select the installed receiver interpreter and profile')
+    args['remote_python'] = receiver_python(args['remote_python'])
     if args['receiver']:
-        _require(args['remote_root'] == str(store.root) and args['remote_python'] == sys.executable,
-                 'Receiver profile or interpreter differs from this installation')
+        _require(args['remote_root'] == str(store.root), 'Receiver profile differs from this installation')
+        _receiver_venv(Path(args['remote_python']))
     with store.transaction(write=False):
         review = _proof(store, args)
     with peer_hc.channel(args['local_core']) as call:
@@ -120,6 +152,14 @@ def _authorized(store, peer, receiver, config=None):
         return review, row['configuration']
 
 
+def _launch_route(store, peer, receiver, config=None):
+    # Derive the command and shared frame/wake binding only after verification.
+    # The original signed evidence, configuration and receipts stay intact.
+    route, config = _authorized(store, peer, receiver, config)
+    route['remote_python'] = receiver_python(route['remote_python'])
+    return route, config
+
+
 def _link(route):
     # Both independently signed local reviews must describe the very same link.
     endpoints = [(route['local_core'], route['device_id'], route['local_pin']),
@@ -163,8 +203,8 @@ def receive(store, packet):
     """Accept just one authenticated direct exchange. No command dispatch."""
     _require(104 < len(packet) <= peer_hc.LIMIT)
     peer = str(UUID(bytes=packet[:16]))
-    route, config = _authorized(store, peer, True)
-    _require(route['remote_python'] == sys.executable)
+    route, config = _launch_route(store, peer, True)
+    _receiver_venv(Path(route['remote_python']))
     with peer_hc.channel(route['local_core']):
         _incoming(store, route, config, packet)
         watermark = store.sequence()
@@ -177,7 +217,7 @@ def receive(store, packet):
 
 def _burst(store, row, stop, channel):
     peer, config = row['peer'], row['configuration']
-    route, _ = _authorized(store, peer, False, config)
+    route, _ = _launch_route(store, peer, False, config)
     with nullcontext(channel) if channel else peer_hc.channel(route['local_core'], stop) as call:
         deadline = time.monotonic() + 15
         for _ in range(16):
@@ -210,7 +250,7 @@ def _probe(store, row, watches, stop):
     if time.monotonic() < watch.next_poll:
         return False
     try:
-        route, _ = _authorized(store, peer, passive, config)
+        route, _ = _launch_route(store, peer, passive, config)
         if 'wake' not in route:
             return False
         if not passive:

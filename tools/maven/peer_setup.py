@@ -29,17 +29,15 @@ def _console():
 
 
 def _release(args):
-    path = Path(args['remote_python'])
-    if (not path.is_absolute() or str(path) != args['remote_python'] or '..' in path.parts
-            or any(part.casefold() in ('current', 'latest', 'active') for part in path.parts)):
-        raise ValueError('Pin the physical staged receiver interpreter, not a moving release alias.')
+    command = peer_herdr.receiver_python(args['remote_python'])
+    path = Path(command)
+    parts = path.parts[:-4] if path.parts[-4:] == ('current', 'venv', 'bin', 'python') else path.parts
+    if (not path.is_absolute() or str(path) != command or '..' in path.parts
+            or any(part.casefold() in ('current', 'latest', 'active') for part in parts)):
+        raise ValueError('Use the installed receiver at <prefix>/current/venv/bin/python.')
     if not args['receiver']:
         return None  # Only the destination can attest its own filesystem.
-    prefix = path.parent.parent
-    if (str(path) != sys.executable or path.parent.resolve(strict=True) != path.parent
-            or prefix != Path(sys.prefix) or not (prefix / 'pyvenv.cfg').is_file()
-            or not Path(peer_herdr.__file__).resolve(strict=True).is_relative_to(prefix)):
-        raise ValueError('Run the installed receiver module with its exact physical release virtualenv.')
+    prefix = peer_herdr._receiver_venv(path, installed=True)
     # A venv's final python symlink to a system binary is normal. Never replace
     # the venv path in the signed command with the system interpreter path.
     _, binary = daemon._validate_interpreter_binary(str(path), uid=os.geteuid(), source_path=path)
@@ -69,7 +67,7 @@ def _route(store, local_id, args, replace):
     old, config = peer_herdr._authorized(store, peer, bool(row['receiver']), row['configuration'])
     if replace is not None and replace != config:
         raise ValueError('The installed route changed. Restart review.')
-    if old == proposed['review']:
+    if dict(old, remote_python=peer_herdr.receiver_python(old['remote_python'])) == proposed['review']:
         return proposed, config
     if replace is None:
         raise ValueError(f'Route already installed. For intentional receiver rotation use --replace-configuration {config}.')
@@ -145,11 +143,12 @@ def _run(options):
 
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    for name in ('root', 'local-id', 'peer-id', 'local-core', 'remote-core', 'route', 'receiver-python', 'receiver-root'):
+    for name in ('root', 'local-id', 'peer-id', 'local-core', 'remote-core', 'route', 'receiver-root'):
         parser.add_argument('--' + name, required=True)
+    parser.add_argument('--receiver-python', required=True, help='Installed <prefix>/current/venv/bin/python')
     parser.add_argument('--role', required=True, choices=('initiator', 'receiver'))
     parser.add_argument('--interval', type=int, default=60, help='Authenticated heartbeat seconds (10–300)')
-    parser.add_argument('--replace-configuration', help='Exact existing route UUID for deliberate release rotation')
+    parser.add_argument('--replace-configuration', help='Exact existing route UUID for changing the receiver installation')
     return parser
 
 

@@ -1,22 +1,8 @@
-"""Editable, guarded, offline install & rollback planner + owner operator CLI for native OMP/AGY.
+"""Preview, install and roll back native OMP/AGY configuration offline.
 
-Responsibilities:
-- Complete local MCP (`maven --root ABS mcp --project UUID`) and continuity/recall linkage for
-  native OMP and AGY without globally pinning a single project UUID.
-- Global profile installs workspace-scoped continuity/recall hooks (`target_kind='workspace'` for
-  OMP, `--workspace-scoped` for AGY, or explicit `--nexus` for a global Nexus profile) that
-  resolve the active project dynamically from verified local `(device_id, st_dev, st_ino)`
-  `workspace.list` bindings.
-- Per-project workspaces receive project-scoped MCP entries (`.omp/mcp.json` for OMP,
-  `.agents/mcp_config.json` for AGY) invoking `maven --root ABS mcp --project UUID`.
-- Controlled activation (`--phase activate`) removes recognized legacy double writers (v0.1
-  `maven-mcp` / `tools.fleet_agy_leader mcp` MCP entries, legacy `<!-- MAVEN BEGIN -->` blocks,
-  legacy `maven-turn.js` / `maven-lifecycle.js` / `maven-fleet` hooks) while strictly retaining
-  Fleet access (OMP `maven-fleet.js` and AGY `hooks.json["maven-leader"]`) and all unrelated
-  owner configuration.
-- Zero AWS dependency. Planning and status inspection are strictly read-only and never touch live
-  harness files. Application requires an explicit exact SHA-256 `confirm_digest` and writes an
-  exact rollback bundle BEFORE mutating any target file.
+Global continuity hooks resolve workspaces dynamically (or use an explicit
+Nexus profile). Only workspace MCP entries bind a project. Activation removes
+recognized double writers while retaining Fleet and unrelated settings.
 """
 from __future__ import annotations
 
@@ -31,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -171,7 +158,7 @@ def _read_safe_bytes(path: Path) -> tuple[bytes | None, int | None]:
         os.close(fd)
 
 
-def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> list[str]:
+def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600, create: bool = False) -> list[str]:
     """Atomically write bytes to `path`, returning any newly created ancestor directories."""
     _validate_safe_path(path, expect_file=True)
     created_dirs: list[str] = []
@@ -191,7 +178,10 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> list[s
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp_name, path)
+        if create:
+            os.link(tmp_name, path)
+        else:
+            os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
@@ -284,38 +274,39 @@ def _is_legacy_agy_fleet_hook(spec: Any) -> bool:
     return 'tools.fleet_agy' in text and 'tools.fleet_agy_leader' not in text
 
 
-def _is_recognized_legacy_omp_ext(text: str) -> bool:
-    """Recognize retired v0.1 OMP turn/lifecycle extensions."""
-    markers = ('tools.turn_hook', 'maven-turn', 'maven-lifecycle', 'maven-session-hook', 'MAVEN_HOME')
-    return any(m in text for m in markers) and 'MAVEN OMP native continuity' not in text
+def _owned_legacy_omp_extension(profile: Path, path: Path, body: bytes) -> bool:
+    """A filename or mention of MAVEN in an owner's script is not proof of ownership."""
+    found = False
+    for home in _legacy_homes(profile):
+        receipt = home / installer.MANIFEST
+        _validate_safe_path(receipt)
+        prior = read_private(receipt)
+        if not isinstance(prior, dict) or prior.get('schema') != 1 or prior.get('home') != str(home):
+            raise ValueError(f'Untrusted installer ownership: {receipt}')
+        for item in prior.get('integrations', []):
+            if item.get('path') != str(path):
+                continue
+            if (found or item.get('format') != 'file' or item.get('key') != path.stem
+                    or item.get('owned', True) is not True or item.get('conflict')
+                    or item.get('value') != body.decode() or not installer._installation_active(home)):
+                return False
+            found = True
+    return found
 
 
-# Earlier shipped extension templates, before substituting the four binding constants.
-_PRIOR_OMP_TEMPLATES = {
-    '2d0e8e409106305d7751f9d832ee78b3c2df199d6bf06d9f7dc5e396d7bc601a',
-    '3bb5c8bb811d16a44708416807894b6a4fe79b875d407f3e8db67da3b5742ca5',
-    '4f1c10c5f7a66b70d135adc95c1ec5e616565809bd1d2ac1f91f411de9c16c7f',
-}
-
-
-def _is_recognized_v02_omp_ext(text: str, *, root: Path | None = None) -> bool:
-    # Marker comments alone do not establish ownership of a locally edited extension.
-    bindings = re.search(r'^const BIN = (.+);\nconst ROOT = (.+);\nconst BOUND_PROJECT_ID = null;\n'
-                         r'const TARGET_KIND = "(?:workspace|nexus)";$', text, re.MULTILINE)
-    if not bindings or (root is not None and bindings[2] != json.dumps(str(root))):
+def _is_recognized_v02_omp_ext(text: str, *, root: Path) -> bool:
+    """Recognize an exact current rendering, even after a launcher move."""
+    match = re.search(r'^const BIN = (.+);$', text, re.MULTILINE)
+    if not match:
         return False
     try:
-        for literal in bindings.groups():
-            path = json.loads(literal)
-            if not isinstance(path, str) or not Path(path).is_absolute() or json.dumps(path) != literal:
-                return False
+        binary = json.loads(match[1])
+        if not isinstance(binary, str) or not Path(binary).is_absolute():
+            return False
+        kind = 'nexus' if 'const TARGET_KIND = "nexus";' in text else 'workspace'
+        return text == adapters.render_omp_extension(binary, root, target_kind=kind)
     except ValueError:
         return False
-    template = (text[:bindings.start()] + 'const BIN = __MAVEN_BIN__;\nconst ROOT = __MAVEN_ROOT__;\n'
-                'const BOUND_PROJECT_ID = __MAVEN_PROJECT_ID__;\nconst TARGET_KIND = __MAVEN_TARGET_KIND__;'
-                + text[bindings.end():])
-    return (_sha256_text(template) in _PRIOR_OMP_TEMPLATES
-            or template == (adapters.hooks_dir() / 'omp_continuity.js').read_text(encoding='utf-8'))
 
 
 def _replace_agy_continuity(doc, entry):
@@ -382,34 +373,35 @@ def _extract_omp_ext_project_pin(text: str) -> str | None:
     return m.group(1) if m else None
 
 
-def _is_global_mcp_path(path: Path) -> bool:
-    parts = path.parts
-    return (
-        parts[-3:] == ('.omp', 'agent', 'mcp.json')
-        or parts[-3:] == ('.gemini', 'config', 'mcp_config.json')
-    )
-
-
-def _is_global_omp_ext_path(path: Path) -> bool:
-    return path.parts[-4:] == ('.omp', 'agent', 'extensions', 'maven-continuity.js')
-
-
-def _is_omp_fleet_path(path: Path) -> bool:
-    return path.parts[-4:] == ('.omp', 'agent', 'extensions', 'maven-fleet.js')
-
-
-def _is_global_agy_hooks_path(path: Path) -> bool:
-    return path.parts[-3:] == ('.gemini', 'config', 'hooks.json')
-
-
 def _load_workspaces_from_store(runtime_root: Path) -> list[tuple[str, Path]]:
-    """Read verified active local workspaces from `Store(runtime_root)` without mutating anything."""
-    from .store import Store
+    """Inspect existing bindings without opening a writable Store or running migrations."""
+    path = runtime_root / 'maven.sqlite3'
+    _validate_safe_path(runtime_root, expect_file=False)
+    info = runtime_root.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('Use an owner-private profile directory (0700)')
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        item = path.with_name(path.name + suffix)
+        _validate_safe_path(item)
+        if item.exists() and item.stat().st_mode & 0o077:
+            raise ValueError(f'Unsafe profile database or sidecar: {item}')
 
     results: list[tuple[str, Path]] = []
-    with closing(Store(runtime_root)) as store:
-        local_dev = store.device_id
-        for rec in store.list(kind='workspace'):
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('PRAGMA trusted_schema=OFF')
+        db.execute('BEGIN')
+        profile = db.execute('SELECT device FROM hm_profile WHERE singleton=1 AND version=1').fetchone()
+        if not profile:
+            raise ValueError('Missing or unsupported MAVEN profile.')
+        local_dev = profile[0]
+        # Only unambiguous visible heads, as in Store.list and Store.get.
+        rows = db.execute("""SELECT w.body FROM hm_revisions w
+            WHERE w.visible=1 AND w.kind='workspace' AND
+              (SELECT count(*) FROM hm_revisions p WHERE p.visible=1 AND p.kind='project'
+               AND p.project_id=w.project_id AND p.id=w.project_id)=1
+            GROUP BY w.doc HAVING count(*)=1""")
+        for (body,) in rows:
+            rec = json.loads(body)
             data = rec.get('data') or {}
             if data.get('detached') or data.get('device_id') != local_dev:
                 continue
@@ -426,8 +418,6 @@ def _load_workspaces_from_store(runtime_root: Path) -> list[tuple[str, Path]]:
             except (ValueError, OSError):
                 continue
             if str(p) != raw_path or not p.is_dir() or (st.st_dev, st.st_ino) != (dev, ino):
-                continue
-            if not store.get(pid, 'project', pid):
                 continue
             results.append((pid, p))
     results.sort(key=lambda item: (item[0], str(item[1])))
@@ -475,28 +465,14 @@ def _make_action(
     summary: str,
     conflict: str | None = None,
 ) -> dict[str, Any]:
-    before_exists = before_bytes is not None
     before_sha = _sha256_bytes(before_bytes) if before_bytes is not None else None
-    if conflict is not None:
-        return {
-            'action_id': action_id,
-            'enabled': False,
-            'harness': harness,
-            'scope': scope,
-            'project_id': project_id,
-            'category': category,
-            'path': str(path),
-            'operation': 'conflict',
-            'before_exists': before_exists,
-            'before_sha256': before_sha,
-            'after_sha256': None,
-            'after_content': None,
-            'conflict': conflict,
-            'summary': summary,
-        }
-    after_bytes = after_text.encode('utf-8') if after_text is not None else None
+    after_bytes = after_text.encode('utf-8') if after_text is not None and conflict is None else None
     after_sha = _sha256_bytes(after_bytes) if after_bytes is not None else None
-    if before_bytes == after_bytes:
+    if conflict is not None:
+        op = 'conflict'
+        if before_sha:
+            conflict += f' (sha256={before_sha})'
+    elif before_bytes == after_bytes:
         op = 'noop'
     elif before_bytes is None and after_bytes is not None:
         op = 'create'
@@ -513,68 +489,12 @@ def _make_action(
         'category': category,
         'path': str(path),
         'operation': op,
-        'before_exists': before_exists,
         'before_sha256': before_sha,
         'after_sha256': after_sha,
-        'after_content': after_text,
-        'conflict': None,
+        'after_content': after_text if conflict is None else None,
+        'conflict': conflict,
         'summary': summary,
     }
-
-
-def _compute_plan_digest(plan: dict[str, Any]) -> str:
-    """Compute canonical SHA-256 over the exact guard-relevant fields of a plan."""
-    canonical_actions = []
-    for act in plan.get('actions') or []:
-        if not act.get('enabled'):
-            continue
-        canonical_actions.append({
-            'action_id': act['action_id'],
-            'harness': act['harness'],
-            'scope': act['scope'],
-            'project_id': act.get('project_id'),
-            'category': act['category'],
-            'path': act['path'],
-            'operation': act['operation'],
-            'before_exists': act['before_exists'],
-            'before_sha256': act['before_sha256'],
-            'after_sha256': act['after_sha256'],
-        })
-        if act['category'] == 'legacy_skill_removal':
-            canonical_actions[-1]['ownership'] = act.get('ownership')
-    payload = {
-        'schema': plan.get('schema'),
-        'phase': plan.get('phase'),
-        'runtime_root': plan.get('runtime_root'),
-        'maven_bin': plan.get('maven_bin'),
-        'python_bin': plan.get('python_bin'),
-        'profile_home': plan.get('profile_home'),
-        'harnesses': plan.get('harnesses'),
-        'nexus': bool(plan.get('nexus', False)),
-        'actions': canonical_actions,
-    }
-    return _sha256_text(_canonical_json(payload))
-
-
-def _compute_rollback_digest(bundle: dict[str, Any]) -> str:
-    canonical_entries = []
-    for entry in bundle.get('entries') or []:
-        canonical_entries.append({
-            'path': entry['path'],
-            'before_exists': entry['before_exists'],
-            'before_sha256': entry['before_sha256'],
-            'before_mode': entry['before_mode'],
-            'after_sha256': entry['after_sha256'],
-            'created_dirs': entry.get('created_dirs', []),
-        })
-    payload = {
-        'schema': bundle.get('schema'),
-        'plan_digest': bundle.get('plan_digest'),
-        'phase': bundle.get('phase'),
-        'runtime_root': bundle.get('runtime_root'),
-        'entries': canonical_entries,
-    }
-    return _sha256_text(_canonical_json(payload))
 
 
 def _inspect_retained_fleet(profile_home: Path | None, harnesses: list[str]) -> list[dict[str, Any]]:
@@ -630,63 +550,6 @@ def _inspect_retained_fleet(profile_home: Path | None, harnesses: list[str]) -> 
     return retained
 
 
-def _build_next_steps(plan: dict[str, Any], plan_path: str = '<PLAN_JSON>', rollback_path: str = '<ROLLBACK_JSON>') -> list[str]:
-    digest = plan['plan_digest']
-    phase = plan['phase']
-    cmd = 'python3 -B -m tools.maven.harness_install'
-    steps = [
-        f'1. Review {plan_path}. You may disable individual actions (enabled=false) or edit after_content safely.',
-        f'2. If edited, validate safety guards (no global UUID pin, Fleet & owner entries preserved) and re-seal: {cmd} seal --plan {plan_path} --in-place',
-        (
-            f'3. Apply exact reviewed plan (writes 0600 rollback bundle before any mutation): '
-            f'{cmd} apply --plan {plan_path} --rollback-out {rollback_path} --confirm-digest {digest}'
-        ),
-        (
-            f'4. Verify offline status, Fleet coexistence, and per-project MCP scope: {cmd} status '
-            f'--root {shlex.quote(plan["runtime_root"])}'
-            + (f' --profile-home {shlex.quote(plan["profile_home"])}' if plan.get('profile_home') else '')
-            + (' --from-store' if plan.get('project_workspaces') else '')
-        ),
-        (
-            f'5. To roll back cleanly later (preview first by omitting --confirm-digest): '
-            f'{cmd} rollback --rollback {rollback_path} --confirm-digest <ROLLBACK_DIGEST>'
-        ),
-    ]
-    if phase == 'stage' and plan.get('legacy_double_writers'):
-        steps.append(
-            '6. Legacy double writers were preserved during stage; re-plan with --phase activate '
-            'only at controlled activation after verifying local v0.2 service and backup.'
-        )
-    steps.append(
-        '7. Restart affected OMP/AGY sessions after applying. Existing OMP maven-fleet.js and AGY '
-        'hooks.json["maven-leader"] remain intact for Fleet coexistence.'
-    )
-    return steps
-
-
-# Digest of concatenated file SHA-256 hex strings in relative-path order.
-# Only retire intact public bundles; never infer ownership from front matter.
-_LEGACY_MAVEN_DIGESTS = {
-    '8cb08c4711c868fc0ab379faee7d70d48505ea8d45136f471fb5a20f07ee8f44',  # v0.2.0
-    '0e7c32407ca57b02c3aeaf457d1f74bc1824bce7245706d5915136ac21cf070a',  # 632ba34
-    '9a1783922c7c97e92b6d017e024c1757a02d1f2aedee846be5608c1bd6f7fb06',  # a8c5e6a
-}
-# Bootstrap only paths predating the local receipt. Never fall back over a recorded owner edit.
-_PRIOR_SKILL_FILES = {
-    'recall/SKILL.md': {'3bc63a51b1a7ce68d83c1f415f65ed91db505c65d40f07a5152ad476ebe263b2'},
-    'maven-core/SKILL.md': {
-        'cbe551aca9fb13f3573684caf01b0764f8dd443e3e1b6a1558e2d927f285511a',
-        '06b56296068086106278d79a9a1bedb9d26188b3c7c920565ed8332fcc9f7dc3',
-        'df0f1a380f5b3e9270267f7217fb3bdca840fe0f033ae3c912fc6f5c8052682c',
-    },
-    'maven-core/references/update.md': {
-        '99b0ff31262fe232fd45d55946f31d9e64cc522c04e266499c80cda920b1dc8d',
-        'b49590035e6780b7079c387f7cfd754134233cc7019b0216d362efb77fc1e6c0',  # f1e7b4a8
-        '89409f504daee60621baa5a26c5c0934650f1bec9e13d99305664ca3899a1f39',
-    },
-}
-
-
 def _skill_files(harness: str, bodies: dict[str, bytes], *, workspace: bool = False):
     """Yield the same relative paths and bytes for isolated staging and guarded installation."""
     paths = adapters.HARNESS_ADAPTER_PATHS[harness]
@@ -727,7 +590,7 @@ def _legacy_homes(profile: Path) -> set[Path]:
 
 
 def _legacy_ownership(profile: Path, directory: Path, files: dict[Path, bytes]) -> str:
-    """A matching digest is not permission to override a legacy installer claim."""
+    """Only a single, complete and active installer receipt permits retirement."""
     proof = None
     targets = {str(path) for path in files}
     for home in _legacy_homes(profile):
@@ -753,13 +616,10 @@ def _legacy_ownership(profile: Path, directory: Path, files: dict[Path, bytes]) 
             if (not _same_skill_receipt(actual, pins[str(path)])
                     or actual[''].get('sha256') != _sha256_bytes(body)):
                 raise ValueError(f'Legacy skill differs from installer ownership; preserved: {path}')
-        proof = 'manifest:' + _sha256_text(_canonical_json([str(home), pins]))
-    if proof is not None:
-        return proof
-    digest = _sha256_text(''.join(map(_sha256_bytes, files.values())))
-    if digest not in _LEGACY_MAVEN_DIGESTS:
-        raise ValueError(f'Edited or unrecognized legacy skill preserved: {directory}')
-    return 'bundle:' + digest
+        proof = str(home)
+    if proof is None:
+        raise ValueError(f'No installer receipt for legacy skill; preserved: {directory}')
+    return proof
 
 
 def _legacy_skill_files(profile: Path, directory: Path) -> tuple[dict[Path, bytes], str | None]:
@@ -768,16 +628,14 @@ def _legacy_skill_files(profile: Path, directory: Path) -> tuple[dict[Path, byte
         return {}, None
     refs = directory / 'references'
     _validate_safe_path(refs, expect_file=False)
-    names = ('addressing', 'project', 'reconcile', 'secrets', 'team', 'update')
-    files = [directory / 'SKILL.md', *(refs / f'{name}.md' for name in names)]
+    skill = directory / 'SKILL.md'
     entries = set(directory.iterdir())
     if not entries or (entries == {refs} and not any(refs.iterdir())):
         return {}, None  # Empty directories left by a prior activation.
-    if (entries != {files[0], refs} or not refs.is_dir()
-            or set(refs.iterdir()) != set(files[1:])):
+    if entries != {skill, refs}:
         raise ValueError(f'Incomplete or customized legacy skill preserved: {directory}')
     contents = {}
-    for path in files:
+    for path in (skill, *sorted(refs.iterdir())):
         body, _ = _read_safe_bytes(path)
         if body is None:
             raise ValueError(f'Legacy skill changed during planning: {path}')
@@ -809,17 +667,13 @@ def _skill_receipt(root: Path) -> tuple[bytes | None, dict[str, str]]:
     return raw, owned
 
 
-def _owned_skill(owned, path, digest):
-    if str(path) in owned:
-        return owned[str(path)] == digest
-    return any(path.match(name) and digest in pins for name, pins in _PRIOR_SKILL_FILES.items())
-
-
 def _append_skill_receipt(actions, root, raw, owned):
-    # Last ordinary action: covered by the plan digest, preflight, atomic writes and rollback.
+    # Record exact matches too, so the next upgrade can safely replace them.
     changed = False
     for act in actions:
-        if act['category'] != 'skill' or not (act['enabled'] or act['operation'] == 'noop'):
+        if act['category'] != 'skill' and act['action_id'] != 'omp:profile:continuity_extension':
+            continue
+        if not (act['enabled'] or act['operation'] == 'noop'):
             continue
         target, pin = act['path'], act['after_sha256']
         if owned.get(target) != pin:
@@ -829,7 +683,7 @@ def _append_skill_receipt(actions, root, raw, owned):
         actions.append(_make_action(
             action_id='runtime:skill_receipt', harness='shared', scope='runtime', project_id=None,
             category='skill_receipt', path=root / _SKILL_RECEIPT, before_bytes=raw, after_text=_encode_json(owned),
-            summary='Record exact installed skill files for future upgrades.',
+            summary='Record installed skill files and the OMP extension for future upgrades.',
         ))
 
 
@@ -847,7 +701,6 @@ def _plan_skills(actions, base, harness, bodies, phase, owned, project_id=None):
             conflict=conflict,
         ))
 
-    start = len(actions)
     for relative, body in _skill_files(harness, bodies, workspace=workspace):
         path = base / relative
         try:
@@ -856,27 +709,23 @@ def _plan_skills(actions, base, harness, bodies, phase, owned, project_id=None):
             add(path, None, None, str(exc))
             continue
         if before is not None and before != body:
-            digest = _sha256_bytes(before)
-            if not _owned_skill(owned, path, digest):
-                add(path, before, None, f'Edited or unrecognized skill file preserved: {path} (sha256={digest})')
+            if owned.get(str(path)) != _sha256_bytes(before):
+                add(path, before, None, f'Edited or unrecognized skill file preserved: {path}')
                 continue
         add(path, before, body)
 
-    # Never fill in a partial replacement around an owner's edited core skill.
-    paths = adapters.HARNESS_ADAPTER_PATHS[harness]
-    core = base / paths['skills'] / 'maven-core'
-    if any(a['conflict'] and Path(a['path']).is_relative_to(core) for a in actions[start:]):
-        for action in actions[start:]:
-            if Path(action['path']).is_relative_to(core):
-                action['enabled'] = False
-        return
     if workspace or phase != 'activate':
         return
     for directory in _legacy_directories(base, harness):
         try:
             old, proof = _legacy_skill_files(base, directory)
         except (OSError, ValueError) as exc:
-            add(directory / 'SKILL.md', None, None, str(exc), retire=True)
+            skill = directory / 'SKILL.md'
+            try:
+                before, _ = _read_safe_bytes(skill)
+            except (OSError, ValueError):
+                before = None
+            add(skill, before, None, str(exc), retire=True)
             continue
         for path, before in old.items():
             add(path, before, None, retire=True)
@@ -898,7 +747,7 @@ def plan_install(
     include_managed_rules: bool = False,
     hook_timeout: int = 15,
 ) -> dict[str, Any]:
-    """Build an editable, guarded, offline install/activation plan. Strictly read-only."""
+    """Preview current install actions and conflicts without writing any files."""
     if phase not in SUPPORTED_PHASES:
         raise ValueError(f"phase must be one of {SUPPORTED_PHASES}")
     selected = list(dict.fromkeys(h.strip().lower() for h in harnesses))
@@ -949,12 +798,16 @@ def plan_install(
                 None,
                 target_kind='nexus' if nexus else 'workspace',
             )
+            if not adapters.valid_omp_command_dispatch(rendered_omp):
+                raise ValueError(f'Unsafe OMP command dispatch: {omp_ext_path}')
             try:
                 before_b, _ = _read_safe_bytes(omp_ext_path)
                 conflict = None
-                if before_b is not None:
-                    before_t = before_b.decode('utf-8', errors='replace')
-                    if before_t != rendered_omp and not _is_recognized_v02_omp_ext(before_t, root=root):
+                if before_b is not None and before_b != rendered_omp.encode():
+                    pin = owned.get(str(omp_ext_path))
+                    recognized = (_sha256_bytes(before_b) == pin if pin is not None else
+                                  _is_recognized_v02_omp_ext(before_b.decode(errors='replace'), root=root))
+                    if not recognized:
                         conflict = f'Unrecognized existing OMP continuity extension preserved: {omp_ext_path}'
                 actions.append(_make_action(
                     action_id='omp:profile:continuity_extension',
@@ -984,6 +837,7 @@ def plan_install(
 
             # 1b. OMP global mcp.json: inspect for legacy double writer; NEVER pin a project UUID globally!
             omp_global_mcp = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['mcp']
+            before_b = None
             try:
                 before_b, _ = _read_safe_bytes(omp_global_mcp)
                 if before_b is not None:
@@ -999,7 +853,7 @@ def plan_install(
                                 'disposition': 'scheduled_for_removal' if phase == 'activate' else 'deferred_until_activation',
                             })
                             if phase == 'activate':
-                                updated = json.loads(json.dumps(doc))
+                                updated = doc
                                 del updated['mcpServers']['maven']
                                 if not updated['mcpServers']:
                                     del updated['mcpServers']
@@ -1035,7 +889,7 @@ def plan_install(
                     project_id=None,
                     category='legacy_double_writer_removal',
                     path=omp_global_mcp,
-                    before_bytes=None,
+                    before_bytes=before_b,
                     after_text=None,
                     summary='Inspect global OMP mcp.json for legacy double writer.',
                     conflict=str(exc),
@@ -1047,11 +901,11 @@ def plan_install(
                 if not ext_path.exists() and not ext_path.is_symlink():
                     continue
                 act_id = f'omp:profile:remove_legacy_{ext_path.stem}'
+                before_b = None
                 try:
                     before_b, _ = _read_safe_bytes(ext_path)
                     if before_b is not None:
-                        text = before_b.decode('utf-8', errors='replace')
-                        if _is_recognized_legacy_omp_ext(text):
+                        if phase == 'stage' or _owned_legacy_omp_extension(prof, ext_path, before_b):
                             legacy_writers.append({
                                 'harness': 'omp',
                                 'component': ext_path.name,
@@ -1083,7 +937,7 @@ def plan_install(
                                 summary=f'Inspect legacy OMP extension {ext_path.name}.',
                                 conflict=f'Unrecognized or modified legacy OMP extension preserved: {ext_path}',
                             ))
-                except ValueError as exc:
+                except (OSError, ValueError) as exc:
                     actions.append(_make_action(
                         action_id=act_id,
                         harness='omp',
@@ -1091,7 +945,7 @@ def plan_install(
                         project_id=None,
                         category='legacy_double_writer_removal',
                         path=ext_path,
-                        before_bytes=None,
+                        before_bytes=before_b,
                         after_text=None,
                         summary=f'Inspect legacy OMP extension {ext_path.name}.',
                         conflict=str(exc),
@@ -1120,10 +974,10 @@ def plan_install(
                 hook_key=adapters.AGY_CONTINUITY_HOOK_KEY,
                 timeout=hook_timeout,
             )[adapters.AGY_CONTINUITY_HOOK_KEY]
+            before_b = None
             try:
                 before_b, _ = _read_safe_bytes(agy_hooks_path)
-                doc = _load_json_doc(before_b, agy_hooks_path)
-                updated = json.loads(json.dumps(doc))
+                updated = _load_json_doc(before_b, agy_hooks_path)
                 if adapters.AGY_LEGACY_FLEET_HOOK_KEY in updated:
                     legacy_spec = updated[adapters.AGY_LEGACY_FLEET_HOOK_KEY]
                     if _is_legacy_agy_fleet_hook(legacy_spec):
@@ -1161,7 +1015,7 @@ def plan_install(
                     project_id=None,
                     category='continuity_hook',
                     path=agy_hooks_path,
-                    before_bytes=None,
+                    before_bytes=before_b,
                     after_text=None,
                     summary='Install/update AGY continuity/recall hook in hooks.json.',
                     conflict=str(exc),
@@ -1169,6 +1023,7 @@ def plan_install(
 
             # 2b. AGY global mcp_config.json: inspect for legacy double writer; NEVER pin a project UUID globally!
             agy_global_mcp = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['mcp']
+            before_b = None
             try:
                 before_b, _ = _read_safe_bytes(agy_global_mcp)
                 if before_b is not None:
@@ -1184,7 +1039,7 @@ def plan_install(
                                 'disposition': 'scheduled_for_removal' if phase == 'activate' else 'deferred_until_activation',
                             })
                             if phase == 'activate':
-                                updated = json.loads(json.dumps(doc))
+                                updated = doc
                                 del updated['mcpServers']['maven']
                                 if not updated['mcpServers']:
                                     del updated['mcpServers']
@@ -1220,7 +1075,7 @@ def plan_install(
                     project_id=None,
                     category='legacy_double_writer_removal',
                     path=agy_global_mcp,
-                    before_bytes=None,
+                    before_bytes=before_b,
                     after_text=None,
                     summary='Inspect global AGY mcp_config.json for legacy double writer.',
                     conflict=str(exc),
@@ -1272,10 +1127,10 @@ def plan_install(
                     hook_key=adapters.AGY_CONTINUITY_HOOK_KEY,
                     timeout=hook_timeout,
                 )[adapters.AGY_CONTINUITY_HOOK_KEY]
+                before_b = None
                 try:
                     before_b, _ = _read_safe_bytes(ws_agy_hooks)
-                    doc = _load_json_doc(before_b, ws_agy_hooks)
-                    updated = json.loads(json.dumps(doc))
+                    updated = _load_json_doc(before_b, ws_agy_hooks)
                     _replace_agy_continuity(updated, ws_hook_entry)
                     val_errors = adapters.validate_agy_hooks_doc(updated)
                     if val_errors:
@@ -1299,7 +1154,7 @@ def plan_install(
                         project_id=pid,
                         category='continuity_hook',
                         path=ws_agy_hooks,
-                        before_bytes=None,
+                        before_bytes=before_b,
                         after_text=None,
                         summary=f'Install/update project-scoped AGY hooks.json for project {pid}.',
                         conflict=str(exc),
@@ -1308,7 +1163,7 @@ def plan_install(
 
     _append_skill_receipt(actions, root, receipt, owned)
 
-    plan: dict[str, Any] = {
+    return {
         'schema': SCHEMA_VERSION,
         'created_at': _now_iso(),
         'phase': phase,
@@ -1323,18 +1178,7 @@ def plan_install(
         'legacy_double_writers': legacy_writers,
         'actions': actions,
         'conflicts': [a for a in actions if a['operation'] == 'conflict'],
-        'guard_checks': {
-            'no_global_project_uuid_pinned': True,
-            'fleet_access_retained': True,
-            'legacy_removal_phase_gated': True,
-            'no_aws_dependency': True,
-        },
-        'plan_digest': '',
-        'next_steps': [],
     }
-    plan['plan_digest'] = _compute_plan_digest(plan)
-    plan['next_steps'] = _build_next_steps(plan)
-    return plan
 
 
 def _plan_instructions_file(
@@ -1347,6 +1191,7 @@ def _plan_instructions_file(
     include_managed_rules: bool,
 ) -> None:
     act_id = f'{harness}:profile:instructions'
+    before_b = None
     try:
         before_b, _ = _read_safe_bytes(path)
         before_t = before_b.decode('utf-8') if before_b is not None else ''
@@ -1429,7 +1274,7 @@ def _plan_instructions_file(
             project_id=None,
             category='legacy_double_writer_removal',
             path=path,
-            before_bytes=None,
+            before_bytes=before_b,
             after_text=None,
             summary=f'Inspect {path.name}.',
             conflict=str(exc),
@@ -1445,6 +1290,7 @@ def _plan_workspace_mcp(
     path: Path,
     server_entry: dict[str, Any],
 ) -> None:
+    before_b = None
     try:
         before_b, _ = _read_safe_bytes(path)
         doc = _load_json_doc(before_b, path)
@@ -1455,7 +1301,10 @@ def _plan_workspace_mcp(
             cur = servers['maven']
             is_v02, _cur_pid = _is_v02_mcp(cur)
             is_legacy = _is_legacy_omp_mcp(cur) if harness == 'omp' else _is_legacy_agy_mcp(cur)
-            if cur != server_entry and not is_v02 and not is_legacy:
+            if is_v02:
+                # Refresh only generated launcher fields; preserve owner environment and tool settings.
+                server_entry = {**cur, **server_entry}
+            elif not is_legacy:
                 actions.append(_make_action(
                     action_id=action_id,
                     harness=harness,
@@ -1469,13 +1318,12 @@ def _plan_workspace_mcp(
                     conflict=f'Unrecognized existing mcpServers.maven entry preserved: {path}',
                 ))
                 return
-        updated = json.loads(json.dumps(doc))
         if isinstance(servers.get('maven'), dict):
             # Updating a launcher must not opt a disabled workspace back in.
             for flag, disabled in (('enabled', False), ('disabled', True)):
                 if servers['maven'].get(flag) is disabled:
                     server_entry = {**server_entry, flag: disabled}
-        updated.setdefault('mcpServers', {})['maven'] = server_entry
+        doc.setdefault('mcpServers', {})['maven'] = server_entry
         actions.append(_make_action(
             action_id=action_id,
             harness=harness,
@@ -1484,7 +1332,7 @@ def _plan_workspace_mcp(
             category='mcp',
             path=path,
             before_bytes=before_b,
-            after_text=_encode_json(updated),
+            after_text=_encode_json(doc),
             summary=f'Configure per-project {harness.upper()} MCP (`maven --root ... mcp --project {project_id}`).',
         ))
     except ValueError as exc:
@@ -1495,352 +1343,113 @@ def _plan_workspace_mcp(
             project_id=project_id,
             category='mcp',
             path=path,
-            before_bytes=None,
+            before_bytes=before_b,
             after_text=None,
             summary=f'Configure per-project {harness.upper()} MCP for {project_id}.',
             conflict=str(exc),
         ))
 
 
-def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> dict[str, Any]:
-    """Validate an (optionally owner-edited) plan against all safety guards and recompute its digest."""
-    if not isinstance(plan, dict) or plan.get('schema') != SCHEMA_VERSION:
-        raise ValueError('Unsupported or malformed install plan schema.')
-    phase = plan.get('phase')
-    if phase not in SUPPORTED_PHASES:
-        raise ValueError(f'Unsupported plan phase: {phase!r}')
-    root = _abs_path(plan.get('runtime_root', ''), 'runtime_root')
-    _abs_path(plan.get('maven_bin', ''), 'maven_bin')
-    _abs_path(plan.get('python_bin', ''), 'python_bin')
-
-    actions = plan.get('actions')
-    if not isinstance(actions, list):
-        raise ValueError('Plan actions must be a list.')
-
-    seen_paths: set[str] = set()
-    profile = _abs_path(plan['profile_home'], 'profile_home') if plan.get('profile_home') else None
-    legacy_dirs = {directory: harness for harness in SUPPORTED_HARNESSES if profile
-                   for directory in _legacy_directories(profile, harness)}
-    retirements: dict[Path, dict[Path, str]] = {}
-    sealed_actions: list[dict[str, Any]] = []
-    receipt_path = root / _SKILL_RECEIPT
-    has_skills = any(isinstance(a, dict) and a.get('category') == 'skill' for a in actions)
-    if has_skills:
-        receipt, owned = _skill_receipt(root)
-        bodies = skill_bodies()
-        packaged = {profile / rel: body for h in plan['harnesses'] if profile
-                    for rel, body in _skill_files(h, bodies)}
-        if 'agy' in plan['harnesses']:
-            for rel, body in _skill_files('agy', bodies, workspace=True):
-                for ws in plan['project_workspaces']:
-                    packaged[Path(ws['workspace']) / rel] = body
-    for raw_act in actions:
-        if not isinstance(raw_act, dict):
-            raise ValueError('Each plan action must be a JSON object.')
-        act = dict(raw_act)
-        target = _abs_path(act.get('path', ''), 'action.path')
-        act['path'] = str(target)
-        op = act.get('operation')
-        enabled = bool(act.get('enabled', False))
-
-        # Never take ownership claims from editable JSON. Rebuild them from the selected
-        # package files, including identical pre-receipt files that need no write.
-        if target == receipt_path or act.get('category') == 'skill_receipt':
-            if not has_skills or target != receipt_path or act.get('category') != 'skill_receipt':
-                raise ValueError(f'Reserved skill receipt path: {target}')
-            continue
-        if act.get('category') == 'skill' and (enabled or op == 'noop'):
-            body = packaged.get(target)
-            if body is None or act.get('after_content') != body.decode():
-                raise ValueError(f'Expected a packaged skill at {target}; disable the action to preserve custom content.')
-            if op == 'noop':
-                act['after_sha256'] = _sha256_bytes(body)
-                if owned.get(str(target)) != act['after_sha256'] and _read_safe_bytes(target)[0] != body:
-                    raise ValueError(f'Skill changed on disk before ownership could be recorded: {target}')
-            elif act.get('before_exists') and not _owned_skill(owned, target, act['before_sha256']):
-                raise ValueError(f'Skill ownership changed; re-plan before updating: {target}')
-
-        if not enabled:
-            sealed_actions.append(act)
-            continue
-
-        if str(target) in seen_paths:
-            raise ValueError(f'Duplicate enabled actions targeting the same file: {target}')
-        seen_paths.add(str(target))
-
-        if op == 'conflict' or act.get('conflict'):
-            raise ValueError(f'Cannot enable a conflicting action: {target}')
-        if op not in ('create', 'update', 'delete'):
-            raise ValueError(f'Enabled action must be create, update, or delete (got {op!r} for {target})')
-        directory = next((d for d in legacy_dirs if target.is_relative_to(d)), None)
-        if directory or act.get('category') == 'legacy_skill_removal':
-            if (not directory or act.get('category') != 'legacy_skill_removal'
-                    or legacy_dirs[directory] != act.get('harness') or act.get('scope') != 'profile'
-                    or phase != 'activate' or op != 'delete'):
-                raise ValueError(f'Legacy skill removal requires activation and deletion: {target}')
-            retirements.setdefault(directory, {})[target] = act.get('ownership')
-        if act.get('category') == 'legacy_double_writer_removal' and phase != 'activate':
-            raise ValueError(f'Legacy double-writer removal is blocked in phase={phase!r}: {target}')
-
-        # Guard 1: Never modify or remove OMP Fleet extension!
-        if _is_omp_fleet_path(target):
-            raise ValueError(f'Refusing to modify or remove retained OMP Fleet extension: {target}')
-
-        _validate_safe_path(target, expect_file=True)
-        disk_bytes: bytes | None = None
-        if check_disk:
-            disk_bytes, _ = _read_safe_bytes(target)
-            disk_sha = _sha256_bytes(disk_bytes) if disk_bytes is not None else None
-            if bool(act.get('before_exists')) != (disk_bytes is not None) or act.get('before_sha256') != disk_sha:
-                raise ValueError(f'Target file changed on disk since planning; re-plan before sealing: {target}')
-
-        if op == 'delete':
-            if act.get('after_content') is not None:
-                raise ValueError(f'Delete action must have after_content=null: {target}')
-            act['after_sha256'] = None
-        else:
-            after_text = act.get('after_content')
-            if not isinstance(after_text, str):
-                raise ValueError(f'{op} action requires string after_content: {target}')
-            act['after_sha256'] = _sha256_text(after_text)
-
-            # Guard 2: Validate JSON/hooks/global-pin/Fleet/unrelated-entry invariants on edited content!
-            if target.suffix == '.json':
-                doc = _load_json_doc(after_text.encode('utf-8'), target)
-                if _is_global_mcp_path(target):
-                    servers = doc.get('mcpServers') or {}
-                    if isinstance(servers, dict) and 'maven' in servers:
-                        is_v02, pinned = _is_v02_mcp(servers['maven'])
-                        if is_v02:
-                            raise ValueError(
-                                f'Refusing to globally pin project UUID {pinned} in {target}; '
-                                'use per-project workspace MCP config instead.'
-                            )
-                if target.name in ('mcp.json', 'mcp_config.json') and check_disk and disk_bytes is not None:
-                    before_doc = _load_json_doc(disk_bytes, target)
-                    for top_key, top_val in before_doc.items():
-                        if top_key == 'mcpServers':
-                            continue
-                        if doc.get(top_key) != top_val:
-                            raise ValueError(
-                                f'Refusing to alter or drop unrelated top-level setting {top_key!r} in {target}'
-                            )
-                    before_servers = before_doc.get('mcpServers')
-                    after_servers = doc.get('mcpServers') if isinstance(doc.get('mcpServers'), dict) else {}
-                    if isinstance(before_servers, dict):
-                        for srv_name, srv_val in before_servers.items():
-                            if srv_name == 'maven':
-                                continue
-                            if after_servers.get(srv_name) != srv_val:
-                                raise ValueError(
-                                    f'Refusing to alter or drop unrelated MCP server {srv_name!r} in {target}'
-                                )
-                if _is_global_agy_hooks_path(target) or target.name == 'hooks.json':
-                    errs = adapters.validate_agy_hooks_doc(doc)
-                    if errs:
-                        raise ValueError(f'Invalid AGY hooks.json in {target}: ' + '; '.join(errs))
-                if _is_global_agy_hooks_path(target):
-                    # Guard 3: Never pin a project UUID globally in global AGY hooks.json!
-                    pinned = _extract_agy_hook_project_pin(doc.get(adapters.AGY_CONTINUITY_HOOK_KEY))
-                    if pinned is not None:
-                        raise ValueError(
-                            f'Refusing to globally pin --project-id {pinned} in global AGY hooks.json; '
-                            'use --workspace-scoped or --nexus.'
-                        )
-                    # Guard 4: Retain existing AGY maven-leader Fleet hook AND all unrelated owner hooks untouched!
-                    if check_disk and disk_bytes is not None:
-                        before_doc = _load_json_doc(disk_bytes, target)
-                        if adapters.AGY_FLEET_LEADER_HOOK_KEY in before_doc:
-                            if doc.get(adapters.AGY_FLEET_LEADER_HOOK_KEY) != before_doc[adapters.AGY_FLEET_LEADER_HOOK_KEY]:
-                                raise ValueError(
-                                    f'Refusing to remove or alter retained AGY Fleet hook '
-                                    f'{adapters.AGY_FLEET_LEADER_HOOK_KEY!r} in {target}'
-                                )
-                        if phase != 'activate' and adapters.AGY_LEGACY_FLEET_HOOK_KEY in before_doc:
-                            if doc.get(adapters.AGY_LEGACY_FLEET_HOOK_KEY) != before_doc[adapters.AGY_LEGACY_FLEET_HOOK_KEY]:
-                                raise ValueError(
-                                    f'Legacy AGY hook {adapters.AGY_LEGACY_FLEET_HOOK_KEY!r} removal is blocked in phase={phase!r}: {target}'
-                                )
-                        for h_key, h_val in before_doc.items():
-                            if h_key in (
-                                adapters.AGY_CONTINUITY_HOOK_KEY,
-                                adapters.AGY_FLEET_LEADER_HOOK_KEY,
-                                adapters.AGY_LEGACY_FLEET_HOOK_KEY,
-                            ):
-                                continue
-                            if doc.get(h_key) != h_val:
-                                raise ValueError(
-                                    f'Refusing to remove or alter unrelated AGY hook {h_key!r} in {target}'
-                                )
-            elif _is_global_omp_ext_path(target):
-                pinned = _extract_omp_ext_project_pin(after_text)
-                if pinned is not None:
-                    raise ValueError(
-                        f'Refusing to globally pin project UUID {pinned} in global OMP continuity extension; '
-                        'use target_kind="workspace" or "nexus".'
-                    )
-                if not adapters.valid_omp_command_dispatch(after_text):
-                    raise ValueError(f'Unsafe OMP command dispatch: {target}')
-                for fleet_marker in ("registerCommand('fleet'", 'registerCommand("fleet"', "registerCommand('fleet-pending'", 'registerCommand("fleet-pending"', 'maven_fleet_intake'):
-                    if fleet_marker in after_text:
-                        raise ValueError(
-                            f'OMP continuity extension must not register Fleet command/tool ({fleet_marker}): {target}'
-                        )
-
-        sealed_actions.append(act)
-
-    # A skipped general disk check must not authorize a partial or downgraded retirement.
-    for directory, targets in retirements.items():
-        files, proof = _legacy_skill_files(profile, directory)
-        if targets.keys() != files.keys():
-            raise ValueError(f'Cannot partially retire a legacy MAVEN skill: {directory}')
-        if any(pin != proof for pin in targets.values()):
-            raise ValueError(f'Legacy skill ownership changed; re-plan before retirement: {directory}')
-
-    if has_skills:
-        _append_skill_receipt(sealed_actions, root, receipt, owned)
-    sealed = dict(plan)
-    sealed['actions'] = sealed_actions
-    sealed['conflicts'] = [a for a in sealed_actions if a.get('operation') == 'conflict']
-    sealed['guard_checks'] = {
-        'no_global_project_uuid_pinned': True,
-        'fleet_access_retained': True,
-        'legacy_removal_phase_gated': True,
-        'no_aws_dependency': True,
-    }
-    sealed['plan_digest'] = _compute_plan_digest(sealed)
-    sealed['next_steps'] = _build_next_steps(sealed)
-    return sealed
-
-
-def apply_plan(
-    plan: dict[str, Any],
-    *,
-    confirm_digest: str,
-    rollback_path: str | Path,
-) -> dict[str, Any]:
-    """Execute a sealed plan after exact confirm_digest + pre-flight TOCTOU verification.
-
-    Writes the rollback bundle FIRST (mode 0600) before mutating any target file.
-    """
-    if not isinstance(confirm_digest, str) or not confirm_digest.strip():
-        raise ValueError('Explicit confirm_digest is required; no artificial approvals permitted.')
-    expected_digest = confirm_digest.strip()
-    if plan.get('plan_digest') != expected_digest:
-        raise ValueError('confirm_digest does not match plan.plan_digest; review or re-seal the plan first.')
-
-    # Re-validate ALL guards and live disk state before touching anything!
-    sealed = validate_and_seal_plan(plan, check_disk=True)
-    if sealed['plan_digest'] != expected_digest:
-        raise ValueError('Plan was edited without re-sealing; run seal and confirm the new plan_digest.')
+def apply_install(*, rollback_path: str | Path, **options: Any) -> dict[str, Any]:
+    """Compute fresh actions from plan_install options and save rollback data before writing."""
+    plan = plan_install(**options)
+    if plan['conflicts']:
+        raise ValueError('Resolve harness conflicts before installing: ' + '; '.join(
+            f"{a['path']}: {a['conflict']}" for a in plan['conflicts']
+        ))
 
     rb_path = _abs_path(rollback_path, 'rollback_path')
-    _validate_safe_path(rb_path, expect_file=True)
-    if rb_path == Path(sealed['runtime_root']) / _SKILL_RECEIPT or rb_path.exists():
-        raise ValueError(f'Choose a new rollback bundle path; refusing to overwrite existing file: {rb_path}')
+    _validate_safe_path(rb_path)
+    targets = {Path(a['path']) for a in plan['actions']}
+    if rb_path.exists() or rb_path in targets or rb_path == Path(plan['runtime_root']) / _SKILL_RECEIPT:
+        raise ValueError(f'Choose a new rollback bundle path outside the install targets: {rb_path}')
 
-    enabled_actions = [a for a in sealed['actions'] if a.get('enabled')]
-
-    # Capture exact pre-mutation bytes and permissions for every enabled action.
-    snapshots: list[tuple[dict[str, Any], bytes | None, int | None]] = []
-    for act in enabled_actions:
-        target = Path(act['path'])
+    actions = [a for a in plan['actions'] if a['enabled']]
+    entries = []
+    # Snapshot every target before the first mutation, including the receipt itself.
+    for action in actions:
+        target = Path(action['path'])
         raw, mode = _read_safe_bytes(target)
-        live_sha = _sha256_bytes(raw) if raw is not None else None
-        if bool(act['before_exists']) != (raw is not None) or act['before_sha256'] != live_sha:
-            raise ValueError(f'Pre-flight TOCTOU mismatch: {target} changed before apply; zero files modified.')
-        snapshots.append((act, raw, mode))
-
-    rollback_entries: list[dict[str, Any]] = []
-    for act, raw, mode in snapshots:
-        rollback_entries.append({
-            'action_id': act['action_id'],
-            'path': act['path'],
-            'operation': act['operation'],
-            'before_exists': raw is not None,
-            'before_sha256': _sha256_bytes(raw) if raw is not None else None,
+        if (_sha256_bytes(raw) if raw is not None else None) != action['before_sha256']:
+            raise ValueError(f'Target changed before apply: {target}')
+        entries.append({
+            'path': action['path'],
             'before_mode': mode,
             'before_b64': base64.b64encode(raw).decode('ascii') if raw is not None else None,
-            'after_sha256': act['after_sha256'],
+            'after_sha256': action['after_sha256'],
             'created_dirs': [],
         })
 
-    bundle: dict[str, Any] = {
+    bundle = {
         'schema': SCHEMA_VERSION,
         'created_at': _now_iso(),
-        'plan_digest': expected_digest,
-        'phase': sealed['phase'],
-        'runtime_root': sealed['runtime_root'],
-        'profile_home': sealed.get('profile_home'),
-        'entries': rollback_entries,
-        'rollback_digest': '',
+        'phase': plan['phase'],
+        'runtime_root': plan['runtime_root'],
+        'entries': entries,
     }
-    bundle['rollback_digest'] = _compute_rollback_digest(bundle)
+    _save_rollback(rb_path, bundle, create=True)
 
-    # Persist rollback bundle BEFORE mutating ANY target file!
-    _atomic_write_bytes(rb_path, _encode_json(bundle).encode('utf-8'), mode=0o600)
-
-    applied: list[str] = []
     retiring = set()
-    for idx, (act, before_raw, before_mode) in enumerate(snapshots):
-        target = Path(act['path'])
-        # Recheck the complete tree once, immediately before its first unlink.
-        if act['category'] == 'legacy_skill_removal':
-            directory = target.parent if target.name == 'SKILL.md' else target.parent.parent
-            if directory not in retiring:
-                _, proof = _legacy_skill_files(Path(sealed['profile_home']), directory)
-                if proof != act['ownership']:
-                    raise ValueError(f'Legacy skill ownership changed during apply: {directory}')
-                retiring.add(directory)
-        # Final per-file check right before write/delete.
-        cur_raw, _ = _read_safe_bytes(target)
-        if cur_raw != before_raw:
-            raise ValueError(
-                f'Target changed during apply: {target}. '
-                f'Applied {len(applied)}/{len(snapshots)}; use rollback bundle {rb_path}.'
-            )
-        if act['operation'] == 'delete':
-            target.unlink()
-        else:
-            after_bytes = act['after_content'].encode('utf-8')
-            created_dirs = _atomic_write_bytes(target, after_bytes, mode=before_mode if before_mode is not None else 0o600)
-            rollback_entries[idx]['created_dirs'] = created_dirs
-        applied.append(act['path'])
-
-    # Refresh rollback bundle with exact created_dirs and recomputed digest.
-    bundle['rollback_digest'] = _compute_rollback_digest(bundle)
-    _atomic_write_bytes(rb_path, _encode_json(bundle).encode('utf-8'), mode=0o600)
+    completed = 0
+    try:
+        for action, entry in zip(actions, entries):
+            target = Path(action['path'])
+            # Recheck the complete tree once, immediately before its first unlink.
+            if action['category'] == 'legacy_skill_removal':
+                directory = target.parent.parent if target.parent.name == 'references' else target.parent
+                if directory not in retiring:
+                    _, proof = _legacy_skill_files(Path(plan['profile_home']), directory)
+                    if proof != action['ownership']:
+                        raise ValueError(f'Legacy skill ownership changed during apply: {directory}')
+                    retiring.add(directory)
+            raw, mode = _read_safe_bytes(target)
+            current = _sha256_bytes(raw) if raw is not None else None
+            if mode != entry['before_mode'] or current != action['before_sha256']:
+                raise ValueError(f'Target changed during apply: {target}. Rollback bundle: {rb_path}')
+            if action['operation'] == 'delete':
+                target.unlink()
+            else:
+                entry['created_dirs'] = _atomic_write_bytes(
+                    target, action['after_content'].encode(), mode=mode if mode is not None else 0o600, create=raw is None,
+                )
+            completed += 1
+    finally:
+        # On a partial failure, untouched targets must not prevent recovery of the written prefix.
+        if completed != len(entries) or any(e['created_dirs'] for e in entries):
+            del entries[completed:]
+            _save_rollback(rb_path, bundle, create=False)
 
     return {
         'status': 'applied',
-        'phase': sealed['phase'],
-        'plan_digest': expected_digest,
-        'applied_count': len(applied),
-        'applied_paths': applied,
+        'phase': plan['phase'],
+        'applied_count': len(actions),
+        'applied_paths': [a['path'] for a in actions],
+        'changed_hooks': sorted({a['harness'] for a in actions
+                                 if a['category'] in ('continuity_hook', 'legacy_double_writer_removal')}),
         'rollback_path': str(rb_path),
-        'rollback_digest': bundle['rollback_digest'],
-        'retained_fleet': sealed.get('retained_fleet', []),
+        'retained_fleet': plan['retained_fleet'],
         'next_steps': [
-            f'Restart affected OMP/AGY sessions to load the updated configuration.',
-            (
-                f'To undo this exact change set later: python3 -B -m tools.maven.harness_install rollback '
-                f'--rollback {shlex.quote(str(rb_path))} --confirm-digest {bundle["rollback_digest"]}'
-            ),
+            'Restart affected OMP/AGY sessions to load the updated configuration.',
+            f'To undo: python3 -B -m tools.maven.harness_install rollback --rollback-path {shlex.quote(str(rb_path))}',
         ],
     }
 
 
+def _save_rollback(path: Path, bundle: dict[str, Any], *, create: bool) -> None:
+    bundle['entries_sha256'] = _sha256_text(_canonical_json(bundle['entries']))
+    _atomic_write_bytes(path, _encode_json(bundle).encode(), create=create)
+
+
 def plan_rollback(bundle: dict[str, Any]) -> dict[str, Any]:
     """Read-only preview of a rollback bundle, checking for post-apply drift."""
-    if not isinstance(bundle, dict) or bundle.get('schema') != SCHEMA_VERSION:
+    if not isinstance(bundle, dict) or bundle.get('schema') != SCHEMA_VERSION or not isinstance(bundle.get('entries'), list):
         raise ValueError('Unsupported or malformed rollback bundle schema.')
-    expected = _compute_rollback_digest(bundle)
-    if bundle.get('rollback_digest') != expected:
-        raise ValueError('Rollback bundle digest mismatch; file may be corrupted or modified.')
+    if bundle.get('entries_sha256') != _sha256_text(_canonical_json(bundle['entries'])):
+        raise ValueError('Rollback bundle is corrupted or modified.')
 
-    checks: list[dict[str, Any]] = []
-    drifted: list[str] = []
-    for entry in bundle.get('entries') or []:
+    checks = []
+    drifted = []
+    for entry in bundle['entries']:
         target = _abs_path(entry['path'], 'entry.path')
         raw, _ = _read_safe_bytes(target)
         cur_sha = _sha256_bytes(raw) if raw is not None else None
@@ -1849,61 +1458,50 @@ def plan_rollback(bundle: dict[str, Any]) -> dict[str, Any]:
             drifted.append(str(target))
         checks.append({
             'path': str(target),
-            'restore_action': 'restore_bytes' if entry['before_exists'] else 'remove_created_file',
+            'restore_action': 'restore_bytes' if entry['before_b64'] is not None else 'remove_created_file',
             'matches_applied_state': matches_after,
             'expected_after_sha256': entry['after_sha256'],
             'actual_sha256': cur_sha,
         })
     return {
         'status': 'drift_detected' if drifted else 'ready',
-        'rollback_digest': expected,
-        'plan_digest': bundle.get('plan_digest'),
-        'phase': bundle.get('phase'),
+        'phase': bundle['phase'],
         'entry_count': len(checks),
         'drifted_paths': drifted,
         'entries': checks,
     }
 
 
-def apply_rollback(bundle: dict[str, Any], *, confirm_digest: str) -> dict[str, Any]:
-    """Restore exact pre-apply bytes and modes after verifying digest and zero post-apply drift."""
-    if not isinstance(confirm_digest, str) or not confirm_digest.strip():
-        raise ValueError('Explicit confirm_digest is required for rollback.')
+def apply_rollback(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Restore pre-install bytes and modes unless later edits would be lost."""
     preview = plan_rollback(bundle)
-    if preview['rollback_digest'] != confirm_digest.strip():
-        raise ValueError('confirm_digest does not match rollback_digest.')
     if preview['drifted_paths']:
         raise ValueError(
             'Refusing rollback because target files changed after apply (preserving later edits): '
             + ', '.join(preview['drifted_paths'])
         )
 
-    restored: list[str] = []
-    for entry in reversed(bundle.get('entries') or []):
+    restored = []
+    for entry in reversed(bundle['entries']):
         target = Path(entry['path'])
-        if entry['before_exists']:
-            raw = base64.b64decode(entry['before_b64'])
-            if _sha256_bytes(raw) != entry['before_sha256']:
-                raise ValueError(f'Corrupted rollback bytes for {target}')
-            mode = entry['before_mode'] if isinstance(entry.get('before_mode'), int) else 0o600
-            _atomic_write_bytes(target, raw, mode=mode)
+        raw, _ = _read_safe_bytes(target)
+        if (_sha256_bytes(raw) if raw is not None else None) != entry['after_sha256']:
+            raise ValueError(f'Target changed during rollback: {target}')
+        if entry['before_b64'] is not None:
+            original = base64.b64decode(entry['before_b64'], validate=True)
+            _atomic_write_bytes(target, original, mode=entry['before_mode'], create=raw is None)
         else:
-            if target.exists():
-                _validate_safe_path(target, expect_file=True)
-                target.unlink()
-            for d_str in reversed(entry.get('created_dirs') or []):
-                d = Path(d_str)
-                if d.exists() and not d.is_symlink() and d.is_dir():
-                    try:
-                        d.rmdir()
-                    except OSError as exc:
-                        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
-                            raise
+            target.unlink()
+            for d_str in reversed(entry['created_dirs']):
+                try:
+                    Path(d_str).rmdir()
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                        raise
         restored.append(str(target))
 
     return {
         'status': 'rolled_back',
-        'rollback_digest': preview['rollback_digest'],
         'restored_count': len(restored),
         'restored_paths': restored,
     }
@@ -1971,7 +1569,7 @@ def inspect_status(
                     legacy_detected.append({'harness': 'omp', 'component': p_old.name, 'path': str(p_old)})
             profile_report['omp'] = {
                 'continuity_extension_present': ext_present,
-                'continuity_extension_valid': _is_recognized_v02_omp_ext(ext_text) if ext_present else False,
+                'continuity_extension_valid': _is_recognized_v02_omp_ext(ext_text, root=root) if ext_present else False,
                 'global_mcp_state': mcp_state,
             }
 
@@ -2086,146 +1684,66 @@ def main(argv: list[str] | None = None) -> int:
             '    local device+inode workspace bindings) and coexist with existing OMP maven-fleet.js and\n'
             '    AGY hooks.json["maven-leader"] Fleet access.\n'
             '  - Legacy double writers are deferred in --phase stage and removed only in --phase activate.\n'
-            '  - Every apply requires an exact --confirm-digest and writes a 0600 rollback bundle first.\n\n'
-            'Workflow:\n'
-            '  1. plan   --root ABS --maven-bin ABS --profile-home ABS --from-store --phase stage --out PLAN.json\n'
-            '  2. seal   --plan PLAN.json --in-place   (after any optional owner edits to PLAN.json)\n'
-            '  3. apply  --plan PLAN.json --rollback-out RB.json --confirm-digest SHA256\n'
-            '  4. status --root ABS --profile-home ABS --from-store\n'
-            '  5. rollback --rollback RB.json [--confirm-digest SHA256]\n'
+            '  - Apply checks for conflicts and writes a private rollback bundle before changing targets.\n\n'
+            'Examples (plan is optional, and never writes a file):\n'
+            '  plan   --root ABS --maven-bin ABS --profile-home ABS --from-store --phase stage\n'
+            '  apply  --root ABS --maven-bin ABS --profile-home ABS --from-store --phase stage --rollback-path ABS\n'
+            '  status --root ABS --profile-home ABS --from-store\n'
+            '  rollback --rollback-path ABS [--preview]\n'
         ),
     )
     sub = parser.add_subparsers(dest='command', required=True)
+    targets = argparse.ArgumentParser(add_help=False)
+    targets.add_argument('--root', type=Path, required=True, help='Absolute private MAVEN profile root')
+    targets.add_argument('--profile-home', type=Path, help='Absolute harness profile home')
+    targets.add_argument('--project-workspace', action='append', default=[], metavar='UUID=ABS_DIR',
+                         help='Bound project workspace mapping; repeatable')
+    targets.add_argument('--from-store', action='store_true', help='Include verified local workspace bindings')
+    targets.add_argument('--harness', choices=SUPPORTED_HARNESSES, action='append', help='Repeatable; default: both')
+    sub.add_parser('status', parents=[targets], help='Inspect linkage, Fleet retention and legacy writers.')
 
-    p_plan = sub.add_parser('plan', help='Generate an editable offline install/activation plan (read-only).')
-    p_plan.add_argument('--root', type=Path, required=True, help='Absolute private MAVEN v0.2 profile root')
-    p_plan.add_argument('--maven-bin', type=Path, required=True, help='Absolute installed maven CLI executable')
-    p_plan.add_argument('--python-bin', type=Path, default=Path(sys.executable), help='Absolute Python executable for AGY hook')
-    p_plan.add_argument('--harness', choices=SUPPORTED_HARNESSES, action='append', default=[], help='Target harness (default: both omp and agy)')
-    p_plan.add_argument('--profile-home', type=Path, default=None, help='Explicit harness profile home (e.g. staging dir or explicit user home)')
-    p_plan.add_argument('--project-workspace', action='append', default=[], metavar='UUID=ABS_DIR', help='Bound project workspace mapping; repeatable')
-    p_plan.add_argument('--from-store', action='store_true', help='Also load verified active local workspaces from --root Store (read-only)')
-    p_plan.add_argument('--phase', choices=SUPPORTED_PHASES, default='stage', help='stage preserves legacy writers; activate removes recognized legacy double writers')
-    p_plan.add_argument('--nexus', action='store_true', help='Configure dedicated global Nexus profile hooks instead of workspace-scoped project hooks')
-    p_plan.add_argument('--per-project-hooks', action='store_true', help='Also stage per-project AGY .agents/hooks.json and /recall, /review, /approver aliases')
-    p_plan.add_argument('--include-managed-rules', action='store_true', help='Write v0.2 managed rules block in profile AGENTS.md')
-    p_plan.add_argument('--hook-timeout', type=int, default=15, help='AGY hook timeout in seconds (1-300)')
-    p_plan.add_argument('--out', type=Path, default=None, help='Write plan JSON to this private file (mode 0600)')
+    install = argparse.ArgumentParser(add_help=False, parents=[targets])
+    install.add_argument('--maven-bin', type=Path, required=True, help='Absolute installed maven CLI executable')
+    install.add_argument('--python-bin', type=Path, help='Absolute Python executable for AGY hooks')
+    install.add_argument('--phase', choices=SUPPORTED_PHASES, default='stage',
+                         help='stage preserves legacy writers; activate removes recognized double writers')
+    install.add_argument('--nexus', action='store_true', help='Configure a dedicated global Nexus profile')
+    install.add_argument('--per-project-hooks', action='store_true',
+                         help='Include project AGY hooks and /recall, /review, /approver aliases')
+    install.add_argument('--include-managed-rules', action='store_true', help='Include managed rules in profile AGENTS.md')
+    install.add_argument('--hook-timeout', type=int, default=15, help='AGY hook timeout in seconds (1-300)')
+    sub.add_parser('plan', parents=[install], help='Preview current actions and conflicts without writing files.')
+    apply = sub.add_parser('apply', parents=[install], help='Install from current settings and save rollback data.')
+    apply.add_argument('--rollback-path', type=Path, required=True, help='New absolute path for private rollback data')
+    rollback = sub.add_parser('rollback', help='Restore files unless later edits would be lost.')
+    rollback.add_argument('--rollback-path', type=Path, required=True, help='Absolute path to a rollback bundle')
+    rollback.add_argument('--preview', action='store_true', help='Check for changes without restoring files')
 
-    p_seal = sub.add_parser('seal', help='Validate an owner-edited plan JSON and compute its fresh confirm digest.')
-    p_seal.add_argument('--plan', type=Path, required=True, help='Path to plan JSON')
-    p_seal.add_argument('--in-place', action='store_true', help='Overwrite the plan file with the sealed plan')
-    p_seal.add_argument('--out', type=Path, default=None, help='Write sealed plan JSON to a new file')
-    p_seal.add_argument('--skip-disk-check', action='store_true', help='Validate schema/guards without comparing against live disk')
-
-    p_apply = sub.add_parser('apply', help='Apply a sealed plan after exact confirm-digest and TOCTOU checks.')
-    p_apply.add_argument('--plan', type=Path, required=True, help='Path to sealed plan JSON')
-    p_apply.add_argument('--rollback-out', type=Path, required=True, help='New private path for exact rollback bundle (written before any mutation)')
-    p_apply.add_argument('--confirm-digest', required=True, help='Exact SHA-256 plan_digest from plan/seal')
-
-    p_rb = sub.add_parser('rollback', help='Preview or execute an exact rollback bundle.')
-    p_rb.add_argument('--rollback', type=Path, required=True, help='Path to rollback bundle JSON')
-    p_rb.add_argument('--confirm-digest', default=None, help='Exact SHA-256 rollback_digest to execute (omit for read-only preview)')
-
-    p_st = sub.add_parser('status', help='Read-only offline inspection of OMP/AGY linkage, Fleet retention, and legacy writers.')
-    p_st.add_argument('--root', type=Path, required=True, help='Absolute private MAVEN v0.2 profile root')
-    p_st.add_argument('--profile-home', type=Path, default=None, help='Explicit harness profile home to inspect')
-    p_st.add_argument('--project-workspace', action='append', default=[], metavar='UUID=ABS_DIR', help='Project workspace mapping; repeatable')
-    p_st.add_argument('--from-store', action='store_true', help='Also load verified active local workspaces from --root Store (read-only)')
-    p_st.add_argument('--harness', choices=SUPPORTED_HARNESSES, action='append', default=[], help='Target harness (default: both omp and agy)')
-
-    args = parser.parse_args(argv)
+    args = vars(parser.parse_args(argv))
+    command = args.pop('command')
     try:
-        if args.command == 'plan':
-            ws_list = [_parse_project_workspace_arg(raw) for raw in args.project_workspace]
-            plan = plan_install(
-                runtime_root=args.root,
-                maven_bin=args.maven_bin,
-                python_bin=args.python_bin,
-                harnesses=args.harness or list(SUPPORTED_HARNESSES),
-                profile_home=args.profile_home,
-                project_workspaces=ws_list,
-                from_store=bool(args.from_store),
-                phase=args.phase,
-                nexus=bool(args.nexus),
-                per_project_hooks=bool(args.per_project_hooks),
-                include_managed_rules=bool(args.include_managed_rules),
-                hook_timeout=args.hook_timeout,
-            )
-            if args.out is not None:
-                out_path = _abs_path(args.out, 'out')
-                plan['next_steps'] = _build_next_steps(plan, str(out_path))
-                _atomic_write_bytes(out_path, _encode_json(plan).encode('utf-8'), mode=0o600)
-                _emit({
-                    'status': 'planned',
-                    'plan_path': str(out_path),
-                    'phase': plan['phase'],
-                    'plan_digest': plan['plan_digest'],
-                    'enabled_action_count': sum(1 for a in plan['actions'] if a['enabled']),
-                    'conflict_count': len(plan['conflicts']),
-                    'legacy_double_writers': plan['legacy_double_writers'],
-                    'retained_fleet': plan['retained_fleet'],
-                    'next_steps': plan['next_steps'],
-                })
-            else:
-                _emit(plan)
-            return 0
-
-        if args.command == 'seal':
-            plan_path = _abs_path(args.plan, 'plan')
-            raw, _ = _read_safe_bytes(plan_path)
-            if raw is None:
-                raise ValueError(f'Plan file not found: {plan_path}')
-            plan = _load_json_doc(raw, plan_path)
-            sealed = validate_and_seal_plan(plan, check_disk=not args.skip_disk_check)
-            target_out = plan_path if args.in_place else (_abs_path(args.out, 'out') if args.out else None)
-            if target_out is not None:
-                sealed['next_steps'] = _build_next_steps(sealed, str(target_out))
-                _atomic_write_bytes(target_out, _encode_json(sealed).encode('utf-8'), mode=0o600)
-            _emit({
-                'status': 'sealed',
-                'plan_path': str(target_out or plan_path),
-                'plan_digest': sealed['plan_digest'],
-                'enabled_action_count': sum(1 for a in sealed['actions'] if a['enabled']),
-                'guard_checks': sealed['guard_checks'],
-                'next_steps': sealed['next_steps'],
-            })
-            return 0
-
-        if args.command == 'apply':
-            plan_path = _abs_path(args.plan, 'plan')
-            raw, _ = _read_safe_bytes(plan_path)
-            if raw is None:
-                raise ValueError(f'Plan file not found: {plan_path}')
-            plan = _load_json_doc(raw, plan_path)
-            result = apply_plan(plan, confirm_digest=args.confirm_digest, rollback_path=args.rollback_out)
-            _emit(result)
-            return 0
-
-        if args.command == 'rollback':
-            rb_path = _abs_path(args.rollback, 'rollback')
+        if command == 'rollback':
+            rb_path = _abs_path(args['rollback_path'], 'rollback_path')
             raw, _ = _read_safe_bytes(rb_path)
             if raw is None:
                 raise ValueError(f'Rollback bundle not found: {rb_path}')
             bundle = _load_json_doc(raw, rb_path)
-            if args.confirm_digest is None:
-                _emit(plan_rollback(bundle))
+            _emit(plan_rollback(bundle) if args['preview'] else apply_rollback(bundle))
+        else:
+            args['runtime_root'] = args.pop('root')
+            args['harnesses'] = args.pop('harness') or SUPPORTED_HARNESSES
+            args['project_workspaces'] = [_parse_project_workspace_arg(raw) for raw in args.pop('project_workspace')]
+            if command == 'plan':
+                result = plan_install(**args)
+                # Target content can contain unrelated private settings.
+                for action in result['actions']:
+                    del action['after_content']
+                _emit(result)
+            elif command == 'apply':
+                _emit(apply_install(**args))
             else:
-                _emit(apply_rollback(bundle, confirm_digest=args.confirm_digest))
-            return 0
-
-        if args.command == 'status':
-            ws_list = [_parse_project_workspace_arg(raw) for raw in args.project_workspace]
-            report = inspect_status(
-                runtime_root=args.root,
-                profile_home=args.profile_home,
-                project_workspaces=ws_list,
-                from_store=bool(args.from_store),
-                harnesses=args.harness or list(SUPPORTED_HARNESSES),
-            )
-            _emit(report)
-            return 0
-    except (OSError, ValueError) as exc:
+                _emit(inspect_status(**args))
+    except (OSError, ValueError, sqlite3.Error) as exc:
         _emit({'status': 'error', 'error': str(exc)})
         return 2
     return 0
