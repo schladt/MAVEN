@@ -13,6 +13,7 @@ from .peer_transport import MAX_BATCH
 
 
 LIMIT = MAX_BATCH + 512
+MAX_EXEC_TIMEOUT = 600  # Herdr machine.exec limit in seconds.
 _FRAME = 8 * 1024 * 1024
 
 
@@ -35,7 +36,12 @@ def _rpc(process, stop):
         request = dict(jsonrpc='2.0', id=serial, method=method, params=params)
         raw = memoryview((json.dumps(request, separators=(',', ':')) + '\n').encode())
         _check(len(raw) <= _FRAME)
-        deadline = time.monotonic() + (105 if method == 'machine.exec' else 10)
+        budget = 10
+        if method == 'machine.exec':
+            timeout = params.get('timeout', 60)
+            _check(type(timeout) is int and 0 < timeout <= MAX_EXEC_TIMEOUT)
+            budget = timeout + 15  # Allow the remote result to arrive after its command deadline.
+        deadline = time.monotonic() + budget
         buf = bytearray()
         while True:
             if stop is not None and stop.is_set():

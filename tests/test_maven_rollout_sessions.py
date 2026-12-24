@@ -36,9 +36,11 @@ class SessionInventoryTests(unittest.TestCase):
         return info
 
     def inspect(self, processes, servers=None, terminals=(), previous=None):
+        commands = {pid: dict(uid=os.getuid(), cmdline='omp') for pid, (_, _, name) in processes.items() if name == 'omp'}
+        commands.update(servers or {})
         with patch.object(observer, '_processes', return_value=processes), \
              patch.object(observer, '_terminals', return_value=iter(terminals)), \
-             patch.object(observer, '_default_inspect_process', side_effect=(servers or {}).get):
+             patch.object(observer, '_default_inspect_process', side_effect=commands.get):
             return observer.inspect_sessions(**self.args, previous=previous)
 
     def test_nearest_harness_non_herdr_mixed_and_shared_servers(self):
@@ -86,6 +88,68 @@ class SessionInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'another device'):
             self.inspect({}, previous={**old, 'device_id': 'other'})
 
+    def test_worker_daemon_owns_shared_servers_without_claiming_its_clients(self):
+        # A shared host can itself be descended from a TUI. Never walk through it.
+        table = {10: (1, 'a', 'omp'), 11: (10, 'b', 'omp'), 12: (11, 'c', 'omp'),
+                 13: (11, 'd', 'Python'), 14: (11, 'e', 'helper'), 15: (14, 'f', 'maven'),
+                 16: (1, 'g', 'omp'), 17: (1, 'h', 'omp')}
+        commands = {10: dict(uid=os.getuid(), cmdline='/opt/foo bar/omp --prompt see /bin/omp __omp_worker_daemon'),
+                    11: dict(uid=os.getuid(), cmdline='/usr/bin/omp __omp_worker_daemon --foreground'),
+                    12: dict(uid=os.getuid(), argv=['omp', '__omp_worker_js_eval_process']),
+                    13: self.server(), 15: self.server('/old/venv/bin/maven'),
+                    16: dict(uid=os.getuid(), argv=['omp', '--prompt', '__omp_worker_js_eval_process']),
+                    17: dict(uid=os.getuid(), cmdline='omp __omp_worker_other')}
+        previous = dict(device_id='local', sessions=[dict(pid=11, started='b', harness='omp')])
+        report = self.inspect(table, commands, previous=previous)
+        first, second, host = report['sessions']
+        self.assertEqual([first['pid'], second['pid']], [10, 16])
+        for client in (first, second):
+            self.assertEqual(client['mcp_status'], 'shared_unverified')
+            self.assertEqual(client['shared_mcp_candidates'], [11])
+            self.assertEqual(client['mcp'], [])
+        self.assertEqual((host['pid'], host['started'], host['harness']), (11, 'b', 'mcp'))
+        self.assertEqual(host['activity'], 'shared_omp_host')
+        self.assertEqual([(m['pid'], m['status']) for m in host['mcp']], [(13, 'path_match'), (15, 'path_mismatch')])
+        self.assertNotIn('/restart', ' '.join(host['actions']))
+        self.assertNotIn('/reload', ' '.join(host['actions']))
+        self.assertNotIn('--prompt', json.dumps(report))
+
+    def test_unobserved_workers_never_prove_absence_or_own_mcp(self):
+        table = {20: (1, 'a', 'omp'), 21: (20, 'b', 'Python')}
+        report = self.inspect(table, {20: None, 21: self.server()})
+        self.assertIn('20', report['issues'][0])
+        self.assertEqual(report['sessions'][0]['activity'], 'unattributed')
+        self.assertFalse(report['complete'])
+        daemon = dict(uid=os.getuid(), argv=['/bin/omp', '__omp_worker_daemon'])
+        self.assertTrue(self.inspect({20: table[20]}, {20: daemon})['complete'])
+
+    def test_antigravity_child_matches_only_within_live_terminal_tree(self):
+        start, later = 'Wed Dec 23 23:55:39 2026', 'Thu Dec 24 00:01:01 2026'
+        table = {10: (1, start, 'zsh'), 11: (10, start, 'agy'), 12: (11, later, 'sh'),
+                 13: (12, later, 'tool'), 14: (11, later, 'maven')}
+        terminal = dict(address='t8', pid=10, state='live', created_ms=2, status=dict(app='antigravity', state='working'),
+                        foreground=dict(pid=13, name='tool'))
+        @contextmanager
+        def core(expected):
+            yield lambda method: {'terminals': [terminal]}
+        with patch.object(observer.subprocess, 'check_output', return_value=b'{"core":{"id":"local-core"}}'), \
+             patch.object(observer.team_launch, '_core', core), \
+             patch.object(observer.fleet_agy_leader, 'proof', side_effect=ValueError), \
+             patch.object(observer, '_default_inspect_process', return_value=self.server()), \
+             patch.object(observer, '_processes', return_value=table):
+            row, = observer.inspect_sessions(**self.args)['sessions']
+            self.assertEqual((row['terminal'], row['harness'], row['pid'], row['activity']), ('t8', 'agy', 11, 'working'))
+            self.assertEqual(row['mcp_status'], 'path_match')
+            for broken in ({12: (99, later, 'sh')}, {12: (13, later, 'sh')},
+                           {11: (10, later, 'agy'), 12: (11, start, 'sh')}, {10: (1, start, 'agy')}):
+                with self.subTest(broken=broken), patch.dict(table, broken):
+                    report = observer.inspect_sessions(**self.args)
+                    held = report['sessions'][0]
+                    self.assertEqual((held['terminal'], held['harness'], held['identity']), ('t8', 'agy', 'unverified'))
+                    self.assertIsNone(held['pid'])
+                    self.assertEqual(held['mcp_status'], 'not_observed')
+                    self.assertFalse(report['complete'])
+
     def test_local_terminal_list_and_optional_proof_never_issue_input(self):
         rows = [dict(address='t5', state='live', created_ms=12, pid=2, foreground=dict(pid=10, name='omp'),
                      status=dict(app='omp', state='idle'), argv=['personal text']),
@@ -102,6 +166,7 @@ class SessionInventoryTests(unittest.TestCase):
 
         with patch.object(observer.subprocess, 'check_output', return_value=b'{"core":{"id":"local-core"}}'), \
              patch.object(observer.team_launch, '_core', core), \
+             patch.object(observer, '_default_inspect_process', return_value=dict(uid=os.getuid(), cmdline='omp')), \
              patch.object(observer.fleet_identity, 'observe', return_value=dict(terminal='t5', pid=10, session_id=SESSION, can_receive=False)), \
              patch.object(observer.fleet_agy_leader, 'proof', side_effect=ValueError), \
              patch.object(observer, '_processes', return_value={10: (2, 'a', 'omp'), 11: (1, 'b', 'agy')}):

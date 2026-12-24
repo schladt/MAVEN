@@ -333,6 +333,34 @@ class HerdrExchange(unittest.TestCase):
 
 
 class Carrier(unittest.TestCase):
+    def test_exec_budget_covers_requested_duration_and_bounded_reply_margin(self):
+        code = '''import json, sys
+for line in sys.stdin.buffer:
+    req = json.loads(line)
+    print(json.dumps(dict(id=req['id'],result=dict(code=0))), flush=True)
+'''
+        with subprocess.Popen([sys.executable, '-IB', '-c', code], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, bufsize=0) as child:
+            try:
+                call = peer_hc._rpc(child, None)
+                for seconds, limit in ((90, 105), (570, 585), (600, 615)):
+                    with self.subTest(seconds=seconds), patch.object(peer_hc, 'time') as clock:
+                        # Advance the clock before writing, without sleeping or sending to a host.
+                        clock.monotonic.side_effect = [0, limit]
+                        with self.assertRaises(TimeoutError):
+                            call('machine.exec', timeout=seconds)
+                        clock.monotonic.side_effect = [0] + [limit - 1] * 10
+                        self.assertEqual(call('machine.exec', timeout=seconds), {'code': 0})
+                for timeout in (0, 601, True, '570'):
+                    with self.assertRaises(ValueError):
+                        call('machine.exec', timeout=timeout)
+                with patch.object(peer_hc, 'time') as clock:
+                    clock.monotonic.side_effect = [0, 10]
+                    with self.assertRaises(TimeoutError):
+                        call('machine.list')
+            finally:
+                child.kill()
+
     def test_large_frame_roundtrip_on_bounded_process_pipes(self):
         code = '''import json, sys
 for line in sys.stdin.buffer:

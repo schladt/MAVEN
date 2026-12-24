@@ -1,5 +1,6 @@
 """Observe this user's local harnesses before/after rollout. Never send terminal input."""
 import argparse
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,54 @@ _HARNESSES = ('omp', 'agy')
 _OBSERVATION_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
-def _terminals():
+def _harness(name):
+    return 'agy' if name == 'antigravity' else name
+
+
+def _omp_worker(pid):
+    """Inspect the subcommand only. A user's prompt may mention another OMP command."""
+    info = _default_inspect_process(pid)
+    if not info or info['uid'] != os.getuid():
+        return 'unknown'
+    argv = info.get('argv')
+    if argv is not None:
+        command = argv[1] if len(argv) > 1 else ''
+    else:
+        # Darwin ps flattens argv. Consume the first launcher, not a later /omp in a prompt.
+        match = re.match(r'(?:/.*?/)?omp(?:\s+(\S+)|$)', info['cmdline'])
+        if not match:
+            return 'unknown'
+        command = match[1] or ''
+    return command if command.startswith('__omp_worker_') else None
+
+
+def _terminal_pid(pid, root, app, processes, workers):
+    """A child shell is not the session. Require an unbroken path back to this terminal."""
+    if pid not in processes:
+        return None
+    if pid not in workers and _harness(processes[pid][2]) == app:
+        return pid
+    seen, matches = set(), []
+    while pid in processes and pid not in seen and pid not in workers:
+        seen.add(pid)
+        parent, birth, name = processes[pid]
+        if _harness(name) == app:
+            matches.append(pid)
+        if pid == root:
+            return matches[0] if len(matches) == 1 else None
+        if parent not in processes:
+            break
+        try:
+            fmt = '%a %b %d %H:%M:%S %Y'
+            if datetime.strptime(processes[parent][1], fmt) > datetime.strptime(birth, fmt):
+                break  # Parent PID was reused.
+        except ValueError:
+            break
+        pid = parent
+    return None
+
+
+def _terminals(processes, workers):
     # `hc connect` alone can start a stopped core. Check first, then pin the connection.
     status = subprocess.check_output(['hc', 'server', 'status', '--json'], timeout=5, stderr=subprocess.DEVNULL)
     core = json.loads(status)['core']['id']
@@ -25,13 +73,20 @@ def _terminals():
             if row['state'] != 'live' or not re.fullmatch(r't[0-9a-z]+', address):
                 continue  # Remote PIDs belong to a different host's inventory.
             fg, status = row.get('foreground') or {}, row.get('status') or {}
-            pid = fg.get('pid') or row.get('pid')
-            app = fg.get('name') if fg.get('name') in _HARNESSES else status.get('app')
+            foreground = fg.get('pid') or row.get('pid')
+            app = _harness(fg.get('name'))
             if app not in _HARNESSES:
+                app = _harness(status.get('app'))
+            if app not in _HARNESSES or (foreground in workers and workers[foreground] != 'unknown'):
                 continue
+            pid = _terminal_pid(foreground, row.get('pid'), app, processes, workers)
             activity = status.get('state')
             if status.get('kind') in ('question', 'permission'):
                 activity = 'blocked'
+            if pid is None:
+                yield dict(terminal=address, created_ms=row['created_ms'], harness=app, pid=None,
+                           foreground_pid=foreground, activity=activity or 'unknown', identity='unverified')
+                continue
             session = None
             try:
                 proof = (fleet_identity.observe(pid) if app == 'omp'
@@ -48,13 +103,13 @@ def _terminals():
 
 def _processes():
     # Don't collect every other application's arguments. Only inspect candidate launchers below.
-    columns = [flag for name in ('pid', 'ppid', 'state', 'lstart', 'comm') for flag in ('-o', name + '=')]
+    columns = [flag for name in ('pid', 'ppid', 'uid', 'state', 'lstart', 'comm') for flag in ('-o', name + '=')]
     output = subprocess.check_output(['ps', '-ww', '-U', str(os.getuid()), *columns], timeout=5,
                                      env={'PATH': os.defpath, 'LC_ALL': 'C'}, stderr=subprocess.DEVNULL)
     processes = {}
     for line in os.fsdecode(output).splitlines():
-        pid, parent, state, *rest = line.split(None, 8)
-        if state.startswith('Z'):
+        pid, parent, uid, state, *rest = line.split(None, 9)
+        if int(uid) != os.getuid() or state.startswith('Z'):
             continue
         *birth, command = rest
         processes[int(pid)] = (int(parent), ' '.join(birth), Path(command).name)
@@ -108,8 +163,13 @@ def _owner(pid, processes, sessions):
 def _instructions(row):
     app, activity = row['harness'], row['activity']
     if app == 'mcp':
+        if activity == 'shared_omp_host':
+            return ['Shared OMP MCP host, not an interactive session. Identify its clients and wait until all are idle.',
+                    'Reconnect stale enabled maven from a confirmed OMP client, then verify each client separately.']
         return ['Identify every client of this shared or detached MCP. Wait until all are idle.',
                 'For enabled maven: OMP /mcp reconnect maven; AGY /mcp → maven → Restart. Reverify each client.']
+    if row.get('identity') == 'unverified':
+        return ['Confirm the harness and saved session in the original terminal before refreshing. Recheck when the foreground tool exits.']
     session = row.get('session_id')
     actions = []
     if activity == 'dead_or_replaced':
@@ -142,25 +202,37 @@ def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: d
         raise ValueError('Previous inventory belongs to another device.')
     issues, rows = [], []
     try:
-        rows.extend(_terminals())
-    except _OBSERVATION_ERRORS:
-        issues.append('Herdr inventory unavailable; check hc server status and inspect local terminals manually.')
-    try:
         processes = _processes()
     except _OBSERVATION_ERRORS:
         processes = {}
         issues.append('Process inventory unavailable; inspect local OMP, AGY and MAVEN MCP processes manually.')
+    workers = {}
     sessions = {}
+    for pid, (_, birth, name) in processes.items():
+        if name != 'omp':
+            continue
+        worker = _omp_worker(pid)
+        if worker:
+            workers[pid] = worker
+            if worker == '__omp_worker_daemon':
+                # Stop ownership traversal here even if a TUI launched the shared daemon.
+                sessions[pid] = dict(pid=pid, harness='mcp', activity='shared_omp_host', started=birth, mcp=[])
+            elif worker == 'unknown':
+                issues.append(f'Cannot distinguish OMP session from helper PID {pid}; inspect locally.')
+                sessions[pid] = None
+    try:
+        rows.extend(_terminals(processes, workers))
+    except _OBSERVATION_ERRORS:
+        issues.append('Herdr inventory unavailable; check hc server status and inspect local terminals manually.')
     for row in rows:
         pid = row['pid']
-        # A shared foreground PID does not identify which client owns an MCP.
-        sessions[pid] = None if pid in sessions else row
-        row['started'] = processes[pid][1] if pid in processes else None
         row['mcp'] = []
-        if processes and pid not in processes:
-            row['activity'] = 'dead_or_replaced'
+        if pid is not None:
+            # A shared foreground PID does not identify which client owns an MCP.
+            sessions[pid] = None if pid in sessions else row
+            row['started'] = processes[pid][1]
     for pid, (_, birth, name) in processes.items():
-        if name in _HARNESSES and pid not in sessions:
+        if name in _HARNESSES and pid not in sessions and pid not in workers:
             sessions[pid] = dict(pid=pid, harness=name, activity='unknown', started=birth, mcp=[])
             rows.append(sessions[pid])
     for pid, (_, birth, name) in processes.items():
@@ -178,9 +250,15 @@ def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: d
             rows.append(dict(pid=pid, harness='mcp', started=birth, activity='unattributed', mcp=[server]))
         else:
             owner['mcp'].append(server)
+    shared = [sessions[pid] for pid, kind in workers.items()
+              if kind == '__omp_worker_daemon' and sessions[pid]['mcp']]
+    rows.extend(shared)
     if previous is not None:
         live = {_key(row) for row in rows}
         for old in previous['sessions']:
+            # A pre-fix snapshot could list the same still-running worker as a TUI.
+            if old['pid'] in workers and old.get('started') == processes[old['pid']][1]:
+                continue
             if old['harness'] in _HARNESSES and _key(old) not in live:
                 old_id = old.get('session_id')
                 rows.append(dict(harness=old['harness'], pid=old['pid'], terminal=old.get('terminal'),
@@ -192,6 +270,9 @@ def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: d
         row.update(status='manual_reload_required', loaded_components='unverified', actions=_instructions(row))
         states = {server['status'] for server in row['mcp']}
         row['mcp_status'] = ('not_observed' if not states else next(iter(states)) if len(states) == 1 else 'mixed')
+        if shared and row['harness'] == 'omp' and not states and row['activity'] != 'dead_or_replaced':
+            row['mcp_status'] = 'shared_unverified'
+            row['shared_mcp_candidates'] = [host['pid'] for host in shared]
     return dict(device_id=device_id, expected_launcher=str(maven_bin), sessions=rows, issues=issues,
                 complete=not rows and not issues)
 
