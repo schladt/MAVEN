@@ -4,7 +4,7 @@ For ordinary work, follow **Every turn** in the [installed MAVEN skill](../maven
 
 ## Prompt controls
 
-Append a separate token at the end of the request, even after a line break:
+Append a separate token at the end of the request, even after a line break. **AGY requires this suffix**; OMP also accepts these commands at the start of a prompt.
 
 - `Explain the tradeoffs /chat-only` uses only the current conversation. No tools, actions, memory lookup or save.
 - `Plan the cache migration /plan-only` returns the Markdown plan in chat. The native hook creates one new `plan-<turn-id>.md` in the working directory (AGY uses conversation artifacts if there is no workspace). The plan is not executed. Existing files are never replaced.

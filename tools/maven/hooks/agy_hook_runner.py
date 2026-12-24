@@ -10,8 +10,7 @@ Security & proof invariants:
   `policy_digest`, `loaded_ids`, `row_numbers`) in hook state — never caches rendered bodies.
 - Validates `transcriptPath` via `adapters.validate_transcript_path(..., 'agy')` to
   deny untrusted symlinks and arbitrary non-transcript paths.
-- Emits strict protojson responses only (`injectSteps`, `terminationBehavior`, `{}` or
-  `{"decision": "allow"}` on `Stop`).
+- Denies tools on restricted turns. Only the initial Stop may request a plan failure notice.
 - Marks memory `loaded` and issues `discussion.received` receipt ONLY once native
   transcript evidence proves the injected delivery marker appeared in the trajectory
   at the same projection epoch/policy; never issues a receipt on preparation.
@@ -174,23 +173,34 @@ def _save_plan(payload: dict[str, Any]) -> None:
     base = Path(payload.get('cwd') or payload.get('artifactDirectoryPath') or '')
     if not base.is_absolute() or '..' in base.parts:
         raise ValueError('No project or artifact directory')
-    raw = adapters._read_validated_transcript(payload.get('transcriptPath'), 'agy')
-    answer = ''
-    for index, line in enumerate(reversed(raw.splitlines())):
+    source = payload.get('transcriptPath')
+    raw = adapters._read_validated_transcript(source, 'agy')
+    read_text = adapters._agy_text_reader(source)
+    answer = None
+    end = len(raw)
+    while end:
+        start = raw.rfind(b'\n', 0, end - 1) + 1
+        line = raw[start:end]
+        end = start
         if not line.strip():
             continue
         row = json.loads(line)
-        kind = str(row.get('type') or row.get('stepType') or row.get('role')).lower()
-        if kind in ('planner_response', 'assistant', 'model', 'agent') and not answer:
-            answer, _ = adapters._extract_text_blocks(row.get('content') or row.get('text') or row.get('response'))
-        if kind not in ('user_input', 'user', 'owner', 'usermessage'):
-            continue
-        request, _ = adapters._extract_text_blocks(row.get('userMessage') or row.get('content') or row.get('text'))
-        if request.startswith('<USER_REQUEST>'):
-            request = request.removeprefix('<USER_REQUEST>').rpartition('</USER_REQUEST>')[0]
-        if not answer.strip() or request.strip() != payload['lastUserInput'].strip():
+        if not isinstance(row, dict):
             break
-        step = row.get('step_index', row.get('stepIdx', row.get('id', raw.count(b'\n') - index)))
+        kind = adapters._agy_kind(row)
+        if kind in adapters._AGY_ANSWERS and answer is None:
+            # Never substitute an earlier draft for an incomplete final response.
+            visible = read_text(row)
+            if not visible or not visible[0].strip():
+                break
+            answer = visible[0]
+        if kind not in adapters._AGY_USERS:
+            continue
+        visible = read_text(row)
+        if not answer or not visible or visible[0].strip() != payload['lastUserInput'].strip():
+            break
+        request = visible[0]
+        step = adapters._agy_step_id(row) or start
         key = adapters.sha256_text(json.dumps([payload['conversationId'], step, request]))[:12]
         path = base / f'plan-{key}.md'
         with open(path, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
@@ -211,8 +221,11 @@ def _restricted_event(payload: dict[str, Any], mode: str) -> dict[str, Any]:
                      'Do not write a file yourself or claim it was saved.')
         return {'injectSteps': [{'systemMessage': {'systemMessage': text}}]}
     if event == 'Stop':
+        # A continuation's visible answer may be the failure notice, not a plan.
+        execution = payload.get('executionNum')
         if (mode == 'plan-only' and payload.get('terminationReason') == 'NO_TOOL_CALL'
-                and not payload.get('executionNum') and not payload.get('error')):
+                and type(execution) is int and execution == 0
+                and not payload.get('continuationActive') and not payload.get('error')):
             try:
                 _save_plan(payload)
             except FileExistsError:

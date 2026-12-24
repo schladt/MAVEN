@@ -351,7 +351,8 @@ export default function mavenContinuity(pi) {
       restricted.set(id, mode);
       const policy = `/${mode} for this request only. Conversation only. No tools, actions, delegation or memory operations.` +
         (mode === 'plan-only' ? ' Reply with the Markdown plan itself. The hook saves the final reply as a new project .md; do not write it yourself or claim success.' : '');
-      return {systemPrompt: [...(event.systemPrompt || []), policy]};
+      const system = event.systemPrompt ?? ctx.getSystemPrompt?.();
+      return {systemPrompt: Array.isArray(system) ? [...system, policy] : system ? [system, policy] : [policy]};
     }
     if (event.reason === 'revive') return;
     restricted.delete(id);

@@ -7,7 +7,7 @@ description: Use local project memory on ordinary turns. Handle context, recall,
 
 ## Every turn
 
-**Check the current prompt first.** A final standalone `/chat-only` or `/plan-only` (also accepted first) takes precedence over every workflow below. No tools, execution, delegation, saves or status calls. Answer from the conversation alone. For `/plan-only`, make the answer the Markdown plan; the native hook saves it. Without a native writer, use only a direct create of one new project-appropriate `.md` plan, never shell or overwrite. `/chat-only` wins if combined.
+**Check the current prompt first.** A final standalone `/chat-only` or `/plan-only` (suffix only in AGY; also accepted first in OMP) takes precedence over every workflow below. No tools, execution, delegation, saves or status calls. Answer from the conversation alone. For `/plan-only`, make the answer the Markdown plan; the native hook saves it. Without a native writer, use only a direct create of one new project-appropriate `.md` plan, never shell or overwrite. `/chat-only` wins if combined.
 
 For `/review`, follow `maven-review` and return findings to the requester without edits or memory writes. For `/approver` or a request to an appointed approver, follow `maven-approver`. Only the user can delegate; distinguish delegated decisions from personal approval.
 
