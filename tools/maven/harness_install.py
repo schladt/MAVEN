@@ -38,7 +38,9 @@ from typing import Any
 from uuid import UUID
 
 from maven_resources import resource_path
-from tools.harness import agy_skill_roots, skill_bodies
+from tools.harness import _same_skill_receipt, agy_skill_roots, skill_bodies
+from tools.uninstall import local as installer
+from tools.uninstall.common import read_private
 
 from .hooks import adapters
 
@@ -488,6 +490,8 @@ def _compute_plan_digest(plan: dict[str, Any]) -> str:
             'before_sha256': act['before_sha256'],
             'after_sha256': act['after_sha256'],
         })
+        if act['category'] == 'legacy_skill_removal':
+            canonical_actions[-1]['ownership'] = act.get('ownership')
     payload = {
         'schema': plan.get('schema'),
         'phase': plan.get('phase'),
@@ -638,17 +642,74 @@ def _skill_files(harness: str, bodies: dict[str, bytes], *, workspace: bool = Fa
             yield root / alias / 'SKILL.md', body.replace(header, f'---\nname: {alias}\n'.encode(), 1)
 
 
-def _legacy_skill_files(directory: Path) -> dict[Path, bytes]:
+def _legacy_homes(profile: Path) -> set[Path]:
+    # A custom harness profile can also be referenced by the user's installer.
+    # Do not discard missing or inactive registered receipts as if never installed.
+    homes = set()
+    for base in {profile, Path.home()}:
+        default = base / '.maven'
+        _validate_safe_path(default / installer.MANIFEST)
+        if os.path.lexists(default / installer.MANIFEST):
+            homes.add(default)
+        registry = base / installer.REGISTRY
+        _validate_safe_path(registry)
+        if os.path.lexists(registry):
+            record = read_private(registry)
+            if not isinstance(record, dict) or record.get('schema') != 1 or not isinstance(record.get('homes'), list):
+                raise ValueError(f'Untrusted installer registry: {registry}')
+            homes.update(_abs_path(p, 'installer home') for p in record['homes'])
+    if os.environ.get('MAVEN_HOME'):
+        homes.add(_abs_path(os.environ['MAVEN_HOME'], 'MAVEN_HOME'))
+    return homes
+
+
+def _legacy_ownership(profile: Path, directory: Path, files: dict[Path, bytes]) -> str:
+    """A matching digest is not permission to override a legacy installer claim."""
+    proof = None
+    targets = {str(path) for path in files}
+    for home in _legacy_homes(profile):
+        receipt = home / installer.MANIFEST
+        _validate_safe_path(receipt)
+        prior = read_private(receipt)
+        if (not isinstance(prior, dict) or prior.get('schema') != 1 or prior.get('home') != str(home)
+                or not isinstance(prior.get('owned'), dict) or not isinstance(prior.get('skill_references'), list)
+                or not all(isinstance(key, str) for key in prior['skill_references'])):
+            raise ValueError(f'Untrusted installer ownership: {receipt}')
+        owned, refs = prior['owned'], set(prior['skill_references'])
+        prefix = str(directory) + '/'
+        claims = {key for key in owned.keys() | refs if key.startswith(prefix) or key == str(directory)}
+        if not claims:
+            continue
+        if (proof is not None or prior.get('active', True) is not True or claims != targets
+                or not targets <= refs or not targets <= owned.keys()
+                or not installer._installation_active(home)):
+            raise ValueError(f'Partial, inactive or shared installer ownership; preserved: {directory}')
+        pins = {key: owned[key] for key in targets}
+        for path, body in files.items():
+            actual = installer.inventory(path)
+            if (not _same_skill_receipt(actual, pins[str(path)])
+                    or actual[''].get('sha256') != _sha256_bytes(body)):
+                raise ValueError(f'Legacy skill differs from installer ownership; preserved: {path}')
+        proof = 'manifest:' + _sha256_text(_canonical_json([str(home), pins]))
+    if proof is not None:
+        return proof
+    digest = _sha256_text(''.join(map(_sha256_bytes, files.values())))
+    if digest not in _LEGACY_MAVEN_DIGESTS:
+        raise ValueError(f'Edited or unrecognized legacy skill preserved: {directory}')
+    return 'bundle:' + digest
+
+
+def _legacy_skill_files(profile: Path, directory: Path) -> tuple[dict[Path, bytes], str | None]:
     _validate_safe_path(directory, expect_file=False)
     if not directory.exists():
-        return {}
+        return {}, None
     refs = directory / 'references'
     _validate_safe_path(refs, expect_file=False)
     names = ('addressing', 'project', 'reconcile', 'secrets', 'team', 'update')
     files = [directory / 'SKILL.md', *(refs / f'{name}.md' for name in names)]
     entries = set(directory.iterdir())
     if not entries or (entries == {refs} and not any(refs.iterdir())):
-        return {}  # Empty directories left by a prior activation.
+        return {}, None  # Empty directories left by a prior activation.
     if (entries != {files[0], refs} or not refs.is_dir()
             or set(refs.iterdir()) != set(files[1:])):
         raise ValueError(f'Incomplete or customized legacy skill preserved: {directory}')
@@ -658,9 +719,14 @@ def _legacy_skill_files(directory: Path) -> dict[Path, bytes]:
         if body is None:
             raise ValueError(f'Legacy skill changed during planning: {path}')
         contents[path] = body
-    if _sha256_text(''.join(map(_sha256_bytes, contents.values()))) not in _LEGACY_MAVEN_DIGESTS:
-        raise ValueError(f'Edited or unrecognized legacy skill preserved: {directory}')
-    return contents
+    return contents, _legacy_ownership(profile, directory, contents)
+
+
+def _legacy_directories(profile: Path, harness: str) -> list[Path]:
+    paths = adapters.HARNESS_ADAPTER_PATHS[harness]
+    roots = (agy_skill_roots(profile / paths['mcp'], profile / paths['instructions'])
+             if harness == 'agy' else [profile / paths['skills']])
+    return [root / 'maven' for root in roots]
 
 
 def _plan_skills(actions, base, harness, bodies, phase, project_id=None):
@@ -702,16 +768,15 @@ def _plan_skills(actions, base, harness, bodies, phase, project_id=None):
         return
     if workspace or phase != 'activate':
         return
-    roots = (agy_skill_roots(base / paths['mcp'], base / paths['instructions'])
-             if harness == 'agy' else [base / paths['skills']])
-    for root in roots:
+    for directory in _legacy_directories(base, harness):
         try:
-            old = _legacy_skill_files(root / 'maven')
+            old, proof = _legacy_skill_files(base, directory)
         except (OSError, ValueError) as exc:
-            add(root / 'maven/SKILL.md', None, None, str(exc), retire=True)
+            add(directory / 'SKILL.md', None, None, str(exc), retire=True)
             continue
         for path, before in old.items():
             add(path, before, None, retire=True)
+            actions[-1]['ownership'] = proof
 
 
 def plan_install(
@@ -1341,7 +1406,10 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
         raise ValueError('Plan actions must be a list.')
 
     seen_paths: set[str] = set()
-    retirements: dict[Path, set[Path]] = {}
+    profile = _abs_path(plan['profile_home'], 'profile_home') if plan.get('profile_home') else None
+    legacy_dirs = {directory: harness for harness in SUPPORTED_HARNESSES if profile
+                   for directory in _legacy_directories(profile, harness)}
+    retirements: dict[Path, dict[Path, str]] = {}
     sealed_actions: list[dict[str, Any]] = []
     for raw_act in actions:
         if not isinstance(raw_act, dict):
@@ -1364,11 +1432,13 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
             raise ValueError(f'Cannot enable a conflicting action: {target}')
         if op not in ('create', 'update', 'delete'):
             raise ValueError(f'Enabled action must be create, update, or delete (got {op!r} for {target})')
-        if act.get('category') == 'legacy_skill_removal':
-            if phase != 'activate' or op != 'delete':
+        directory = next((d for d in legacy_dirs if target.is_relative_to(d)), None)
+        if directory or act.get('category') == 'legacy_skill_removal':
+            if (not directory or act.get('category') != 'legacy_skill_removal'
+                    or legacy_dirs[directory] != act.get('harness') or act.get('scope') != 'profile'
+                    or phase != 'activate' or op != 'delete'):
                 raise ValueError(f'Legacy skill removal requires activation and deletion: {target}')
-            directory = target.parent if target.name == 'SKILL.md' else target.parent.parent
-            retirements.setdefault(directory, set()).add(target)
+            retirements.setdefault(directory, {})[target] = act.get('ownership')
         if act.get('category') == 'legacy_double_writer_removal' and phase != 'activate':
             raise ValueError(f'Legacy double-writer removal is blocked in phase={phase!r}: {target}')
 
@@ -1479,10 +1549,13 @@ def validate_and_seal_plan(plan: dict[str, Any], *, check_disk: bool = True) -> 
 
         sealed_actions.append(act)
 
-    if check_disk:
-        for directory, targets in retirements.items():
-            if directory.name != 'maven' or targets != set(_legacy_skill_files(directory)):
-                raise ValueError(f'Cannot partially retire a legacy MAVEN skill: {directory}')
+    # A skipped general disk check must not authorize a partial or downgraded retirement.
+    for directory, targets in retirements.items():
+        files, proof = _legacy_skill_files(profile, directory)
+        if targets.keys() != files.keys():
+            raise ValueError(f'Cannot partially retire a legacy MAVEN skill: {directory}')
+        if any(pin != proof for pin in targets.values()):
+            raise ValueError(f'Legacy skill ownership changed; re-plan before retirement: {directory}')
 
     sealed = dict(plan)
     sealed['actions'] = sealed_actions
@@ -1566,8 +1639,17 @@ def apply_plan(
     _atomic_write_bytes(rb_path, _encode_json(bundle).encode('utf-8'), mode=0o600)
 
     applied: list[str] = []
+    retiring = set()
     for idx, (act, before_raw, before_mode) in enumerate(snapshots):
         target = Path(act['path'])
+        # Recheck the complete tree once, immediately before its first unlink.
+        if act['category'] == 'legacy_skill_removal':
+            directory = target.parent if target.name == 'SKILL.md' else target.parent.parent
+            if directory not in retiring:
+                _, proof = _legacy_skill_files(Path(sealed['profile_home']), directory)
+                if proof != act['ownership']:
+                    raise ValueError(f'Legacy skill ownership changed during apply: {directory}')
+                retiring.add(directory)
         # Final per-file check right before write/delete.
         cur_raw, _ = _read_safe_bytes(target)
         if cur_raw != before_raw:

@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from tools.harness import skill_bodies
@@ -18,6 +19,8 @@ from tools.maven import harness_install as hi
 from tools.maven.hooks import adapters
 from tools.maven.runtime import Runtime
 from tools.maven.store import Store
+from tools.uninstall.common import read_private, save_private
+from tools.uninstall.local import MANIFEST, record_installation
 
 
 def _seed_legacy_profile(profile_home: Path, legacy_home: Path) -> dict[str, Path]:
@@ -131,6 +134,8 @@ class TestHarnessInstallPlanSealApplyRollback(unittest.TestCase):
         self.runtime_root.mkdir(mode=0o700)
         self.profile_home = self.tmp / 'user-home'
         self.profile_home.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, HOME=str(self.tmp)))
+        os.environ.pop('MAVEN_HOME', None)
         self.legacy_home = self.tmp / 'legacy-maven'
         self.legacy_home.mkdir(mode=0o700)
         self.ws_a = self.tmp / 'workspace-alpha'
@@ -225,6 +230,150 @@ class TestHarnessInstallPlanSealApplyRollback(unittest.TestCase):
         self.assertFalse((self.profile_home / '.omp/agent/skills/maven-core/SKILL.md').exists())
         self.assertEqual((legacy / 'references/project.md').read_bytes(), b'My notes\n')
         self.assertTrue((legacy / 'SKILL.md').is_file())
+
+    def _old_bundle(self, root='.omp/agent/skills'):
+        directory = self.profile_home / root / 'maven'
+        (directory / 'references').mkdir(parents=True)
+        old = {directory / 'SKILL.md': b'---\nname: maven\n---\nEarlier release\n'}
+        for name in ('addressing', 'project', 'reconcile', 'secrets', 'team', 'update'):
+            old[directory / f'references/{name}.md'] = f'previous {name}\n'.encode()
+        for path, data in old.items():
+            path.write_bytes(data)
+            path.chmod(0o640)
+        return old
+
+    def _record(self, home, files, refs=None):
+        with patch.object(Path, 'home', return_value=self.profile_home):
+            record_installation(home, self.tmp, files, files if refs is None else refs)
+
+    def _activation(self):
+        return hi.plan_install(runtime_root=self.runtime_root, maven_bin=self.maven_bin,
+                               profile_home=self.profile_home, phase='activate')
+
+    def _allow_bundle(self, old):
+        digest = hi._sha256_text(''.join(map(hi._sha256_bytes, old.values())))
+        return patch.object(hi, '_LEGACY_MAVEN_DIGESTS', {digest})
+
+    def test_unknown_releases_retire_only_under_exact_receipt_and_roll_back(self):
+        old = self._old_bundle() | self._old_bundle('.gemini/skills')
+        self._record(self.legacy_home, old)
+        receipt = self.legacy_home / MANIFEST
+        original = receipt.read_bytes()
+        plan = self._activation()
+        self.assertEqual(plan['conflicts'], [])
+        rb = self.tmp / 'restore.json'
+        hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=rb)
+        self.assertFalse(any(path.exists() for path in old))
+        for name in ('recall', 'approver', 'review'):
+            self.assertIn(f'name: {name}\n', (self.profile_home / '.gemini/config/skills' /
+                                             name / 'SKILL.md').read_text())
+        bundle = json.loads(rb.read_text())
+        hi.apply_rollback(bundle, confirm_digest=bundle['rollback_digest'])
+        self.assertEqual(receipt.read_bytes(), original)
+        for path, data in old.items():
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
+    def test_receiptless_requires_exact_known_bundle_and_all_actions(self):
+        old = self._old_bundle()
+        self.assertTrue(self._activation()['conflicts'])
+        with self._allow_bundle(old):
+            plan = self._activation()
+            deletion = next(a for a in plan['actions'] if a['path'] == str(next(iter(old))))
+            deletion['enabled'] = False
+            with self.assertRaisesRegex(ValueError, 'partially retire'):
+                hi.validate_and_seal_plan(plan)
+            deletion['enabled'] = True
+            deletion['category'] = 'skill'
+            with self.assertRaisesRegex(ValueError, 'Legacy skill removal'):
+                hi.validate_and_seal_plan(plan)
+            plan = self._activation()
+            hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=self.tmp / 'old.json')
+            self.assertFalse(any(path.exists() for path in old))
+
+    def test_known_digest_never_overrides_partial_or_untrusted_owner(self):
+        old = self._old_bundle()
+        home = self.profile_home / '.maven'
+        home.mkdir(mode=0o700)
+        self._record(home, old)
+        receipt = home / MANIFEST
+        manifest = read_private(receipt)
+        first = str(next(iter(old)))
+        with self._allow_bundle(old):
+            for label, changes in (
+                ('reference only', {'owned': {}}),
+                ('missing ref', {'skill_references': [str(p) for p in old if str(p) != first]}),
+                ('partial', {'owned': {first: manifest['owned'][first]}, 'skill_references': [first]}),
+                ('inactive', {'active': False}),
+                ('wrong home', {'home': str(self.tmp)}),
+                ('malformed', {'owned': None}),
+            ):
+                with self.subTest(label=label):
+                    save_private(receipt, manifest | changes)
+                    self.assertIn(first, [a['path'] for a in self._activation()['conflicts']])
+            save_private(receipt, manifest)
+            receipt.chmod(0o644)
+            self.assertIn(first, [a['path'] for a in self._activation()['conflicts']])
+            receipt.chmod(0o600)
+            path = next(iter(old))
+            replacement = self.tmp / 'identical'
+            replacement.write_bytes(old[path])
+            replacement.chmod(0o640)
+            replacement.replace(path)
+            self.assertIn(first, [a['path'] for a in self._activation()['conflicts']])
+
+    def test_registered_user_installation_protects_custom_profile_and_missing_receipt(self):
+        old = self._old_bundle()
+        record_installation(self.legacy_home, self.tmp, old, old)
+        self.assertFalse(self._activation()['conflicts'])
+        receipt = self.legacy_home / MANIFEST
+        receipt.unlink()
+        with self._allow_bundle(old):
+            self.assertIn(str(next(iter(old))), [a['path'] for a in self._activation()['conflicts']])
+
+    def test_shared_claim_after_seal_blocks_apply_even_for_known_digest(self):
+        old = self._old_bundle()
+        self._record(self.legacy_home, old)
+        with self._allow_bundle(old):
+            plan = hi.validate_and_seal_plan(self._activation())
+            other = self.tmp / 'other'
+            other.mkdir(mode=0o700)
+            self._record(other, [], [next(iter(old))])
+            self.assertTrue(self._activation()['conflicts'])
+            rb = self.tmp / 'rollback.json'
+            with self.assertRaisesRegex(ValueError, 'shared'):
+                hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=rb)
+            self.assertFalse(rb.exists())
+            self.assertTrue(all(path.read_bytes() == body for path, body in old.items()))
+
+    def test_removed_claim_cannot_downgrade_to_receiptless_on_reseal(self):
+        old = self._old_bundle()
+        self._record(self.legacy_home, old)
+        with self._allow_bundle(old):
+            plan = self._activation()
+            receipt = self.legacy_home / MANIFEST
+            save_private(receipt, read_private(receipt) | {'owned': {}, 'skill_references': []})
+            for check_disk in (False, True):
+                with self.assertRaisesRegex(ValueError, 'ownership changed'):
+                    hi.validate_and_seal_plan(plan, check_disk=check_disk)
+
+    def test_ownership_rechecked_after_rollback_snapshot_before_unlink(self):
+        old = self._old_bundle()
+        self._record(self.legacy_home, old)
+        plan = self._activation()
+        original_write = hi._atomic_write_bytes
+        rb = self.tmp / 'snapshot.json'
+
+        def write(path, data, **kw):
+            result = original_write(path, data, **kw)
+            if path == rb:
+                next(iter(old)).chmod(0o600)
+            return result
+
+        with patch.object(hi, '_atomic_write_bytes', write):
+            with self.assertRaisesRegex(ValueError, 'differs from installer ownership'):
+                hi.apply_plan(plan, confirm_digest=plan['plan_digest'], rollback_path=rb)
+        self.assertTrue(all(path.read_bytes() == body for path, body in old.items()))
 
     def test_stage_preserves_legacy_and_fleet_while_scoping_per_project_mcp(self) -> None:
         # Planning is strictly read-only.
