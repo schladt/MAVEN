@@ -15,7 +15,8 @@ from uuid import uuid4
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from tools.maven import agent, continuity, service
+from tests.maven_nexus import activate_nexus
+from tools.maven import agent, continuity, secrets, service
 from tools.maven.runtime import Runtime
 from tools.maven.store import Store
 
@@ -33,7 +34,7 @@ def _bind_workspace(rt: Runtime, project_id: str, ws_id: str, ws_dir: Path) -> N
 
 class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self.svc_dir = Path(tempfile.mkdtemp(prefix='mv-mcp-'))
+        self.svc_dir = Path(tempfile.mkdtemp(prefix='mv-mcp-')).resolve()
         os.chmod(self.svc_dir, 0o700)
         self.work_base = Path(tempfile.mkdtemp(prefix='mv-ws-')).resolve()
         os.chmod(self.work_base, 0o700)
@@ -141,6 +142,9 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scope['project_id'], self.pid_a)
             self.assertEqual(scope['scope'], 'project_only')
             self.assertTrue(scope['workspace_bound'])
+            self.assertEqual(await self._call(client, 'maven_secret_consumers'), {'consumers': []})
+            denied = await client.call_tool('maven_use_secret', {'consumer': 'unapproved'})
+            self.assertTrue(denied.is_error)
 
             saved = await self._call(client, 'maven_save_task', {
                 'id': 'task-a1',
@@ -193,12 +197,66 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             })
             self.assertTrue(cross.is_error)
 
+    async def test_nexus_portfolio_reads_and_loss_of_binding(self) -> None:
+        workspace = self.work_base / 'control'
+        nexus, binding = activate_nexus(self.svc_dir, workspace)
+        with closing(Store(self.svc_dir)) as st:
+            old = st.put(self.pid_b, 'knowledge', 'terms', {'title': 'Pricing', 'body': 'prior terms'},
+                         expected=None, request_id='prior')
+            st.put(self.pid_b, 'knowledge', 'terms', {'title': 'Pricing', 'body': 'private renewal terms',
+                   'classification': 'sensitive'}, expected=old['revision'], request_id='now')
+            st.put(self.pid_folderless, 'task', 'renew', {'title': 'Review renewal', 'state': 'open'},
+                   expected=None, request_id='renew')
+            st.put(self.pid_a, 'knowledge', 'closed', {'title': 'Renewal', 'body': 'withdrawn'},
+                   expected=None, request_id='closed')
+            st.restrict('project', self.pid_a, destinations=['model'])
+            secrets.handle(st, 'secret.1password.register', dict(project_id=self.pid_b, secret_id='billing',
+                reference='op://Automation/Billing/password', authorized_consumers=['billing-check']))
+
+        async with self._connect_mcp(nexus, cwd=workspace) as client:
+            scope = await self._call(client, 'maven_project_scope')
+            self.assertEqual(scope['scope'], 'nexus')
+            self.assertEqual({r['project_id'] for r in scope['projects']}, {nexus, self.pid_b, self.pid_folderless})
+            first = await self._call(client, 'maven_search', {'query': 'renewal', 'limit': 1})
+            second = await self._call(client, 'maven_search', {'query': 'renewal', 'offset': first['next_offset']})
+            self.assertEqual({r['id'] for r in first['items'] + second['items']}, {'terms', 'renew'})
+            target = {'project_id': self.pid_b}
+            hits = await self._call(client, 'maven_search', dict(target, query='renewal'))
+            self.assertEqual([r['data']['body'] for r in hits['items']], ['private renewal terms'])
+            history = await self._call(client, 'maven_records', dict(target, kind='knowledge', record_id='terms', history=True))
+            self.assertEqual([r['data']['body'] for r in history['items']], ['prior terms', 'private renewal terms'])
+            tasks = await self._call(client, 'maven_tasks', {'project_id': self.pid_folderless})
+            self.assertEqual([r['id'] for r in tasks['items']], ['renew'])
+            self.assertEqual((await self._call(client, 'maven_tasks'))['items'], [])
+            turns = await self._call(client, 'maven_records', dict(target, kind='turn'))
+            self.assertIn('isolate beta metrics', turns['items'][0]['data']['content'])
+            recall = await self._call(client, 'maven_recall', dict(target, command='/recall metrics'))
+            self.assertEqual(recall['source_project_id'], self.pid_b)
+            self.assertIn('isolate beta metrics', recall['rendered_context'])
+            self.assertEqual((await self._call(client, 'maven_continuity_status', target))['project_id'], self.pid_b)
+            inventory = await self._call(client, 'maven_secret_inventory', target)
+            self.assertEqual(inventory['items'][0]['secret_id'], 'billing')
+            self.assertNotIn('op://', json.dumps(inventory))
+            self.assertTrue((await client.call_tool('maven_records', dict(target, kind='secret_entry'))).is_error)
+            self.assertTrue((await client.call_tool('maven_tasks', {'project_id': self.pid_a})).is_error)
+            self.assertEqual(await self._call(client, 'maven_secret_consumers', target), {'consumers': []})
+            with closing(Store(self.svc_dir)) as st:
+                st.put(nexus, 'workspace', binding['id'], dict(binding['data'], detached=True),
+                       expected=binding['revision'], request_id='detach')
+            for tool, args in [('maven_project_scope', {}), ('maven_search', {'query': 'renewal'}),
+                               ('maven_tasks', target), ('maven_recall', target), ('maven_secret_consumers', target)]:
+                self.assertTrue((await client.call_tool(tool, args)).is_error, tool)
+
     async def test_per_project_isolation_and_folderless_project_support(self) -> None:
         # Project B in ws_b sees ONLY Beta records and turns.
         async with self._connect_mcp(self.pid_b, cwd=self.ws_b) as client_b:
             scope_b = await self._call(client_b, 'maven_project_scope')
             self.assertEqual(scope_b['project_id'], self.pid_b)
             self.assertTrue(scope_b['workspace_bound'])
+            for tool in ('maven_tasks', 'maven_recall', 'maven_secret_consumers', 'maven_continuity_status'):
+                self.assertTrue((await client_b.call_tool(tool, {'project_id': self.pid_a})).is_error, tool)
+            self.assertTrue((await client_b.call_tool('maven_search', {'query': 'WAL', 'project_id': self.pid_a})).is_error)
+            self.assertNotIn('maven_records', {t.name for t in (await client_b.list_tools()).tools})
             recalled_b = await self._call(client_b, 'maven_recall', {
                 'command': '/recall',
                 'current_tokens': 1000,
@@ -211,8 +269,12 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             scope_fl = await self._call(client_fl, 'maven_project_scope')
             self.assertEqual(scope_fl['project_id'], self.pid_folderless)
             self.assertFalse(scope_fl['workspace_bound'])
+            self.assertTrue((await client_fl.call_tool('maven_secret_consumers', {})).is_error)
 
     def test_cross_project_workspace_and_env_mismatch_refused_at_startup(self) -> None:
+        with self.assertRaisesRegex(ValueError, 'Nexus authority'):
+            self.rt.dispatch('project.save', dict(project_id=str(uuid4()), request_id='spoof',
+                                                   data={'title': 'Nexus', 'is_nexus': True}))
         orig_cwd = os.getcwd()
         try:
             # Launching Project A's MCP server while cwd is inside Project B's bound workspace MUST fail!

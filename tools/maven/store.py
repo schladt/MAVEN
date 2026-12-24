@@ -211,6 +211,9 @@ class Store(peer_policy.Policy, peer_bytes.Bindings):
         return rev.public(heads[0]) if heads else None
 
     def list(self, project_id=None, kind=None):
+        return list(self.iter_list(project_id, kind))
+
+    def iter_list(self, project_id=None, kind=None):
         clauses, values = ['visible=1'], []
         for column, value in (('project_id', project_id), ('kind', kind)):
             if value is not None:
@@ -218,7 +221,8 @@ class Store(peer_policy.Policy, peer_bytes.Bindings):
                 values.append(rev.identifier(value))
         rows = self.db.execute('SELECT body FROM hm_revisions WHERE ' + ' AND '.join(clauses) +
                                ' GROUP BY doc HAVING count(*)=1 ORDER BY project_id,kind,id', values)
-        return [rev.public(json.loads(row[0])) for row in rows]
+        for row in rows:
+            yield rev.public(json.loads(row[0]))
 
     def history(self, project_id, kind, record_id):
         return [json.loads(row[0]) for row in self.db.execute(
@@ -390,16 +394,29 @@ class Store(peer_policy.Policy, peer_bytes.Bindings):
                 self._index(row[0])
 
     def search(self, query, project_id=None, limit=50):
-        if not isinstance(query, str) or len(query) > 2048 or type(limit) is not int or not 1 <= limit <= 1000:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError('Provide a bounded search query and result limit')
+        return list(self.iter_search(query, project_id, limit=limit))
+
+    def iter_search(self, query, project_id=None, *, kinds=None, limit=-1):
+        """Stream ranked hits so a disclosure filter can precede the caller's page limit."""
+        if not isinstance(query, str) or len(query) > 2048:
             raise ValueError('Provide a bounded search query and result limit')
         words = re.findall(r'[^\W_]+', query)
         if not words:
-            return []
-        expression = ' AND '.join('"' + word + '"' for word in words)
-        rows = self.db.execute('''SELECT r.body FROM hm_search s JOIN hm_revisions r ON s.rowid=r.seq
-            WHERE hm_search MATCH ? AND r.visible=1 AND (? IS NULL OR r.project_id=?)
-            ORDER BY rank,r.revision LIMIT ?''', (expression, project_id, project_id, limit))
-        return [rev.public(json.loads(row[0])) for row in rows]
+            return
+        params = [' AND '.join('"' + word + '"' for word in words)]
+        sql = '''SELECT r.body FROM hm_search s JOIN hm_revisions r ON s.rowid=r.seq
+                 WHERE hm_search MATCH ? AND r.visible=1'''
+        if project_id is not None:
+            sql += ' AND r.project_id=?'
+            params.append(project_id)
+        if kinds is not None:
+            sql += ' AND r.kind IN (SELECT value FROM json_each(?))'
+            params.append(json.dumps(kinds))
+        params.append(limit)
+        for row in self.db.execute(sql + ' ORDER BY rank,r.revision LIMIT ?', params):
+            yield rev.public(json.loads(row[0]))
 
     def export_records(self, destination='backup'):
         with self.transaction():

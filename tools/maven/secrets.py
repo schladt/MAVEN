@@ -539,7 +539,7 @@ class LinuxSecretServiceOSStore:
 
     backend_name = "linux_secret_service"
 
-    def __init__(self, device_id: str, *, binary: str = "secret-tool"):
+    def __init__(self, device_id: str, *, binary: str = "/usr/bin/secret-tool"):
         self.device_id = device_id
         self.service = f"maven:{device_id}"
         self.binary = binary
@@ -687,14 +687,25 @@ def _get_os_store(store: Any) -> Any:
 # 1Password CLI driver (fixed argv, shell=False, zero auto-auth)
 # ---------------------------------------------------------------------------
 
+def _op_cli(service_token: str | None) -> tuple[str, dict[str, str]]:
+    import shutil
+
+    # The calling agent's PATH, OP_SESSION_*, Connect configuration and desktop
+    # authentication must never select a different credential source.
+    path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" if sys.platform == "darwin" else "/usr/bin:/usr/local/bin:/bin"
+    op_bin = shutil.which("op", path=path) if service_token else shutil.which("op")
+    if not op_bin:
+        raise ValueError("1password_provider_unavailable: install the 1Password CLI")
+    env = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR") if k in os.environ}
+    env["PATH"] = path
+    if service_token:
+        env.update(OP_SERVICE_ACCOUNT_TOKEN=service_token, OP_BIOMETRIC_UNLOCK_ENABLED="false")
+    return op_bin, env
+
+
 def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
     """Invoke the 1Password CLI without shell or auto-auth."""
-    import shutil
     import subprocess
-
-    op_bin = shutil.which("op")
-    if not op_bin:
-        raise ValueError("1password_provider_unavailable: 1Password CLI ('op') is not installed or not on PATH")
 
     access_mode = request["access_mode"]
     ref = request["reference"]
@@ -702,19 +713,10 @@ def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
     item = request["item"]
     service_token = request.get("service_account_token")
 
-    # Minimal child environment; never inherit unrelated credentials or auto-signin.
-    env: dict[str, str] = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-    for passthrough in ("HOME", "USER", "TMPDIR"):
-        if passthrough in os.environ:
-            env[passthrough] = os.environ[passthrough]
-
-    if access_mode == "service_account_unattended":
-        if not service_token:
-            raise ValueError("1password_service_token_missing: local OS service-account token is required")
-        env["OP_SERVICE_ACCOUNT_TOKEN"] = service_token
-    else:
-        # Interactive desktop mode must never use a service account token.
-        env.pop("OP_SERVICE_ACCOUNT_TOKEN", None)
+    unattended = access_mode == "service_account_unattended"
+    if unattended and not service_token:
+        raise ValueError("1password_service_token_missing: local OS service-account token is required")
+    op_bin, env = _op_cli(service_token if unattended else None)
 
     # Fetch item metadata first to verify version when required.
     reported_version: str | None = None
@@ -730,7 +732,7 @@ def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
         )
         if meta_res.returncode != 0:
             err = meta_res.stderr.decode("utf-8", errors="ignore").lower()
-            if "lock" in err or "not signed in" in err or "biometric" in err:
+            if not unattended and ("lock" in err or "not signed in" in err or "biometric" in err):
                 raise ValueError("1password_desktop_locked: 1Password is locked or requires interactive unlock")
             if "not found" in err or "doesn't exist" in err:
                 raise ValueError("1password_reference_not_found: referenced item not found")
@@ -753,7 +755,7 @@ def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
     )
     if read_res.returncode != 0:
         err = read_res.stderr.decode("utf-8", errors="ignore").lower()
-        if "lock" in err or "not signed in" in err or "biometric" in err:
+        if not unattended and ("lock" in err or "not signed in" in err or "biometric" in err):
             raise ValueError("1password_desktop_locked: 1Password is locked; unlock interactively to proceed")
         if "not found" in err or "isn't an item" in err:
             raise ValueError("1password_reference_not_found: referenced secret not found or revoked")
@@ -779,7 +781,7 @@ def _resolve_via_1password(store: Any, entry: dict[str, Any], *, unattended: boo
             )
         cfg = _get_local_config(store)
         allowed_vaults = cfg.get("1password_allowed_vaults") or []
-        if allowed_vaults and vault not in allowed_vaults:
+        if vault not in allowed_vaults:
             raise ValueError(
                 f"1password_vault_not_allowed: vault {vault!r} is not in local allowed service-account vaults"
             )

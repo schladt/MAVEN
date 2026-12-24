@@ -488,6 +488,13 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
         secrets.register_1password_driver(self.peer_a.root, fake_sa_driver)
         secrets.register_1password_driver(self.peer_b.root, fake_sa_driver)
 
+        with self.assertRaisesRegex(ValueError, "1password_vault_not_allowed"):
+            secrets.handle(self.peer_a, "secret.resolve", {
+                "project_id": "proj-1", "secret_id": "unattended-sync", "consumer_id": "cron-job", "unattended": True,
+            })
+        for peer in (self.peer_a, self.peer_b):
+            secrets.handle(peer, "secret.config.set", {"1password_allowed_vaults": ["AutomationVault"]})
+
         # Missing local service token fails cleanly
         with self.assertRaisesRegex(ValueError, "1password_service_token_missing"):
             secrets.handle(self.peer_a, "secret.resolve", {
@@ -554,6 +561,7 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
             self.assertEqual(args[0], ["/usr/local/bin/op", "read", "--no-newline", "op://AutoVault/Item/field"])
             self.assertNotIn("shell", kwargs)
             self.assertEqual(kwargs["env"]["OP_SERVICE_ACCOUNT_TOKEN"], "tok-env-only")
+            self.assertEqual(kwargs["env"]["OP_BIOMETRIC_UNLOCK_ENABLED"], "false")
 
     def test_handle_contract_json_safety_and_reopen_persistence(self) -> None:
         prof = Path(self._tmp.name) / "reopen_secrets"

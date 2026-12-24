@@ -181,6 +181,8 @@ def _save(store, kind, args, owner):
         raise ValueError('Open or create the project first.')
     if not isinstance(args.get('data'), dict):
         raise ValueError('Supply a data object with the changed fields.')
+    if kind == 'project' and args['data'].keys() & {'is_nexus', 'legacy_is_nexus', '_legacy'}:
+        raise ValueError('Project edits cannot assign Nexus authority or import provenance.')
     current = store.get(p, kind, key)
     expected = args.get('expected')
     if expected != (current and current['revision']):
