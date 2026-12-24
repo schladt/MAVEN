@@ -2,11 +2,28 @@
 
 Only an explicit request to update installed MAVEN software starts or resumes this operation. “Update this brief” is a local memory edit. Editing a checkout does not authorize installation, service changes, grants or deployment.
 
+## Roll out MAVEN
+
+“Roll out” means the paired release on all connected machines **and** validation in every open harness. Use the owner’s private coordinator, not the disposable Machine Center lab operation. If unavailable, report the missing operator tooling; do not substitute a single-device install.
+
+1. **Gate first.** From `MAVEN-private` run `python -B -m maven_nexus.rollout gate --repos ABS_PARENT` against the canonical sibling `MAVEN` and `MAVEN-private` checkouts. Both must be on `main`, clean (index, worktree, untracked files and submodules), with no unfinished Git operation and HEAD equal to a fresh `git ls-remote` of `origin`’s `refs/heads/main`. On any failure stop: `Rollout halted: not all code in MAVEN and MAVEN-private is committed and pushed.` Include the repository and reason. Never commit, push, pull or reset for the user. Recheck both before resuming.
+2. **Stage all connected targets.** Follow “Roll out MAVEN” in the private README. Pin both commits, wheel digests, dependencies, canary, enrolled device/core identities and absolute paths. Compare enrolled and connected machines; report offline, unmatched or missing inputs. A connection is not permission to distribute private software. Supply the reviewed artifacts on each authorized host. Run `python -B -m maven_nexus.rollout stage --repos ABS_PARENT --plan ABS_JSON`. Resolve any connected host failure before activating.
+3. **Apply reviewed instructions.** Include required skill bundles, harness phases and manual steps from the covered commits in the versioned plan. Stop on missing, unknown or unresolved instructions. Never execute commit prose. Review stage digests and harness previews; preserve existing approvals, settings and rollback material. Use the same command with `apply` instead of `stage`. Verify the canary first, then each host in turn. Stop on host failure or changed source pins. Inspect prior results before retrying an interrupted step.
+4. **Refresh each session** as below, including local sessions outside Herdr, shared clients, live descendants and the coordinating session last. Preserve intentionally disabled integrations. Do not send keys or `hc send` as a substitute for a native control. When there is no safe external control, give the user the manual steps.
+5. **Report exceptions** by machine, terminal, session or PID, reason and next action. Never interrupt work, dismiss a prompt, discard a draft or target a replacement process. For a closed session confirm the saved identity before resuming; for an unreachable host recheck the gate and authority when it returns.
+6. **Verify again** with `verify` instead of `stage`. Reconcile machines and sessions opened or closed during rollout. Check artifact digests, daemon device and fresh instance, and each running MCP’s physical launcher and profile. A path match cannot prove the loaded skills, hooks, plugins or MCP code. Verify those in the actual session. Report machine health separately from outstanding reloads; missing evidence is `unverified`, not success.
+
+For a local read-only recheck use the installed release interpreter: `python -m tools.maven.rollout_sessions --device-id DEVICE_UUID --root ABS --maven-bin PHYSICAL_MAVEN` (optionally `--previous PRIOR_JSON` from the same device). It reports manual actions, not an automatic restart. Keep reports private. The command exits nonzero for incomplete coverage or unresolved sessions.
+
 ## Reconnect without changing a binding
 
 Use the intended enrolled workspace and its own project MCP. Have the owner verify `maven --root ABS status` against the private profile, device and live instance. For a managed service, `maven-daemon status --root ABS --expected-device DEVICE_UUID` checks service and database health. The workspace server command is `maven --root ABS mcp --project PROJECT_UUID` using the matching installed executable; do not run a second server to bypass a failed connection.
 
-Refresh in place first. In OMP use `/reload` to refresh the prompt, skills, commands and MCP discovery. In Antigravity use `/skills reload` and review the project server in `/mcp`. Do not clear history. A newly installed extension or hook may require a separate restart with the original session resumed.
+Wait for the session, its descendants and any shared clients to be idle. Save drafts, resolve pending approvals and confirm the original workspace, profile and saved session ID. Do not clear history.
+
+- **OMP:** `/reload tree` refreshes context, skills, commands and MCP discovery, not extension hooks or tools. For changed extensions use `/restart` on a saved idle session; it can interrupt active work. If closed, `omp --resume SESSION_ID`. For a stale enabled MAVEN server use `/mcp reconnect maven` once its other clients are safe to interrupt.
+- **Antigravity:** `/skills reload`, then `/mcp` → enabled `maven` server → **Restart**. Opening the panel alone is not a restart. For changed hooks or plugins, safely close and reopen with `agy --conversation ID` (confirm the ID with `agy conversations list`). Check the shared backend too.
+- Review all enabled integrations. If a broad refresh would interrupt another client, report it for manual handling rather than restarting shared services.
 
 Verify `maven_project_scope()` and `maven_tasks()` from a real session in that workspace. A changed instance requires fresh context. A wrong device, project, missing tool or unbound workspace needs [target review](project.md), not a guessed replacement. Report the stale component and next step; never test by running a consumer or making a write.
 

@@ -1,0 +1,216 @@
+"""Observe this user's local harnesses before/after rollout. Never send terminal input."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from uuid import UUID
+
+from tools import fleet_agy_leader, fleet_identity, team_launch
+from .daemon import _default_inspect_process
+
+
+_HARNESSES = ('omp', 'agy')
+_OBSERVATION_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+
+def _terminals():
+    # `hc connect` alone can start a stopped core. Check first, then pin the connection.
+    status = subprocess.check_output(['hc', 'server', 'status', '--json'], timeout=5, stderr=subprocess.DEVNULL)
+    core = json.loads(status)['core']['id']
+    with team_launch._core(core) as call:
+        for row in call('terminal.list')['terminals']:
+            address = row['address']
+            if row['state'] != 'live' or not re.fullmatch(r't[0-9a-z]+', address):
+                continue  # Remote PIDs belong to a different host's inventory.
+            fg, status = row.get('foreground') or {}, row.get('status') or {}
+            pid = fg.get('pid') or row.get('pid')
+            app = fg.get('name') if fg.get('name') in _HARNESSES else status.get('app')
+            if app not in _HARNESSES:
+                continue
+            activity = status.get('state')
+            if status.get('kind') in ('question', 'permission'):
+                activity = 'blocked'
+            session = None
+            try:
+                proof = (fleet_identity.observe(pid) if app == 'omp'
+                         else fleet_agy_leader.proof(call, address))
+                if proof and proof['terminal'] == address and proof['pid'] == pid:
+                    session = proof['session_id']
+                    if proof.get('can_receive') is False and activity in ('done', 'idle'):
+                        activity = 'not_ready'
+            except _OBSERVATION_ERRORS:
+                pass  # Proof is optional; retain the terminal, never guess a resume ID.
+            yield dict(terminal=address, created_ms=row['created_ms'], harness=app, pid=pid,
+                       activity=activity or 'unknown', session_id=session)
+
+
+def _processes():
+    # Don't collect every other application's arguments. Only inspect candidate launchers below.
+    columns = [flag for name in ('pid', 'ppid', 'state', 'lstart', 'comm') for flag in ('-o', name + '=')]
+    output = subprocess.check_output(['ps', '-ww', '-U', str(os.getuid()), *columns], timeout=5,
+                                     env={'PATH': os.defpath, 'LC_ALL': 'C'}, stderr=subprocess.DEVNULL)
+    processes = {}
+    for line in os.fsdecode(output).splitlines():
+        pid, parent, state, *rest = line.split(None, 8)
+        if state.startswith('Z'):
+            continue
+        *birth, command = rest
+        processes[int(pid)] = (int(parent), ' '.join(birth), Path(command).name)
+    if os.getpid() not in processes:
+        raise ValueError('Incomplete process inventory')
+    return processes
+
+
+def _mcp(pid, info, launcher, root):
+    """Compare the original launch path, never re-resolve a running process's old `current` link."""
+    command = info['cmdline']
+    if not re.search(r'\bmcp\b', command):
+        return None
+    argv = info.get('argv')
+    if argv is None:
+        # Darwin ps flattens argv. Only accept the installer's exact command shape.
+        match = re.fullmatch(r'(?:(?:/[^\n]*?/)?[Pp]ython[0-9.]* )?(/.+?/maven) --root (/.+?) mcp --project (\S+)', command)
+        if match and ' -' in match[1]:
+            return dict(pid=pid, status='unverified')
+        argv = [match[1], '--root', match[2], 'mcp', '--project', match[3]] if match else []
+    elif len(argv) > 1 and Path(argv[0]).name.lower().startswith('python'):
+        argv = argv[1:]
+    if (len(argv) != 6 or argv[1] != '--root' or argv[3:5] != ['mcp', '--project']
+            or not argv[0].endswith('/maven') or not argv[0].startswith('/')):
+        if re.search(r'(?:^|[ /])(?:maven-mcp|maven|tools\.maven\.cli)(?: |$)', command):
+            return dict(pid=pid, status='unverified')
+        return None
+    try:
+        project = str(UUID(argv[5]))
+    except ValueError:
+        return dict(pid=pid, status='unverified')
+    if argv[2] != str(root):
+        state = 'different_profile'
+    elif argv[0] != str(launcher):
+        state = 'path_mismatch'
+    else:
+        state = 'path_match'
+    return dict(pid=pid, launcher=argv[0], project_id=project, status=state)
+
+
+def _owner(pid, processes, sessions):
+    seen = set()
+    while pid in processes and pid not in seen:
+        if pid in sessions:
+            return sessions[pid]
+        seen.add(pid)
+        pid = processes[pid][0]
+    return None
+
+
+def _instructions(row):
+    app, activity = row['harness'], row['activity']
+    if app == 'mcp':
+        return ['Identify every client of this shared or detached MCP. Wait until all are idle.',
+                'For enabled maven: OMP /mcp reconnect maven; AGY /mcp → maven → Restart. Reverify each client.']
+    session = row.get('session_id')
+    actions = []
+    if activity == 'dead_or_replaced':
+        actions.append('Locate the original saved session; do not target its replacement by terminal or PID.')
+    else:
+        actions.append('Wait for all work and shared clients to be idle. Resolve prompts, save drafts and check the session ID first.')
+    if app == 'omp':
+        if activity == 'dead_or_replaced':
+            actions.append('Resume in the original workspace/profile: omp --resume' + (f' {session}' if session else ' (select the saved session).'))
+        actions.extend(['/reload tree for context and MCP discovery; use /restart for changed hooks or tools only on a saved idle tree.',
+                        'For stale enabled MAVEN MCP: /mcp reconnect maven'])
+    else:
+        if not session:
+            actions.append('Find and confirm the original conversation ID with agy conversations list.')
+        actions.extend([f'For a closed conversation or changed hooks/plugins, reopen in the original workspace/profile: agy --conversation {session or "<id>"}',
+                        '/skills reload', '/mcp → enabled maven server → Restart'])
+    actions.append('Check loaded skills, hooks and plugins, maven_project_scope() and maven_tasks() in this session; rerun rollout verification.')
+    return actions
+
+
+def _key(row):
+    return tuple(row.get(k) for k in ('harness', 'pid', 'started', 'terminal', 'created_ms', 'session_id'))
+
+
+def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: dict | None = None) -> dict:
+    """Compare physical launcher paths. A matching path does not prove in-memory refresh."""
+    if not root.is_absolute() or not maven_bin.is_absolute() or maven_bin.resolve() != maven_bin:
+        raise ValueError('Select an absolute profile root and physical release launcher.')
+    if previous is not None and previous['device_id'] != device_id:
+        raise ValueError('Previous inventory belongs to another device.')
+    issues, rows = [], []
+    try:
+        rows.extend(_terminals())
+    except _OBSERVATION_ERRORS:
+        issues.append('Herdr inventory unavailable; check hc server status and inspect local terminals manually.')
+    try:
+        processes = _processes()
+    except _OBSERVATION_ERRORS:
+        processes = {}
+        issues.append('Process inventory unavailable; inspect local OMP, AGY and MAVEN MCP processes manually.')
+    sessions = {}
+    for row in rows:
+        pid = row['pid']
+        # A shared foreground PID does not identify which client owns an MCP.
+        sessions[pid] = None if pid in sessions else row
+        row['started'] = processes[pid][1] if pid in processes else None
+        row['mcp'] = []
+        if processes and pid not in processes:
+            row['activity'] = 'dead_or_replaced'
+    for pid, (_, birth, name) in processes.items():
+        if name in _HARNESSES and pid not in sessions:
+            sessions[pid] = dict(pid=pid, harness=name, activity='unknown', started=birth, mcp=[])
+            rows.append(sessions[pid])
+    for pid, (_, birth, name) in processes.items():
+        if not re.fullmatch(r'maven(?:-mcp)?|[Pp]ython[0-9.]*', name) or pid == os.getpid():
+            continue
+        info = _default_inspect_process(pid)
+        if not info or info['uid'] != os.getuid():
+            issues.append(f'Cannot inspect possible MCP PID {pid}; recheck process inventory.')
+            continue
+        server = _mcp(pid, info, maven_bin, root)
+        if server is None:
+            continue
+        owner = _owner(pid, processes, sessions)
+        if owner is None:
+            rows.append(dict(pid=pid, harness='mcp', started=birth, activity='unattributed', mcp=[server]))
+        else:
+            owner['mcp'].append(server)
+    if previous is not None:
+        live = {_key(row) for row in rows}
+        for old in previous['sessions']:
+            if old['harness'] in _HARNESSES and _key(old) not in live:
+                old_id = old.get('session_id')
+                rows.append(dict(harness=old['harness'], pid=old['pid'], terminal=old.get('terminal'),
+                                 started=old.get('started'), created_ms=old.get('created_ms'),
+                                 session_id=str(UUID(old_id)) if old_id else None, activity='dead_or_replaced', mcp=[]))
+    for row in rows:
+        # Neither TUI offers an external, atomic idle + command control. Even a clean
+        # Fleet snapshot cannot guarantee that no input arrived before a keystroke.
+        row.update(status='manual_reload_required', loaded_components='unverified', actions=_instructions(row))
+        states = {server['status'] for server in row['mcp']}
+        row['mcp_status'] = ('not_observed' if not states else next(iter(states)) if len(states) == 1 else 'mixed')
+    return dict(device_id=device_id, expected_launcher=str(maven_bin), sessions=rows, issues=issues,
+                complete=not rows and not issues)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--device-id', required=True)
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--maven-bin', type=Path, required=True)
+    parser.add_argument('--previous', type=Path)
+    args = parser.parse_args()
+    try:
+        snapshot = json.loads(args.previous.read_bytes()) if args.previous else None
+        report = inspect_sessions(device_id=args.device_id, root=args.root, maven_bin=args.maven_bin, previous=snapshot)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        parser.error(f'Cannot verify device inputs or prior inventory ({type(exc).__name__}).')
+    print(json.dumps(report, indent=2))
+    return 0 if report['complete'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
