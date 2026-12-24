@@ -4,13 +4,13 @@ For ordinary work, follow **Every turn** in the [installed MAVEN skill](../maven
 
 ## Prompt controls
 
-Append a separate token at the end of the request, even after a line break. **AGY requires this suffix**; OMP also accepts these commands at the start of a prompt.
+Append a standalone token to the request, even after a line break. **AGY requires this suffix**; OMP also accepts it at the start. These instructions limit what the assistant changes, not what it can read.
 
-- `Explain the tradeoffs /chat-only` uses only the current conversation. No tools, actions, memory lookup or save.
-- `Plan the cache migration /plan-only` returns the Markdown plan in chat. The native hook creates one new `plan-<turn-id>.md` in the working directory (AGY uses conversation artifacts if there is no workspace). The plan is not executed. Existing files are never replaced.
-- `/chat-only` takes precedence if combined. A quoted example or a token in the middle is not a control. The next ordinary request runs normally.
+- `Compare the branches /chat-only` lets the assistant inspect Git history and files, then answer only in chat.
+- `Plan the cache migration /plan-only` returns the plan in chat and creates one new Markdown file in the workspace, for example `cache-migration-plan.md`. The assistant chooses a project-specific name, never overwrites an existing file and reports the path or any creation failure. It does not execute the plan.
+- `/chat-only` wins if both appear. A quoted example or a token in the middle is not a control. The next ordinary request runs normally.
 
-With the native continuity hooks enabled, OMP blocks tool calls and AGY denies them through [PreToolUse](https://antigravity.google/docs/hooks.md). These are per-prompt controls, not a sandbox: they do not disable the harness's own transcript, unrelated extensions, already-running jobs or host commands that never reach the model. AGY user hooks fail open if the host cannot run them; use a current CLI with `lastUserInput` and check `/hooks`. An interrupted plan is not a completed file.
+Both modes allow read-only tools, including shell commands, Herdr, MCP, scoped MAVEN lookups and web search. Apart from the one new plan file, the assistant makes no changes: no edits, mutating commands, commits, pushes, memory writes or proposals, outbound messages, delegation, approvals, deployments or settings changes. Neither mode adds a MAVEN footer. These are instructions, not a sandbox or a change to the harness's normal history or continuity behavior.
 
 `/review` uses [maven-review](../maven_resources/templates/skills/maven-review/SKILL.md). Request a diff or code review for security, performance and unnecessary complexity. Findings go to the requester; fixes require an explicit request.
 

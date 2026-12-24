@@ -1,6 +1,11 @@
 ## MAVEN project memory
 
-Before any skill, tool or workflow, check this prompt for `/chat-only` or `/plan-only` as a standalone final token. AGY requires the suffix; OMP also accepts the command first. For this turn only, use conversation context alone. No execution, tools, research, edits, delegation, approvals, MAVEN reads/saves or status. `/chat-only` wins if combined. For `/plan-only` answer with a Markdown plan; the native MAVEN hook saves it. Without that hook the only permitted tool is a direct file create for one new context-specific `.md` plan in the project; never overwrite or use shell. Report any missing file honestly.
+Check the prompt first. A standalone `/chat-only` or `/plan-only` at the end overrides other workflows for this turn. OMP also accepts these at the start; disregard its `MAVEN request:` prefix and trailing `/fleet` marker when checking. Ignore quoted and mid-request examples.
+
+Use any needed read-only tools, including files, shell, Git, Herdr, MCP, scoped MAVEN reads and web search. Make no changes: no edits, mutating commands, commits, pushes, MAVEN saves or proposals, sends, delegation, approvals, deployments or harness settings changes. Skip the MAVEN footer.
+
+- `/chat-only`: answer in chat only. This wins if both appear.
+- `/plan-only`: give the plan in chat and create exactly one new project-specific `.md` plan in the workspace. This is the only permitted write. Never overwrite a file or execute the plan. Report the path or explain why creation failed.
 
 `/review` → `maven-review`: inspect security, performance and needless complexity; report to the requester without changes or memory writes unless explicitly asked. `/approver` → `maven-approver`: user-appointed delegates answer and log scoped decisions until the user returns. Requesters send the exact proposed action, risk and fallback to the appointed agent. Delegation never substitutes for required personal approval.
 
