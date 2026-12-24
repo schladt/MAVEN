@@ -12,8 +12,8 @@ from unittest.mock import patch
 from uuid import UUID
 
 from tools.address_cli import main
-from tools.address_local import assign_role, handover, read_routes, register_leader, save_routes, worker_number, worker_state
-from tools.address_names import canonical_name, grant_matches, occupied_workers, project_slug, validate_callsign
+from tools.address_local import handover, read_routes, register_leader, save_routes, worker_number
+from tools.address_names import canonical_name, grant_matches, project_slug, validate_callsign
 
 
 def uid(n):
@@ -22,8 +22,9 @@ def uid(n):
 
 def _claim(inputs):
     root, n, register = inputs
-    op = assign_role if register else worker_number
-    return op(root, 'synthetic-machine', uid(1), uid(n), occupied=set())
+    if register:
+        return register_leader(root, 'synthetic-machine', uid(1), uid(n))
+    return worker_number(root, 'synthetic-machine', uid(1), uid(n), occupied=set())
 
 
 class AddressNames(unittest.TestCase):
@@ -55,7 +56,7 @@ class AddressNames(unittest.TestCase):
                 canonical_name(*args)
 
     def test_cli_is_local_and_preview_is_read_only(self):
-        with TemporaryDirectory() as tmp, patch.dict(os.environ, MAVEN_HOME=tmp):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, MAVEN_ROOT=tmp):
             for argv, expected in [(['slug','--project',uid(4),'--label','pairsoft'], {'slug':'prsft','stored':False}),
                                    (['name','--slug','mcode','--machine','mac','--worker','42','--granted','mcode-mac-worker-42-002'],
                                     {'name':'mcode-mac-worker-42','canonical':False})]:
@@ -82,14 +83,14 @@ class LocalAssignments(unittest.TestCase):
     def test_one_local_leader_resume_and_explicit_handover(self):
         with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context('spawn')) as pool:
             pair = list(pool.map(_claim, [(self.home, n, True) for n in (31,32)]))
-        self.assertCountEqual([r['role'] for r in pair], ['leader','worker'])
-        current, second = sorted(zip((uid(31),uid(32)), pair), key=lambda v:v[1]['role'])
-        self.assertEqual(assign_role(*self.key,current[0],occupied=[]), current[1])
-        with self.assertRaisesRegex(ValueError,'leader changed'):
-            handover(*self.key,uid(999),second[0])
-        handover(*self.key,current[0],second[0])
-        self.assertEqual(assign_role(*self.key,second[0],occupied=[])['role'], 'leader')
-        self.assertEqual(assign_role(*self.key,current[0],occupied=[])['role'], 'worker')
+        self.assertCountEqual([r['status'] for r in pair], ['registered', 'occupied'])
+        current, second = sorted(zip((uid(31), uid(32)), pair), key=lambda v: v[1]['status'] == 'occupied')
+        self.assertEqual(register_leader(*self.key, current[0]), current[1])
+        with self.assertRaisesRegex(ValueError, 'leader changed'):
+            handover(*self.key, uid(999), second[0])
+        handover(*self.key, current[0], second[0])
+        self.assertEqual(register_leader(*self.key, second[0])['status'], 'registered')
+        self.assertEqual(register_leader(*self.key, current[0])['leader_session_id'], second[0])
 
     def test_interactive_registration_never_displaces_or_reserves_a_worker(self):
         self.assertEqual(register_leader(*self.key, uid(1))['status'], 'registered')
@@ -99,25 +100,6 @@ class LocalAssignments(unittest.TestCase):
         self.assertEqual(worker_number(*self.key, uid(3), occupied=[]), 1)
         handover(*self.key, uid(1), uid(2))
         self.assertEqual(register_leader(*self.key, uid(1))['leader_session_id'], uid(2))
-
-    def test_closed_only_reuse_and_reservations(self):
-        taken = occupied_workers('nexus','mac', ['nexus-mac-worker-1','nexus-gen-worker-3','nexus-mac-worker-3-002'])
-        self.assertEqual(taken, {1})
-        for n, state in [(2,'resumable'), (3,'incomplete'), (4,'active')]:
-            self.assertEqual(worker_number(*self.key, uid(n), session=uid(100+n), occupied=taken), n)
-            worker_state(*self.key,uid(n),uid(100+n),state)
-        self.assertEqual(worker_number(*self.key,uid(3),session=uid(103),occupied=taken),3)
-        with self.assertRaises(ValueError):
-            worker_state(*self.key,uid(2),uid(999),'closed')
-        worker_state(*self.key,uid(2),uid(102),'closed')
-        self.assertEqual(worker_number(*self.key,uid(5),occupied={1,2}),5)
-        self.assertEqual(worker_number(*self.key,uid(6),occupied={1}),2)
-        with self.assertRaisesRegex(ValueError,'closed'):
-            worker_number(*self.key,uid(2),session=uid(102),occupied=[])
-        with self.assertRaisesRegex(ValueError,'closed'):
-            worker_state(*self.key,uid(2),uid(102),'active')
-        worker_state(*self.key,uid(2),uid(102),'closed')  # stale repeat cannot release the new holder
-        self.assertEqual(worker_number(*self.key,uid(7),occupied={1}),6)
 
     def test_exhaustion_never_wraps_across_unclosed_assignments(self):
         self.assertEqual(worker_number(*self.key,uid(22),occupied=range(1,999)),999)

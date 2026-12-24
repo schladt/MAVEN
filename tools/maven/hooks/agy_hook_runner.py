@@ -180,6 +180,8 @@ def process_hook_event(
     event = str(payload.get('hookEventName') or '')
     if event not in _CONTINUITY_EVENTS:
         return {}
+    if os.environ.get('MAVEN_ROLE') == 'worker':
+        return {'decision': 'allow'} if event == 'Stop' else {}
     if target_kind == 'project':
         pid = _canonical_uuid(project_id)
         if not pid:
@@ -213,6 +215,14 @@ def process_hook_event(
     conversation_id = str(payload.get('conversationId') or '').strip()
     if not conversation_id:
         return {'decision': 'allow'} if event == 'Stop' else {}
+
+    if event in ('SessionStart', 'PreInvocation'):
+        # Observation cannot authorize a launch. An unavailable leader must not interrupt continuity.
+        try:
+            from tools.fleet_agy_leader import observe
+            observe(runtime_root, payload)
+        except (ImportError, OSError, ValueError):
+            pass
 
     safe_transcript = _validated_agy_transcript(payload.get('transcriptPath'))
     model_window = _model_window(payload)

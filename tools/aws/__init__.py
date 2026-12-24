@@ -1,1 +1,0 @@
-"""Explicitly configured AWS integrations."""

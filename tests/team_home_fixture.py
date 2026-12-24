@@ -1,20 +1,36 @@
-"""A real, disposable Home for worker address allocation, separate from the test project."""
+"""Disposable Fleet workspaces backed by native portfolio records."""
+from contextlib import closing
 from uuid import uuid4
 
-from tools.nexus import save_nexus
-from tools.memory.boundary import save_private
-from tools.project import load_project, save_project_name
+from tools.maven import portfolio
+from tools.maven.store import Store
 
 
-def configure_addresses(installation, project, label):
-    origin = load_project(project)
-    save_project_name(project, origin, label)
-    root = installation.parent / 'team-fixture-nexus'
-    if (installation / 'nexus.json').exists():
-        return
-    root.mkdir(mode=0o700)
-    binding = dict(schema=2, root=str(root), project_id=str(uuid4()), instance_id=origin['instance_id'],
-                   recovery_epoch=origin['recovery_epoch'])
-    save_private(root, '.maven/project.json', binding)
-    save_nexus(installation, root=root, project_id=binding['project_id'], instance_id=binding['instance_id'],
-              consent={'origin': 'fixture', 'excerpt': 'Disposable address directory.'})
+def uid():
+    return str(uuid4())
+
+
+def bind(home, root, project, label='Test'):
+    with closing(Store(home)) as store:
+        store.put(project, 'project', project, dict(title=label, state='active'), expected=None, request_id=uid())
+        data = portfolio._binding(store, project, dict(device_id=store.device_id, path=str(root)))
+        return store.put(project, 'workspace', 'local', dict(data, detached=False),
+                         expected=None, request_id=uid())['revision']
+
+
+def task(home, project, key, **fields):
+    with closing(Store(home)) as store, store.transaction(write=True):
+        row = store.get(project, 'task', key)
+        if fields:
+            portfolio.handle(store, 'task.save', dict(project_id=project, id=key, request_id=uid(),
+                                                      expected=row and row['revision'], data=fields))
+            row = store.get(project, 'task', key)
+        return row
+
+
+def register(home, machine, project, session, root, binding, terminal='t1', pid=101, created_ms=123):
+    from tools import address_local
+    proof = dict(cwd=str(root), terminal=terminal, created_ms=created_ms, pid=pid, start='start',
+                 binding=binding, profile='default', executable='/fixture/omp')
+    address_local.register_leader(home, machine, project, session, proof=proof)
+    return proof

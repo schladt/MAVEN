@@ -1,15 +1,13 @@
-# Choose one Fleet worker
+# Fleet worker selection
 
-`/fleet` saves one harness, model and thinking level. A fixed model skips the thinking choice. Antigravity has one additional [permission preset](fleet-agy.md#permission-preset); OMP keeps its native permissions. This does not change the leader’s model or start any workers. Every worker in a plan uses the same saved choice. There is no pool, mixed routing, suggested model, usage-based choice or silent fallback.
+The owner saves one worker preset for the whole assignment. Worker and leader harnesses are independent. Fleet does not select a different provider, model or account when the preset is unavailable.
 
-The picker reads the selected native CLI's model list: `omp models ls --json --no-extensions` or `agy models`. It does not query quotas or sign in. The profile and CLI must already be usable. Native availability does not establish billing terms; Fleet does not change the sign-in or retry a request on another provider. A changed or unavailable selector stops the plan. The legacy catalog remains only for retained legacy offers and launch receipts; old quota preferences are not consulted for plain work.
-
-For a registered leader without the OMP extension, inspect the exact native options, then make an explicit selection from that terminal:
+From the owner shell, inspect the registered leader’s current choice and available presets. Use the exact workspace, session and terminal, and choose `omp` or `agy` for the harness.
 
 ```sh
-maven-fleet settings --cwd "$ROOT" --session "$SESSION" --plain --harness agy
-maven-fleet settings --cwd "$ROOT" --session "$SESSION" --plain --harness agy \
-  --operator --revision "$REVISION" --preset "$OPTION_ID"
+maven-fleet settings --owner --terminal "$TERMINAL" --cwd "$ROOT" --session "$SESSION" --harness "$HARNESS"
 ```
 
-The selected ID and revision come from the first response. Change `--harness` to `omp` for OMP. The second command must run in a registered interactive leader terminal; it cannot confer authority on an automated model choice. Leave the old worker selection in place if the advertised options change while choosing. See [planning, dispatch and recovery](../maven_resources/templates/skills/maven-core/references/team.md#route-new-work).
+To save a displayed preset, repeat with `--revision "$REVISION" --preset "$PRESET"`. For AGY workers see [permission presets](fleet-agy.md). Resolve a stale revision by checking the current selection, not by trying other presets.
+
+See [Fleet supervision](../maven_resources/templates/skills/maven-core/references/team.md) for explicit dispatch, follow-ups, verification and close-out. Ordinary work stays with the leader unless delegation is requested.

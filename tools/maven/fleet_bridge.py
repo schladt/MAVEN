@@ -1,19 +1,19 @@
 """Owner-channel observation of an existing, locally enrolled plain Fleet worker.
 
-No launch, recovery, input, terminal reads or lifecycle transitions in Fleet. The
-legacy modules are deliberately imported only for an explicit bridge operation.
+No launch, recovery, input, terminal reads or lifecycle transitions in Fleet.
 """
 from contextlib import closing
 from hashlib import sha256
 import json
 from pathlib import Path
 
-from . import portfolio, recovery, workforce
+from .. import address_local, fleet_presence, team_case
+from . import fleet, portfolio, workforce
 from .peer_revision import revision_id
 
 
 _SELECT = {'project_id', 'workspace_id', 'assignment_id', 'session_id'}
-_EXTRA = {'fleet_bridge.inspect': set(), 'fleet_bridge.bind': {'inspection', 'request_id'},
+_EXTRA = {'fleet_bridge.inspect': set(), 'fleet_bridge.bind': {'request_id'},
           'fleet_bridge.refresh': {'expected', 'request_id'}}
 
 
@@ -24,29 +24,20 @@ def _require(ok):
 
 def _workspace(store, args):
     p = args['project_id']
-    project = store.get(p, 'project', p)
     task = store.get(p, 'task', args['assignment_id'])
     workspace = store.get(p, 'workspace', args['workspace_id'])
-    _require(not recovery.held(store, capability='network') and not store.revoked(store.device_id)
-             and project and project['data'].get('state') == 'active'
-             and task and task['data'].get('state') in ('open', 'in_progress') and not task['data'].get('moved_to')
-             and workspace and not workspace['data'].get('detached'))
-    # A remote replica of a binding is not proof that this profile enrolled the root.
-    _require(store.db.execute('SELECT 1 FROM hm_revisions WHERE revision=? AND origin=?',
-                              (workspace['revision'], store.device_id)).fetchone())
-    data = workspace['data']
-    stamp = portfolio._binding(store, p, data)
-    _require(stamp.items() <= data.items())
-    return Path(stamp['path']), workspace['revision']
+    _require(workspace and task and task['data'].get('state') == 'in_progress' and not task['data'].get('moved_to'))
+    root = Path(workspace['data']['path'])
+    _require(fleet.workspace(store, root) == (p, workspace))
+    return root, workspace['revision']
 
 
 def _receipt(m):
-    from .. import address_local, fleet_dispatch, team_exit
-    from ..reconcile_records import digest
+    from .. import fleet_dispatch, team_exit
 
     home = Path(m['home'])
     key = m['machine'], m['project_id'], m['assignment_id']
-    with closing(fleet_dispatch._open(home, read_only=True)) as db:
+    with closing(address_local.connect(home, read_only=True)) as db:
         db.execute('BEGIN')
         job = db.execute(f'''SELECT session,terminal,created,launch,instance,leader,generation,binding,
                           profile,nickname,scope,route,brief_sha256,state FROM {fleet_dispatch._QUEUE}
@@ -55,8 +46,7 @@ def _receipt(m):
         generation = address_local.seat_generation(db, *key[:2], job['leader'])
         proof = address_local.leader_proof(db, *key[:2], generation)
         _require(generation == job['generation'] and proof and proof['terminal'] != m['terminal'])
-        binding = digest([m['cwd'], m['binding']['instance_id'], m['binding']['recovery_epoch']])
-        _require(proof['binding'] == binding and job['binding'] == digest([str(home), binding]))
+        _require(proof['binding'] == job['binding'] == m['binding'])
         expected = dict(assignment_id=key[2], session_id=job['session'], terminal=job['terminal'],
                         terminal_created_at=job['created'], launch_id=job['launch'], binding=m['binding'],
                         native_identity={'instance': job['instance']}, profile=job['profile'], nickname=job['nickname'],
@@ -67,14 +57,13 @@ def _receipt(m):
 
 
 def _observe(directory, args):
-    from .. import fleet_plain, fleet_presence, team_case, team_exit, team_launch
-    from ..project import instance_home
+    from .. import fleet_plain, team_exit, team_launch
 
     # Check selectors before following any workspace or installation in a manifest.
     m = team_case.private_read(directory, 'manifest.json')
     _require(isinstance(m, dict) and m.get('plain_worker') is True and m.get('fleet_launch') is True and m.get('native_identity')
              and m.get('start_acknowledged') is True and m['state'] == 'ready'
-             and m['home'] == str(instance_home()) and Path(m['cwd']) == directory.parents[3]
+             and m['home'] == str(fleet.profile()) and Path(m['cwd']) == directory.parents[3]
              and all(m[k] == args[k] for k in ('project_id', 'assignment_id', 'session_id')))
     fleet_plain.validate_route(m['route'], m['profile'], m['worker_permissions'])
     leader_session, generation, proof, scope, queued = receipt = _receipt(m)
@@ -109,7 +98,8 @@ def _observe(directory, args):
 
 def _record(store, op, args, identity, brief, result):
     p, key = args['project_id'], args['assignment_id']
-    token, turn, status = result['inspection'], result['turn'], result['native_status']
+    token = portfolio.digest([store.device_id, p, key, identity])
+    turn, status = result['turn'], result['native_status']
     request = portfolio.digest([op, args])
     db = store.db
     db.execute('''CREATE TABLE IF NOT EXISTS hm_fleet_links(
@@ -129,8 +119,8 @@ def _record(store, op, args, identity, brief, result):
         _require(op == 'fleet_bridge.refresh' and args['expected'] == record['revision']
                  and data['state'] in ('reserved', 'running', 'blocked'))
     else:
-        _require(op == 'fleet_bridge.bind' and args['inspection'] == token and not record)
-        # The plain launch submitted the pinned brief in argv, before native turn one.
+        _require(op == 'fleet_bridge.bind' and not record)
+        # The launch referenced the private brief before native turn one.
         record = workforce.handle(store, 'workforce.assign', dict(base, turn=0, task_id=key,
             request_id='fleet-bind:' + request, brief=brief, scope=identity['scope'],
             harness=identity['harness'], model=identity['model']))
@@ -151,22 +141,19 @@ def handle(store, op, args):
     portfolio.required(args['workspace_id'], 'workspace ID')
     if op != 'fleet_bridge.inspect':
         portfolio.required(args['request_id'], 'request ID')
-        revision_id(args['inspection'] if op == 'fleet_bridge.bind' else args['expected'])
+    if op == 'fleet_bridge.refresh':
+        revision_id(args['expected'])
     _require(not store.db.in_transaction)
     root, binding = _workspace(store, args)
     try:
-        from .. import fleet_presence, team_case
-    except ImportError:
-        raise ValueError('Install the matching local Fleet tools before inspecting an enrolled worker.') from None
-    try:
         directory = team_case.assignment_path(root, args['assignment_id'], args['session_id'])
-        identity, brief, status, turn = _observe(directory, args)
-    except (*fleet_presence.UNAVAILABLE, ImportError):
+        with fleet.use_profile(store.root):
+            identity, brief, status, turn = _observe(directory, args)
+    except fleet_presence.UNAVAILABLE:
         raise ValueError('Cannot verify the original registered Fleet seat, case and live worker. Inspect locally; do not relaunch.') from None
     # The stable seat generation survives an independently verified leader restart;
     # the native worker process, launch and workspace may never silently change.
-    token = portfolio.digest([store.device_id, binding, args['project_id'], args['assignment_id'], identity])
-    result = dict(project_id=args['project_id'], assignment_id=args['assignment_id'], inspection=token,
+    result = dict(project_id=args['project_id'], assignment_id=args['assignment_id'],
                   pin=identity['pin'], harness=identity['harness'], native_status=status, turn=turn,
                   review_required=status in ('done', 'idle', 'blocked', 'error'))
     with store.transaction(write=op != 'fleet_bridge.inspect'):

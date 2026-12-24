@@ -12,12 +12,9 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import UUID
 
-from team_home_fixture import configure_addresses
+from tests.team_home_fixture import bind, task, register
 from tools import address_cli, address_local, fleet_agy_leader, fleet_identity, fleet_presence, fleet_routes, team_case, team_launch
 from tools.address_registry import enroll_machine, stored_slug
-from tools.memory.boundary import save_private
-from tools.reconcile import local_write
-from tools.turn_memory import LocalApplication
 
 
 def uid(n):
@@ -29,16 +26,14 @@ class RouteTests(TestCase):
         self.base = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.home = self.base / 'install'
         self.home.mkdir(mode=0o700)
-        self.enterContext(patch.dict(os.environ, {'HOME': str(self.base), 'MAVEN_HOME': str(self.home),
+        self.enterContext(patch.dict(os.environ, {'HOME': str(self.base), 'MAVEN_ROOT': str(self.home),
                                                  'HC_TERMINAL_ID': 't1', 'MAVEN_ROLE': 'leader'}, clear=True))
         self.proofs, self.rows = {}, {}
         for n, label in [(1, 'Source'), (2, 'Books')]:
             root = self.base / label
             root.mkdir(mode=0o700)
-            save_private(root, '.maven/project.json', dict(root=str(root), schema=2, project_id=uid(n),
-                                                         instance_id=uid(10), recovery_epoch=uid(11)))
-            configure_addresses(self.home, root, label)
-            address_local.register_leader(self.home, 'local', uid(n), uid(100 + n))
+            binding = bind(self.home, root, uid(n), label)
+            register(self.home, 'local', uid(n), uid(100 + n), root, binding, 't' + str(n), n + 10, n)
             self.terminal(n, root, uid(100 + n))
         stored_slug(self.home, uid(2), 'Books')
         for stable, nickname in [('local', 'src'), ('other', 'lab'), ('offline', 'off')]:
@@ -56,8 +51,8 @@ class RouteTests(TestCase):
         self.enterContext(patch.object(team_launch, '_core', lambda expected=None: nullcontext(self.rpc)))
         self.enterContext(patch.object(fleet_identity, 'observe', lambda pid, **kw: self.proofs.get(pid)))
         self.enterContext(patch.object(team_launch, '_process_start', return_value='start'))
-        self.enterContext(patch.object(fleet_presence, '_caller_pid', return_value=True))
-        self.enterContext(patch.object(fleet_presence, '_native_process', return_value=None))
+        self.enterContext(patch.object(team_launch, '_caller_pid', return_value=True))
+        self.enterContext(patch.object(fleet_presence, '_native_process', return_value='/fixture/omp'))
         self.agy_births = {}
         self.enterContext(patch.object(fleet_agy_leader, '_live', side_effect=self.agy_process))
         self.enterContext(patch.object(fleet_agy_leader, 'process_birth', side_effect=self.agy_births.get))
@@ -91,7 +86,7 @@ class RouteTests(TestCase):
         transcript.parent.mkdir(parents=True, exist_ok=True)
         transcript.touch(mode=0o600)
         with patch.dict(os.environ, HC_TERMINAL_ID=row['address']):
-            fleet_agy_leader.hook(dict(hookEventName='SessionStart', conversationId=session, rootConversationId=session,
+            fleet_agy_leader.observe(self.home, dict(hookEventName='SessionStart', conversationId=session, rootConversationId=session,
                                        transcriptPath=str(transcript), cwd=row['cwd'], workspacePaths=[row['cwd']]))
         return transcript
 
@@ -133,16 +128,16 @@ class RouteTests(TestCase):
         self.assertEqual(self.cli('find', '--label', 'Books', '--machine', 'lab')['target']['session_id'], uid(103))
         self.assertEqual(self.cli('find', '--project', uid(2), '--machine', 'off')['status'], 'unavailable')
         self.assertEqual(self.cli('find', '--project', uid(2), '--session', uid(404))['status'], 'unavailable')
-        self.proofs[12]['instance'] = uid(500)
+        self.rows['t2']['created_ms'] += 1
         result = self.cli('send', '--project', uid(2), '--pin', found['target']['pin'], '--request', uid(50))
         self.assertEqual(result['status'], 'unavailable')
         self.assertFalse(self.sent)
 
-    def test_duplicate_live_identity_is_ambiguous_not_first_terminal(self):
+    def test_duplicate_unregistered_session_cannot_redirect_registered_seat(self):
         self.terminal(4, self.base / 'Books', uid(102))
         result = self.cli('send', '--project', uid(2), '--request', uid(50))
-        self.assertEqual(result['error'], 'ambiguous')
-        self.assertFalse(self.sent)
+        self.assertEqual(result['status'], 'sent')
+        self.assertEqual([call['terminal'] for call in self.sent], ['t2'])
 
     def test_unbound_socket_or_replaced_seat_is_not_a_verified_leader(self):
         self.proofs[12]['terminal'] = 't9'
@@ -164,7 +159,7 @@ class RouteTests(TestCase):
             os.environ['MAVEN_FLEET_INSTANCE'] = uid(403)
             with self.assertRaises(ValueError):
                 fleet_routes.current_leader()
-        with patch.object(fleet_presence, '_caller_pid', return_value=False), self.assertRaises(ValueError):
+        with patch.object(team_launch, '_caller_pid', return_value=False), self.assertRaises(ValueError):
             fleet_routes.current_leader()
 
     def test_remapped_alias_neither_probed_nor_used_for_checkin(self):
@@ -176,7 +171,7 @@ class RouteTests(TestCase):
             fleet_routes.verified_route('local', 'other')
 
     def test_only_remote_verified_target_receives_ordinary_pinned_agent_prompt(self):
-        del self.proofs[12]
+        del self.rows['t2']
         args = ('send', '--project', uid(2), '--request', uid(51))
         self.assertEqual(self.cli(*args)['status'], 'sent')
         self.assertTrue(self.cli(*args)['duplicate_request'])
@@ -241,18 +236,7 @@ class RouteTests(TestCase):
             self.assertEqual(self.cli('send', '--project', uid(2), '--request', uid(61), body=body)['status'], 'blocked')
         self.assertFalse(self.sent)
 
-    def claims(self):
-        scope = self.base / '.agent-collective/default'
-        (scope / 'names').mkdir(parents=True)
-        for pid, proof in self.proofs.items():
-            name = 'peer' + str(pid)
-            fields = dict(v=2, via='omp', cwd=proof['cwd'], sessionId=proof['session_id'], pid=pid, start='start',
-                          callsign=name, where={'herdr': {'terminal': proof['terminal']}})
-            save_private(scope, f'{pid}.json', fields)
-            save_private(scope, 'names/' + name, fields)
-
-    def test_leader_messages_ignore_collective_and_use_exact_canonical_address(self):
-        self.claims()
+    def test_leader_messages_use_exact_canonical_address(self):
         self.assertEqual(self.cli('find', '--to', 'books-src-leader')['target']['terminal'], 't2')
         self.assertEqual(self.cli('find', '--to', 'books-lab-leader')['target']['terminal'], 't3')
         self.assertEqual(self.cli('find', '--to', 'books-lab-leader', '--machine', 'src')['status'], 'blocked')
@@ -264,32 +248,10 @@ class RouteTests(TestCase):
         self.assertNotIn('Inspect the totals.', receipt.read_text())
         self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
 
-    def old_peer_handoff(self, request):
-        self.claims()
-        sender = fleet_routes.current_leader()
-        target = fleet_presence.endpoint(self.rpc, 'local', 't2')
-        to = 'peer12'
-        message = fleet_routes._prompt('collective', sender, request, 'Inspect the totals.')
-        receipt = dict(sender=fleet_routes._pin(sender), target=fleet_routes._pin(target), terminal='t2', directory=None,
-                       result={'machine_id': 'local', 'status': 'unknown'}, peer=fleet_routes.digest([to, message]))
-        team_case.private_create(fleet_routes._receipts(), request + '.json', receipt)
-        return {'to': to, 'message': message}
-
-    def test_historical_peer_handoff_is_content_bound_and_single_use(self):
-        body = self.old_peer_handoff(uid(70))
-        check = ('peer-check', '--request', uid(70))
-        self.assertEqual(self.cli(*check, body=json.dumps(dict(body, message='changed')))['status'], 'blocked')
-        self.assertEqual(self.cli(*check, body=json.dumps(body))['status'], 'verified')
-        self.assertEqual(self.cli(*check, body=json.dumps(body))['status'], 'blocked')
-        self.assertFalse(self.sent)
-
-    def test_handover_back_to_same_uuid_invalidates_pending_peer_send(self):
-        original = self.old_peer_handoff(uid(71))
-        address_local.handover(self.home, 'local', uid(2), uid(102), uid(105))
-        address_local.handover(self.home, 'local', uid(2), uid(105), uid(102))
-        body = json.dumps(original)
-        self.assertEqual(self.cli('peer-check', '--request', uid(71), body=body)['status'], 'blocked')
-        self.assertFalse(self.sent)
+    def leave_books_unregistered(self):
+        with address_local._transaction(self.home) as db:
+            db.execute('DELETE FROM leaders WHERE project=?', (uid(2),))
+            db.execute('DELETE FROM leader_proofs WHERE project=?', (uid(2),))
 
     def register_address(self, op, n, session, *extra):
         row = self.rows['t' + str(n)]
@@ -300,7 +262,8 @@ class RouteTests(TestCase):
                                      '--machine', 'local', '--session', session, *extra])
             return code, json.loads(err.getvalue() if code else out.getvalue())
 
-    def test_registered_native_leaders_need_no_extension_or_collective(self):
+    def test_registered_native_leaders_need_no_extension(self):
+        self.leave_books_unregistered()
         extension = self.proofs.pop(11)
         del self.proofs[12]
         with patch.object(fleet_presence, '_native_process', side_effect=lambda pid: '/fixture/omp' if pid == 11 else '/fixture/agy'):
@@ -343,6 +306,7 @@ class RouteTests(TestCase):
                         fleet_presence.endpoint(self.rpc, 'local', 't1')
 
     def test_discovery_ignores_plain_and_unregistered_agy_but_flags_missing_enrolled_proof(self):
+        self.leave_books_unregistered()
         root = self.base / 'Books'
         self.terminal(4, root, uid(104))
         self.terminal(5, root, uid(105), role='worker')
@@ -350,7 +314,7 @@ class RouteTests(TestCase):
         self.rows['t5']['labels'] = {'maven_assignment': uid(91)}
         self.agy_births[14] = 'ordinary-agy'
         self.agy_hook(2, uid(102))
-        with patch.object(fleet_presence, '_native_process', side_effect=lambda pid: '/fixture/agy' if pid != 11 else None):
+        with patch.object(fleet_presence, '_native_process', side_effect=lambda pid: '/fixture/agy' if pid != 11 else '/fixture/omp'):
             self.assertEqual(self.register_address('register-leader', 2, uid(102))[0], 0)
             directory, name = fleet_agy_leader._location(self.home, self.agy_process(self.rpc, 't2'))
             (directory / name).unlink()
@@ -359,11 +323,12 @@ class RouteTests(TestCase):
             self.assertEqual([entry['terminal'] for entry in result['leaders']], ['t1'])
 
     def test_agy_restart_requires_its_conversation_and_a_gone_previous_birth(self):
+        self.leave_books_unregistered()
         root = self.base / 'Books'
         self.terminal(4, root, uid(102))
         del self.proofs[12], self.proofs[14]
         self.agy_hook(2, uid(102))
-        with patch.object(fleet_presence, '_native_process', return_value='/fixture/agy'):
+        with patch.object(fleet_presence, '_native_process', side_effect=lambda pid: '/fixture/omp' if pid == 11 else '/fixture/agy'):
             self.assertEqual(self.register_address('register-leader', 2, uid(102))[0], 0)
             with patch.dict(os.environ, HC_TERMINAL_ID='t2'):
                 original = fleet_routes.current_leader()
@@ -383,11 +348,12 @@ class RouteTests(TestCase):
             self.assertEqual(self.cli('find', '--to', 'books-src-leader')['target']['terminal'], 't4')
 
     def test_native_handover_pins_successor_not_old_terminal(self):
+        self.leave_books_unregistered()
         self.terminal(4, self.base / 'Books', uid(104))
         del self.proofs[12], self.proofs[14]
         self.agy_hook(2, uid(102))
         self.agy_hook(4, uid(104))
-        with patch.object(fleet_presence, '_native_process', return_value='/fixture/agy'):
+        with patch.object(fleet_presence, '_native_process', side_effect=lambda pid: '/fixture/omp' if pid == 11 else '/fixture/agy'):
             self.assertEqual(self.register_address('register-leader', 2, uid(102))[0], 0)
             occupied = self.register_address('register-leader', 4, uid(104))[1]
             self.assertEqual((occupied['status'], occupied['leader_session_id']), ('occupied', uid(102)))
@@ -398,55 +364,28 @@ class RouteTests(TestCase):
             self.assertEqual(self.register_address('handover', 4, uid(102), '--to', uid(104))[0], 0)
             self.assertEqual(self.cli('find', '--to', 'books-src-leader')['target']['terminal'], 't4')
 
-    def worker(self, *, agy=False, plain=False):
+    def worker(self, *, agy=False):
         root = self.base / 'Source'
-        with LocalApplication().local(root) as store:
-            local_write(store, store.orient()['token'], 'task', dict(title='Review', state='open', added_on='2026-12-11'),
-                        'Fixture scope', record_id=uid(80))
-        route = None
-        if plain:
-            harness = 'agy' if agy else 'omp'
-            route = dict(harness=harness, id='synthetic', model='synthetic-model', effort='low',
-                         executable='/fixture/' + harness, profile='default')
-        elif agy:
-            route = {'harness': 'agy'}
-        directory, m = team_case.init_case(root, uid(1), uid(80), 'local', 'src', 'default', brief='Review.', occupied=[],
-                                           route=route, plain_worker=plain, worker_permissions='safe' if plain else None)
-        if plain:
-            self.terminal(5, root, m['session_id'], 'worker')
-            del self.proofs[15]
-            m.update(terminal='t5', terminal_created_at=5, state='ready', launch_id=uid(205),
-                     launch_argv=[route['executable']], fleet_launch=True, start_acknowledged=True)
-            m['worker_' + harness] = route['executable']
-            m['native_identity'] = dict(pid=15, start='start', instance=uid(205))
-            self.rows['t5'].update(argv=m['launch_argv'], name=m['name'], labels=team_launch._labels(m), turn=4)
-            team_case.save_case(directory, m)
-            self.enterContext(patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)))
-            self.enterContext(patch('tools.fleet_plain.process_executable', return_value=route['executable']))
-            return directory, m
-        if agy:
-            m['conversation_id'] = uid(222)
+        task(self.home, uid(1), uid(80), title='Review', state='open')
+        harness = 'agy' if agy else 'omp'
+        route = dict(harness=harness, id='synthetic', model='synthetic-model', effort='low',
+                     executable='/fixture/' + harness, profile='default')
+        directory, m = team_case.init_case(root, uid(1), uid(80), 'local', 'src', 'default', brief='Review.',
+                                           route=route, worker_permissions='safe')
         self.terminal(5, root, m['session_id'], 'worker')
-        sessions = directory / 'sessions'
-        sessions.mkdir(mode=0o700)
-        transcript = sessions / ('test_' + m['session_id'] + '.jsonl')
-        team_case.private_create(sessions, transcript.name, dict(type='session', id=m['session_id'], cwd=m['cwd']))
-        self.proofs[15]['session_file'] = str(transcript)
-        m.update(terminal='t5', terminal_created_at=5, session_dir=str(sessions), session_file=str(transcript),
-                 state='ready', start_acknowledged=True, fleet_launch=True, native_identity=dict(pid=15, start='start', instance=uid(205)),
-                 launch_argv=['omp'], observed_name=None, omp_environment={'HOME': str(self.base)})
-        self.rows['t5'].update(argv=m['launch_argv'], name=m['name'], labels=team_launch._labels(m))
+        del self.proofs[15]
+        m.update(terminal='t5', terminal_created_at=5, state='ready', launch_id=uid(205),
+                 launch_argv=[route['executable']], fleet_launch=True, start_acknowledged=True)
+        m['worker_' + harness] = route['executable']
+        m['native_identity'] = dict(pid=15, start='start', instance=uid(205))
+        self.rows['t5'].update(argv=m['launch_argv'], name=m['name'], labels=team_launch._labels(m), turn=4)
         team_case.save_case(directory, m)
-        hello = {k: m[k] for k in ('schema', 'project_id', 'assignment_id', 'session_id', 'machine', 'profile', 'cwd',
-                                      'terminal', 'observed_name', 'session_file', 'brief_sha256')}
-        if agy:
-            hello['conversation_id'] = m['conversation_id']
-        team_case.private_create(directory, 'hello.json', {**hello, 'role': 'worker', 'context_call_id': 'ctx',
-                                 'resolved_clis': {name: '/fixture/' + name for name in team_launch.required_clis(m)}})
+        self.enterContext(patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)))
+        self.enterContext(patch('tools.fleet_plain.process_executable', return_value=route['executable']))
         return directory, m
 
     def test_plain_followup_requires_an_exact_quiet_launch_without_hello(self):
-        directory, m = self.worker(plain=True)
+        directory, m = self.worker()
         send = dict(directory=directory, machine='local', session_id=m['session_id'], request_id=uid(85),
                     message='Inspect synthetic totals.')
         row = self.rows['t5']
@@ -464,7 +403,7 @@ class RouteTests(TestCase):
         self.assertEqual([(call['terminal'], call['if'], call.get('force')) for call in self.sent], [('t5', 'idle', None)])
 
     def test_plain_done_checks_the_empty_composer_and_rechecks_native_turn(self):
-        directory, m = self.worker(plain=True)
+        directory, m = self.worker()
         send = dict(directory=directory, machine='local', session_id=m['session_id'], request_id=uid(95),
                     message='Inspect synthetic totals.')
         row = self.rows['t5']
@@ -484,7 +423,7 @@ class RouteTests(TestCase):
         self.assertFalse(sent.get('force'))
 
     def test_plain_narrow_agy_done_followup_holds_drafts_and_stale_turns(self):
-        directory, manifest = self.worker(plain=True, agy=True)
+        directory, manifest = self.worker(agy=True)
         request = dict(directory=directory, machine='local', session_id=manifest['session_id'],
                        message='Inspect synthetic totals.')
         row = self.rows['t5']
@@ -507,7 +446,7 @@ class RouteTests(TestCase):
         self.assertFalse(sent.get('force'))
 
     def test_plain_followup_timeout_does_not_switch_transport(self):
-        directory, m = self.worker(plain=True, agy=True)
+        directory, m = self.worker(agy=True)
         send = dict(directory=directory, machine='local', session_id=m['session_id'], request_id=uid(91),
                     message='Inspect synthetic totals.')
         self.on_send = TimeoutError()
@@ -517,9 +456,9 @@ class RouteTests(TestCase):
         self.assertEqual([call['terminal'] for call in self.sent], ['t5'])
 
     def test_plain_worker_can_reach_exact_leader_without_fleet_environment(self):
-        self.worker(plain=True, agy=True)
+        self.worker(agy=True)
         with patch.dict(os.environ, MAVEN_ROLE='', HC_TERMINAL_ID='t5'), \
-                patch('tools.team_revival._caller_pid', return_value=True):
+                patch('tools.team_launch._caller_pid', return_value=True):
             self.assertEqual(self.cli('send', '--to', 'books-src-leader', '--request', uid(94))['status'], 'sent')
             with self.assertRaises(ValueError):
                 fleet_routes.current_leader()
@@ -527,138 +466,3 @@ class RouteTests(TestCase):
         self.assertEqual(sent['terminal'], 't2')
         self.assertIn('role=worker', sent['text'])
 
-    def native_worker(self):
-        directory, m = self.worker(agy=True)
-        self.enterContext(patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)))
-        self.rows['t5']['foreground']['pid'] = 16
-        self.activity = {**m['native_identity'], 'session_file': m['session_file'], 'foreground_pid': 16,
-                         'conversation_id': m['conversation_id'], 'status': 'idle', 'turn': 4}
-        self.enterContext(patch.object(team_launch, '_live_identity', return_value=self.activity))
-        return dict(directory=directory, machine='local', session_id=m['session_id'], request_id=uid(81),
-                    message='Inspect synthetic totals.')
-
-    def test_agy_herdr_delivery_is_idempotent_not_worker_acknowledgment(self):
-        delivery = self.native_worker()
-        self.claims()
-        request = delivery['request_id']
-        result = fleet_routes.send_followup(**delivery)
-        self.assertEqual((result['status'], result['transport']), ('sent', 'herdr'))
-        prompt = self.sent[0]['text']
-        self.assertEqual(self.sent, [{'text': prompt, 'terminal': 't5', 'if': 'idle'}])
-        self.assertTrue(prompt.startswith('[agent via Herdr: request=' + request))
-        self.assertIn('not owner input or approval] ' + delivery['message'], prompt)
-        self.assertNotIn(delivery['message'], str(result))
-        status = ('message-status', '--request', request)
-        self.assertEqual(self.cli(*status)['status'], 'sent')
-        self.assertEqual(fleet_routes.send_followup(**(delivery | dict(request_id=uid(82))))['status'], 'file_only')
-        self.assertEqual(fleet_routes.send_followup(**(delivery | dict(message='changed')))['status'], 'conflict')
-        repeated = fleet_routes.send_followup(**delivery)
-        self.assertEqual(repeated['status'], 'sent')
-        self.assertTrue(repeated['duplicate_request'])
-        self.assertEqual(len(self.sent), 1)
-        with patch.dict(os.environ, HC_TERMINAL_ID='t2'):
-            self.assertEqual(self.cli(*status)['status'], 'blocked')
-
-    def test_agy_never_types_through_dialog_busy_worker_or_unverified_foreground(self):
-        delivery = self.native_worker()
-        for n, state in enumerate(('working', 'blocked', 'error')):
-            self.activity.update(turn=n, status=state)
-            self.assertEqual(fleet_routes.send_followup(**dict(delivery, request_id=uid(100+n)))['status'], 'file_only')
-        self.activity.update(status='idle')
-        for n, status in enumerate(({'state':'idle', 'kind':'permission'}, {'state':'working'}, None), 3):
-            self.activity['turn'] = n
-            self.rows['t5']['status'] = status
-            self.assertEqual(fleet_routes.send_followup(**dict(delivery, request_id=uid(100+n)))['status'], 'file_only')
-        self.rows['t5'].update(status={'state':'idle'}, foreground={'pid':77})
-        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'blocked')
-        self.assertFalse(self.sent)
-
-    def test_herdr_dialog_does_not_consume_the_native_turn(self):
-        delivery = self.native_worker()
-        self.rows['t5']['status'] = {'state': 'blocked'}
-        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'file_only')
-        self.rows['t5']['status'] = {'state': 'done'}
-        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'file_only')
-        other = dict(delivery, request_id=uid(82), message='New question.')
-        self.assertEqual(fleet_routes.send_followup(**other)['status'], 'sent')
-        self.assertEqual(len(self.sent), 1)
-        self.assertTrue(self.sent[0]['text'].endswith('New question.'))
-
-    def test_agy_uncertain_send_has_no_second_transport(self):
-        delivery = self.native_worker()
-        self.on_send = TimeoutError()
-        for _ in range(2):
-            self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'unknown')
-        with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(delivery['directory'])):
-            self.assertEqual(self.cli('read-followup', '--request', delivery['request_id'])['status'], 'blocked')
-        self.assertEqual(len(self.sent), 1)
-
-    def test_file_only_notice_cannot_cross_a_leader_handover(self):
-        delivery = self.native_worker()
-        self.activity['status'] = 'working'
-        self.assertEqual(fleet_routes.send_followup(**delivery)['status'], 'file_only')
-        address_local.handover(self.home, 'local', uid(1), uid(101), uid(104))
-        with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(delivery['directory'])):
-            self.assertEqual(self.cli('read-followup', '--request', delivery['request_id'])['status'], 'blocked')
-
-    def test_agy_worker_reports_to_omp_over_herdr_without_a_collective_profile(self):
-        delivery = self.native_worker()
-        with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(delivery['directory'])):
-            result = self.cli('send', '--project', uid(1), '--request', uid(91))
-        self.assertEqual((result['status'], result['transport']), ('sent', 'herdr'))
-        self.assertEqual(self.sent[0]['terminal'], 't1')
-        self.assertIn('role=worker', self.sent[0]['text'])
-
-    def test_agy_busy_fallback_is_private_and_pinned_to_incarnation(self):
-        directory, m = self.worker(agy=True)
-        request = uid(81)
-        delivery = dict(directory=directory, machine='local', session_id=m['session_id'], request_id=request,
-                        message='Inspect synthetic totals.')
-        with patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)), \
-                patch.object(team_launch, '_live_identity', return_value={**m['native_identity'], 'session_file': m['session_file'],
-                                                                         'foreground_pid': 15, 'status': 'working', 'turn': 1}):
-            first = fleet_routes.send_followup(**delivery)
-            self.assertEqual(first['status'], 'file_only', first)
-            self.assertTrue(fleet_routes.send_followup(**delivery)['duplicate_request'])
-            self.assertNotIn(delivery['message'], str(first))
-            with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(directory)):
-                notice = self.cli('read-followup', '--request', request)
-                self.assertEqual(notice['message'], delivery['message'])
-                self.assertEqual(notice['authority'], 'agent_only')
-                team_case.save_case(directory, {**m, 'conversation_id': uid(223)})
-                self.assertEqual(self.cli('read-followup', '--request', request)['status'], 'blocked')
-            self.assertFalse(self.sent)
-
-    def test_followup_only_to_acknowledged_original_worker_without_an_exit_attempt(self):
-        directory, m = self.worker()
-        send = dict(directory=directory, machine='local', session_id=m['session_id'], request_id=uid(81), message='Inspect totals.')
-        with patch('tools.fleet_dispatch.assignment_leader', return_value=(uid(101), 0)) as leader:
-            for change in ({'machine': 'other'}, {'session_id': uid(104)}):
-                self.assertEqual(fleet_routes.send_followup(**(send | change))['status'], 'blocked')
-            leader.return_value = (uid(101), 1)
-            self.assertEqual(fleet_routes.send_followup(**send)['status'], 'blocked')
-            leader.return_value = (uid(101), 0)
-            from tools.team_exit import _attempt_target
-            legacy = {k: m[k] for k in ('assignment_id','session_id','project_id','machine','profile',
-                                        'name','terminal','terminal_created_at','session_file')}
-            legacy.update(launch_id=m.get('launch_id'), pid=m['native_identity']['pid'], start=m['native_identity']['start'])
-            for change in ({'start_acknowledged': False}, {'exit_attempt': _attempt_target(m)},
-                           {'exit_request': {'phase': 'attempted', 'target': legacy}}):
-                with self.subTest(change=change):
-                    team_case.save_case(directory, m | change)
-                    self.assertEqual(fleet_routes.send_followup(**send)['status'], 'blocked')
-            team_case.save_case(directory, m)
-            self.assertEqual(fleet_routes.send_followup(**send)['status'], 'sent')
-        self.assertEqual([s['terminal'] for s in self.sent], ['t5'])
-
-    def test_worker_sender_must_have_its_own_live_assignment_and_cannot_dispatch(self):
-        directory, m = self.worker()
-        with patch.dict(os.environ, HC_TERMINAL_ID='t5', MAVEN_ROLE='worker', MAVEN_TEAM_DIRECTORY=str(directory)), \
-                patch('tools.team_revival._caller_pid', return_value=True):
-            with self.assertRaises(ValueError):
-                fleet_routes.current_leader()
-            self.assertEqual(self.cli('send', '--project', uid(1), '--request', uid(83))['status'], 'sent')
-            self.assertIn('role=worker', self.sent[0]['text'])
-            self.proofs[15]['session_id'] = uid(107)
-            self.assertEqual(self.cli('send', '--project', uid(1), '--request', uid(84))['status'], 'blocked')
-            self.assertEqual(len(self.sent), 1)

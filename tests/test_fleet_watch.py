@@ -19,7 +19,7 @@ class WatchTest(unittest.TestCase):
         scratch = self.enterContext(TemporaryDirectory())
         home = Path(scratch).resolve()
         (home / 'runtime').mkdir(mode=0o700)
-        self.enterContext(patch.object(watch, 'instance_home', return_value=home))
+        self.enterContext(patch.dict(os.environ, MAVEN_ROOT=str(home)))
         self.seat = dict(machine_id='machine', project_id=str(uuid4()), session_id=str(uuid4()),
                          generation=1, binding='binding', profile='default', nickname='test', cwd=str(home),
                          terminal='t1', created_ms=15, pid=100, start='start', instance='instance',

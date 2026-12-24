@@ -1,8 +1,8 @@
 """Preview, install and roll back native OMP/AGY configuration offline.
 
 Global continuity hooks resolve workspaces dynamically (or use an explicit
-Nexus profile). Only workspace MCP entries bind a project. Activation removes
-recognized double writers while retaining Fleet and unrelated settings.
+Nexus profile). Only workspace MCP entries bind a project. The profile owns
+native continuity and Fleet extensions; unrelated settings stay in place.
 """
 from __future__ import annotations
 
@@ -25,9 +25,6 @@ from typing import Any
 from uuid import UUID
 
 from maven_resources import resource_path
-from tools.harness import _same_skill_receipt, agy_skill_roots, skill_bodies
-from tools.uninstall import local as installer
-from tools.uninstall.common import read_private
 
 from .hooks import adapters
 
@@ -36,14 +33,6 @@ SCHEMA_VERSION = 1
 SUPPORTED_HARNESSES = adapters.SUPPORTED_HARNESSES
 SUPPORTED_PHASES = ('stage', 'activate')
 
-LEGACY_OMP_RETIRED_EXTENSIONS = (
-    '.omp/agent/extensions/maven-turn.js',
-    '.omp/agent/extensions/maven-lifecycle.js',
-)
-LEGACY_GUIDANCE_RE = re.compile(
-    r'\n?<!-- MAVEN BEGIN -->\n.*?\n<!-- MAVEN END -->\n?',
-    re.DOTALL,
-)
 _UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 
 _DEFAULT_MANAGED_RULES_BODY = resource_path('templates/harness/startup.md').read_text(encoding='utf-8').strip()
@@ -211,38 +200,6 @@ def _encode_json(doc: dict[str, Any]) -> str:
     return json.dumps(doc, indent=2, ensure_ascii=False) + '\n'
 
 
-def _is_legacy_omp_mcp(entry: Any) -> bool:
-    """Recognize exact v0.1 OMP double-writer MCP server entries (maven-mcp direct or /usr/bin/env)."""
-    if not isinstance(entry, dict):
-        return False
-    cmd = entry.get('command')
-    args = entry.get('args')
-    if not isinstance(cmd, str) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
-        return False
-    if Path(cmd).name == 'maven-mcp':
-        return True
-    if cmd == '/usr/bin/env' and args and Path(args[-1]).name == 'maven-mcp':
-        return True
-    return False
-
-
-def _is_legacy_agy_mcp(entry: Any) -> bool:
-    """Recognize exact v0.1 AGY double-writer MCP server entries (fleet_agy_leader / fleet_agy / maven-mcp)."""
-    if not isinstance(entry, dict):
-        return False
-    cmd = entry.get('command')
-    args = entry.get('args')
-    if not isinstance(cmd, str) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
-        return False
-    if Path(cmd).name == 'maven-mcp':
-        return True
-    if '-m' in args:
-        idx = args.index('-m')
-        if idx + 1 < len(args) and args[idx + 1] in ('tools.fleet_agy_leader', 'tools.fleet_agy'):
-            return idx + 2 < len(args) and args[idx + 2] == 'mcp'
-    return False
-
-
 def _is_v02_mcp(entry: Any) -> tuple[bool, str | None]:
     """Recognize a v0.2 `maven --root ABS mcp --project UUID` entry and return (ok, project_id)."""
     if not isinstance(entry, dict):
@@ -266,34 +223,6 @@ def _is_v02_mcp(entry: Any) -> tuple[bool, str | None]:
     return False, None
 
 
-def _is_legacy_agy_fleet_hook(spec: Any) -> bool:
-    """Recognize legacy v0.1 `maven-fleet` AGY hook (distinct from retained `maven-leader`)."""
-    if not isinstance(spec, dict):
-        return False
-    text = _canonical_json(spec)
-    return 'tools.fleet_agy' in text and 'tools.fleet_agy_leader' not in text
-
-
-def _owned_legacy_omp_extension(profile: Path, path: Path, body: bytes) -> bool:
-    """A filename or mention of MAVEN in an owner's script is not proof of ownership."""
-    found = False
-    for home in _legacy_homes(profile):
-        receipt = home / installer.MANIFEST
-        _validate_safe_path(receipt)
-        prior = read_private(receipt)
-        if not isinstance(prior, dict) or prior.get('schema') != 1 or prior.get('home') != str(home):
-            raise ValueError(f'Untrusted installer ownership: {receipt}')
-        for item in prior.get('integrations', []):
-            if item.get('path') != str(path):
-                continue
-            if (found or item.get('format') != 'file' or item.get('key') != path.stem
-                    or item.get('owned', True) is not True or item.get('conflict')
-                    or item.get('value') != body.decode() or not installer._installation_active(home)):
-                return False
-            found = True
-    return found
-
-
 def _is_recognized_v02_omp_ext(text: str, *, root: Path) -> bool:
     """Recognize an exact current rendering, even after a launcher move."""
     match = re.search(r'^const BIN = (.+);$', text, re.MULTILINE)
@@ -310,7 +239,7 @@ def _is_recognized_v02_omp_ext(text: str, *, root: Path) -> bool:
 
 
 def _replace_agy_continuity(doc, entry):
-    """Only migrate the exact generated handler set, including its former pre-tool twin."""
+    """Refresh only generated handlers, retaining the user's enablement setting."""
     key = adapters.AGY_CONTINUITY_HOOK_KEY
     if key in doc:
         old = doc[key]
@@ -328,17 +257,9 @@ def _replace_agy_continuity(doc, entry):
             raise ValueError(error) from exc
         if 'enabled' in old:
             entry['enabled'] = previous['enabled'] = old['enabled']
-        if 'PreToolUse' in old:
-            previous['PreToolUse'] = previous['PostToolUse']
         if old != previous:
             raise ValueError(error)
     doc[key] = entry
-
-
-def _is_legacy_guidance_block(block_text: str) -> bool:
-    """Recognize v0.1 Every-turn / legacy MAVEN skill guidance block."""
-    markers = ('MAVEN project memory', 'Every turn', 'maven` skill', 'maven skill')
-    return any(m in block_text for m in markers)
 
 
 def _extract_agy_hook_project_pin(spec: Any) -> str | None:
@@ -461,28 +382,36 @@ def _make_action(
     category: str,
     path: Path,
     before_bytes: bytes | None,
-    after_text: str | None,
+    after_text: str | bytes | None,
     summary: str,
     conflict: str | None = None,
+    owned: dict[str, str] | None = None,
+    continuity_root: Path | None = None,
 ) -> dict[str, Any]:
     before_sha = _sha256_bytes(before_bytes) if before_bytes is not None else None
-    after_bytes = after_text.encode('utf-8') if after_text is not None and conflict is None else None
-    after_sha = _sha256_bytes(after_bytes) if after_bytes is not None else None
+    after_bytes = after_text.encode() if isinstance(after_text, str) else after_text
+    if owned is not None and before_bytes is not None and before_bytes != after_bytes:
+        pin = owned.get(str(path))
+        if pin != before_sha and not (
+            pin is None and continuity_root is not None
+            and _is_recognized_v02_omp_ext(before_bytes.decode(errors='replace'), root=continuity_root)
+        ):
+            conflict = f'Edited or unrecognized file preserved: {path}'
+    after_sha = None
     if conflict is not None:
         op = 'conflict'
+        after_text = None
         if before_sha:
             conflict += f' (sha256={before_sha})'
     elif before_bytes == after_bytes:
         op = 'noop'
-    elif before_bytes is None and after_bytes is not None:
-        op = 'create'
-    elif before_bytes is not None and after_bytes is None:
-        op = 'delete'
+        after_sha = before_sha
     else:
-        op = 'update'
+        op = 'create' if before_bytes is None else 'update'
+        after_sha = _sha256_bytes(after_bytes)
     return {
         'action_id': action_id,
-        'enabled': op in ('create', 'update', 'delete'),
+        'enabled': op in ('create', 'update'),
         'harness': harness,
         'scope': scope,
         'project_id': project_id,
@@ -491,63 +420,31 @@ def _make_action(
         'operation': op,
         'before_sha256': before_sha,
         'after_sha256': after_sha,
-        'after_content': after_text if conflict is None else None,
+        'after_content': after_text.decode() if isinstance(after_text, bytes) else after_text,
         'conflict': conflict,
         'summary': summary,
     }
 
 
-def _inspect_retained_fleet(profile_home: Path | None, harnesses: list[str]) -> list[dict[str, Any]]:
-    retained: list[dict[str, Any]] = []
-    if profile_home is None:
-        return retained
-    if 'omp' in harnesses:
-        fleet_js = profile_home / adapters.HARNESS_ADAPTER_PATHS['omp']['fleet_extension']
-        try:
-            raw, _ = _read_safe_bytes(fleet_js)
-            retained.append({
-                'harness': 'omp',
-                'component': 'maven-fleet.js',
-                'path': str(fleet_js),
-                'present': raw is not None,
-                'sha256': _sha256_bytes(raw) if raw is not None else None,
-                'disposition': 'preserved',
-            })
-        except ValueError as exc:
-            retained.append({
-                'harness': 'omp',
-                'component': 'maven-fleet.js',
-                'path': str(fleet_js),
-                'present': fleet_js.exists() or fleet_js.is_symlink(),
-                'sha256': None,
-                'disposition': 'preserved_unsafe',
-                'error': str(exc),
-            })
-    if 'agy' in harnesses:
-        hooks_path = profile_home / adapters.HARNESS_ADAPTER_PATHS['agy']['hooks']
-        try:
-            raw, _ = _read_safe_bytes(hooks_path)
-            doc = _load_json_doc(raw, hooks_path) if raw is not None else {}
-            leader = doc.get(adapters.AGY_FLEET_LEADER_HOOK_KEY)
-            retained.append({
-                'harness': 'agy',
-                'component': f'hooks.json[{adapters.AGY_FLEET_LEADER_HOOK_KEY!r}]',
-                'path': str(hooks_path),
-                'present': leader is not None,
-                'sha256': _sha256_text(_canonical_json(leader)) if leader is not None else None,
-                'disposition': 'preserved',
-            })
-        except ValueError as exc:
-            retained.append({
-                'harness': 'agy',
-                'component': f'hooks.json[{adapters.AGY_FLEET_LEADER_HOOK_KEY!r}]',
-                'path': str(hooks_path),
-                'present': False,
-                'sha256': None,
-                'disposition': 'preserved_unreadable',
-                'error': str(exc),
-            })
-    return retained
+def skill_bodies(directory: Path | None = None) -> dict[str, bytes]:
+    directory = directory or resource_path('templates/skills')
+    entries = ('maven-core', 'maven-recall', 'maven-review', 'maven-approver')
+    files = [f'{name}/SKILL.md' for name in entries]
+    files.extend(f'maven-core/references/{name}.md'
+                 for name in ('project', 'reconcile', 'secrets', 'update', 'addressing', 'team'))
+    return {name: (directory / name).read_bytes() for name in files}
+
+
+def agy_skill_roots(profile: Path) -> list[Path]:
+    """Report native discovery paths without scanning the user's skills."""
+    return [profile / name for name in ('.gemini/antigravity-cli/skills', '.gemini/skills',
+                                         '.gemini/config/skills', adapters.HARNESS_ADAPTER_PATHS['agy']['skills'])]
+
+
+def render_fleet_extension(maven_bin: Path, root: Path) -> str:
+    template = resource_path('templates/harness/maven-fleet.js').read_text(encoding='utf-8')
+    values = {'__MAVEN_FLEET_BIN__': maven_bin.with_name('maven-fleet'), '__MAVEN_ROOT__': root}
+    return re.sub(r'__MAVEN_(?:FLEET_BIN|ROOT)__', lambda match: json.dumps(str(values[match[0]])), template)
 
 
 def _skill_files(harness: str, bodies: dict[str, bytes], *, workspace: bool = False):
@@ -566,88 +463,6 @@ def _skill_files(harness: str, bodies: dict[str, bytes], *, workspace: bool = Fa
             if not body.startswith(header):
                 raise ValueError(f'Unexpected skill name for maven-{alias}')
             yield root / alias / 'SKILL.md', body.replace(header, f'---\nname: {alias}\n'.encode(), 1)
-
-
-def _legacy_homes(profile: Path) -> set[Path]:
-    # A custom harness profile can also be referenced by the user's installer.
-    # Do not discard missing or inactive registered receipts as if never installed.
-    homes = set()
-    for base in {profile, Path.home()}:
-        default = base / '.maven'
-        _validate_safe_path(default / installer.MANIFEST)
-        if os.path.lexists(default / installer.MANIFEST):
-            homes.add(default)
-        registry = base / installer.REGISTRY
-        _validate_safe_path(registry)
-        if os.path.lexists(registry):
-            record = read_private(registry)
-            if not isinstance(record, dict) or record.get('schema') != 1 or not isinstance(record.get('homes'), list):
-                raise ValueError(f'Untrusted installer registry: {registry}')
-            homes.update(_abs_path(p, 'installer home') for p in record['homes'])
-    if os.environ.get('MAVEN_HOME'):
-        homes.add(_abs_path(os.environ['MAVEN_HOME'], 'MAVEN_HOME'))
-    return homes
-
-
-def _legacy_ownership(profile: Path, directory: Path, files: dict[Path, bytes]) -> str:
-    """Only a single, complete and active installer receipt permits retirement."""
-    proof = None
-    targets = {str(path) for path in files}
-    for home in _legacy_homes(profile):
-        receipt = home / installer.MANIFEST
-        _validate_safe_path(receipt)
-        prior = read_private(receipt)
-        if (not isinstance(prior, dict) or prior.get('schema') != 1 or prior.get('home') != str(home)
-                or not isinstance(prior.get('owned'), dict) or not isinstance(prior.get('skill_references'), list)
-                or not all(isinstance(key, str) for key in prior['skill_references'])):
-            raise ValueError(f'Untrusted installer ownership: {receipt}')
-        owned, refs = prior['owned'], set(prior['skill_references'])
-        prefix = str(directory) + '/'
-        claims = {key for key in owned.keys() | refs if key.startswith(prefix) or key == str(directory)}
-        if not claims:
-            continue
-        if (proof is not None or prior.get('active', True) is not True or claims != targets
-                or not targets <= refs or not targets <= owned.keys()
-                or not installer._installation_active(home)):
-            raise ValueError(f'Partial, inactive or shared installer ownership; preserved: {directory}')
-        pins = {key: owned[key] for key in targets}
-        for path, body in files.items():
-            actual = installer.inventory(path)
-            if (not _same_skill_receipt(actual, pins[str(path)])
-                    or actual[''].get('sha256') != _sha256_bytes(body)):
-                raise ValueError(f'Legacy skill differs from installer ownership; preserved: {path}')
-        proof = str(home)
-    if proof is None:
-        raise ValueError(f'No installer receipt for legacy skill; preserved: {directory}')
-    return proof
-
-
-def _legacy_skill_files(profile: Path, directory: Path) -> tuple[dict[Path, bytes], str | None]:
-    _validate_safe_path(directory, expect_file=False)
-    if not directory.exists():
-        return {}, None
-    refs = directory / 'references'
-    _validate_safe_path(refs, expect_file=False)
-    skill = directory / 'SKILL.md'
-    entries = set(directory.iterdir())
-    if not entries or (entries == {refs} and not any(refs.iterdir())):
-        return {}, None  # Empty directories left by a prior activation.
-    if entries != {skill, refs}:
-        raise ValueError(f'Incomplete or customized legacy skill preserved: {directory}')
-    contents = {}
-    for path in (skill, *sorted(refs.iterdir())):
-        body, _ = _read_safe_bytes(path)
-        if body is None:
-            raise ValueError(f'Legacy skill changed during planning: {path}')
-        contents[path] = body
-    return contents, _legacy_ownership(profile, directory, contents)
-
-
-def _legacy_directories(profile: Path, harness: str) -> list[Path]:
-    paths = adapters.HARNESS_ADAPTER_PATHS[harness]
-    roots = (agy_skill_roots(profile / paths['mcp'], profile / paths['instructions'])
-             if harness == 'agy' else [profile / paths['skills']])
-    return [root / 'maven' for root in roots]
 
 
 _SKILL_RECEIPT = 'harness-skills.json'
@@ -671,7 +486,7 @@ def _append_skill_receipt(actions, root, raw, owned):
     # Record exact matches too, so the next upgrade can safely replace them.
     changed = False
     for act in actions:
-        if act['category'] != 'skill' and act['action_id'] != 'omp:profile:continuity_extension':
+        if act['category'] != 'skill' and not (act['harness'] == 'omp' and act['category'] == 'continuity_hook'):
             continue
         if not (act['enabled'] or act['operation'] == 'noop'):
             continue
@@ -683,53 +498,40 @@ def _append_skill_receipt(actions, root, raw, owned):
         actions.append(_make_action(
             action_id='runtime:skill_receipt', harness='shared', scope='runtime', project_id=None,
             category='skill_receipt', path=root / _SKILL_RECEIPT, before_bytes=raw, after_text=_encode_json(owned),
-            summary='Record installed skill files and the OMP extension for future upgrades.',
+            summary='Record installed skill files and OMP extensions for future upgrades.',
         ))
 
 
-def _plan_skills(actions, base, harness, bodies, phase, owned, project_id=None):
-    workspace = project_id is not None
-    scope = 'workspace' if workspace else 'profile'
-    prefix = f'{harness}:{scope}:' + (f'{project_id[:8]}:' if workspace else '')
+def _plan_managed_file(actions, path, body, owned, *, action_id, harness, category, project_id=None, root=None):
+    before = conflict = None
+    try:
+        before, _ = _read_safe_bytes(path)
+    except (OSError, ValueError) as exc:
+        conflict = str(exc)
+    actions.append(_make_action(
+        action_id=action_id, harness=harness, scope='workspace' if project_id else 'profile',
+        project_id=project_id, category=category, path=path, before_bytes=before, owned=owned, continuity_root=root,
+        after_text=body, summary=f'Install {harness.upper()} {path.name}.', conflict=conflict,
+    ))
 
-    def add(path, before, after, conflict=None, *, retire=False):
-        actions.append(_make_action(
-            action_id=f'{prefix}skill:{path.relative_to(base)}', harness=harness,
-            scope=scope, project_id=project_id, category='legacy_skill_removal' if retire else 'skill',
-            path=path, before_bytes=before, after_text=after.decode() if after is not None else None,
-            summary=f'{"Retire legacy" if retire else "Install"} {harness.upper()} skill file {path.relative_to(base)}.',
-            conflict=conflict,
-        ))
 
-    for relative, body in _skill_files(harness, bodies, workspace=workspace):
-        path = base / relative
-        try:
-            before, _ = _read_safe_bytes(path)
-        except (OSError, ValueError) as exc:
-            add(path, None, None, str(exc))
-            continue
-        if before is not None and before != body:
-            if owned.get(str(path)) != _sha256_bytes(before):
-                add(path, before, None, f'Edited or unrecognized skill file preserved: {path}')
-                continue
-        add(path, before, body)
+def _plan_skills(actions, base, harness, bodies, owned, project_id=None):
+    prefix = f'{harness}:workspace:{project_id[:8]}' if project_id else f'{harness}:profile'
+    for relative, body in _skill_files(harness, bodies, workspace=project_id is not None):
+        _plan_managed_file(actions, base / relative, body, owned, action_id=f'{prefix}:skill:{relative}',
+                           harness=harness, category='skill', project_id=project_id)
 
-    if workspace or phase != 'activate':
-        return
-    for directory in _legacy_directories(base, harness):
-        try:
-            old, proof = _legacy_skill_files(base, directory)
-        except (OSError, ValueError) as exc:
-            skill = directory / 'SKILL.md'
-            try:
-                before, _ = _read_safe_bytes(skill)
-            except (OSError, ValueError):
-                before = None
-            add(skill, before, None, str(exc), retire=True)
-            continue
-        for path, before in old.items():
-            add(path, before, None, retire=True)
-            actions[-1]['ownership'] = proof
+
+def _global_mcp(path):
+    raw, _ = _read_safe_bytes(path)
+    if raw is None:
+        return 'absent'
+    servers = _load_json_doc(raw, path).get('mcpServers', {})
+    if not isinstance(servers, dict):
+        raise ValueError(f'mcpServers must be a JSON object in {path}')
+    if 'maven' in servers:
+        raise ValueError(f'Global mcpServers.maven preserved: {path}. Configure MAVEN per workspace instead.')
+    return 'clean'
 
 
 def plan_install(
@@ -782,8 +584,6 @@ def plan_install(
         raise ValueError('Use nexus=True for a dedicated global Nexus profile, separate from project workspaces.')
 
     actions: list[dict[str, Any]] = []
-    legacy_writers: list[dict[str, Any]] = []
-    retained_fleet = _inspect_retained_fleet(prof, selected)
     bodies = skill_bodies() if prof is not None or (per_project_hooks and 'agy' in selected) else {}
     receipt, owned = _skill_receipt(root) if bodies else (None, {})
 
@@ -800,171 +600,13 @@ def plan_install(
             )
             if not adapters.valid_omp_command_dispatch(rendered_omp):
                 raise ValueError(f'Unsafe OMP command dispatch: {omp_ext_path}')
-            try:
-                before_b, _ = _read_safe_bytes(omp_ext_path)
-                conflict = None
-                if before_b is not None and before_b != rendered_omp.encode():
-                    pin = owned.get(str(omp_ext_path))
-                    recognized = (_sha256_bytes(before_b) == pin if pin is not None else
-                                  _is_recognized_v02_omp_ext(before_b.decode(errors='replace'), root=root))
-                    if not recognized:
-                        conflict = f'Unrecognized existing OMP continuity extension preserved: {omp_ext_path}'
-                actions.append(_make_action(
-                    action_id='omp:profile:continuity_extension',
-                    harness='omp',
-                    scope='profile',
-                    project_id=None,
-                    category='continuity_hook',
-                    path=omp_ext_path,
-                    before_bytes=before_b,
-                    after_text=rendered_omp,
-                    summary='Install/update workspace-scoped OMP continuity, /recall, and discussion extension (no global project UUID).',
-                    conflict=conflict,
-                ))
-            except ValueError as exc:
-                actions.append(_make_action(
-                    action_id='omp:profile:continuity_extension',
-                    harness='omp',
-                    scope='profile',
-                    project_id=None,
-                    category='continuity_hook',
-                    path=omp_ext_path,
-                    before_bytes=None,
-                    after_text=None,
-                    summary='Install/update workspace-scoped OMP continuity extension.',
-                    conflict=str(exc),
-                ))
-
-            # 1b. OMP global mcp.json: inspect for legacy double writer; NEVER pin a project UUID globally!
-            omp_global_mcp = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['mcp']
-            before_b = None
-            try:
-                before_b, _ = _read_safe_bytes(omp_global_mcp)
-                if before_b is not None:
-                    doc = _load_json_doc(before_b, omp_global_mcp)
-                    servers = doc.get('mcpServers')
-                    if isinstance(servers, dict) and 'maven' in servers:
-                        cur = servers['maven']
-                        if _is_legacy_omp_mcp(cur):
-                            legacy_writers.append({
-                                'harness': 'omp',
-                                'component': 'global_mcp_maven',
-                                'path': str(omp_global_mcp),
-                                'disposition': 'scheduled_for_removal' if phase == 'activate' else 'deferred_until_activation',
-                            })
-                            if phase == 'activate':
-                                updated = doc
-                                del updated['mcpServers']['maven']
-                                if not updated['mcpServers']:
-                                    del updated['mcpServers']
-                                actions.append(_make_action(
-                                    action_id='omp:profile:remove_legacy_mcp',
-                                    harness='omp',
-                                    scope='profile',
-                                    project_id=None,
-                                    category='legacy_double_writer_removal',
-                                    path=omp_global_mcp,
-                                    before_bytes=before_b,
-                                    after_text=_encode_json(updated),
-                                    summary='Remove legacy v0.1 maven-mcp double writer from global OMP mcp.json (preserving unrelated servers).',
-                                ))
-                        elif _is_v02_mcp(cur)[0]:
-                            actions.append(_make_action(
-                                action_id='omp:profile:global_mcp_wrong_pin',
-                                harness='omp',
-                                scope='profile',
-                                project_id=None,
-                                category='mcp',
-                                path=omp_global_mcp,
-                                before_bytes=before_b,
-                                after_text=None,
-                                summary='Global OMP mcp.json must not pin a single project UUID.',
-                                conflict=f'Global OMP mcp.json pins a single project UUID ({_is_v02_mcp(cur)[1]}); move to per-project .omp/mcp.json.',
-                            ))
-            except ValueError as exc:
-                actions.append(_make_action(
-                    action_id='omp:profile:remove_legacy_mcp',
-                    harness='omp',
-                    scope='profile',
-                    project_id=None,
-                    category='legacy_double_writer_removal',
-                    path=omp_global_mcp,
-                    before_bytes=before_b,
-                    after_text=None,
-                    summary='Inspect global OMP mcp.json for legacy double writer.',
-                    conflict=str(exc),
-                ))
-
-            # 1c. OMP legacy turn/lifecycle extensions (remove ONLY at controlled activation).
-            for rel_ext in LEGACY_OMP_RETIRED_EXTENSIONS:
-                ext_path = prof / rel_ext
-                if not ext_path.exists() and not ext_path.is_symlink():
-                    continue
-                act_id = f'omp:profile:remove_legacy_{ext_path.stem}'
-                before_b = None
-                try:
-                    before_b, _ = _read_safe_bytes(ext_path)
-                    if before_b is not None:
-                        if phase == 'stage' or _owned_legacy_omp_extension(prof, ext_path, before_b):
-                            legacy_writers.append({
-                                'harness': 'omp',
-                                'component': ext_path.name,
-                                'path': str(ext_path),
-                                'disposition': 'scheduled_for_removal' if phase == 'activate' else 'deferred_until_activation',
-                            })
-                            if phase == 'activate':
-                                actions.append(_make_action(
-                                    action_id=act_id,
-                                    harness='omp',
-                                    scope='profile',
-                                    project_id=None,
-                                    category='legacy_double_writer_removal',
-                                    path=ext_path,
-                                    before_bytes=before_b,
-                                    after_text=None,
-                                    summary=f'Remove retired legacy OMP extension {ext_path.name}.',
-                                ))
-                        else:
-                            actions.append(_make_action(
-                                action_id=act_id,
-                                harness='omp',
-                                scope='profile',
-                                project_id=None,
-                                category='legacy_double_writer_removal',
-                                path=ext_path,
-                                before_bytes=before_b,
-                                after_text=None,
-                                summary=f'Inspect legacy OMP extension {ext_path.name}.',
-                                conflict=f'Unrecognized or modified legacy OMP extension preserved: {ext_path}',
-                            ))
-                except (OSError, ValueError) as exc:
-                    actions.append(_make_action(
-                        action_id=act_id,
-                        harness='omp',
-                        scope='profile',
-                        project_id=None,
-                        category='legacy_double_writer_removal',
-                        path=ext_path,
-                        before_bytes=before_b,
-                        after_text=None,
-                        summary=f'Inspect legacy OMP extension {ext_path.name}.',
-                        conflict=str(exc),
-                    ))
-
-            # 1d. OMP AGENTS.md: remove legacy Every-turn double-writer block at activate; optional v0.2 managed rules.
-            omp_instr = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['instructions']
-            _plan_instructions_file(
-                actions=actions,
-                legacy_writers=legacy_writers,
-                harness='omp',
-                path=omp_instr,
-                phase=phase,
-                include_managed_rules=include_managed_rules,
-            )
+            _plan_managed_file(actions, omp_ext_path, rendered_omp, owned,
+                               action_id='omp:profile:continuity_extension', harness='omp', category='continuity_hook', root=root)
+            fleet = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['fleet_extension']
+            _plan_managed_file(actions, fleet, render_fleet_extension(mbin, root), owned,
+                               action_id='omp:profile:fleet_extension', harness='omp', category='continuity_hook')
 
         if 'agy' in selected:
-            # 2a. AGY global hooks.json: add/update ONLY "maven" (workspace-scoped or nexus),
-            # strictly RETAIN "maven-leader" (Fleet), remove legacy "maven-fleet" ONLY at activate!
             agy_hooks_path = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['hooks']
             rendered_hook_entry = adapters.render_agy_hooks(
                 [str(pbin), '-B', '-m', 'tools.maven.hooks.agy_hook_runner'],
@@ -978,17 +620,6 @@ def plan_install(
             try:
                 before_b, _ = _read_safe_bytes(agy_hooks_path)
                 updated = _load_json_doc(before_b, agy_hooks_path)
-                if adapters.AGY_LEGACY_FLEET_HOOK_KEY in updated:
-                    legacy_spec = updated[adapters.AGY_LEGACY_FLEET_HOOK_KEY]
-                    if _is_legacy_agy_fleet_hook(legacy_spec):
-                        legacy_writers.append({
-                            'harness': 'agy',
-                            'component': f'hooks.json[{adapters.AGY_LEGACY_FLEET_HOOK_KEY!r}]',
-                            'path': str(agy_hooks_path),
-                            'disposition': 'scheduled_for_removal' if phase == 'activate' else 'deferred_until_activation',
-                        })
-                        if phase == 'activate':
-                            del updated[adapters.AGY_LEGACY_FLEET_HOOK_KEY]
                 _replace_agy_continuity(updated, rendered_hook_entry)
                 val_errors = adapters.validate_agy_hooks_doc(updated)
                 if val_errors:
@@ -1002,10 +633,7 @@ def plan_install(
                     path=agy_hooks_path,
                     before_bytes=before_b,
                     after_text=_encode_json(updated),
-                    summary=(
-                        'Install/update AGY workspace-scoped continuity/recall hook ("maven") in hooks.json '
-                        'while preserving "maven-leader" Fleet hook and owner hooks.'
-                    ),
+                    summary='Install the native AGY continuity and Fleet hook, preserving owner hooks.',
                 ))
             except ValueError as exc:
                 actions.append(_make_action(
@@ -1021,79 +649,20 @@ def plan_install(
                     conflict=str(exc),
                 ))
 
-            # 2b. AGY global mcp_config.json: inspect for legacy double writer; NEVER pin a project UUID globally!
-            agy_global_mcp = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['mcp']
-            before_b = None
-            try:
-                before_b, _ = _read_safe_bytes(agy_global_mcp)
-                if before_b is not None:
-                    doc = _load_json_doc(before_b, agy_global_mcp)
-                    servers = doc.get('mcpServers')
-                    if isinstance(servers, dict) and 'maven' in servers:
-                        cur = servers['maven']
-                        if _is_legacy_agy_mcp(cur):
-                            legacy_writers.append({
-                                'harness': 'agy',
-                                'component': 'global_mcp_maven',
-                                'path': str(agy_global_mcp),
-                                'disposition': 'scheduled_for_removal' if phase == 'activate' else 'deferred_until_activation',
-                            })
-                            if phase == 'activate':
-                                updated = doc
-                                del updated['mcpServers']['maven']
-                                if not updated['mcpServers']:
-                                    del updated['mcpServers']
-                                actions.append(_make_action(
-                                    action_id='agy:profile:remove_legacy_mcp',
-                                    harness='agy',
-                                    scope='profile',
-                                    project_id=None,
-                                    category='legacy_double_writer_removal',
-                                    path=agy_global_mcp,
-                                    before_bytes=before_b,
-                                    after_text=_encode_json(updated),
-                                    summary='Remove legacy v0.1 AGY MAVEN MCP double writer from global mcp_config.json (preserving unrelated servers).',
-                                ))
-                        elif _is_v02_mcp(cur)[0]:
-                            actions.append(_make_action(
-                                action_id='agy:profile:global_mcp_wrong_pin',
-                                harness='agy',
-                                scope='profile',
-                                project_id=None,
-                                category='mcp',
-                                path=agy_global_mcp,
-                                before_bytes=before_b,
-                                after_text=None,
-                                summary='Global AGY mcp_config.json must not pin a single project UUID.',
-                                conflict=f'Global AGY mcp_config.json pins a single project UUID ({_is_v02_mcp(cur)[1]}); move to per-project .agents/mcp_config.json.',
-                            ))
-            except ValueError as exc:
-                actions.append(_make_action(
-                    action_id='agy:profile:remove_legacy_mcp',
-                    harness='agy',
-                    scope='profile',
-                    project_id=None,
-                    category='legacy_double_writer_removal',
-                    path=agy_global_mcp,
-                    before_bytes=before_b,
-                    after_text=None,
-                    summary='Inspect global AGY mcp_config.json for legacy double writer.',
-                    conflict=str(exc),
-                ))
-
-            # 2c. AGY AGENTS.md: remove legacy Every-turn double-writer block at activate; optional v0.2 managed rules.
-            agy_instr = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['instructions']
-            _plan_instructions_file(
-                actions=actions,
-                legacy_writers=legacy_writers,
-                harness='agy',
-                path=agy_instr,
-                phase=phase,
-                include_managed_rules=include_managed_rules,
-            )
-
         for harness in selected:
-            _plan_skills(actions, prof, harness, bodies, phase, owned)
+            paths = adapters.HARNESS_ADAPTER_PATHS[harness]
+            mcp = prof / paths['mcp']
+            try:
+                _global_mcp(mcp)
+            except (OSError, ValueError) as exc:
+                actions.append(_make_action(
+                    action_id=f'{harness}:profile:global_mcp', harness=harness, scope='profile',
+                    project_id=None, category='mcp', path=mcp, before_bytes=None, after_text=None,
+                    summary='Check for conflicting global MCP configuration.', conflict=str(exc),
+                ))
+            if include_managed_rules:
+                _plan_instructions_file(actions, harness, prof / paths['instructions'])
+            _plan_skills(actions, prof, harness, bodies, owned)
 
     # --- 2. Per-Project Workspace Scope (exact `maven --root ABS mcp --project UUID`) ---
     for pid, ws_dir in ws_pairs:
@@ -1159,7 +728,7 @@ def plan_install(
                         summary=f'Install/update project-scoped AGY hooks.json for project {pid}.',
                         conflict=str(exc),
                     ))
-                _plan_skills(actions, ws_dir, 'agy', bodies, phase, owned, project_id=pid)
+                _plan_skills(actions, ws_dir, 'agy', bodies, owned, project_id=pid)
 
     _append_skill_receipt(actions, root, receipt, owned)
 
@@ -1174,111 +743,32 @@ def plan_install(
         'harnesses': selected,
         'nexus': bool(nexus),
         'project_workspaces': [{'project_id': pid, 'workspace': str(ws)} for pid, ws in ws_pairs],
-        'retained_fleet': retained_fleet,
-        'legacy_double_writers': legacy_writers,
         'actions': actions,
         'conflicts': [a for a in actions if a['operation'] == 'conflict'],
     }
 
 
-def _plan_instructions_file(
-    *,
-    actions: list[dict[str, Any]],
-    legacy_writers: list[dict[str, Any]],
-    harness: str,
-    path: Path,
-    phase: str,
-    include_managed_rules: bool,
-) -> None:
-    act_id = f'{harness}:profile:instructions'
-    before_b = None
+def _plan_instructions_file(actions, harness, path):
+    before = updated = conflict = None
     try:
-        before_b, _ = _read_safe_bytes(path)
-        before_t = before_b.decode('utf-8') if before_b is not None else ''
-        updated_t = before_t
-        removed_legacy = False
-        matches = list(LEGACY_GUIDANCE_RE.finditer(before_t))
-        if matches:
-            if len(matches) != 1 or not _is_legacy_guidance_block(matches[0].group(0)):
-                actions.append(_make_action(
-                    action_id=act_id,
-                    harness=harness,
-                    scope='profile',
-                    project_id=None,
-                    category='legacy_double_writer_removal',
-                    path=path,
-                    before_bytes=before_b,
-                    after_text=None,
-                    summary=f'Inspect legacy MAVEN guidance in {path.name}.',
-                    conflict=f'Ambiguous or customized MAVEN BEGIN/END block preserved: {path}',
-                ))
-                return
-            legacy_writers.append({
-                'harness': harness,
-                'component': f'{path.name}[MAVEN BEGIN..END]',
-                'path': str(path),
-                'disposition': 'scheduled_for_removal' if phase == 'activate' else 'deferred_until_activation',
-            })
-            if phase == 'activate':
-                updated_t = before_t[:matches[0].start()] + before_t[matches[0].end():]
-                if updated_t and not updated_t.endswith('\n'):
-                    updated_t += '\n'
-                removed_legacy = True
-
-        if include_managed_rules:
-            block = adapters.managed_rules_block(_DEFAULT_MANAGED_RULES_BODY)
-            existing_managed = adapters._RULES_BLOCK_RE.search(updated_t)
-            if existing_managed:
-                sealed = existing_managed.group(1)
-                actual_sha = adapters.sha256_text(existing_managed.group(2).strip())
-                if sealed and actual_sha != sealed:
-                    actions.append(_make_action(
-                        action_id=act_id,
-                        harness=harness,
-                        scope='profile',
-                        project_id=None,
-                        category='managed_rules',
-                        path=path,
-                        before_bytes=before_b,
-                        after_text=None,
-                        summary=f'Update managed rules block in {path.name}.',
-                        conflict=f'Locally modified MAVEN managed rules block preserved: {path}',
-                    ))
-                    return
-                updated_t = updated_t[:existing_managed.start()] + block + updated_t[existing_managed.end():]
-            else:
-                sep = '\n\n' if updated_t.strip() else ''
-                updated_t = updated_t.rstrip() + sep + block + '\n'
-
-        if removed_legacy or include_managed_rules:
-            actions.append(_make_action(
-                action_id=act_id,
-                harness=harness,
-                scope='profile',
-                project_id=None,
-                category='legacy_double_writer_removal' if (removed_legacy and not include_managed_rules) else 'managed_rules',
-                path=path,
-                before_bytes=before_b,
-                after_text=updated_t,
-                summary=(
-                    f'Remove legacy v0.1 MAVEN double-writer guidance block from {path.name} (preserving unrelated content).'
-                    if removed_legacy and not include_managed_rules
-                    else f'Update v0.2 managed rules in {path.name} (preserving unrelated content).'
-                ),
-            ))
-    except (UnicodeDecodeError, ValueError) as exc:
-        actions.append(_make_action(
-            action_id=act_id,
-            harness=harness,
-            scope='profile',
-            project_id=None,
-            category='legacy_double_writer_removal',
-            path=path,
-            before_bytes=before_b,
-            after_text=None,
-            summary=f'Inspect {path.name}.',
-            conflict=str(exc),
-        ))
+        before, _ = _read_safe_bytes(path)
+        text = before.decode() if before else ''
+        block = adapters.managed_rules_block(_DEFAULT_MANAGED_RULES_BODY)
+        existing = adapters._RULES_BLOCK_RE.search(text)
+        if existing:
+            if adapters.sha256_text(existing[2].strip()) != existing[1]:
+                raise ValueError(f'Locally modified MAVEN managed rules block preserved: {path}')
+            updated = text[:existing.start()] + block + text[existing.end():]
+        else:
+            sep = '\n\n' if text and not text.endswith('\n') else '\n' if text else ''
+            updated = text + sep + block + '\n'
+    except (OSError, ValueError) as exc:
+        conflict = str(exc)
+    actions.append(_make_action(
+        action_id=f'{harness}:profile:instructions', harness=harness, scope='profile', project_id=None,
+        category='managed_rules', path=path, before_bytes=before, after_text=updated, conflict=conflict,
+        summary=f'Update managed rules in {path.name} (preserving unrelated content).',
+    ))
 
 
 def _plan_workspace_mcp(
@@ -1299,30 +789,10 @@ def _plan_workspace_mcp(
         servers = doc.get('mcpServers') or {}
         if 'maven' in servers:
             cur = servers['maven']
-            is_v02, _cur_pid = _is_v02_mcp(cur)
-            is_legacy = _is_legacy_omp_mcp(cur) if harness == 'omp' else _is_legacy_agy_mcp(cur)
-            if is_v02:
-                # Refresh only generated launcher fields; preserve owner environment and tool settings.
-                server_entry = {**cur, **server_entry}
-            elif not is_legacy:
-                actions.append(_make_action(
-                    action_id=action_id,
-                    harness=harness,
-                    scope='workspace',
-                    project_id=project_id,
-                    category='mcp',
-                    path=path,
-                    before_bytes=before_b,
-                    after_text=None,
-                    summary=f'Configure per-project {harness.upper()} MCP for {project_id}.',
-                    conflict=f'Unrecognized existing mcpServers.maven entry preserved: {path}',
-                ))
-                return
-        if isinstance(servers.get('maven'), dict):
-            # Updating a launcher must not opt a disabled workspace back in.
-            for flag, disabled in (('enabled', False), ('disabled', True)):
-                if servers['maven'].get(flag) is disabled:
-                    server_entry = {**server_entry, flag: disabled}
+            if not _is_v02_mcp(cur)[0]:
+                raise ValueError(f'Unrecognized existing mcpServers.maven entry preserved: {path}')
+            # Refresh launcher fields only, preserving owner settings including disabled servers.
+            server_entry = {**cur, **server_entry}
         doc.setdefault('mcpServers', {})['maven'] = server_entry
         actions.append(_make_action(
             action_id=action_id,
@@ -1389,29 +859,17 @@ def apply_install(*, rollback_path: str | Path, **options: Any) -> dict[str, Any
     }
     _save_rollback(rb_path, bundle, create=True)
 
-    retiring = set()
     completed = 0
     try:
         for action, entry in zip(actions, entries):
             target = Path(action['path'])
-            # Recheck the complete tree once, immediately before its first unlink.
-            if action['category'] == 'legacy_skill_removal':
-                directory = target.parent.parent if target.parent.name == 'references' else target.parent
-                if directory not in retiring:
-                    _, proof = _legacy_skill_files(Path(plan['profile_home']), directory)
-                    if proof != action['ownership']:
-                        raise ValueError(f'Legacy skill ownership changed during apply: {directory}')
-                    retiring.add(directory)
             raw, mode = _read_safe_bytes(target)
             current = _sha256_bytes(raw) if raw is not None else None
             if mode != entry['before_mode'] or current != action['before_sha256']:
                 raise ValueError(f'Target changed during apply: {target}. Rollback bundle: {rb_path}')
-            if action['operation'] == 'delete':
-                target.unlink()
-            else:
-                entry['created_dirs'] = _atomic_write_bytes(
-                    target, action['after_content'].encode(), mode=mode if mode is not None else 0o600, create=raw is None,
-                )
+            entry['created_dirs'] = _atomic_write_bytes(
+                target, action['after_content'].encode(), mode=mode if mode is not None else 0o600, create=raw is None,
+            )
             completed += 1
     finally:
         # On a partial failure, untouched targets must not prevent recovery of the written prefix.
@@ -1425,12 +883,11 @@ def apply_install(*, rollback_path: str | Path, **options: Any) -> dict[str, Any
         'applied_count': len(actions),
         'applied_paths': [a['path'] for a in actions],
         'changed_hooks': sorted({a['harness'] for a in actions
-                                 if a['category'] in ('continuity_hook', 'legacy_double_writer_removal')}),
+                                 if a['category'] == 'continuity_hook'}),
         'rollback_path': str(rb_path),
-        'retained_fleet': plan['retained_fleet'],
         'next_steps': [
             'Restart affected OMP/AGY sessions to load the updated configuration.',
-            f'To undo: python3 -B -m tools.maven.harness_install rollback --rollback-path {shlex.quote(str(rb_path))}',
+            f'To undo: maven-harness rollback --rollback-path {shlex.quote(str(rb_path))}',
         ],
     }
 
@@ -1515,7 +972,7 @@ def inspect_status(
     from_store: bool = False,
     harnesses: list[str] | tuple[str, ...] = SUPPORTED_HARNESSES,
 ) -> dict[str, Any]:
-    """Read-only offline inspection of OMP/AGY linkage, Fleet retention, legacy writers, and scope safety."""
+    """Read-only offline inspection of OMP/AGY linkage and scope safety."""
     root = _abs_path(runtime_root, 'runtime_root')
     selected = list(dict.fromkeys(h.strip().lower() for h in harnesses))
     if not selected or any(h not in SUPPORTED_HARNESSES for h in selected):
@@ -1530,54 +987,26 @@ def inspect_status(
         ws_pairs = sorted(((pid, p) for p, pid in merged.items()), key=lambda item: (str(item[1]), item[0]))
 
     violations: list[str] = []
-    legacy_detected: list[dict[str, Any]] = []
     profile_report: dict[str, Any] = {}
 
     if prof is not None:
         if 'omp' in selected:
             omp_ext = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['extension']
-            omp_mcp = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['mcp']
-            omp_instr = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['instructions']
+            fleet = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['fleet_extension']
             ext_present = omp_ext.is_file() and not omp_ext.is_symlink()
             ext_text = omp_ext.read_text(encoding='utf-8', errors='replace') if ext_present else ''
             pinned_ext = _extract_omp_ext_project_pin(ext_text) if ext_present else None
             if pinned_ext:
                 violations.append(f'Global OMP continuity extension pins project UUID {pinned_ext}: {omp_ext}')
-            mcp_state = 'absent'
-            if omp_mcp.is_file() and not omp_mcp.is_symlink():
-                try:
-                    doc = _load_json_doc(omp_mcp.read_bytes(), omp_mcp)
-                    cur = (doc.get('mcpServers') or {}).get('maven')
-                    if _is_legacy_omp_mcp(cur):
-                        mcp_state = 'legacy_double_writer'
-                        legacy_detected.append({'harness': 'omp', 'component': 'global_mcp_maven', 'path': str(omp_mcp)})
-                    elif _is_v02_mcp(cur)[0]:
-                        mcp_state = 'global_project_uuid_pinned'
-                        violations.append(f'Global OMP mcp.json pins project UUID {_is_v02_mcp(cur)[1]}: {omp_mcp}')
-                    elif cur is not None:
-                        mcp_state = 'custom'
-                    else:
-                        mcp_state = 'clean'
-                except ValueError:
-                    mcp_state = 'invalid_json'
-            if omp_instr.is_file() and not omp_instr.is_symlink():
-                if LEGACY_GUIDANCE_RE.search(omp_instr.read_text(encoding='utf-8', errors='replace')):
-                    legacy_detected.append({'harness': 'omp', 'component': 'AGENTS.md[MAVEN BEGIN..END]', 'path': str(omp_instr)})
-            for rel_ext in LEGACY_OMP_RETIRED_EXTENSIONS:
-                p_old = prof / rel_ext
-                if p_old.exists():
-                    legacy_detected.append({'harness': 'omp', 'component': p_old.name, 'path': str(p_old)})
             profile_report['omp'] = {
+                'fleet_extension_present': fleet.is_file() and not fleet.is_symlink(),
                 'continuity_extension_present': ext_present,
                 'continuity_extension_valid': _is_recognized_v02_omp_ext(ext_text, root=root) if ext_present else False,
-                'global_mcp_state': mcp_state,
             }
 
         if 'agy' in selected:
             agy_hooks = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['hooks']
-            agy_mcp = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['mcp']
             agy_recall = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['recall']
-            agy_instr = prof / adapters.HARNESS_ADAPTER_PATHS['agy']['instructions']
             hooks_valid = False
             has_maven_hook = False
             if agy_hooks.is_file() and not agy_hooks.is_symlink():
@@ -1588,36 +1017,20 @@ def inspect_status(
                     pinned = _extract_agy_hook_project_pin(doc.get(adapters.AGY_CONTINUITY_HOOK_KEY))
                     if pinned:
                         violations.append(f'Global AGY hooks.json pins --project-id {pinned}: {agy_hooks}')
-                    if adapters.AGY_LEGACY_FLEET_HOOK_KEY in doc and _is_legacy_agy_fleet_hook(doc[adapters.AGY_LEGACY_FLEET_HOOK_KEY]):
-                        legacy_detected.append({'harness': 'agy', 'component': 'hooks.json[maven-fleet]', 'path': str(agy_hooks)})
                 except ValueError:
                     hooks_valid = False
-            mcp_state = 'absent'
-            if agy_mcp.is_file() and not agy_mcp.is_symlink():
-                try:
-                    doc = _load_json_doc(agy_mcp.read_bytes(), agy_mcp)
-                    cur = (doc.get('mcpServers') or {}).get('maven')
-                    if _is_legacy_agy_mcp(cur):
-                        mcp_state = 'legacy_double_writer'
-                        legacy_detected.append({'harness': 'agy', 'component': 'global_mcp_maven', 'path': str(agy_mcp)})
-                    elif _is_v02_mcp(cur)[0]:
-                        mcp_state = 'global_project_uuid_pinned'
-                        violations.append(f'Global AGY mcp_config.json pins project UUID {_is_v02_mcp(cur)[1]}: {agy_mcp}')
-                    elif cur is not None:
-                        mcp_state = 'custom'
-                    else:
-                        mcp_state = 'clean'
-                except ValueError:
-                    mcp_state = 'invalid_json'
-            if agy_instr.is_file() and not agy_instr.is_symlink():
-                if LEGACY_GUIDANCE_RE.search(agy_instr.read_text(encoding='utf-8', errors='replace')):
-                    legacy_detected.append({'harness': 'agy', 'component': 'AGENTS.md[MAVEN BEGIN..END]', 'path': str(agy_instr)})
             profile_report['agy'] = {
+                'skill_roots': list(map(str, agy_skill_roots(prof))),
                 'hooks_valid': hooks_valid,
                 'continuity_hook_present': has_maven_hook,
                 'recall_skill_present': agy_recall.is_file() and not agy_recall.is_symlink(),
-                'global_mcp_state': mcp_state,
             }
+        for harness, report in profile_report.items():
+            try:
+                report['global_mcp_state'] = _global_mcp(prof / adapters.HARNESS_ADAPTER_PATHS[harness]['mcp'])
+            except (OSError, ValueError) as exc:
+                report['global_mcp_state'] = 'conflict'
+                violations.append(str(exc))
 
     workspace_reports: list[dict[str, Any]] = []
     for pid, ws_dir in ws_pairs:
@@ -1653,10 +1066,8 @@ def inspect_status(
         'harnesses': selected,
         'profile': profile_report,
         'workspaces': workspace_reports,
-        'retained_fleet': _inspect_retained_fleet(prof, selected),
-        'legacy_double_writers': legacy_detected,
         'scope_violations': violations,
-        'clean': not violations and not legacy_detected,
+        'clean': not violations,
     }
 
 
@@ -1673,7 +1084,7 @@ def _emit(payload: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog='python3 -B -m tools.maven.harness_install',
+        prog='maven-harness',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description='Owner operator CLI for guarded offline OMP/AGY MCP, continuity/recall install & rollback.',
         epilog=(
@@ -1681,9 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
             '  - Per-project MCP uses `maven --root ABS mcp --project UUID` in <workspace>/.omp/mcp.json\n'
             '    and <workspace>/.agents/mcp_config.json (never pinned globally in user MCP configs).\n'
             '  - Global continuity/recall hooks run workspace-scoped (resolving project UUID via verified\n'
-            '    local device+inode workspace bindings) and coexist with existing OMP maven-fleet.js and\n'
-            '    AGY hooks.json["maven-leader"] Fleet access.\n'
-            '  - Legacy double writers are deferred in --phase stage and removed only in --phase activate.\n'
+            '    local device+inode workspace bindings). Fleet uses OMP maven-fleet.js and the AGY maven hook.\n'
             '  - Apply checks for conflicts and writes a private rollback bundle before changing targets.\n\n'
             'Examples (plan is optional, and never writes a file):\n'
             '  plan   --root ABS --maven-bin ABS --profile-home ABS --from-store --phase stage\n'
@@ -1700,13 +1109,13 @@ def main(argv: list[str] | None = None) -> int:
                          help='Bound project workspace mapping; repeatable')
     targets.add_argument('--from-store', action='store_true', help='Include verified local workspace bindings')
     targets.add_argument('--harness', choices=SUPPORTED_HARNESSES, action='append', help='Repeatable; default: both')
-    sub.add_parser('status', parents=[targets], help='Inspect linkage, Fleet retention and legacy writers.')
+    sub.add_parser('status', parents=[targets], help='Inspect native hooks, Fleet and workspace linkage.')
 
     install = argparse.ArgumentParser(add_help=False, parents=[targets])
     install.add_argument('--maven-bin', type=Path, required=True, help='Absolute installed maven CLI executable')
     install.add_argument('--python-bin', type=Path, help='Absolute Python executable for AGY hooks')
     install.add_argument('--phase', choices=SUPPORTED_PHASES, default='stage',
-                         help='stage preserves legacy writers; activate removes recognized double writers')
+                         help='Rollout phase recorded in the rollback bundle')
     install.add_argument('--nexus', action='store_true', help='Configure a dedicated global Nexus profile')
     install.add_argument('--per-project-hooks', action='store_true',
                          help='Include project AGY hooks and /recall, /review, /approver aliases')

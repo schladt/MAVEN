@@ -11,13 +11,10 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from team_home_fixture import configure_addresses
+from tests.team_home_fixture import bind, task
 from tools import address_local, fleet_agy_leader, fleet_catalog, fleet_dispatch, fleet_identity, fleet_plain
-from tools import fleet_intent, fleet_presence, fleet_routes, fleet_watch, harness, team_launch, team_placement, team_revival
+from tools import fleet_intent, fleet_presence, fleet_routes, fleet_watch, team_launch, team_placement
 from tools.address_registry import enroll_machine
-from tools.memory.boundary import save_private
-from tools.reconcile import local_write
-from tools.turn_memory import LocalApplication
 
 
 class SyntheticCore:
@@ -89,20 +86,15 @@ class FleetPairingTests(TestCase):
         self.home.mkdir(mode=0o700)
         self.root.mkdir(mode=0o700)
         self.project = str(uuid4())
-        self.binding = dict(schema=2, root=str(self.root), project_id=self.project,
-                            instance_id=str(uuid4()), recovery_epoch=str(uuid4()))
-        save_private(self.root, '.maven/project.json', self.binding)
+        self.binding = bind(self.home, self.root, self.project, 'Pairing fixture')
         self.bin = self.base / 'bin'
         self.bin.mkdir(mode=0o700)
         for name in ('omp', 'agy'):
             executable = self.bin / name
             executable.touch(mode=0o700)  # Deliberately not an executable program.
-        self.enterContext(patch.dict(os.environ, HOME=str(self.base), MAVEN_HOME=str(self.home),
+        self.enterContext(patch.dict(os.environ, HOME=str(self.base), MAVEN_ROOT=str(self.home),
                                      MAVEN_ROLE='leader', HC_TERMINAL_ID='t1', PATH=str(self.bin), clear=True))
-        configure_addresses(self.home, self.root, 'Pairing fixture')
-        save_private(self.base, '.gemini/config/mcp_config.json', {'mcpServers': {'maven': harness.agy_server(self.home)}})
-        save_private(self.base, harness.AGY_HOOKS, harness.agy_hooks(self.home))
-        (self.base / '.gemini/antigravity-cli').mkdir(mode=0o700)
+        (self.base / '.gemini/antigravity-cli').mkdir(mode=0o700, parents=True)
         enroll_machine(self.home, self.machine, 'test')
         self.core = SyntheticCore(self.root)
         self.omp = None
@@ -115,8 +107,7 @@ class FleetPairingTests(TestCase):
         self.enterContext(patch.object(team_launch, '_process_start', self.process_start))
         self.enterContext(patch.object(fleet_presence, '_native_process', self.executable))
         self.enterContext(patch.object(fleet_plain, 'process_executable', self.executable))
-        self.enterContext(patch.object(fleet_presence, '_caller_pid', lambda pid: pid == self.caller))
-        self.enterContext(patch.object(team_revival, '_caller_pid', lambda pid: pid == self.caller))
+        self.enterContext(patch.object(team_launch, '_caller_pid', lambda pid: pid == self.caller))
         self.enterContext(patch.object(fleet_identity, 'observe', side_effect=self.omp_frame))
         self.enterContext(patch.object(fleet_agy_leader, '_caller_pid', lambda pid: pid == self.caller))
         self.enterContext(patch.object(fleet_agy_leader, '_hook_parent', lambda pid: pid == self.caller))
@@ -169,7 +160,7 @@ class FleetPairingTests(TestCase):
             transcript = self.base / '.gemini/antigravity-cli/brain' / self.session / '.system_generated/logs/transcript.jsonl'
             transcript.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             transcript.touch(mode=0o600)
-            fleet_agy_leader.hook(dict(hookEventName='SessionStart', conversationId=self.session,
+            fleet_agy_leader.observe(self.home, dict(hookEventName='SessionStart', conversationId=self.session,
                                        rootConversationId=self.session, cwd=str(self.root),
                                        workspacePaths=[str(self.root)], transcriptPath=str(transcript)))
 
@@ -187,7 +178,7 @@ class FleetPairingTests(TestCase):
             return args.run(args)
 
     def save_choice(self, harness):
-        flags = ('--plain', '--harness', harness)
+        flags = ('--harness', harness)
         offer = self.cli('settings', *flags)
         preset = offer['options'][0]['id']
         self.omp['choices'] = [dict(request=fleet_dispatch._SETTINGS_REQUEST, revision=offer['revision'], preset=preset)]
@@ -196,11 +187,7 @@ class FleetPairingTests(TestCase):
         return result
 
     def complete(self, item):
-        with LocalApplication().local(self.root, project_id=self.project) as store:
-            token = store.context_view(active=False, nexus=False)['token']
-            task = store.lookup(item['assignment_id'], token)['record']['data']
-            local_write(store, token, 'task', task | {'state': 'completed', 'results': ['Verified fixture output']},
-                        'Verify the disposable pairing task', record_id=item['assignment_id'])
+        task(self.home, self.project, item['assignment_id'], state='completed', results=['Verified fixture output'])
 
     def watch(self, *steps):
         def messages(_stream, _deadline):
@@ -226,7 +213,7 @@ class FleetPairingTests(TestCase):
             staged = self.cli('stage-plan', *request, data=data)
             self.assertEqual(staged['status'], 'awaiting_owner')
             self.assertEqual(len(self.core.launches), launches)
-            approve = self.parser.parse_args(['plan-approve', *request, '--digest', staged['digest']])
+            approve = self.parser.parse_args(['plan-approve', *request])
             # Only OS ancestry for the external owner terminal is synthetic.
             with patch.object(fleet_intent.os, 'getppid', return_value=99), \
                     patch.object(fleet_intent.fleet_agy_runtime, 'executable',

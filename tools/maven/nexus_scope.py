@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from tools.uninstall.common import read_private, save_private
+from .private_files import read_private, save_private
 from . import portfolio
 from .hooks.adapters import resolve_workspace_project
 from .store import Store

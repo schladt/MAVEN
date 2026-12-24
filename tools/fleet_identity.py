@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
 import socket
 import stat
 import struct
@@ -33,7 +32,7 @@ def _peer_pid(client):
 
 
 def observe(pid, *, home=None):
-    """No endpoint means legacy; an existing but invalid endpoint is never a fallback."""
+    """Read the running extension's session snapshot through its OS-bound socket."""
     path = endpoint(pid, home)
     try:
         parent = path.parent.lstat()
@@ -44,21 +43,19 @@ def observe(pid, *, home=None):
         return None
     if not stat.S_ISSOCK(entry.st_mode) or entry.st_uid != os.getuid():
         raise ValueError('Invalid Fleet endpoint')
-    challenge = secrets.token_hex(32)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(2)
             client.connect(str(path))
             if _peer_pid(client) != pid:
                 raise ValueError('Fleet process changed')
-            client.sendall(challenge.encode('ascii') + b'\n')
             with client.makefile('rb') as stream:
                 line = stream.readline(16385)
         if len(line) > 16384 or not line.endswith(b'\n'):
             raise ValueError('Incomplete Fleet response')
         doc = json.loads(line)
-        if (not isinstance(doc, dict) or doc.pop('nonce') != challenge or doc['pid'] != pid
-                or doc['role'] not in ('worker', 'leader')
+        if (not isinstance(doc, dict) or doc['pid'] != pid
+                or doc['role'] != 'leader'
                 or not re.fullmatch(r't[0-9a-z]+', doc['terminal'])
                 or not isinstance(doc['profile'], str) or not doc['profile']
                 or not Path(doc['cwd']).is_absolute() or not Path(doc['session_file']).is_absolute()
@@ -81,18 +78,20 @@ def observe(pid, *, home=None):
 
 
 def _identify(args):
-    from .mcp.context import _enrollment
-    from .project import instance_home
-    from .reconcile import select_project
-    from .reconcile_records import record_uuid
+    from contextlib import closing
+    from . import fleet_presence
+    from .maven import fleet
+    from .maven.store import Store
 
-    home = instance_home()
-    bound = select_project(args.cwd, home)
-    role = os.environ.get('MAVEN_ROLE') or 'leader'
-    if bound and role in ('worker', 'leader') and (home / 'runtime/addressing.sqlite3').is_file():
-        identity = _enrollment(home, bound['project_id'], record_uuid(args.session), role, timeout=1)
-        if identity:
-            return {'status': 'enrolled', 'root': bound['root'], **identity}
+    home = fleet.profile()
+    if os.environ.get('MAVEN_ROLE') != 'worker' and (home / 'runtime/addressing.sqlite3').is_file():
+        with closing(Store(home)) as store:
+            project, _ = fleet.workspace(store, args.cwd)
+        from . import team_launch
+        with team_launch._core() as call:
+            seat = fleet_presence.registered_seat(home, fleet_presence.core_id(call), project)
+        if seat and seat[0] == args.session:
+            return {'status': 'enrolled', 'root': args.cwd, 'role': 'leader', 'project_id': project}
     return {'status': 'unmanaged'}
 
 

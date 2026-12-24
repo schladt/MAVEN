@@ -15,7 +15,7 @@ TEMPLATE = Path(__file__).resolve().parents[1] / 'maven_resources/templates/harn
 
 
 class ExtensionTests(unittest.TestCase):
-    def test_no_legacy_fallback_for_a_broken_endpoint(self):
+    def test_broken_endpoint_cannot_disappear_as_an_absent_session(self):
         with tempfile.TemporaryDirectory() as home:
             pid = os.getpid()
             self.assertIsNone(observe(pid, home=home))
@@ -53,29 +53,25 @@ if cmd == 'watch':
 seat = observe(int(os.environ['MAVEN_FLEET_PID']))
 if cmd == 'followup':
     assert sys.stdin.read() == 'Scope: Existing' and flag('directory') == os.getcwd()
-    reply(status='file_only',next_action='Inspect the existing case; no relaunch.')
+    reply(status='sent',transport='herdr')
 assert seat['session_id'] == flag('session') and flag('cwd') == os.getcwd()
 assert seat['instance'] == os.environ['MAVEN_FLEET_INSTANCE']
 request = flag('request')
-payload = json.load(sys.stdin) if cmd in ('dispatch','revise') else None
+payload = json.load(sys.stdin) if cmd == 'dispatch' else None
 with open('events','a') as out:
     print(json.dumps(dict(cmd=cmd,request=request,payload=payload,args=args,
                           choices=seat['choices'],requests=seat['requests'])), file=out)
 if cmd == 'supervise':
     reply(status='supervised',closeouts=[])
 if cmd == 'recover':
-    items = [dict(assignment_id='case', terminal='t4', state='ready', attention=Path('held').read_text())] if Path('held').exists() else []
-    reply(status='recovered',pending=bool(items),items=items)
+    reply(status='recovered',pending=False,items=[])
 saved = Path('saved')
 current = json.loads(saved.read_text()) if saved.exists() else dict(current=None, version=0)
 if cmd == 'settings':
-    options = [dict(id=model+'-'+level, harness='agy', provider='google', account='personal', pool=pool,
-                    model=model+'-'+level, effort=level)
-               for model, pool in (('gemini-4-neon', 'ultra-gemini'), ('claude-opus', 'ultra-partner'))
-               for level in ('low','high')]
+    options = [dict(id=model+'-'+level, harness='agy', model=model+'-'+level, effort=level)
+               for model in ('gemini-4-neon', 'claude-opus') for level in ('low','high')]
     if flag('harness') == 'omp':
-        options = [dict(id='fixed', harness='omp', provider='anthropic', account='signed-in', pool='direct',
-                        model='anthropic/claude', effort=None)]
+        options = [dict(id='fixed', harness='omp', model='anthropic/claude', effort=None)]
     if flag('preset'):
         pin = flag('preset') + (':' + flag('permissions') if flag('permissions') else '')
         assert seat['choices'] == [dict(request='00000000-0000-0000-0000-000000000000', revision=42, preset=pin)]
@@ -114,7 +110,7 @@ if cmd == 'queue':
     reply(**json.loads(Path('job-'+request).read_text()))
 ''')
             launch.chmod(0o700)
-            (root / 'extension.mjs').write_text(TEMPLATE.read_text().replace('__MAVEN_FLEET_BIN__', json.dumps(str(launch))))
+            (root / 'extension.mjs').write_text(TEMPLATE.read_text().replace('__MAVEN_FLEET_BIN__', json.dumps(str(launch))).replace('__MAVEN_ROOT__', json.dumps(str(root))))
             script = root / 'host.mjs'
             script.write_text(r'''
 import fleet from './extension.mjs';
@@ -182,7 +178,7 @@ command('Review the changes',ctx);
 await pending();
 assert.equal(sent.length,1);
 const review = (await submit(sent.pop(),'Review')).route;
-assert.deepEqual([review.model,review.pool,review.effort],['gemini-4-neon-high','ultra-gemini','high']);
+assert.deepEqual([review.model,review.effort],['gemini-4-neon-high','high']);
 answers.push(agy,'Unavailable · other-17 — Not advertised by the native CLI',undefined);
 await input('/fleet');
 assert.ok(notices.pop().includes('Not advertised by the native CLI'));
@@ -194,14 +190,14 @@ answers.push(agy,'Claude Opus','Low','YOLO · unrestricted, sandbox off');
 const change = await input('Use both lines\nhere /fleet config');
 assert.ok(change.text.includes('Use both lines\nhere'));
 const partner = (await submit(change.text,'Both lines')).route;
-assert.deepEqual([partner.model,partner.pool,partner.effort],['claude-opus-low','ultra-partner','low']);
+assert.deepEqual([partner.model,partner.effort],['claude-opus-low','low']);
 answers.push('OMP',undefined);
 assert.deepEqual(await input('Cancelled /fleet config'),{handled:true});
 assert.equal((await submit((await input('/fleet Next')).text,'Next')).route.effort,'low');
 answers.push('OMP','anthropic/claude');
 assert.deepEqual(await input('/fleet'),{handled:true});
 assert.equal((await submit((await input('Task /fleet')).text,'Task')).route.harness,'omp');
-assert.equal((await submit((await input('Continue /fleet')).text,'Existing',randomUUID())).status,'file_only');
+assert.equal((await submit((await input('Continue /fleet')).text,'Existing',randomUUID())).status,'sent');
 assert.deepEqual(events().filter(e=>e.cmd==='dispatch').map(e=>e.payload.workers[0].title),
   ['Review','Lost dispatch','Both lines','Next','Task']);
 assert.ok(!answers.length && notices.every(x=>!x.includes('00000000-')));
@@ -241,13 +237,6 @@ assert.equal(notices.at(-1),'Assignment cancelled.');
 assert.equal(start(dropped.text),undefined);
 assert.equal(events().filter(e=>e.cmd==='cancel').length,1);
 notices.length=0;
-fs.writeFileSync('held','Antigravity needs input. Review the prompt in the worker tab.');
-await restart();
-await restart();
-assert.deepEqual(notices,['t4: Antigravity needs input. Review the prompt in the worker tab.']);
-fs.writeFileSync('held','Startup stopped before acknowledgment.');
-await timer();
-assert.equal(notices.at(-1),'t4: Startup stopped before acknowledgment.');
 hooks.session_shutdown({},ctx);
 ''')
             proc = subprocess.Popen([shutil.which('node'), str(script)], cwd=root,
@@ -277,12 +266,11 @@ case "$1" in
   recover) printf '%s\\n' "$*" > recovery; echo '{"status":"ok","pending":false,"items":[],"closeouts":[]}' ;;
   supervise) if test -f pending; then cat pending; else echo '{"status":"supervised","closeouts":[]}'; fi ;;
   dispatch) printf '%s\\n' "$*" >> requests; cat > payload; echo '{"status":"queued","pending":true}' ;;
-  peer-check) cat > notice; echo '{"status":"conflict"}'; exit 2;;
   *) exit 2;;
 esac
 ''')
             launch.chmod(0o700)
-            (root / 'extension.mjs').write_text(TEMPLATE.read_text().replace('__MAVEN_FLEET_BIN__', json.dumps(str(launch))))
+            (root / 'extension.mjs').write_text(TEMPLATE.read_text().replace('__MAVEN_FLEET_BIN__', json.dumps(str(launch))).replace('__MAVEN_ROOT__', json.dumps(str(root))))
             script = root / 'host.mjs'
             script.write_text('''
 import fleet from './extension.mjs';
@@ -293,14 +281,11 @@ import assert from 'node:assert/strict';
 const hooks = {};
 let tool, session = randomUUID();
 const z = {string:()=>({optional:()=>{}}),array:()=>({optional:()=>{}}),enum:()=>{},object:()=>{}};
-let model = {provider:'fixture', id:'one'}, effort = 'high';
 let pending, submitted, timer, idle = false;
-fleet({zod:z, registerTool(t){tool=t}, registerCommand(){}, on(name,fn){hooks[name]=fn},getThinkingLevel:()=>effort,
+fleet({zod:z, registerTool(t){tool=t}, registerCommand(){}, on(name,fn){hooks[name]=fn},
   sendUserMessage(text){submitted=text}});
- const ctx = {cwd:process.cwd(),mode:'tui', agent:{kind:'main'},ui:{notify(){}}, model, models:{current:()=>model},
-  sessionManager:{getSessionId:()=>session,getSessionFile:()=>`${process.cwd()}/${session}.jsonl`,
-   getBranch:()=>[{type:'credential_pin',provider:'fixture',hash:'b'.repeat(64)},
-                  {type:'credential_pin',provider:'fixture',hash:'a'.repeat(64)}]},
+const ctx = {cwd:process.cwd(),mode:'tui', agent:{kind:'main'},ui:{notify(){}},
+  sessionManager:{getSessionId:()=>session,getSessionFile:()=>`${process.cwd()}/${session}.jsonl`},
  isIdle:()=>idle, hasPendingMessages:()=>false,
  setTimeout(fn,delay){return delay ? timer=fn : pending=fn},clearTimer(){timer=undefined}};
 const input = async (text,source='interactive') => {
@@ -353,7 +338,7 @@ assert.equal(await hooks.session_stop({},ctx),undefined);
 hooks.agent_end({messages:[{role:'assistant',stopReason:'aborted'}]},ctx);
 assert.equal(await hooks.session_stop({},ctx),undefined);
 assert.equal((await submit({...req,request:abortedId})).details.status,'unchanged');
-const write = () => hooks.tool_result({toolName:'bash',input:{command:'mcp__maven_local_write "$PWD"'}},ctx);
+const write = () => hooks.tool_result({toolName:'bash',input:{command:'mcp__maven_save_task "$PWD"'}},ctx);
 const stop = () => hooks.session_stop({},ctx);
 const target = {assignment_id:randomUUID(),session_id:randomUUID(),terminal:'t4',directory:'/private/one case',
   status:'ready_to_exit',next_action:'Check the exact foreground editor.'};
@@ -384,7 +369,7 @@ publish(target,{...second,next_action:'Check the new editor.'});
 const changed = (await stop()).additionalContext;
 assert.ok(changed.includes('Check the new editor.') && !changed.includes(target.directory));
 publish({...target,status:'hold',next_action:'Check holds.'});
-assert.ok((await hooks.tool_result({toolName:'mcp__maven_local_write'},ctx)).additionalContext.includes('Check holds.'));
+assert.ok((await hooks.tool_result({toolName:'mcp__maven_save_task'},ctx)).additionalContext.includes('Check holds.'));
 assert.equal(await stop(),undefined);
 hooks.before_agent_start({prompt:'[collective] checking back'},ctx);
 const reminder=await stop();
@@ -401,23 +386,10 @@ const agy = (await stop()).additionalContext;
 assert.ok(agy.includes('agy t4') && agy.includes('supervised exit'));
 fs.unlinkSync('pending');
 assert.equal(await stop(),undefined);
-const tag = `[agent via Collective: request=${randomUUID()} owner=fixture] notice`;
-assert.ok((await hooks.tool_call({toolName:'peer_send',input:{message:tag,to:'demo'}},ctx)).block);
 session = randomUUID();
 assert.equal(await input('go'),undefined);
 console.log('switched');
 await reader.next();
-process.env.MAVEN_ROLE='worker';
-await hooks.session_switch({},ctx);
-assert.equal(await input('go'),undefined);
-console.log('worker');
-await reader.next();
-model = {provider:'other',id:'two',reasoning:false};
-console.log('changed');
-await reader.next();
-publish(target);
-assert.equal(await stop(),undefined);
-assert.equal(await write(),undefined);
 hooks.session_shutdown({},ctx);
 process.stdin.destroy();
 ''')
@@ -439,18 +411,9 @@ process.stdin.destroy();
                 with self.assertRaises(ValueError):
                     observe(proc.pid, home=root)
                 print('continue', file=proc.stdin, flush=True)
-                self.assertEqual(line(), 'worker')
-                self.assertEqual(observe(proc.pid, home=root)['model'], {'provider': 'fixture', 'id': 'one', 'effort': 'high'})
-                self.assertEqual(observe(proc.pid, home=root)['account_sha256'], 'a' * 64)
-                print('continue', file=proc.stdin, flush=True)
-                self.assertEqual(line(), 'changed')
-                self.assertEqual(observe(proc.pid, home=root)['model'], {'provider': 'other', 'id': 'two', 'effort': None})
-                self.assertNotIn('account_sha256', observe(proc.pid, home=root))
-                print('continue', file=proc.stdin, flush=True)
                 self.assertEqual(proc.wait(timeout=6), 0)
                 self.assertEqual((root / 'requests').read_text().count(request), 1)
                 self.assertEqual(json.loads((root / 'payload').read_text())['workers'][0]['brief'], 'Scoped work')
-                self.assertEqual(json.loads((root / 'notice').read_text())['to'], 'demo')
             finally:
                 if proc.poll() is None:
                     proc.kill()

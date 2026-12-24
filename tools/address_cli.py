@@ -6,13 +6,13 @@ import sys
 
 from tools.address_names import canonical_name, grant_matches, project_slug
 from tools.fleet_presence import UNAVAILABLE
-from tools.project import instance_home
+from tools.maven.fleet import profile
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     ops = parser.add_subparsers(dest='op', required=True)
-    slug = ops.add_parser('slug', help='preview an abbreviation, or explicitly persist it in configured Nexus')
+    slug = ops.add_parser('slug', help='preview an abbreviation, or explicitly persist it in configured local address registry')
     slug.add_argument('--project', required=True, help='canonical project UUID')
     slug.add_argument('--label', required=True)
     action = slug.add_mutually_exclusive_group()
@@ -23,7 +23,7 @@ def main(argv=None):
     name.add_argument('--machine', required=True, help='machine nickname')
     name.add_argument('--worker', type=int, help='worker number 1–999 (omit for leader)')
     name.add_argument('--granted', help='check the observed callsign, not just the expected one')
-    enroll = ops.add_parser('enroll', help='save an explicitly confirmed machine ID and nickname in local Nexus')
+    enroll = ops.add_parser('enroll', help='save an explicitly confirmed machine ID and nickname in the local address registry')
     enroll.add_argument('--machine', required=True, help='stable Herdr core ID, not hostname')
     enroll.add_argument('--nickname', required=True)
     routes = ops.add_parser('routes', help='read observer-local routes, or explicitly replace them from a JSON object')
@@ -38,15 +38,13 @@ def main(argv=None):
         seat.add_argument('--session', required=True, help='exact current native session UUID')
         if op == 'handover':
             seat.add_argument('--to', required=True, help='verified successor session UUID')
-    resolve = ops.add_parser('resolve', help='resolve a prepared JSON snapshot, without contacting any session')
-    resolve.add_argument('--snapshot', default='-', metavar='FILE', help='JSON file or - for stdin')
     args = parser.parse_args(argv)
     try:
         if args.op == 'slug':
             persist = args.save or args.rename is not None
             if persist:
                 from tools.address_registry import stored_slug
-                value = stored_slug(instance_home(), args.project, args.label, rename=args.rename)
+                value = stored_slug(profile(), args.project, args.label, rename=args.rename)
             else:
                 value = project_slug(args.label, args.project)
             result = {'slug': value, 'stored': persist}
@@ -57,10 +55,10 @@ def main(argv=None):
                 result['canonical'] = grant_matches(expected, args.granted)
         elif args.op == 'enroll':
             from tools.address_registry import enroll_machine
-            result = enroll_machine(instance_home(), args.machine, args.nickname)
+            result = enroll_machine(profile(), args.machine, args.nickname)
         elif args.op == 'routes':
             from tools.address_local import read_routes, save_routes
-            home = instance_home()
+            home = profile()
             if args.file is not None:
                 with args.file.open(encoding='utf-8') as f:
                     save_routes(home, args.observer, json.load(f))
@@ -68,7 +66,7 @@ def main(argv=None):
         elif args.op in ('register-leader', 'handover'):
             from tools import address_local, fleet_presence as presence, team_launch, team_placement
             from tools.address_registry import stored_slug
-            home = instance_home()
+            home = profile()
             successor = args.to if args.op == 'handover' else args.session
             with team_launch._core(args.machine) as call:
                 proof, label = presence.registration_proof(call, args.machine, args.cwd, args.project, successor)
@@ -93,17 +91,9 @@ def main(argv=None):
                     result['pane_named'] = named
                     if not named:
                         result['next_action'] = 'To name the pane, open the registered leader in the project space and rerun register-leader.'
-        else:
-            from tools.address_resolve import resolve as lookup
-            if args.snapshot == '-':
-                snapshot = json.load(sys.stdin)
-            else:
-                with Path(args.snapshot).open(encoding='utf-8') as f:
-                    snapshot = json.load(f)
-            result = lookup(snapshot)
     except UNAVAILABLE as exc:
         print(json.dumps({'status': 'blocked', 'reason': str(exc), 'next_action':
-                          'Correct the supplied address, Nexus binding or observation snapshot, then retry.'}), file=sys.stderr)
+                          'Correct the supplied address, local registry or workspace binding, then retry.'}), file=sys.stderr)
         return 2
     print(json.dumps(result, separators=(',', ':')))
     return 0

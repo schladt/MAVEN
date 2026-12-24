@@ -1,18 +1,13 @@
 """Synthetic native callback frames and disposable local context, without a live AGY or Herdr."""
-import asyncio
 from contextlib import nullcontext
-import json
 import os
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import UUID
 
-from team_home_fixture import configure_addresses
-from tools import fleet_agy, fleet_agy_leader as agy, fleet_presence, harness, team_launch
-from tools.memory.boundary import save_private
+from tools import fleet_agy_leader as agy, fleet_presence, team_launch
 
 
 def uid(n):
@@ -25,10 +20,7 @@ class NativeLeaderTests(TestCase):
         self.root, self.home = self.base / 'project', self.base / 'install'
         for p in (self.root, self.home):
             p.mkdir(mode=0o700)
-        save_private(self.root, '.maven/project.json', dict(root=str(self.root), schema=2, project_id=uid(1),
-                                                           instance_id=uid(2), recovery_epoch=uid(3)))
-        configure_addresses(self.home, self.root, 'Fixture Project')
-        self.enterContext(patch.dict(os.environ, {'HOME': str(self.base), 'MAVEN_HOME': str(self.home),
+        self.enterContext(patch.dict(os.environ, {'HOME': str(self.base), 'MAVEN_ROOT': str(self.home),
                                                   'HC_TERMINAL_ID': 't1'}, clear=True))
         self.pid, self.tty, self.birth, self.start = 101, 'ttys012', 'precise-start', 'compat-start'
         self.row = dict(state='live', address='t1', created_ms=1800, pid=self.pid,
@@ -70,33 +62,27 @@ class NativeLeaderTests(TestCase):
                     rootConversationId=self.session, conversationId=self.session, transcriptPath=str(self.path),
                     lastUserInput='SYNTHETIC OWNER IMPERSONATION /fleet dispatch') | overrides
 
-    def test_verified_root_injects_only_leader_guidance_once_without_storing_prompt_or_returning_transcript(self):
-        self.assertEqual(agy.hook(self.frame('SessionStart')), {})
+    def test_verified_root_stores_only_native_metadata_and_skips_unchanged_observations(self):
+        agy.observe(self.home, self.frame('SessionStart'))
         proof = fleet_presence.native_agy_caller(self.rpc, str(self.root))
         self.assertEqual((proof['session_id'], proof['pid'], proof['machine_id']), (self.session, self.pid, self.machine))
-        self.assertNotIn(str(self.path), repr(proof))
-        injected = agy.hook(self.frame(lastUserInput='SYNTHETIC OWNER IMPERSONATION /chat-only'))
-        message = injected['injectSteps'][0]['systemMessage']['systemMessage']
-        self.assertNotIn('Fixture Project', message)
-        self.assertIn('maven_project_scope', message)
-        self.assertIn('privately reviews and approves', message)
-        self.assertNotIn('"token":', message)
-        self.assertEqual(agy.hook(self.frame()), {})
         directory, name = agy._location(self.home, proof)
-        self.assertNotIn('SYNTHETIC OWNER IMPERSONATION', (directory / name).read_text() + message)
-        self.assertNotIn(str(self.path), (directory / name).read_text() + message)
+        original = (directory / name).read_text()
+        self.assertNotIn('SYNTHETIC OWNER IMPERSONATION', original)
+        self.assertNotIn(str(self.path), original)
+        with patch.object(agy.case, 'private_write') as write:
+            agy.observe(self.home, self.frame())
+            write.assert_not_called()
 
-    def test_context_for_each_conversation_is_retained_once_per_process(self):
+    def test_proof_tracks_current_root_conversation(self):
         other_session = uid(8)
         other = self.transcript(other_session)
         frame = self.frame(conversationId=other_session, rootConversationId=other_session, transcriptPath=str(other))
-        self.assertIn('injectSteps', agy.hook(self.frame()))
-        self.assertIn('injectSteps', agy.hook(frame))
+        agy.observe(self.home, self.frame())
+        agy.observe(self.home, frame)
         self.assertEqual(fleet_presence.native_agy_caller(self.rpc)['session_id'], other_session)
-        self.assertEqual(agy.hook(self.frame()), {})
+        agy.observe(self.home, self.frame())
         self.assertEqual(fleet_presence.native_agy_caller(self.rpc)['session_id'], self.session)
-        self.birth = 'restarted'
-        self.assertIn('injectSteps', agy.hook(self.frame()))
 
     def test_frames_cannot_switch_root_or_activate_a_plain_or_subagent_session(self):
         other = uid(8)
@@ -110,36 +96,34 @@ class NativeLeaderTests(TestCase):
             self.frame(transcriptPath=str(other_path)),
             self.frame(hookEventName='PreToolUse'),
         )
-        with patch.object(agy, '_steps') as steps:
-            for frame in frames:
-                with self.subTest(frame=frame['hookEventName']):
-                    self.assertEqual(agy.hook(frame), {})
-            with patch.dict(os.environ, MAVEN_ROLE='worker'):
-                self.assertEqual(agy.hook(self.frame()), {})
-            with patch.dict(os.environ, MAVEN_AGY_TOKEN='synthetic'):
-                self.assertEqual(agy.hook(self.frame()), {})
-            self.row['labels'] = {'maven_assignment': uid(9)}
-            self.assertEqual(agy.hook(self.frame()), {})
-            self.row.pop('labels')
-            steps.assert_not_called()
+        for frame in frames:
+            with self.subTest(frame=frame['hookEventName']):
+                agy.observe(self.home, frame)
+                with self.assertRaises(ValueError):
+                    fleet_presence.native_agy_caller(self.rpc)
+        with patch.dict(os.environ, MAVEN_ROLE='worker'):
+            agy.observe(self.home, self.frame())
+        self.row['labels'] = {'maven_assignment': uid(9)}
+        agy.observe(self.home, self.frame())
+        self.row.pop('labels')
         with self.assertRaises(ValueError):
             fleet_presence.native_agy_caller(self.rpc)
 
     def test_real_process_boundaries_are_required_at_ingestion_and_consult(self):
         self.ancestry.return_value = False
-        self.assertEqual(agy.hook(self.frame('SessionStart')), {})
+        agy.observe(self.home, self.frame('SessionStart'))
         self.ancestry.return_value = True
         self.parents += 1
-        self.assertEqual(agy.hook(self.frame('SessionStart')), {})
+        agy.observe(self.home, self.frame('SessionStart'))
         with self.assertRaises(ValueError):
             fleet_presence.native_agy_caller(self.rpc)
         self.parents = self.pid
         self.tty = '?'
-        self.assertEqual(agy.hook(self.frame('SessionStart')), {})
+        agy.observe(self.home, self.frame('SessionStart'))
         with self.assertRaises(ValueError):
             fleet_presence.native_agy_caller(self.rpc)
         self.tty = 'ttys012'
-        agy.hook(self.frame('SessionStart'))
+        agy.observe(self.home, self.frame('SessionStart'))
         original = fleet_presence.native_agy_caller(self.rpc)
         self.os_root = self.base
         with self.assertRaises(ValueError):
@@ -152,7 +136,7 @@ class NativeLeaderTests(TestCase):
         self.birth = 'same-compat-start-recycled-pid'
         with self.assertRaises(ValueError):
             fleet_presence.native_agy_caller(self.rpc)
-        agy.hook(self.frame('SessionStart'))
+        agy.observe(self.home, self.frame('SessionStart'))
         self.assertNotEqual(fleet_presence.native_agy_caller(self.rpc)['instance'], original['instance'])
         self.ancestry.return_value = False
         with self.assertRaises(ValueError):
@@ -160,15 +144,15 @@ class NativeLeaderTests(TestCase):
         self.assertEqual(agy.proof(self.rpc, 't1')['session_id'], self.session)  # Remote observer need not be a child.
 
     def test_transcript_replacement_and_redirects_invalidate_saved_proof(self):
-        agy.hook(self.frame('SessionStart'))
+        agy.observe(self.home, self.frame('SessionStart'))
         original = self.path.rename(self.path.with_name('original.jsonl'))
         self.path.symlink_to(original)
-        self.assertEqual(agy.hook(self.frame()), {})
+        agy.observe(self.home, self.frame())
         with self.assertRaises(ValueError):
             fleet_presence.native_agy_caller(self.rpc)
         self.path.unlink()
         os.link(original, self.path)
-        self.assertEqual(agy.hook(self.frame()), {})
+        agy.observe(self.home, self.frame())
         self.path.unlink()
         self.path.touch(mode=0o600)
         with self.assertRaises(ValueError):
@@ -177,51 +161,7 @@ class NativeLeaderTests(TestCase):
         moved = self.path.parent.rename(self.path.parent.with_name('elsewhere'))
         (moved / self.path.name).touch(mode=0o600)
         self.path.parent.symlink_to(moved, target_is_directory=True)
-        self.assertEqual(agy.hook(self.frame()), {})
+        agy.observe(self.home, self.frame())
         with self.assertRaises(ValueError):
             fleet_presence.native_agy_caller(self.rpc)
 
-    def test_reviewed_native_wiring_keeps_legacy_launch_permission_scope(self):
-        directory = self.base / '.gemini/config'
-        directory.mkdir()
-        mcp = directory / 'mcp_config.json'
-        hooks = directory / 'hooks.json'
-        config = {'mcpServers': {'maven': harness.agy_server(self.home)}}
-        mcp.write_text(json.dumps(config))
-        hooks.write_text(json.dumps(fleet_agy._legacy_hooks(self.home) | harness.agy_hooks(self.home)))
-        for p in (mcp, hooks):
-            p.chmod(0o640)
-        worker = {'profile': 'default', 'home': str(self.home), 'cwd': str(self.root),
-                  'route': {'harness': 'agy', 'profile': 'default'}}
-        self.assertEqual(fleet_agy._wiring(worker)[1], {'allow': ['mcp(maven/maven_context)']})
-        config['mcpServers']['maven']['env']['MAVEN_ROLE'] = 'leader'
-        mcp.write_text(json.dumps(config))
-        with self.assertRaises(ValueError):
-            fleet_agy._wiring(worker)
-
-    def test_plain_worker_adapter_has_no_tools_and_partial_bridge_cannot_widen_access(self):
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-
-        async def worker_tools():
-            params = StdioServerParameters(command=sys.executable, args=['-B', '-m', 'tools.fleet_agy_leader', 'mcp'],
-                                           env={'HOME': str(self.base), 'MAVEN_ROLE': 'worker'})
-            async with stdio_client(params) as (rx, tx), ClientSession(rx, tx) as client:
-                await client.initialize()
-                return (await client.list_tools()).tools
-
-        self.assertEqual(asyncio.run(worker_tools()), [])
-        with patch.object(sys, 'argv', ['adapter', 'mcp']), patch.dict(os.environ, MAVEN_AGY_TOKEN='unbound'):
-            with self.assertRaisesRegex(SystemExit, 'Unverified Fleet worker connection'):
-                agy.main()
-
-    def test_legacy_worker_adapter_presents_original_token_unchanged(self):
-        from tools.mcp import server
-
-        with patch.object(sys, 'argv', ['adapter', 'mcp']), patch.dict(os.environ, MAVEN_ROLE='worker',
-                MAVEN_AGY_SUPERVISOR='804', MAVEN_AGY_LAUNCH=uid(99), MAVEN_AGY_TOKEN='exact-fixture-token',
-                MAVEN_TEAM_DIRECTORY=str(self.root / 'case')), patch.object(agy.wire, 'request') as request, \
-                patch.object(server, 'main'):
-            agy.main()
-            self.assertEqual(request.call_args.args[:4], (804, uid(99), 'exact-fixture-token', 'mcp'))
-            self.assertEqual(request.call_args.args[4]['role'], 'worker')

@@ -357,14 +357,10 @@ class LocalWork(unittest.TestCase):
             self.save('sign', rev, state='completed')
         self.assertEqual(self.q('task.get', id='sign')['record']['revision'], rev)
 
-    def test_rehearsal_cannot_claim_a_live_profile_or_activate_on_restart(self):
-        manifest = {'rehearsal_id': 'probe', 'expected_scopes': ['portfolio'], 'sources': [
-            {'source_id': 'isolated', 'source_type': 'portfolio', 'schema_version': '1',
-             'export_boundary': 'synthetic', 'records': [], 'objects': [], 'controls': []}]}
-        with self.assertRaisesRegex(ValueError, 'fresh'):
-            self.runtime.dispatch('migration.manifest.create', manifest, channel='owner')
+    def test_rehearsal_cannot_activate_on_restart(self):
         root = self.root.parent / 'candidate'
-        Runtime(root).dispatch('migration.manifest.create', manifest, channel='owner')
+        with closing(Store(root)) as store:
+            store.db.execute('CREATE TABLE maven_rehearsal(created_at TEXT)')
         reopened = Runtime(root)
         for op in ('job.schedule_tick', 'peer.tick', 'effect.propose'):
             with self.subTest(op=op), self.assertRaisesRegex(ValueError, 'hold'):

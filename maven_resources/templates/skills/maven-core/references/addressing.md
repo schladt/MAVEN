@@ -18,12 +18,12 @@ An OMP or AGY leader can verify its actual calling seat with `maven-fleet leader
 
 ## Send through Herdr
 
-“Ask mcode-mac-leader” names a destination, not a new assignment. Verify the exact result, then use its `pin` as `PIN` and a fresh stable request UUID as `REQUEST`:
+“Ask orchard-lab-leader” names a destination, not a new assignment. Verify the exact result, then use its `pin` as `PIN` and a fresh stable request UUID as `REQUEST`:
 
 ```sh
-maven-fleet find --to mcode-mac-leader
+maven-fleet find --to orchard-lab-leader
 printf '%s\n' 'Please check the original assignment.' |
-  maven-fleet send --to mcode-mac-leader --pin "$PIN" --request "$REQUEST"
+  maven-fleet send --to orchard-lab-leader --pin "$PIN" --request "$REQUEST"
 ```
 
 `find --project UUID_OR_SLUG` or `--label LABEL` can use project identity instead, with optional `--machine` and `--session` pins. Unqualified project discovery prefers a verified local leader, then a unique verified remote. The canonical `--to` pins the complete name, not a fuzzy search. The other core needs its installed MAVEN executable and an enabled route. Do not send while the target, terminal incarnation or foreground cannot be verified.

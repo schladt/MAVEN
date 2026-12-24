@@ -1,4 +1,4 @@
-// Installed by the reviewed MAVEN harness transaction. No cloud access or session enrollment.
+// MAVEN managed Fleet extension
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,7 +9,7 @@ import path from 'node:path';
 const BIN = __MAVEN_FLEET_BIN__;
 const terminal = process.env.HC_TERMINAL_ID;
 const profile = process.env.OMP_PROFILE || process.env.PI_PROFILE || 'default';
-const home = BIN.endsWith('/venv/bin/maven-fleet') ? path.resolve(path.dirname(BIN), '../..') : process.env.MAVEN_HOME;
+const root = __MAVEN_ROOT__;
 const agentNotice = /^\s*(?:<hc\b|\[collective\]|\[agent via (?:herdr|collective)\b|<irc\b|\[MAVEN[- ](?:Team|Fleet)\b)/i;
 const intake = 'maven_fleet_intake';
 const promptDigest = text => createHash('sha256').update(text).digest('hex');
@@ -42,7 +42,7 @@ function modelLabel(x) {
 }
 
 function childEnv(instance) {
-  return {...process.env, MAVEN_HOME:home,
+  return {...process.env, MAVEN_ROOT:root,
     PATH:[path.dirname(BIN), path.join(os.homedir(), '.local/bin'), process.env.PATH].filter(Boolean).join(':'),
     MAVEN_FLEET_PID:String(process.pid), MAVEN_FLEET_INSTANCE:instance};
 }
@@ -68,7 +68,7 @@ function invoke(instance, args, input = '') {
   });
 }
 
-// One challenge listener per native TUI. No prompt, message or command execution on this socket.
+// One read-only snapshot per connection. The OS identifies the serving TUI process.
 async function listen(snapshot) {
   const key = createHash('sha256').update(fs.realpathSync(os.homedir())).digest('hex').slice(0,24);
   const dir = `/tmp/maven-fleet-${process.getuid()}-${key}`;
@@ -82,15 +82,9 @@ async function listen(snapshot) {
   const server = net.createServer(conn => {
     conn.setTimeout(1500, () => conn.destroy());
     conn.on('error', () => conn.destroy());
-    let data = '';
-    conn.on('data', part => {
-      data += part.toString('ascii');
-      if (data.length > 65) return conn.destroy();
-      if (data.length !== 65) return;
-      const current = snapshot();
-      if (!current || !/^[0-9a-f]{64}\n$/.test(data)) return conn.destroy();
-      conn.end(JSON.stringify({...current, nonce:data.slice(0,64)}) + '\n');
-    });
+    const current = snapshot();
+    if (!current) return conn.destroy();
+    conn.end(JSON.stringify(current) + '\n');
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(socket, resolve));
   server.unref();
@@ -116,7 +110,7 @@ Recover records exact finished terminals and preserves holds, sessions and outpu
 }
 
 export default function fleet(pi) {
-  if (!/^t[0-9a-z]+$/.test(terminal || '')) return;
+  if (process.env.MAVEN_ROLE === 'worker' || !/^t[0-9a-z]+$/.test(terminal || '')) return;
   let active, server, opening, revision = 0;
   const current = ctx => active && ctx.agent.kind === 'main' && ctx.sessionManager.getSessionId() === active.session;
   const live = a => active === a && current(a.ctx);
@@ -131,20 +125,6 @@ export default function fleet(pi) {
       doc.can_exit = canExit(a);
       // Report readiness, never draft contents. Hints and peer widgets aren't input.
       doc.can_receive = doc.can_exit && a.ctx.hasPendingMessages?.() === false && a.ctx.ui?.getEditorText?.() === '';
-    }
-    if (a.role === 'worker') {
-      // Read at challenge time: /model can change both fields after session_start.
-      const model = a.ctx.models ? a.ctx.models.current() : a.ctx.model;
-      if (model) {
-        doc.model = {provider:model.provider, id:model.id, effort:model.reasoning === false ? null : pi.getThinkingLevel?.() ?? undefined};
-        // Only the serving account's native scope digest, never auth storage
-        // or raw account data. Missing evidence cannot qualify OAuth traffic.
-        const manager = a.ctx.sessionManager;
-        const pin = typeof manager.getCredentialPins === 'function'
-          ? manager.getCredentialPins().get(model.provider)
-          : manager.getBranch?.().findLast(x => x.type === 'credential_pin' && x.provider === model.provider);
-        if (pin && /^[0-9a-f]{64}$/.test(pin.hash)) doc.account_sha256 = pin.hash;
-      }
     }
     return doc;
   };
@@ -175,43 +155,6 @@ export default function fleet(pi) {
     a.handbackUnavailable = false;
     return handback(a, result.closeouts);
   }
-  // Retained legacy workers still use their original notices during drain.
-  // New workers use Herdr event recovery and a real agent-tagged leader turn.
-  function notifyRecovery(a, result) {
-    const issues = new Map();
-    if (!Array.isArray(result.items)) issues.set('recovery', 'unavailable');
-    else {
-      for (const item of result.items) {
-        if (item.plain_worker) continue;
-        if (item.attention || (item.state !== 'awaiting_start' && ['hold','unknown','launch_failed','blocked','conflict'].includes(item.status)))
-          issues.set(item.assignment_id, `${item.terminal || 'Worker'}: ${item.attention || item.next_action || 'Inspect the original assignment.'}`);
-      }
-      for (const item of result.closeouts || []) {
-        if (item.plain_worker) continue;
-        issues.delete(item.assignment_id);
-        if (['hold','blocked','incomplete','unknown'].includes(item.status))
-          issues.set(item.assignment_id, `${item.terminal || 'Worker'}: ${item.next_action || 'Check the original worker and holds.'}`);
-      }
-    }
-    const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
-    const key = issues.size ? hash([...issues].sort()) : '';
-    if (key === a.notice) return;
-    const file = path.join(home || os.homedir(), 'runtime', `fleet-notice-${hash([a.root,profile,a.session])}`);
-    let previous = a.notice;
-    try {
-      if (previous === undefined && fs.existsSync(file)) previous = fs.readFileSync(file, 'utf8');
-      if (key !== (previous || '')) {
-        const tmp = `${file}.${randomUUID()}`;
-        fs.writeFileSync(tmp, key, {flag:'wx', mode:0o600});
-        fs.renameSync(tmp, file);
-      }
-    } catch { /* A read-only installation still suppresses repeats in this process. */ }
-    a.notice = key;
-    if (!key || key === previous) return;
-    const message = issues.has('recovery') ? 'Worker status unavailable. Check the original terminal.'
-      : [...issues.values()].join('\n');
-    a.ctx.ui.notify(message, 'warning');
-  }
   function schedule(a, delay) {
     if (active !== a || a.role !== 'leader' || a.timer) return;
     a.timer = a.ctx.setTimeout(async () => {
@@ -223,10 +166,10 @@ export default function fleet(pi) {
       const result = await invoke(a.instance, ['recover', ...a.args, launchesOnly ? '--launch-only' : '--exit-idle']);
       a.recovering = false;
       if (active !== a || !current(a.ctx)) return;
-      if (!launchesOnly && !deferred(a)) notifyRecovery(a, result);
-      if (!Array.isArray(result.items)) return schedule(a, 15000);
-      const legacy = result.items.filter(x => !x.plain_worker);
-      if (legacy.length) schedule(a, legacy.some(x => x.state === 'awaiting_start') ? 1000 : 15000);
+      if (!Array.isArray(result.items)) {
+        a.ctx.ui.notify('Worker status unavailable. Check the original terminal.', 'warning');
+        schedule(a, 15000);
+      }
     }, delay);
   }
   function watch(a, rescan = false) {
@@ -255,6 +198,7 @@ export default function fleet(pi) {
   async function enter(_event, ctx) {
     if (ctx.agent.kind !== 'main' || ctx.mode !== 'tui') return;
     leave();
+    if (process.env.MAVEN_ROLE === 'worker') return;
     const rev = revision, session = ctx.sessionManager.getSessionId(), instance = randomUUID();
     const identity = await invoke(instance, ['identify','--cwd',ctx.cwd,'--session',session]);
     if (rev !== revision || session !== ctx.sessionManager.getSessionId()) return;
@@ -285,7 +229,6 @@ export default function fleet(pi) {
     if (item.followup) return a.ctx.ui.notify('Already assigned. The additional instructions were not sent.', 'warning');
     if (item.stale) return a.ctx.ui.notify('Choices changed. Reopen /fleet-pending.', 'warning');
     if (state === 'batch') return a.ctx.ui.notify(`Fleet plan recorded · ${item.items.length} ${item.items.length === 1 ? 'worker' : 'workers'}.`, 'info');
-    if (state === 'awaiting_selection') return;
     if (state === 'awaiting_brief')
       return a.ctx.ui.notify('Brief not submitted. Resume or cancel with /fleet-pending.', 'info');
     const message = {ready:'Worker ready.', queued:'Worker queued.', awaiting_start:'Starting worker…',
@@ -301,32 +244,14 @@ export default function fleet(pi) {
       result = saved.request_id === request ? saved : {...result, request_id:request};
       notify = true;
     }
-    if (result.original_request_id || result.followup) {
-      const next = result.state === 'awaiting_selection' ? 'Use /fleet-pending for the original brief.' :
-        'Inspect the original assignment before any follow-up.';
-      result = {...result, followup:true, next_action:`Existing assignment. The additional brief was not sent or applied. ${next}`};
-    } else if (result.stale) {
-      result = {...result, next_action:'The offer changed. No choice applied. Reopen /fleet-pending.'};
-    }
     if (live(a)) {
       if (notify) announce(a, result);
       if (result.state === 'batch') watch(a, true);
-      else if (result.state !== 'awaiting_selection' && (result.pending || result.state === 'awaiting_start')) {
-        if (a.timer) a.ctx.clearTimer(a.timer);
-        a.timer = undefined;
-        schedule(a, 500);
-      }
     }
-    if (result.state !== 'awaiting_selection') return result;
-    // The owner sees the offer; the agent only needs the durable disposition.
-    return {status:result.status, state:result.state, request_id:result.original_request_id || result.request_id, assignment_id:result.assignment_id,
-      ...(result.followup ? {followup:true} : {}), ...(result.stale ? {stale:true} : {}),
-      next_action:result.followup || result.stale ? result.next_action :
-        'Await the owner’s native Fleet choice. Do not retry, select a worker or do this work inline.'};
+    return result;
   }
 
-  // Hold the dialog slot through submission, so two concurrent tools can never
-  // present overlapping questions or publish two choices on the same challenge.
+  // Hold the dialog slot through submission to avoid overlapping questions.
   async function serialized(a, fn) {
     const previous = a.dialog;
     let release;
@@ -341,10 +266,6 @@ export default function fleet(pi) {
   }
   function validRevision(value) {
     return Number.isSafeInteger(value) && value > 0 && value <= 2 ** 52;
-  }
-  function offer(item, request) {
-    return item.state === 'awaiting_selection' && item.request_id === request && !item.original_request_id &&
-      !item.duplicate_request && validRevision(item.revision) && Array.isArray(item.options);
   }
   async function decide(a, request, revision, preset, args) {
     a.choices.push({request,revision,preset});
@@ -366,7 +287,7 @@ export default function fleet(pi) {
     const name = await select(a, 'Fleet · Harness', names.map(k => harnesses.get(k)));
     if (!name) return;
     const harness = names.find(k => harnesses.get(k) === name);
-    const args = ['settings', ...a.args, '--harness', harness, '--plain'];
+    const args = ['settings', ...a.args, '--harness', harness];
     const result = await invoke(a.instance, args);
     if (!available(a)) return;
     const excluded = result.unavailable || [];
@@ -499,33 +420,12 @@ export default function fleet(pi) {
       await serialized(a, async () => {
         const queue = await invoke(a.instance, ['queue', ...a.args]);
         if (!available(a)) return;
-        const waiting = queue.items?.filter(x => offer(x,x.request_id) || x.state === 'awaiting_brief');
+        const waiting = queue.items?.filter(x => x.state === 'awaiting_brief');
         if (!waiting?.length) return ctx.ui.notify(queue.next_action || 'No deferred assignments.', 'info');
         const names = waiting.map((x,i) => `${i+1}. ${x.title || `Interrupted delegation · ${new Date(x.created*1000).toLocaleString()}`}`);
         const index = waiting.length === 1 ? 0 : names.indexOf(await select(a,'Deferred assignments',names));
         if (index < 0) return;
-        if (waiting[index].state === 'awaiting_brief') return resumeBrief(a, waiting[index]);
-        const request = waiting[index].request_id;
-        const harnesses = new Set(waiting[index].options.filter(x => x.refresh).map(x => x.harness));
-        for (const harness of harnesses) {
-          if (!available(a)) return;
-          await invoke(a.instance, ['settings', ...a.args, '--harness', harness]);
-        }
-        const item = await invoke(a.instance, ['queue', ...a.args, '--request', request]);
-        if (!available(a) || !offer(item,request)) return;
-        const routes = item.options.filter(x => x.eligible);
-        const labels = routes.map((x,i) => `${i+1}. ${workerLabel(x)} · ${x.account}`);
-        const disabled = item.options.filter(x => !x.eligible);
-        labels.push('Cancel assignment', ...disabled.map(x => `Unavailable · ${x.label} — ${x.reason}`));
-        const answer = await select(a, item.title, labels);
-        if (!answer) return;
-        const selection = labels.indexOf(answer);
-        if (selection > routes.length) return ctx.ui.notify(answer, 'info');
-        const preset = routes[selection]?.id ?? null;
-        const result = await decide(a, request, item.revision, preset,
-          [preset ? 'select' : 'cancel', ...a.args, '--request', request, '--revision', String(item.revision),
-           ...(preset ? ['--preset',preset] : [])]);
-        await outcome(a, request, result, true);
+        return resumeBrief(a, waiting[index]);
       });
     }});
 
@@ -666,16 +566,8 @@ export default function fleet(pi) {
   pi.on('tool_call', async (event,ctx) => {
     if (!current(ctx)) return;
     const {toolName,input} = event;
-    if (toolName === 'bash' && /\bmaven-fleet\s+(?:select|cancel|revise|settings|permissions)\b/.test(input?.command))
+    if (toolName === 'bash' && /\bmaven-fleet\s+(?:cancel|settings|permissions)\b/.test(input?.command))
       return {block:true,reason:'Only the native Fleet workflow can submit owner choices or changes.'};
-    if (toolName === 'peer_send') {
-      const id = /^\[agent via Collective: request=([0-9a-f-]{36})\b/.exec(input.message)?.[1];
-      if (id) {
-        const result = await invoke(active.instance, ['peer-check','--request',id],JSON.stringify({to:input.to,message:input.message}));
-        if (!current(ctx) || result.status !== 'verified') return {block:true,reason:'Fleet target or delivery changed. Inspect the original request; do not resend.'};
-      }
-    }
-    // The gesture authorizes only the intake call; normal leader tools remain available.
   });
   pi.on('tool_approval_requested', (event,ctx) => {
     if (current(ctx)) active.approvals.add(event.approvalId);
@@ -687,8 +579,8 @@ export default function fleet(pi) {
     if (!current(ctx) || active.role !== 'leader' || !active.fleetTurn) return;
     // Both native MCP and omp's command bridge return through this hook.
     const {toolName,input} = event;
-    if (![intake,'maven_local_write','mcp__maven_local_write'].includes(toolName) &&
-        !(toolName === 'bash' && /\b(?:maven_fleet_intake|(?:mcp__)?maven_local_write|maven-fleet\s+(?:exit|close|supervise))\b/.test(input?.command))) return;
+    if (![intake,'maven_save_task','mcp__maven_save_task'].includes(toolName) &&
+        !(toolName === 'bash' && /\b(?:maven_fleet_intake|(?:mcp__)?maven_save_task|maven-fleet\s+(?:exit|close|supervise))\b/.test(input?.command))) return;
     const note = await supervise(active);
     if (note) return {additionalContext:note};
   });

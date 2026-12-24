@@ -228,6 +228,7 @@ async function resolveWorkspaceProjectId(cwd) {
 }
 
 export default function mavenContinuity(pi) {
+  if (process.env.MAVEN_ROLE === 'worker') return;
   if (!hasValidBinding()) return;
 
   // Never re-submit recalled history, tool output or injected context as owner input.

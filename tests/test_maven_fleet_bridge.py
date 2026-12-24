@@ -9,11 +9,10 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from tools import address_local, fleet_dispatch, fleet_plain, fleet_presence, project, team_case, team_launch
+from tools import address_local, fleet_dispatch, fleet_plain, fleet_presence, team_case, team_launch
 from tools.maven import fleet_bridge, portfolio
 from tools.maven.runtime import Runtime
 from tools.maven.store import Store
-from tools.reconcile_records import digest
 
 
 def uid():
@@ -25,10 +24,9 @@ class FleetBridge(unittest.TestCase):
 
     def setUp(self):
         base = Path(self.enterContext(TemporaryDirectory())).resolve()
-        self.root, self.home = base / 'work', base / 'installation'
+        self.root, self.home = base / 'work', base / 'maven'
         self.root.mkdir(mode=0o700)
-        self.home.mkdir(mode=0o700)
-        self.profile = base / 'maven'
+        self.profile = self.home
         self.store = self.enterContext(closing(Store(self.profile)))
         self.p, self.task, self.session, self.leader, self.launch = [uid() for _ in range(5)]
         self.machine = 'testcore'
@@ -36,12 +34,11 @@ class FleetBridge(unittest.TestCase):
         self.store.put(self.p, 'project', self.p, dict(title='Project', state='active'), expected=None, request_id='p')
         self.store.put(self.p, 'task', self.task, dict(title='Task', state='in_progress'), expected=None, request_id='task')
         data = dict(device_id=self.store.device_id, path=str(self.root))
-        owner = dict(project_id=self.p, data=data)
-        preview = portfolio.handle(self.store,'workspace.preview',owner)['preview']
-        portfolio.handle(self.store,'workspace.save',dict(owner,id='local',request_id='workspace',preview=preview),owner=True)
-        self.binding = dict(instance_id=uid(), recovery_epoch=1)
+        stamp = portfolio._binding(self.store, self.p, data)
+        self.binding = self.store.put(self.p, 'workspace', 'local', dict(stamp, detached=False),
+                                      expected=None, request_id='workspace')['revision']
         self.proof = dict(terminal='t1', created_ms=123, pid=100, start='born-100', profile='default',
-                          cwd=str(self.root), binding=digest([str(self.root), *self.binding.values()]), executable='/native/omp')
+                          cwd=str(self.root), binding=self.binding, executable='/native/omp')
         address_local.register_leader(self.home,self.machine,self.p,self.leader,proof=self.proof)
         number = address_local.worker_number(self.home,self.machine,self.p,self.task,session=self.session,occupied=[])
         self.directory = team_case.assignment_path(self.root,self.task,self.session)
@@ -65,49 +62,31 @@ class FleetBridge(unittest.TestCase):
         team_case.private_write(self.directory, 'manifest.json', self.m)
         team_case.private_write_bytes(self.directory, 'brief.md', self.brief.encode())
         self.claim = team_case._task_identity(self.directory,self.m)
+        self._save_claim()
         with address_local._transaction(self.home) as db:
             for sql in fleet_dispatch._SCHEMA:
                 db.execute(sql)
-            db.execute('ALTER TABLE fleet_jobs ADD COLUMN route TEXT')
             req = uid()
             db.execute('INSERT INTO fleet_requests VALUES (?,?,?,?,?,?,?,?)',
                        (self.machine,self.p,req,self.task,'fp','owner',self.leader,0))
             db.execute('''INSERT INTO fleet_jobs(machine,project,assignment,request,binding,profile,nickname,
                        brief_sha256,state,session,terminal,created,launch,instance,route) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                       (self.machine,self.p,self.task,req,digest([str(self.home),self.proof['binding']]),'default','dev',
+                       (self.machine,self.p,self.task,req,self.binding,'default','dev',
                         self.m['brief_sha256'],'ready',self.session,'t2',456,self.launch,self.launch,json.dumps(route)))
         self.rows = {'t1':dict(address='t1',pid=100,state='live',created_ms=123,cwd=str(self.root)),
                      't2':dict(address='t2',pid=200,state='live',created_ms=456,cwd=str(self.root),name=self.m['name'],
                                labels=team_launch._labels(self.m),argv=argv,foreground={'pid':200},turn=1,
                                status={'app':'omp' if self.harness=='omp' else 'antigravity','state':'working'})}
-        self.selection = dict(label='sample')
-        self.project_id = self.p
-        for module in (fleet_dispatch, fleet_presence, project):
-            self.enterContext(patch.object(module,'instance_home',return_value=self.home))
-        for module in (team_case,fleet_presence):
-            self.enterContext(patch.object(module,'LocalApplication',return_value=self))
         self.enterContext(patch.object(team_launch,'_core',self.core))
         self.enterContext(patch.object(team_launch,'_process_start',side_effect=lambda pid: 'born-' + str(pid)))
         self.enterContext(patch.object(fleet_plain,'process_executable',return_value=executable))
         self.enterContext(patch.object(fleet_presence,'_native_process',return_value='/native/omp'))
         self.enterContext(patch.object(fleet_presence.fleet_identity,'observe',return_value=None))
 
-    # Synthetic legacy LocalApplication adapter. The bridge still runs the real
-    # case path, ownership, task claim, dispatch, seat and native pin comparators.
-    def close(self):
-        pass
-
-    @contextmanager
-    def local(self, cwd, **kwargs):
-        self.assertEqual(Path(cwd),self.root)
-        yield self
-
-    def context_view(self, **kwargs):
-        return {'token':'test'}
-
-    def read(self, ids, token, **kwargs):
-        self.assertEqual(ids,[self.task])
-        return [{'record':{'kind':'task','data':dict(state='in_progress',team_assignment=self.claim)}}]
+    def _save_claim(self):
+        row = self.store.get(self.p, 'task', self.task)
+        self.store.put(self.p, 'task', self.task, dict(row['data'], team_assignment=self.claim),
+                       expected=row['revision'], request_id=uid())
 
     @contextmanager
     def core(self, expected):
@@ -125,7 +104,7 @@ class FleetBridge(unittest.TestCase):
 
     def bind(self):
         self.review = self.inspect_worker()
-        self.bind_args = dict(self.args,inspection=self.review['inspection'],request_id='bind')
+        self.bind_args = dict(self.args,request_id='bind')
         return fleet_bridge.handle(self.store,'fleet_bridge.bind',self.bind_args)
 
     def refresh(self, result, request='refresh'):
@@ -173,7 +152,7 @@ class FleetBridge(unittest.TestCase):
         self.rows['t2']['turn'] = 2
         updated = self.refresh(initial)
         self.assertEqual(updated['turn'], 2)
-        self.assertEqual(updated['inspection'], initial['inspection'])
+        self.assertEqual(updated['pin'], initial['pin'])
         self.assertTrue(self.refresh(initial)['replayed'])
         self.rows['t2']['turn'] = 1
         with self.assertRaises(ValueError):
@@ -188,7 +167,8 @@ class FleetBridge(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.refresh(record)
         self.rows['t2'] = original
-        address_local.worker_state(self.home,self.machine,self.p,self.task,self.session,'resumable')
+        with address_local._transaction(self.home) as db:
+            db.execute("UPDATE workers SET state='closed'")
         with self.assertRaises(ValueError):
             self.refresh(record)
         self.assertEqual(self.store.get(self.p,'assignment',self.task)['revision'],record['revision'])
@@ -202,7 +182,7 @@ class FleetBridge(unittest.TestCase):
             with self.subTest(key=key),self.assertRaises(ValueError):
                 fleet_bridge.handle(self.store,'fleet_bridge.inspect',dict(self.args,**{key:'untrusted'}))
         result = runtime.dispatch('fleet_bridge.inspect',self.args,channel='owner')
-        self.assertTrue(result['inspection'])
+        self.assertEqual(result['pin']['session_id'], self.session)
         workspace = self.store.get(self.p,'workspace','local')
         self.store.put(self.p,'workspace','local',dict(workspace['data'],detached=True),
                        expected=workspace['revision'],request_id='detach')
@@ -213,13 +193,15 @@ class FleetBridge(unittest.TestCase):
         inspect = self.inspect_worker()
         def attempt():
             with self.assertRaises(ValueError):
-                fleet_bridge.handle(self.store,'fleet_bridge.bind',dict(self.args,request_id='bind',inspection=inspect['inspection']))
+                fleet_bridge.handle(self.store,'fleet_bridge.bind',dict(self.args,request_id='bind'))
         team_case.private_write_bytes(self.directory,'brief.md',b'other')
         attempt()
         team_case.private_write_bytes(self.directory,'brief.md',self.brief.encode())
         self.claim['session_id'] = uid()
+        self._save_claim()
         attempt()
         self.claim['session_id'] = self.session
+        self._save_claim()
         with address_local._transaction(self.home) as db:
             db.execute('UPDATE fleet_jobs SET launch=?',(uid(),))
         attempt()

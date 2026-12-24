@@ -3,24 +3,17 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, local
 from unittest.mock import patch
 
-import test_team_close as fixture
+from tests import test_team_close as fixture
 from tools import address_local, team_case as case, team_exit, team_launch as launch
 
 
 class ExitTests(fixture.CaseFixture):
     def setUp(self):
         super().setUp()
-        self.m['omp_environment'] = {'HOME': str(self.home)}
-        case.save_case(self.d, self.m)
         native = self.m['native_identity']
         self.row.update(state='live', pid=native['pid'], foreground={'pid': native['pid']}, turn=7,
                         status={'state': 'idle'})
-        self.native = {**native, 'terminal': self.m['terminal'], 'profile': self.m['profile'], 'session_id': self.s,
-                       'session_file': str(self.session), 'cwd': self.m['cwd'], 'role': 'worker'}
-        self.enterContext(patch('tools.fleet_identity.observe', return_value=self.native))
         self.enterContext(patch.object(launch, '_process_start', return_value=native['start']))
-        self.enterContext(patch.object(launch, '_session_file', return_value=str(self.session)))
-        self.enterContext(patch.object(launch, '_worker_grant', return_value=self.m['name']))
         self.on_keys = None
         self.receipt = {'turn': 7}
         self.finish_on_keys = False
@@ -53,62 +46,8 @@ class ExitTests(fixture.CaseFixture):
     def supervise(self, *, send=False, pin=None, **changes):
         return team_exit.supervise(self.d, self.expected | changes, self.task_pin() if pin is None else pin, send=send)
 
-    def test_automatic_omp_exit_requires_opted_in_idle_leader_and_verifies_finished(self):
-        self.assertEqual(self.supervise()['status'], 'ready_to_exit')
-        with patch.dict(self.caller, can_exit=False):
-            self.assertEqual(self.supervise(send=True)['status'], 'blocked')
-        self.assertFalse(self.sent)
-        self.finish_on_keys = True
-        self.assertEqual(self.supervise(send=True)['status'], 'finished')
-        self.assertEqual(self.sent, [['super+a', 'backspace', '/', 'e', 'x', 'i', 't', 'enter']])
-        self.assertTrue(self.session.is_file())
-        self.assertEqual(self.invoke('--verify')['status'], 'finished')
-        self.assertEqual(self.held(), 'active')  # Exit and allocator close are distinct.
-
-    def test_automatic_agy_exit_types_only_literal_command_at_native_foreground(self):
-        live = {**self.native, 'native_pid': 56789, 'foreground_pid': 56789, 'active_child': False,
-                'status': 'idle', 'turn': 4}
-        self.row['foreground']['pid'] = live['native_pid']
-        with patch.object(launch, 'is_agy', return_value=True), patch.object(launch, '_live_identity', return_value=live):
-            for changed in (dict(active_child=True), dict(status='permission'), dict(foreground_pid=self.row['pid'])):
-                with self.subTest(changed=changed), patch.dict(live, changed):
-                    self.assertEqual(self.supervise(send=True)['status'], 'blocked')
-            self.assertFalse(self.sent)
-            self.finish_on_keys = True
-            self.assertEqual(self.supervise(send=True)['status'], 'finished')
-        self.assertEqual(self.sent, [['/', 'e', 'x', 'i', 't', 'enter']])
-
-    def test_automatic_agy_exit_accepts_verified_supervisor_in_foreground(self):
-        self.row['status'] = {'app': 'antigravity', 'state': 'done'}
-        live = {**self.native, 'native_pid': 56789, 'foreground_pid': self.row['pid'],
-                'active_child': False, 'status': 'idle', 'turn': 4}
-        self.finish_on_keys = True
-        with patch.object(launch, 'is_agy', return_value=True), patch.object(launch, '_live_identity', return_value=live):
-            self.assertEqual(self.supervise(send=True)['status'], 'finished')
-        self.assertEqual(self.sent, [['/', 'e', 'x', 'i', 't', 'enter']])
-
-    def test_verify_and_status_never_send_and_manual_leader_can_send(self):
-        self.assertEqual(self.invoke('--verify')['status'], 'incomplete')
-        self.assertEqual(self.invoke('--status')['status'], 'ready_to_exit')
-        self.assertFalse(self.sent)
-        with patch.dict(self.caller, can_exit=False):
-            self.assertEqual(self.invoke('--confirm-no-dialog')['status'], 'verify_required')
-        self.assertEqual(len(self.sent), 1)
-
-    def test_busy_modal_wrong_foreground_and_missing_keys_do_not_reserve(self):
-        for change in ({'status': {'state': 'working'}}, {'status': {'state': 'blocked'}},
-                       {'status': {'state': 'idle', 'kind': 'question'}}, {'foreground': {'pid': 555}},
-                       {'created_ms': 88}, {'labels': {}}):
-            with self.subTest(change=change), patch.dict(self.row, change):
-                self.assertEqual(self.supervise(send=True)['status'], 'blocked')
-        with patch.object(self.core_call, 'methods', {'terminal.get'}):
-            self.assertEqual(self.supervise(send=True)['status'], 'blocked')
-        with patch.dict(self.native, instance=fixture.uid()):
-            self.assertEqual(self.supervise(send=True)['status'], 'blocked')
-        self.assertNotIn('exit_attempt', case.load_case(self.d))
-        self.assertFalse(self.sent)
-
     def test_task_gates_reject_incomplete_pending_or_stale_task(self):
+        self.plain_worker()
         original = self.task_pin()
         for data in (dict(state='in_progress'), dict(state='completed', pending_work=['Write output']),
                      dict(pending_work=[], pending_approvals=['Check permissions'])):
@@ -129,13 +68,17 @@ class ExitTests(fixture.CaseFixture):
         self.on_get = change
 
     def test_task_and_native_turn_cas_immediately_before_reservation(self):
+        self.plain_worker('agy')
+        self.visible = self.agy_editor()
         self.at_second_get(lambda: self.edit_task(results=['Revised result.']))
         self.assertEqual(self.supervise(send=True)['status'], 'blocked')
         self.at_second_get(lambda: self.row.update(turn=8))
         self.assertEqual(self.supervise(send=True)['status'], 'blocked')
         self.assertFalse(self.sent)
 
-    def test_handover_back_after_challenge_cannot_reserve_keys(self):
+    def test_handover_back_after_observation_cannot_reserve_keys(self):
+        self.plain_worker('agy')
+        self.visible = self.agy_editor()
         def after_challenge(*args, **kwargs):
             result = self.leader_endpoint(*args, **kwargs)
             successor = fixture.uid()
@@ -147,6 +90,7 @@ class ExitTests(fixture.CaseFixture):
         self.assertFalse(self.sent)
 
     def test_hold_issuer_must_explicitly_release_even_after_handover_back(self):
+        self.plain_worker()
         hold = self.invoke('--hold')
         issuer = hold['issuers'][self.source]
         self.assertEqual(self.supervise(send=True)['status'], 'hold')
@@ -164,6 +108,8 @@ class ExitTests(fixture.CaseFixture):
         self.assertFalse(self.sent)
 
     def test_hold_then_release_during_probe_requires_new_observation(self):
+        self.plain_worker('agy')
+        self.visible = self.agy_editor()
         def roundtrip():
             with case.case_lock(self.d.parent, timeout=0):
                 case.private_create(self.d.parent, self.s + '.exit-holds.json',
@@ -173,6 +119,8 @@ class ExitTests(fixture.CaseFixture):
         self.assertFalse(self.sent)
 
     def test_duplicate_race_and_lost_response_never_replay_keys(self):
+        self.plain_worker('agy')
+        self.visible = self.agy_editor()
         barrier = Barrier(2, timeout=3)
         thread = local()
         def rendezvous():
@@ -191,22 +139,8 @@ class ExitTests(fixture.CaseFixture):
         self.on_get = None
         self.assertEqual(self.supervise(send=True)['status'], 'verify_required')
         self.assertEqual(self.invoke('--confirm-no-dialog')['status'], 'verify_required')
-        self.row['state'] = 'finished'
+        self.row.update(state='finished', finished_ms=321, exit_code=0)
         self.assertEqual(self.invoke('--verify')['status'], 'finished')
-        self.assertEqual(len(self.sent), 1)
-
-    def test_only_exact_legacy_attempt_blocks_a_new_send(self):
-        fields = ('assignment_id', 'session_id', 'project_id', 'machine', 'profile', 'name', 'terminal',
-                  'terminal_created_at', 'session_file')
-        target = {k: self.m[k] for k in fields} | {'launch_id': None, 'pid': self.row['pid'], 'start': self.native['start']}
-        legacy = {'phase': 'attempted', 'target': target}
-        case.save_case(self.d, self.m | {'exit_request': legacy})
-        self.assertEqual(self.supervise(send=True)['status'], 'verify_required')
-        self.assertFalse(self.sent)
-        target['launch_id'] = fixture.uid()
-        case.save_case(self.d, self.m | {'exit_request': legacy})
-        self.finish_on_keys = True
-        self.assertEqual(self.supervise(send=True)['status'], 'finished')
         self.assertEqual(len(self.sent), 1)
 
     def plain_worker(self, harness='omp'):
@@ -327,10 +261,3 @@ class ExitTests(fixture.CaseFixture):
         self.assertNotIn('exit_attempt', case.load_case(self.d))
         self.assertFalse(self.sent)
 
-    def test_finished_worker_with_legacy_cleanup_receipt_never_receives_exit(self):
-        legacy = {'phase': 'cleanup', 'review_pending': True}
-        case.private_create(self.d.parent, self.receipt_name, legacy)
-        self.row['state'] = 'finished'
-        self.assertEqual(self.supervise(send=True)['status'], 'finished')
-        self.assertFalse(self.sent)
-        self.assertEqual(case.private_read(self.d.parent, self.receipt_name), legacy)

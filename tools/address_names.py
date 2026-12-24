@@ -15,18 +15,6 @@ def machine_id(value):
     return value
 
 
-def occupied_workers(slug, nick, claims):
-    """Numbers blocked by a supplied snapshot of live AND reserved collective names."""
-    prefix = f'{validate_slug(slug)}-{machine_nickname(nick)}-worker-'
-    result = set()
-    for name in claims:
-        if not isinstance(name, str):
-            raise ValueError('expected a snapshot of claimed and reserved callsign strings')
-        if name.startswith(prefix) and re.fullmatch('[1-9][0-9]{0,2}', name[len(prefix):]):
-            result.add(int(name[len(prefix):]))
-    return result
-
-
 def validate_slug(value):
     if not isinstance(value, str) or len(value) > 7 or not _SLUG.fullmatch(value):
         raise ValueError('use a lowercase project slug of 1–7 letters/digits with internal hyphens')

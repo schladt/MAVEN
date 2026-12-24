@@ -66,8 +66,6 @@ HARNESS_PROJECT_PATHS: dict[str, dict[str, str]] = {
     },
 }
 
-AGY_FLEET_LEADER_HOOK_KEY = 'maven-leader'
-AGY_LEGACY_FLEET_HOOK_KEY = 'maven-fleet'
 AGY_CONTINUITY_HOOK_KEY = 'maven'
 
 
@@ -796,7 +794,7 @@ def probe_harness_capabilities(
             'workspace_scoped_resolution': 'verified_device_inode_workspace_list',
             'mcp_command_shape': 'maven --root ABS mcp --project UUID',
             'project_mcp_path': HARNESS_PROJECT_PATHS['omp']['mcp'],
-            'fleet_retention_path': HARNESS_ADAPTER_PATHS['omp']['fleet_extension'],
+            'fleet_extension_path': HARNESS_ADAPTER_PATHS['omp']['fleet_extension'],
         }
         limitations = [
             'Native OMP build verification requires live execution in a disposable OMP build; synthetic tests verify adapter contract only.',
@@ -813,7 +811,7 @@ def probe_harness_capabilities(
             'workspace_scoped_resolution': 'verified_device_inode_workspace_list',
             'mcp_command_shape': 'maven --root ABS mcp --project UUID',
             'project_mcp_path': HARNESS_PROJECT_PATHS['agy']['mcp'],
-            'fleet_retention_hook_key': AGY_FLEET_LEADER_HOOK_KEY,
+            'fleet_hook_key': AGY_CONTINUITY_HOOK_KEY,
         }
         limitations = [
             'Native AGY build verification requires live execution in a disposable AGY build; synthetic tests verify adapter contract only.',

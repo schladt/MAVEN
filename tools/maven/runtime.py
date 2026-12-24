@@ -18,7 +18,7 @@ PROTOCOL = 1
 MODULES = {'activation': 'activation', 'peer': 'sync', 'secret': 'secrets', 'effect': 'effects', 'job': 'effects', 'ui': 'ui',
            'object': 'objects', 'discussion': 'discussion',
            'turn': 'continuity', 'memory': 'continuity', 'skill': 'catalog', 'rule': 'catalog',
-           'recovery': 'recovery', 'migration': 'migration', 'legacy': 'legacy', 'inventory': 'inventory',
+           'recovery': 'recovery', 'inventory': 'inventory',
            'workforce': 'workforce', 'machine': 'machines', 'fleet_bridge': 'fleet_bridge'}
 PORTFOLIO = portfolio.KINDS | {'activity'}
 READ = {'system.status', 'changes.read', 'view.snapshot', 'operation.lookup', 'knowledge.search',
@@ -101,7 +101,7 @@ RESERVED = {'actor_channel', 'presence_proof', 'owner_confirmed', 'owner_directe
             'approved', 'approved_by', 'owner_approved', 'now', 'owner_proof', 'os_owner_verified'}
 INTERNAL = {'secret.resolve', 'secret.os_store.get_local', 'effect.record_outcome',
             'effect.reconcile_local', 'job.run.step_complete', 'ui.discuss.receipt', 'ui.ticket',
-            'effect.submit', 'effect.guard', 'effect.resolve_uncertain', 'job.run.step_start', 'migration.benchmark.measure',
+            'effect.submit', 'effect.guard', 'effect.resolve_uncertain', 'job.run.step_start',
             'calendar.mirror.confirm', 'calendar.effect.confirm', 'inbox.verify_effect', 'inbox.reverse_effect'}
 
 
@@ -120,7 +120,7 @@ def _authorize(op, args, owner):
         return dict(args, actor_channel='owner_direct')
     if op == 'peer.admit':
         return dict(args, approved=True)
-    if op in ('local_cutover.apply', 'migration.authority.record', 'migration.rollback.apply', 'recovery.authority.release',
+    if op in ('recovery.authority.release',
               'rule.put', 'rule.set_status', 'rule.rollback', 'rule.resolve_conflict'):
         return dict(args, owner_confirmed=True)
     if op in ('skill.register', 'skill.publish', 'skill.rollback', 'skill.repair', 'skill.activate', 'inbox.rule_upsert'):
@@ -267,7 +267,7 @@ class Runtime:
                         store.provider_pin = collector.provider_pin
                     elif op == 'collect.run' or args.get('stage') == 'provider':
                         raise ValueError('An installed collector with local binding review is required.')
-                if (prefix in ('activation', 'local_cutover') or op == 'collect.run' or
+                if (prefix == 'activation' or op == 'collect.run' or
                         (prefix == 'peer' and op not in ('peer.status', 'peer.conflicts', 'peer.herdr.preview'))) and not owner:
                     raise ValueError('Use the local owner CLI for activation and peer changes.')
                 activation.guard(store, op, args)
@@ -303,16 +303,7 @@ class Runtime:
                         if op == 'task.list':
                             _task_summaries(result['items'])
                     return {**result, 'sequence': store.sequence()}
-            if op in ('legacy.rehearse', 'legacy_vault.import', 'migration.manifest.create'):
-                with store.transaction():
-                    if not store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maven_rehearsal'").fetchone():
-                        if (store.sequence() or store.controls() or store.db.execute('SELECT 1 FROM hm_revisions LIMIT 1').fetchone()
-                                or store.db.execute('SELECT 1 FROM hm_identities LIMIT 1').fetchone()):
-                            raise ValueError('Begin the rehearsal in a fresh, isolated candidate profile.')
-                        store.db.execute('CREATE TABLE maven_rehearsal (created_at TEXT DEFAULT CURRENT_TIMESTAMP)')
-            # The transition guard additionally pins enrollment before network
-            # release. A general network hold must not deadlock first pairing.
-            elif not transition and prefix != 'legacy_vault' and op not in READ and (prefix in self.extensions or prefix in (
+            if not transition and op not in READ and (prefix in self.extensions or prefix in (
                     'job', 'effect', 'peer', 'secret', 'workforce', 'fleet_bridge', 'inventory', 'object', 'skill', 'machine')):
                 from .recovery import held
                 capability = ('jobs' if prefix == 'job' else 'network' if prefix in (

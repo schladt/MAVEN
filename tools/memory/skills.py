@@ -1,4 +1,4 @@
-"""Review and verify explicitly selected cloud authority bundles; never execute them."""
+"""Build and verify local skill bundles without executing them."""
 from __future__ import annotations
 
 import copy
@@ -7,22 +7,14 @@ import io
 import json
 import os
 from pathlib import Path
-
 import re
-
-
 import stat
 import struct
-
-
 import tempfile
-import uuid
-
 import zipfile
 import zlib
 
 from .errors import MemoryClientError
-from .validation import MemoryError, validate
 
 MAX_BUNDLE = 268435456
 MAX_MANIFEST = 4 * 1024 * 1024
@@ -310,85 +302,6 @@ def _verified(raw, bundle, slug):
             return manifest
     except (OSError, ValueError, KeyError, RuntimeError, NotImplementedError, zipfile.BadZipFile, EOFError, zlib.error):
         _fail()
-
-
-def _storage(client, bundle):
-    _bundle(bundle)
-    bucket = client.config.get('skill_bucket')
-    instance = client.config.get('instance_id')
-    if not isinstance(bucket, str) or not bucket or not isinstance(instance, str):
-        _fail('skill_storage_unconfigured')
-    try:
-        if str(uuid.UUID(instance)) != instance:
-            _fail('skill_storage_unconfigured')
-        return client.session.client('s3'), bucket, f"skills/{instance}/bundles/{bundle['sha256']}.zip"
-    except (ValueError, AttributeError):
-        _fail('skill_storage_unconfigured')
-    except Exception:
-        _fail('skill_storage_unavailable')
-
-
-def _download(client, bundle):
-    s3, bucket, key = _storage(client, bundle)
-    body = None
-    try:
-        response = s3.get_object(Bucket=bucket, Key=key)
-        body = response['Body']
-        # The redaction sentinel deliberately occupies this immutable key forever.
-        # Do not try historic versions or another bucket if normal access is denied.
-        if response.get('Metadata', {}).get('maven-redacted') == 'true':
-            _fail('skill_bundle_redacted')
-        if response.get('ContentLength') != bundle['size_bytes']:
-            _fail()
-        raw = body.read(bundle['size_bytes'] + 1)
-        if len(raw) != bundle['size_bytes']:
-            _fail()
-        return raw
-    except MemoryClientError:
-        raise
-    except Exception:
-        _fail('skill_storage_unavailable')
-    finally:
-        if body is not None:
-            try:
-                body.close()
-            except Exception:
-                pass
-
-
-def verify_cloud_bundle(client, page: dict) -> dict:
-    if not isinstance(page, dict) or not isinstance(page.get('slug'), str) or 'bundle' not in page:
-        _fail()
-    bundle = _bundle(page['bundle'])
-    # No extraction or installation for review, and no on-disk instruction data.
-    manifest = _verified(_download(client, bundle), bundle, page['slug'])
-    return {'status': 'verified', 'data': {'slug': page['slug'], 'bundle': copy.deepcopy(bundle), 'manifest': manifest}}
-
-
-def register_bundle(client, request: dict, bundle_path: Path) -> dict:
-    try:
-        validate('/v1/proposals/create', request)
-    except MemoryError:
-        _fail('invalid_request')
-    candidate = request.get('candidate', {})
-    if candidate.get('page_kind') != 'skill' or 'bundle' not in candidate:
-        _fail('invalid_request')
-    bundle = _bundle(candidate['bundle'])
-    bundle_path = Path(bundle_path)
-    if bundle_path.is_symlink():
-        _fail('skill_cache_unsafe')
-    raw = _file_bytes(bundle_path.parent.resolve() / bundle_path.name, MAX_BUNDLE)
-    _verified(raw, bundle, candidate['slug'])
-    s3, bucket, key = _storage(client, bundle)
-    try:
-        s3.put_object(Bucket=bucket, Key=key, Body=raw, IfNoneMatch='*',
-                      ContentType='application/zip', ServerSideEncryption='AES256')
-    except Exception:
-        # Includes a precondition conflict and an uncertain transport result.
-        # Never replace a live bundle OR the terminal zero-byte redaction sentinel.
-        existing = _download(client, bundle)
-        _verified(existing, bundle, candidate['slug'])
-    return client.invoke('/v1/proposals/create', request)
 
 
 

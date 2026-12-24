@@ -1,1 +1,1 @@
-"""Sourced cloud memory and explicitly approved instruction authority."""
+"""Local JSON validation and offline skill bundles."""

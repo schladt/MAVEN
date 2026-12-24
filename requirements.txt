@@ -1,3 +1,1 @@
-# Normal agentic installation includes the official MCP stdio capability.
-# Core recovery-only installation: python -m pip install .
-.[mcp]
+.[local]

@@ -62,8 +62,7 @@ def _call(root, op, args, instance):
 def _stage(root, project, destination, executable):
     """Prepare a reviewable new overlay, without changing a running harness or GUI."""
     import shutil
-    from tools.harness import skill_bodies
-    from .harness_install import _skill_files
+    from .harness_install import _skill_files, render_fleet_extension, skill_bodies
     from .hooks import adapters as hooks
     from .portfolio import uid
     from .ui import _templates_dir
@@ -109,6 +108,9 @@ def _stage(root, project, destination, executable):
             output = target / 'harness' / hooks.HARNESS_ADAPTER_PATHS[harness][key]
             output.parent.mkdir(parents=True)
             output.write_text(contents, encoding='utf-8')
+            if harness == 'omp':
+                fleet = target / 'harness' / hooks.HARNESS_ADAPTER_PATHS['omp']['fleet_extension']
+                fleet.write_text(render_fleet_extension(helper, root), encoding='utf-8')
             for relative, body in _skill_files(harness, bodies):
                 skill = target / 'harness' / relative
                 skill.parent.mkdir(parents=True, exist_ok=True)
@@ -189,6 +191,8 @@ def main(argv=None):
         elif options.command == 'call':
             emit(_call(root, options.op, _body(), options.instance))
         elif options.command == 'mcp':
+            if os.environ.get('MAVEN_ROLE') == 'worker':
+                return 0
             from .agent import server
             server(root, options.project).run(transport='stdio')
         elif options.command == 'ui-ticket':

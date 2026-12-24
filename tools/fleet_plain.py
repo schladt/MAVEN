@@ -85,37 +85,6 @@ def _native_config(path):
     raise case.TeamInputError(error)
 
 
-def _agy_customizations(home, cwd, installation):
-    """Preserve native customizations; refuse a conflicting active MAVEN bridge."""
-    from .fleet_agy import _legacy_hooks, _reviewed_server, configuration
-    from .harness import AGY_HOOK_KEY, agy_hooks
-
-    dormant = configuration(installation)['mcp_config.json']['mcpServers']['maven']
-    parents = (cwd, *cwd.parents)
-    repo = next((p for p in parents if os.path.lexists(p / '.git') or os.path.lexists(p / '.jj')), cwd)
-    scopes = [home / '.gemini/config']
-    for parent in parents:
-        scopes.extend(parent / name for name in ('.agents', '.agent', '_agents', '_agent'))
-        if parent == repo:
-            break
-    for scope in scopes:
-        servers = _native_config(scope / 'mcp_config.json').get('mcpServers', {})
-        if not isinstance(servers, dict):
-            raise case.TeamInputError('This Antigravity configuration has a malformed MCP servers table.')
-        if 'maven' in servers and (entry := servers['maven']) != dormant and not _reviewed_server(installation, entry):
-            raise case.TeamInputError('This Antigravity configuration exposes a different MAVEN MCP server. '
-                                      'Use a native profile and workspace without that server.')
-        hooks = _native_config(scope / 'hooks.json')
-        if AGY_HOOK_KEY in hooks and hooks[AGY_HOOK_KEY] != agy_hooks(installation)[AGY_HOOK_KEY]:
-            raise case.TeamInputError('This Antigravity configuration has a different MAVEN leader hook.')
-        legacy = hooks.get('maven-fleet')
-        if (isinstance(legacy, dict) and legacy.get('enabled') is not False
-                and legacy != _legacy_hooks(installation)['maven-fleet']):
-            raise case.TeamInputError('An active MAVEN Fleet hook is configured in Antigravity. '
-                                      'Use a native profile and workspace without that hook.')
-
-
-
 def prepare(directory, m):
     from . import team_launch as launch
 
@@ -149,11 +118,10 @@ def prepare(directory, m):
         from . import fleet_agy
 
         home = fleet_agy.native_home()
-        _agy_customizations(home, Path(m['cwd']), m['home'])
         settings = home / '.gemini/antigravity-cli/settings.json'
         if os.path.lexists(settings):
             try:
-                personal = fleet_agy._native_json(settings, 1024 * 1024)
+                personal = _native_config(settings)
             except (OSError, ValueError):
                 raise case.TeamInputError('Resolve the native Antigravity settings error before launching.') from None
             if any(personal.get(k) for k in ('modelProvider', 'customModelsConfig', 'gcp', 'orchestrator')):
@@ -168,11 +136,8 @@ def prepare(directory, m):
         relative = (directory / 'brief.md').relative_to(m['cwd'])
         args += ['--prompt-interactive', f'Read {relative} from the current workspace before doing any work. '
                                         'If you cannot read it, stop and report that. ' + summary]
-    # exec makes the harness itself the Herdr root. Strip bridge markers even
-    # if the Herdr core inherited them when it started; a dormant legacy
-    # server must not mistake this terminal for a managed MCP worker.
-    shell = ('umask 077; unset MAVEN_TEAM_DIRECTORY MAVEN_PROPOSAL_DIR MAVEN_MCP_TEAM_DIRECTORY '
-             'MAVEN_MCP_TERMINAL_ID MAVEN_AGY_LAUNCH MAVEN_AGY_SUPERVISOR MAVEN_AGY_TOKEN MAVEN_FLEET_INSTANCE; ')
+    # Keep the native harness at the terminal root. Hooks and MCP skip worker roles.
+    shell = 'umask 077; unset MAVEN_FLEET_PID MAVEN_FLEET_INSTANCE MAVEN_ROOT MAVEN_PROJECT_ID; '
     if route['harness'] == 'agy':
         shell += 'unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT; '
     shell += 'exec "$@"'
@@ -215,7 +180,7 @@ def observe(m, row, *, caller=False):
     if m.get('native_identity', identity) != identity:
         raise case.TeamInputError('The original native process changed; preserve the assignment and do not adopt a replacement.')
     if caller:
-        from .team_revival import _caller_pid
+        from .team_launch import _caller_pid
         if os.environ.get('HC_TERMINAL_ID') != m['terminal'] or not _caller_pid(pid):
             raise case.TeamInputError('Use a shell descended from the exact native Fleet terminal.')
     state = activity(row)

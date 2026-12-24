@@ -15,30 +15,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cloud = ["boto3[crt]>=1.41.0,<2", "aws-encryption-sdk[MPL]>=4,<5"]
 local = ["cryptography>=47", "keyring>=25", "websockets>=14,<17", "mcp>=2.3,<3"]
-ui = ["textual>=2.1,<3"]
-mcp = ["mcp>=2.3,<3"]
 
 [project.scripts]
 maven = "tools.maven.cli:main"
 maven-daemon = "tools.maven.daemon:main"
 maven-harness = "tools.maven.harness_install:main"
-maven-setup = "tools.setup:main"
 maven-secrets = "tools.maven.secret_cli:main"
-maven-secret-catalog = "tools.secret_catalog:main"
-maven-project = "tools.project:main"
-maven-portfolio = "tools.portfolio_cli:main"
-maven-handoff = "tools.handoff_cli:main"
 maven-address = "tools.address_cli:main"
-maven-proposal = "tools.team_proposals:main"
 maven-fleet = "tools.team_cli:main"
-maven-taxonomy = "tools.taxonomy_conversion:main"
-maven-uninstall = "tools.uninstall.cli:main"
-maven-mcp = "tools.mcp.server:main"
-maven-login = "tools.login:main"
-maven-git = "tools.git_workflow:main"
-maven-statusline = "tools.statusline:main"
 
 [tool.setuptools]
 include-package-data = false
@@ -50,11 +35,9 @@ include = ["tools", "tools.*", "maven_resources"]
 [tool.setuptools.package-data]
 maven_resources = [
   "templates/maven/*", "templates/maven/**/*",
-  "config/*.json", "templates/*.example", "templates/harness/*.md", "templates/harness/maven-fleet.js",
-  "infra/memory/*.json",
+  "templates/harness/*.md", "templates/harness/maven-fleet.js",
   "templates/skills/maven-core/SKILL.md", "templates/skills/maven-recall/SKILL.md",
   "templates/skills/maven-approver/SKILL.md", "templates/skills/maven-review/SKILL.md",
   "templates/skills/maven-core/references/*.md",
 ]
-"tools.memory" = ["migrations/*.sql"]
 "tools.maven" = ["hooks/*", "hooks/**/*"]

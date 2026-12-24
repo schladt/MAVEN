@@ -25,8 +25,6 @@ def private_fields(op, args):
     if op in ('secret.native.set', 'secret.native.rotate', 'secret.1password.set_service_token',
               'secret.os_store.put_local'):
         return ('value',)
-    if op in ('migration.rollback.export', 'migration.rollback.verify_supplement'):
-        return ('supplement_key',)
     if op in ('secret.native.export_recovery', 'secret.native.verify_recovery'):
         return ('recovery_passphrase',)
     if op in ('recovery.control.record', 'recovery.control.verify', 'recovery.quarantine.release'):
@@ -114,8 +112,7 @@ def _wire_args(op, args):
     if (private_fields(op, args)
             or (op.startswith('secret.') and args.keys() & {'value', 'value_b64', 'recovery_passphrase',
                                                             'plaintext', 'service_account_token'})
-            or (op.startswith('recovery.') and args.keys() & {'key', 'control_key'})
-            or (op.startswith('migration.') and 'supplement_key' in args)):
+            or (op.startswith('recovery.') and args.keys() & {'key', 'control_key'})):
         raise ValueError('Omit secret values and keys. Use the local CLI for private input.')
 
 

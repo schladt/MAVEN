@@ -1,4 +1,4 @@
-"""Public leader boundaries: exact local review, live caller projection and offline drift."""
+"""Local owner plan review and registered native leader projection."""
 from argparse import Namespace
 from contextlib import nullcontext
 import os
@@ -8,15 +8,14 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from fleet_install_fixture import install_fleet_launcher
-from tools import fleet_intent, fleet_leader, fleet_routes, harness, team_case
+from tools import fleet_intent, fleet_leader, fleet_routes, team_case
 
 
 class IntentTests(unittest.TestCase):
     def setUp(self):
         home = Path(self.enterContext(TemporaryDirectory())).resolve()
         (home / 'runtime').mkdir(mode=0o700)
-        self.enterContext(patch.dict(os.environ, MAVEN_HOME=str(home)))
+        self.enterContext(patch.dict(os.environ, MAVEN_ROOT=str(home)))
         self.seat = dict(harness='agy', machine_id='machine', project_id=str(uuid4()), session_id=str(uuid4()),
                          generation=2, binding='project-binding', profile='default', cwd=str(home), terminal='t4',
                          created_ms=30, pid=123, start='process-birth', instance=str(uuid4()))
@@ -32,11 +31,11 @@ class IntentTests(unittest.TestCase):
     def review(self):
         return fleet_intent._run(Namespace(command='plan-review', request=self.request))
 
-    def approve(self, digest):
-        return fleet_intent._run(Namespace(command='plan-approve', request=self.request, digest=digest))
+    def approve(self):
+        return fleet_intent._run(Namespace(command='plan-approve', request=self.request))
 
     def test_exact_owner_review_is_required_and_replay_is_bound(self):
-        draft = fleet_intent.stage(self.fleet, self.request, self.plan)
+        fleet_intent.stage(self.fleet, self.request, self.plan)
         with self.assertRaisesRegex(team_case.TeamInputError, 'explicit owner approval'):
             fleet_intent.approved_plan(self.fleet, self.request)
         with self.assertRaisesRegex(team_case.TeamInputError, 'different plan'):
@@ -45,13 +44,11 @@ class IntentTests(unittest.TestCase):
         self.assertEqual(view['plan'], self.plan)
         self.assertEqual(view['choice'], {'harness': 'agy', 'model': 'fixture', 'effort': 'high', 'permissions': 'safe'})
         self.assertNotIn('pid', view['leader'])
-        with self.assertRaisesRegex(team_case.TeamInputError, 'digest does not match'):
-            self.approve('9' * 64)
         with patch.dict(self.current.return_value, instance=str(uuid4())):
             with self.assertRaisesRegex(team_case.TeamInputError, 'leader changed'):
-                self.approve(draft['digest'])
+                self.approve()
         self.assertEqual(self.review()['status'], 'awaiting_owner')
-        self.assertEqual(self.approve(draft['digest']), self.approve(draft['digest']))
+        self.assertEqual(self.approve(), self.approve())
         self.assertEqual(fleet_intent.approved_plan(self.fleet, self.request), (self.plan, 17))
         with patch.dict(self.seat, pid=124):
             with self.assertRaisesRegex(team_case.TeamInputError, 'leader changed'):
@@ -107,41 +104,3 @@ class LeaderTests(unittest.TestCase):
                 self.assertEqual(fleet_routes._herdr(herdr, target, 't9', 'Synthetic agent notice'), expected)
                 self.assertEqual(len(sends), int(expected == 'sent'))
 
-    def test_reviewed_staged_install_and_shadow_report(self):
-        base = Path(self.enterContext(TemporaryDirectory())).resolve()
-        home = base / 'runtime-home'
-        home.mkdir(mode=0o700)
-        install_fleet_launcher(home)
-        self.enterContext(patch.dict(os.environ, MAVEN_HOME=str(home), HOME=str(base)))
-        source = Path(__file__).resolve().parents[1]
-        for change in harness.integration_plan(home, ('omp', 'agy'), user_home=base):
-            harness.apply_reviewed_integration(home, source, change)
-        from tools.uninstall.local import record_installation
-        # Record the full public skills via the same reviewed publication path as install.
-        roots = [base / name for name in ('.omp/agent/skills', '.agents/skills')]
-        for root in roots:
-            for part, body in harness.skill_bodies().items():
-                target = root / part
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(body)
-        installed = [root / part for root in roots for part in harness.skill_bodies()]
-        record_installation(home, source, installed, installed, skill_roots=roots)
-        rows = fleet_leader.integration_status(Namespace(harness=None))['harnesses']
-        self.assertEqual(rows['agy']['profiles'][0]['components']['native-hook'], 'current')
-        self.assertEqual(rows['omp']['profiles'][0]['components']['extension'], 'current')
-        self.assertEqual(rows['agy']['profiles'][0]['public_skill'], 'current')
-        for name in ('maven', 'maven-core', 'maven-review', 'maven-approver', 'maven-recall'):
-            shadow = base / '.gemini/antigravity-cli/skills' / name / 'SKILL.md'
-            shadow.parent.mkdir(parents=True)
-            shadow.write_text('Unowned shadow')
-            with self.subTest(name=name):
-                agy = fleet_leader.integration_status(Namespace(harness='agy'))['harnesses']['agy']
-                self.assertEqual(agy['profiles'][0]['public_skill'], 'shadowed')
-                self.assertEqual(shadow.read_text(), 'Unowned shadow')
-            shadow.unlink()
-        hook = base / harness.AGY_HOOKS
-        hook.write_text('{"maven-leader": {"enabled": false}}')
-        agy = fleet_leader.integration_status(Namespace(harness='agy'))['harnesses']['agy']
-        self.assertEqual(agy['status'], 'review_required')
-        self.assertEqual(agy['profiles'][0]['components']['native-hook'], 'conflict')
-        self.assertEqual(agy['profiles'][0]['public_skill'], 'current')

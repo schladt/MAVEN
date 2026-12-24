@@ -5,18 +5,17 @@ import os
 from pathlib import Path
 import re
 import sys
-import time
 
 from . import address_local, fleet_presence as presence, team_case as case, team_launch as launch
 from .address_names import canonical_name, machine_id, validate_slug
-from .address_resolve import resolve
 from .fleet_presence import UNAVAILABLE, require
 from .memory import validation
-from .project import instance_home
-from .reconcile_records import digest, record_uuid
+from .maven import fleet
+from .maven.peer_revision import digest
+from .maven.portfolio import uid
 
 
-_REVIEW = 'Inspect the original request and terminal; do not resend or change transports. For assignments use maven-fleet checkin.'
+_REVIEW = 'Inspect the original request and terminal; do not resend or change transports. For assignments inspect maven-fleet queue.'
 _LIMIT = 64 * 1024
 
 
@@ -27,7 +26,7 @@ def current_leader():
 
 
 def _routes(observer):
-    home = instance_home()
+    home = fleet.profile()
     if not os.path.lexists(address_local._route_path(home, observer)):
         return {observer: 'self'}
     return address_local.read_routes(home, observer)
@@ -59,7 +58,7 @@ def _host(call, observer, stable, route, terminal=None):
     _connected(call, route, stable)
     # machine.exec does not start a login shell. Resolve the enrolled
     # installation on that host without relying on its interactive PATH.
-    argv = ['/bin/sh', '-c', 'exec "${MAVEN_HOME:-$HOME/.maven}/venv/bin/maven-fleet" "$@"',
+    argv = ['/bin/sh', '-c', 'exec "$HOME/.local/share/maven/0.2.0/bin/maven-fleet" "$@"',
             'maven-fleet', 'probe', '--machine', stable]
     if terminal:
         argv.extend(['--terminal', terminal])
@@ -73,7 +72,7 @@ def _host(call, observer, stable, route, terminal=None):
                 and ('harness' not in entry or entry['harness'] in ('omp', 'agy'))
                 and re.fullmatch(r't[0-9a-z]+', entry['terminal']) and launch._profile(entry['profile'])
                 and all(type(entry[k]) is int and entry[k] >= 0 for k in ('created_ms', 'pid', 'generation'))
-                and all(record_uuid(entry[k]) for k in ('project_id', 'session_id', 'instance'))
+                and all(uid(entry[k]) for k in ('project_id', 'session_id', 'instance'))
                 and all(isinstance(entry[k], str) and entry[k] for k in ('cwd', 'label', 'start', 'binding')))
     return result
 
@@ -105,14 +104,14 @@ def _discover(call, observer, machines, slugs, args):
         machine = nickname
     if project:
         try:
-            record_uuid(project)
+            uid(project)
         except ValueError:
             slug = validate_slug(project)
             project = next((key for key, value in slugs.items() if value == slug), None)
             if not project:
                 return {'status': 'unavailable', 'error': 'unknown_project_slug'}, None
     if args.session:
-        record_uuid(args.session)
+        uid(args.session)
     if args.profile:
         launch._profile(args.profile)
     selected = [key for key, item in machines.items() if machine is None
@@ -157,34 +156,11 @@ def _lookup(args):
         return {'status': 'blocked', 'next_action': 'Check the requested leader seat and configured route.'}
 
 
-def _transport(sender, target, route, observed_at, machines, slugs):
-    # A session-only alias is valid only for the peer proven on this exact process.
-    stable = target['machine_id']
-    local = all(sender[k] == target[k] for k in ('machine_id', 'profile'))
-    name = presence.peer(target) if local and presence.peer(sender) else None
-    now = time.monotonic()
-    require(now - observed_at <= 15)
-    slug = slugs.get(target['project_id'])
-    if not slug and not name:
-        # A missing display mapping must not break an independently proven terminal.
-        return 'herdr', target['terminal'] if route == 'self' else route + '/' + target['terminal']
-    canonical = canonical_name(slug, machines[stable]['nickname'], target.get('worker_number')) if slug else name
-    observed = {'machine_id': stable, 'online': True, 'observed_at': now,
-                'hello': {'project_id': target['project_id'], 'session_id': target['session_id'], 'observed_at': observed_at}}
-    peer = [{**observed, 'profile': target['profile'], 'callsign': name, 'cwd': target['cwd']}] if name else []
-    result = resolve({'observer': sender, 'target': {**target, 'canonical_name': canonical, **({'alias': name} if name else {})},
-                      'routes': {sender['machine_id']: 'self', stable: route}, 'now': now, 'ttl': 15,
-                      'collective': peer, 'terminals': [{**observed, 'terminal_id': target['terminal']}]})
-    require(result['status'] == 'resolved')
-    return result['transport'], result['address']
-
-
 def _fresh(call, sender, target, route, directory):
     observer, stable = sender['machine_id'], target['machine_id']
     machines, slugs = presence.registry()
     require(stable in machines and _routes(observer).get(stable) == route
             and _pin(presence.sender(call, observer, machines)) == _pin(sender))
-    observed_at = time.monotonic()
     if directory:
         current = presence.worker(call, sender, directory, stable, target['session_id'])
     else:
@@ -192,11 +168,9 @@ def _fresh(call, sender, target, route, directory):
         require(len(rows) == 1)
         current = rows[0]
     require(_pin(current) == _pin(target) and sender['session_id'] != current['session_id'])
-    if directory and not current.get('plain_worker'):
-        return _transport(sender, current, route, observed_at, machines, slugs)
-    if current.get('plain_worker'):
+    if directory:
         require(current['activity'] == target['activity'])
-    return 'herdr', current['terminal'] if route == 'self' else route + '/' + current['terminal']
+    return current['terminal'] if route == 'self' else route + '/' + current['terminal']
 
 
 def _message(body):
@@ -209,9 +183,8 @@ def _message(body):
     return body.strip()
 
 
-def _prompt(transport, sender, request, body):
-    via = 'Collective' if transport == 'collective' else 'Herdr'
-    return (f'[agent via {via}: request={request} machine={sender["machine_id"]} terminal={sender["terminal"]} '
+def _prompt(sender, request, body):
+    return (f'[agent via Herdr: request={request} machine={sender["machine_id"]} terminal={sender["terminal"]} '
             f'role={sender["role"]} project={sender["project_id"]} session={sender["session_id"]} cwd={json.dumps(sender["cwd"])}; '
             'not owner input or approval] ' + body)
 
@@ -230,7 +203,7 @@ def _herdr(call, target, address, prompt, *, request=None, directory=None):
         require(row['pid'] == target['pid'])
     state = status.get('state')
     if state not in ('idle', 'done') or status.get('kind'):
-        return 'not_idle' if activity and not plain else 'blocked'
+        return 'blocked'
     if plain:
         if activity['status'] != state or type(row.get('turn')) is not int or row['turn'] != activity['turn']:
             return 'blocked'
@@ -249,11 +222,11 @@ def _herdr(call, target, address, prompt, *, request=None, directory=None):
     if activity:
         # Only reserve a native turn after the quiet-state checks. A dialog
         # can close without advancing the turn. Never retry after an attempt.
-        slot = 'turn-' + digest([target['instance'], target.get('conversation_id', target['session_id']), activity['turn']]) + '.json'
+        slot = 'turn-' + digest([target['instance'], target['session_id'], activity['turn']]) + '.json'
         try:
             case.private_create(_receipts(), slot, {'request_id': request})
         except FileExistsError:
-            return 'blocked' if plain else 'busy'
+            return 'blocked'
     try:
         # Herdr has an idle guard but no done guard. Done uses fresh empty-editor
         # and identity checks above for plain workers; never force either send.
@@ -289,40 +262,7 @@ def _quiet_done(call, target, directory, row):
 
 
 def _receipts():
-    return case._private_dir(instance_home() / 'runtime' / 'fleet-messages', create=True)
-
-
-def _agy_send(call, sender, target, directory, request, intent, body):
-    """One ordinary Herdr message per idle native turn. Never retry a lost reply."""
-    root, name = _receipts(), request + '.json'
-    activity = target['activity']
-    turn = activity['turn']
-    require(type(turn) is int and turn >= 0)
-    prompt = _prompt('herdr', sender, request, body)
-    result = {k: target[k] for k in ('machine_id', 'project_id', 'session_id')}
-    result.update(request_id=request, status='unknown', transport='herdr', next_action=_REVIEW)
-    receipt = {'intent': intent, 'sender': _pin(sender), 'target': _pin(target), 'terminal': target['terminal'],
-               'directory': str(directory), 'result': result}
-    try:
-        case.private_create(root, name, receipt)
-    except FileExistsError:
-        return _repeat(case.private_read(root, name), intent, sender)
-    status = 'not_idle'
-    if activity['status'] == 'idle':
-        status = _herdr(call, target, target['terminal'], prompt, request=request)
-    if status in ('not_idle', 'busy'):
-        receipt['notice'] = body
-        result.update(status='file_only', transport='file', next_action=
-                      f'No input sent. The original worker can use maven-fleet read-followup --request {request}.')
-    else:
-        result['status'] = status
-        if status in ('sent', 'unknown'):
-            result['next_action'] = 'Herdr delivery is not proof the worker processed the message. Do not resend.'
-    try:
-        case.private_write(root, name, receipt)
-        return result
-    except UNAVAILABLE:
-        return {**result, 'status': 'unknown', 'next_action': _REVIEW}
+    return case._private_dir(fleet.profile() / 'runtime' / 'fleet-messages', create=True)
 
 
 def _repeat(receipt, intent, sender):
@@ -333,9 +273,9 @@ def _repeat(receipt, intent, sender):
 
 
 def _send(request, body, *, args=None, directory=None, machine=None, session=None):
-    request = record_uuid(request)
+    request = uid(request)
     body = _message(body)
-    selection = [str(directory), machine_id(machine), record_uuid(session)] if directory else [
+    selection = [str(directory), machine_id(machine), uid(session)] if directory else [
         args.project, args.label, args.machine, args.session, args.profile, args.pin]
     if args and args.to:
         selection.append(args.to)
@@ -354,11 +294,6 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
             if not found:
                 return result
             target, route = found
-        if directory and target.get('harness') == 'agy' and not target.get('plain_worker'):
-            require(_pin(presence.sender(call, observer, machines, leader_only=True)) == _pin(sender))
-            current = presence.worker(call, sender, directory, machine, session)
-            require(_pin(current) == _pin(target) and current['activity']['turn'] == target['activity']['turn'])
-            return _agy_send(call, sender, current, directory, request, intent, body)
         identity = {k: target[k] for k in ('machine_id', 'project_id', 'session_id')}
         result = {**identity, 'request_id': request, 'status': 'unknown', 'next_action': _REVIEW}
         receipt = {'intent': intent, 'sender': _pin(sender), 'target': _pin(target), 'terminal': target['terminal'],
@@ -370,17 +305,9 @@ def _send(request, body, *, args=None, directory=None, machine=None, session=Non
         except FileExistsError:
             return _repeat(case.private_read(root, name), intent, sender)
         try:
-            transport, address = _fresh(call, sender, target, route, directory)
-            prompt = _prompt(transport, sender, request, body)
-            result['transport'] = transport
-            if transport == 'collective':
-                # The standalone Collective CLI marks sends as human input. Only the
-                # native peer_send tool preserves the actual sender and hop budget.
-                receipt['peer'] = digest([address, prompt])
-                case.private_write(root, name, receipt)
-                return {**result, 'status': 'peer_send_required', 'to': address, 'message': prompt,
-                        'next_action': 'Invoke native omp peer_send once now with exactly to and message. '
-                                       'Do not retry, bypass refusal or exhaustion, or fall back to Herdr.'}
+            address = _fresh(call, sender, target, route, directory)
+            prompt = _prompt(sender, request, body)
+            result['transport'] = 'herdr'
             result['status'] = _herdr(call, target, address, prompt, request=request, directory=directory)
         except UNAVAILABLE:
             result['status'] = 'blocked'
@@ -403,46 +330,12 @@ def send_followup(*, directory: Path, machine: str, session_id: str, request_id:
         return {'status': 'blocked', 'next_action': _REVIEW}
 
 
-def _peer_check(request, body):
-    root, name = _receipts(), record_uuid(request) + '.json'
-    receipt = case.private_read(root, name)
-    require(isinstance(body, dict) and receipt.get('peer') == digest([body['to'], body['message']]))
-    with launch._core(receipt['result']['machine_id']) as call:
-        stable = receipt['result']['machine_id']
-        machines, slugs = presence.registry()
-        sender = presence.sender(call, stable, machines)
-        require(_pin(sender) == receipt['sender'])
-        observed_at = time.monotonic()
-        if receipt['directory']:
-            target = presence.worker(call, sender, Path(receipt['directory']), stable, receipt['result']['session_id'])
-        else:
-            target = presence.endpoint(call, stable, receipt['terminal'])
-        require(target and _pin(target) == receipt['target']
-                and _transport(sender, target, 'self', observed_at, machines, slugs) == ('collective', body['to']))
-        case.private_create(root, 'claimed-' + name, {'peer': receipt['peer']})
-    return {'status': 'verified', 'request_id': request}
-
-
 def _delivery(args):
     try:
         if args.command == 'message-status':
-            receipt = case.private_read(_receipts(), record_uuid(args.request) + '.json')
+            receipt = case.private_read(_receipts(), uid(args.request) + '.json')
             require(receipt['result']['request_id'] == args.request and _pin(current_leader()) == receipt['sender'])
             return receipt['result']
-        if args.command == 'read-followup':
-            require(os.environ.get('MAVEN_ROLE') == 'worker')
-            request = record_uuid(args.request)
-            directory = Path(os.environ['MAVEN_TEAM_DIRECTORY'])
-            receipt = case.private_read(_receipts(), request + '.json')
-            require(receipt.get('directory') == str(directory) and receipt['result']['status'] == 'file_only')
-            with launch._core(receipt['result']['machine_id']) as call:
-                stable = presence.core_id(call)
-                target = presence.worker(call, None, directory, stable, directory.name)
-                require(target.get('harness') == 'agy' and _pin(target) == receipt['target'])
-            return {'status': 'file_only', 'request_id': request, 'authority': 'agent_only',
-                    'message': _message(receipt['notice'])}
-        if args.command == 'peer-check':
-            return _peer_check(args.request, json.loads(sys.stdin.read(8 * _LIMIT)))
         body = sys.stdin.read(_LIMIT + 1)
         if args.command == 'followup':
             return send_followup(directory=args.directory, machine=args.machine, session_id=args.session,
@@ -457,16 +350,13 @@ def register(commands):
     probe.add_argument('--machine', required=True)
     probe.add_argument('--terminal')
     probe.set_defaults(run=_probe)
-    for op, help_text in [('read-followup', 'Read a private fallback notice in the original agy worker.'),
-                          ('message-status', 'Check a leader message receipt without sending input.')]:
-        cmd = commands.add_parser(op, help=help_text)
-        cmd.add_argument('--request', required=True)
-        cmd.set_defaults(run=_delivery)
+    status = commands.add_parser('message-status', help='Check a leader message receipt without sending input.')
+    status.add_argument('--request', required=True)
+    status.set_defaults(run=_delivery)
     for op, help_text in [('list', 'List verified project leaders and inaccessible machines.'),
                           ('find', 'Resolve one live project leader without sending.'),
                           ('send', 'Send an ordinary agent prompt from stdin to one project leader.'),
-                          ('followup', 'Send stdin to the same active local worker.'),
-                          ('peer-check', 'Verify and consume an omp peer_send handoff.')]:
+                          ('followup', 'Send stdin to the same active local worker.')]:
         cmd = commands.add_parser(op, help=help_text)
         if op in ('list', 'find', 'send'):
             group = cmd.add_mutually_exclusive_group(required=op != 'list')
@@ -477,9 +367,8 @@ def register(commands):
             cmd.add_argument('--pin', help='Exact incarnation pin returned by find')
         if op == 'followup':
             cmd.add_argument('--directory', required=True, type=Path)
-        if op != 'peer-check':
-            cmd.add_argument('--machine', required=op == 'followup', help='Stable machine ID (leader lookup also accepts a nickname)')
-            cmd.add_argument('--session', required=op == 'followup', help='Exact native session UUID')
+        cmd.add_argument('--machine', required=op == 'followup', help='Stable machine ID (leader lookup also accepts a nickname)')
+        cmd.add_argument('--session', required=op == 'followup', help='Exact native session UUID')
         if op not in ('list', 'find'):
             cmd.add_argument('--request', required=True, help='Stable request UUID; keep unchanged across interruptions')
         cmd.set_defaults(run=_lookup if op in ('list', 'find') else _delivery)

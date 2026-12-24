@@ -11,8 +11,9 @@ from uuid import uuid4
 
 from . import fleet_dispatch, fleet_presence, fleet_routes, team_case, team_exit, team_launch, team_placement
 from .address_names import canonical_name
-from .project import instance_home
-from .reconcile_records import digest, record_uuid
+from .maven import fleet
+from .maven.peer_revision import digest
+from .maven.portfolio import uid
 
 _SEAT = ('machine_id', 'project_id', 'session_id', 'generation', 'binding', 'profile', 'nickname', 'cwd')
 _PIN = (*_SEAT, 'terminal', 'created_ms', 'pid', 'start', 'instance')
@@ -24,7 +25,7 @@ _FILE = 'notices.json'
 
 
 def _directory(seat, *, create=False):
-    runtime = team_case._private_dir(instance_home() / 'runtime')
+    runtime = team_case._private_dir(fleet.profile() / 'runtime')
     key = digest([seat[k] for k in _SEAT])
     return team_case._private_dir(runtime / ('fleet-watch-' + key), create=create)
 
@@ -96,7 +97,7 @@ def _observe(result, previous):
             change = 'handback', closeout.get('status')
             row = closeout | (row or {})
         if change:
-            assignment = record_uuid(assignment)
+            assignment = uid(assignment)
             token = digest([row.get('launch_id'), row.get('terminal_created_at'), *change])
             if prior and prior['key'] == token:
                 receipts[assignment] = prior | {'current': True}
@@ -152,7 +153,7 @@ def _deliver(directory, seat, receipts):
         body = ('Verified Fleet worker changes: ' + ', '.join(f'{assignment}: {receipts[assignment]["status"]}'
                 for assignment in pending) + '. Inspect /fleet-pending or maven-fleet recover. '
                 'This notice does not authorize launches, input to workers, or approvals.')
-        prompt = fleet_routes._prompt('herdr', seat, str(uuid4()), body)
+        prompt = fleet_routes._prompt(seat, str(uuid4()), body)
         # A crash or lost reply after this point might have delivered the input.
         # Reserve durably before sending; retry only a known pre-delivery refusal.
         for assignment in pending:
@@ -331,7 +332,7 @@ def _name_seat(seat):
 
 def _run(args):
     seat = fleet_routes.current_leader()
-    if (seat['role'] != 'leader' or not seat['instance'] or record_uuid(args.session) != seat['session_id']
+    if (seat['role'] != 'leader' or not seat['instance'] or uid(args.session) != seat['session_id']
             or str(team_case._canonical(args.cwd)) != seat['cwd'] or not re.fullmatch(r't[0-9a-z]+', seat['terminal'])):
         raise team_case.TeamInputError('Use the current live leader session and its exact bound project root.')
     directory = _directory(seat, create=True)
