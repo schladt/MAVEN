@@ -96,6 +96,45 @@ class MavenUITestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    @unittest.skipUnless(shutil.which("node"), "Node required for disposable Health view")
+    def test_health_view_displays_only_connected_runtime_build(self):
+        views = (ui._templates_dir() / "mods/maven-nexus/views.js").read_text(encoding="utf-8")
+        (self.root / "views.mjs").write_text(
+            views.replace('from "gpui-kit"', 'from "./elements.mjs"')
+                 .replace('from "gpui-base"', 'from "./elements.mjs"'), encoding="utf-8")
+        (self.root / "elements.mjs").write_text("""
+export const Input = {};
+export const labels = [];
+export function div() {
+  const el = new Proxy({
+    child(value) { if (typeof value === "string") labels.push(value); return el; },
+    when(condition, apply) { return condition ? apply(el) : el; },
+  }, { get(target, name) { return target[name] ?? (() => el); } });
+  return el;
+}
+export { div as h_flex, div as v_flex };
+""", encoding="utf-8")
+        subprocess.run(["node", "--input-type=module", "-e", """
+import assert from "node:assert/strict";
+import { labels } from "./elements.mjs";
+import { densityMetrics, renderHealthView } from "./views.mjs";
+const client = { status: "connected", instanceId: "ui-1" };
+const health = { build_id: "release-1", mode: "release", dirty: false };
+function render() {
+  labels.length = 0;
+  renderHealthView({ client, snapshot: { instance_id: "ui-1", health } }, {}, densityMetrics("compact"));
+  return labels.find(label => label.startsWith("Running build:"));
+}
+assert.equal(render(), "Running build: release-1 · release");
+Object.assign(health, { build_id: "fast-dev-123", mode: "fast-dev", dirty: true });
+assert.equal(render(), "Running build: fast-dev-123 · fast-dev · DIRTY");
+client.status = "disconnected";
+assert.equal(render(), "Running build: unverified");
+client.status = "connected";
+client.instanceId = "ui-2";
+assert.equal(render(), "Running build: unverified");
+"""], cwd=self.root, check=True, timeout=5)
+
     # ------------------------------------------------------------------
     # 1. Real Runtime + service.serve: zero disk tokens, upgrade & wire allowlist guards
     # ------------------------------------------------------------------

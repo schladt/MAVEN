@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from importlib import import_module, metadata
+import json
+from pathlib import Path
+import re
 from secrets import token_hex
+import sys
 from threading import Event
 import time
 
@@ -165,12 +169,33 @@ def _apply(store, op, args, owner):
     return result
 
 
+def _running_build():
+    """Snapshot the loaded installation, not the moving current link or a later override."""
+    venv = Path(sys.prefix).resolve()
+    release = venv.parent
+    if (venv.name != 'venv' or release.parent.name != 'releases'
+            or not Path(__file__).resolve().is_relative_to(venv)):
+        return dict(build_id='source', mode='source', dirty=False)
+    try:
+        marker = json.loads((release / 'fast-dev.json').read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return dict(build_id=release.name, mode='release', dirty=False)
+    except (OSError, ValueError):
+        marker = None
+    # A damaged override is neither a clean release nor a known build.
+    build = marker.get('build_id') if isinstance(marker, dict) else None
+    if not isinstance(build, str) or not re.fullmatch(r'fast-dev-[0-9]+', build):
+        build = None
+    return dict(build_id=build, mode='fast-dev', dirty=True)
+
+
 class Runtime:
     def __init__(self, root, extensions=None, *, store_factory=Store):
         self.root = root
         self.extensions = extensions or {}
         self.open = store_factory
         self.instance = token_hex(16)
+        self._build = _running_build()
         try:
             self.version = metadata.version('maven-cloud-memory')
         except metadata.PackageNotFoundError:
@@ -185,7 +210,7 @@ class Runtime:
 
     def status(self):
         return {'protocol': PROTOCOL, 'instance': self.instance, 'device_id': self.device,
-                'version': self.version,
+                'version': self.version, **self._build,
                 'extensions': sorted(self.extensions), 'services': dict(self.background),
                 'coverage': 'local_only_until_peer_receipt'}
 

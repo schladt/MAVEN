@@ -1417,6 +1417,7 @@ export function renderActivityView(ctx, t, m) {
 
 export function renderHealthView(ctx, t, m) {
   const health = ctx.snapshot?.health ?? {};
+  const liveBuild = ctx.client.status === "connected" && ctx.snapshot?.instance_id === ctx.client.instanceId && health.mode;
   const extensions = Array.isArray(health.extensions) ? health.extensions : [];
   const services = health.services && typeof health.services === "object" ? Object.entries(health.services) : [];
   const heldNotices = ["inbox", "calendar", "plan"]
@@ -1439,6 +1440,10 @@ export function renderHealthView(ctx, t, m) {
       .child(div().text_size(11.5).font_semibold().text_color(t.accent).child("SESSION BOUNDARY"))
       .child(div().text_size(m.text).text_color(t.foreground).child(
         `Status: ${ctx.client.status} · sequence=${ctx.client.sequence}${health.version ? ` · version=${health.version}` : ""}${ctx.client.lastLatencyMs !== null ? ` · latency ${ctx.client.lastLatencyMs}ms` : ""}`
+      ))
+      .child(div().text_size(m.text).text_color(liveBuild && health.dirty ? t.blocked : t.foreground).child(
+        liveBuild ? `Running build: ${health.build_id ?? "unknown"} · ${health.mode}${health.dirty ? " · DIRTY" : ""}`
+          : "Running build: unverified"
       ))
       .child(div().text_size(11.5).text_color(t.dim).child(`Runtime root: ${ctx.client.runtimeRoot}`))
       .child(div().text_size(11.5).text_color(t.dim).child(

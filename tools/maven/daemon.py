@@ -1901,6 +1901,10 @@ def _inspect_database_health(root: Path, *, uid: int) -> dict[str, Any]:
     }
 
 
+def _live_build(reply: dict[str, Any] | None) -> dict[str, Any]:
+    return {key: reply.get(key) if isinstance(reply, dict) else None for key in ("build_id", "mode", "dirty")}
+
+
 def _verify_live_runtime(
     root: Path,
     expected_device_id: str,
@@ -1984,6 +1988,7 @@ def _verify_live_runtime(
                         "device_id": live_device,
                         "instance": instance,
                         "version": live_version,
+                        **_live_build(reply),
                         "protocol": reply["protocol"],
                         "extensions": list(exts),
                         "services": dict(services),
@@ -2974,6 +2979,7 @@ def status(
             "device_id": live_device,
             "instance": live_reply.get("instance") if isinstance(live_reply, dict) else None,
             "version": live_version,
+            **_live_build(live_reply),
             "protocol": live_reply.get("protocol") if isinstance(live_reply, dict) else None,
             "extensions": live_extensions if live_reply is not None else [],
             "services": live_services if live_reply is not None else {},

@@ -1,9 +1,12 @@
 from contextlib import closing
+import json
 from pathlib import Path
 import socket
+import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from tools.maven.runtime import Runtime
@@ -117,6 +120,36 @@ class LocalWork(unittest.TestCase):
 
     def save(self, key, expected=None, **data):
         return self.q('task.save', id=key, request_id=str(uuid4()), data=data, expected=expected)['revision']
+
+    def test_running_build_tracks_startup_not_current_link_or_marker_changes(self):
+        prefix = self.root.parent
+        release = prefix / 'releases' / 'first'
+        module = release / 'venv/lib/tools/maven/runtime.py'
+        module.parent.mkdir(parents=True)
+        module.touch()
+        current = prefix / 'current'
+        current.symlink_to(release, target_is_directory=True)
+        marker = release / 'fast-dev.json'
+
+        def build(status):
+            return status['build_id'], status['mode'], status['dirty']
+
+        with patch.object(sys, 'prefix', str(current / 'venv')):
+            self.assertEqual(build(Runtime(self.root).status()), ('source', 'source', False))
+            with patch('tools.maven.runtime.__file__', str(module)):
+                normal = Runtime(self.root)
+                marker.write_text(json.dumps(dict(build_id='fast-dev-123', files=['tools/maven/runtime.py'])))
+                fast = Runtime(self.root)
+                marker.write_text('{')
+                self.assertEqual(build(Runtime(self.root).status()), (None, 'fast-dev', True))
+                other = prefix / 'releases/second/venv'
+                other.mkdir(parents=True)
+                current.unlink()
+                current.symlink_to(other.parent, target_is_directory=True)
+                self.assertEqual(build(Runtime(self.root).status()), ('source', 'source', False))
+                self.assertEqual(build(normal.dispatch('system.status', {})), ('first', 'release', False))
+                self.assertEqual(build(fast.dispatch('system.status', {})), ('fast-dev-123', 'fast-dev', True))
+                self.assertEqual(build(fast.dispatch('view.snapshot', {})['health']), ('fast-dev-123', 'fast-dev', True))
 
     def test_folderless_restart_task_history_replay_and_lookup(self):
         args = dict(id='schedule', request_id='first', data={'title': 'Validate fountain'})

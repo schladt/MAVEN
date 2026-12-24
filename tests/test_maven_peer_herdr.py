@@ -26,6 +26,12 @@ class HerdrExchange(unittest.TestCase):
         self.a, self.b = self.open('sender'), self.open('receiver')
         _pair(self.a, self.b)
         self.rows = [dict(name='other', id='b' * 32, state='connected')]
+        # A checkout test can run under a real release venv. Only activate()
+        # should opt into the installed-receiver branch.
+        python = self.root / 'fixture/bin/python'
+        python.parent.mkdir(parents=True)
+        python.symlink_to(Path(sys.executable).resolve())
+        self.enterContext(patch.object(sys, 'executable', str(python)))
         self.receiver_python = sys.executable
         self.packets = []
         self.sessions = []

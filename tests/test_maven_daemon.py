@@ -998,6 +998,26 @@ class PrivateLogRotationAndCLITests(DaemonTestBase):
 
 
 class PassTwoVerificationAndSmokeTests(DaemonTestBase):
+    def test_live_build_comes_from_socket_not_inspecting_process(self):
+        self._make_harness(self.profile)
+        runner = _FakeLaunchdRunner(self.harnesses)
+        build = dict(build_id="fast-dev-456", mode="fast-dev", dirty=True)
+
+        def probe(root, timeout):
+            reply = daemon._default_probe_socket(root, timeout)
+            return dict(reply, **build) if reply else None
+
+        options = dict(runner=runner, platform_name="darwin", home=self.home, user="u", probe_socket=probe)
+        installed = daemon.install(self.profile, self.exe, **options)
+        status = daemon.status(self.profile, **options)
+        self.assertTrue(status["socket"]["device_verified"])
+        for observed in (installed["live"], status["socket"]):
+            self.assertEqual({key: observed[key] for key in build}, build)
+        offline = daemon.status(self.profile, **dict(options, probe_socket=lambda r, t: None))
+        self.assertFalse(offline["socket"]["reachable"])
+        for key in build:
+            self.assertIsNone(offline["socket"][key])
+
     def test_nexus_capability_enforcement_and_version_db_peer_integrity_status(self):
         # Partial Nexus capabilities (only inbox, missing calendar/collect/planning/vault) must fail closed & roll back
         self._make_harness(self.profile, extensions={"inbox": lambda s, o, a: {"items": []}})

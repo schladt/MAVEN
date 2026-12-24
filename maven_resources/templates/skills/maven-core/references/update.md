@@ -15,6 +15,18 @@ Only an explicit request to update installed MAVEN software starts or resumes th
 
 For a local read-only recheck use the installed release interpreter: `python -m tools.maven.rollout_sessions --device-id DEVICE_UUID --root ABS --maven-bin PHYSICAL_MAVEN` (optionally `--previous PRIOR_JSON` from the same device). It reports manual actions, not an automatic restart. Keep reports private. The command exits nonzero for incomplete coverage or unresolved sessions.
 
+## Explicit fast modes
+
+**Fast Coding** is local edits only. Do not test, review or deploy unless requested.
+**Fast Rollout** is separate: `maven-rollout fast` updates all connected inventory
+hosts concurrently, or use `--host local` or `--host ROUTE`. `--repos PARENT`
+selects the working trees. This writes allowlisted files, including uncommitted
+edits, directly into the running installation. No Git gate, wheel build, pip,
+sandbox or alternate database. It uses existing dependencies and updates the
+configured harnesses and skills. Check live health, sync and restart times,
+failures and any pending sessions. A `fast-dev-…` build is dirty until a normal
+`maven-rollout run` installs the pushed pair in a clean slot.
+
 ## Reconnect without changing a binding
 
 Use the intended enrolled workspace and its own project MCP. Have the owner verify `maven --root ABS status` against the private profile, device and live instance. For a managed service, `maven-daemon status --root ABS --expected-device DEVICE_UUID` checks service and database health. The workspace server command is `maven --root ABS mcp --project PROJECT_UUID` using the matching installed executable; do not run a second server to bypass a failed connection.
