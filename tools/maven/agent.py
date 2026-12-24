@@ -3,8 +3,10 @@ import os
 from pathlib import Path
 import shlex
 from typing import Any
+from uuid import uuid4
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from . import nexus_memory
 from .hooks import adapters
@@ -53,6 +55,7 @@ def server(root, project):
     instance = status['instance']
     device_id = status['device_id']
     workspace_bound = _check_project_scope(root_path, project, instance, device_id)
+    recall_session = f'mcp-{uuid4().hex}'
     nexus = False
     if workspace_bound:
         with nexus_memory.snapshot(root_path, project, status, probe=True) as store:
@@ -106,12 +109,15 @@ def server(root, project):
         return result
 
     def run_consumer(name=None, target=None):
-        from .secret_consumers import run
+        from .secret_consumers import ConsumerError, run
         if not workspace_bound:
-            raise ValueError('Open the enrolled project workspace before using local consumers.')
+            raise ToolError('Open the enrolled project workspace before using local consumers.')
         if target is not None and target != project and not nexus:
-            raise ValueError('This connection is scoped to one project.')
-        return run(root_path, project, name, instance=instance, device=device_id, target=target)
+            raise ToolError('This connection is scoped to one project.')
+        try:
+            return run(root_path, project, name, instance=instance, device=device_id, target=target)
+        except ConsumerError as exc:
+            raise ToolError(f'Consumer failure: {exc}. Inspect before retrying.') from None
 
     @api.tool()
     def maven_secret_consumers(project_id: str | None = None) -> dict[str, Any]:
@@ -120,7 +126,7 @@ def server(root, project):
 
     @api.tool()
     def maven_use_secret(consumer: str, project_id: str | None = None) -> dict[str, Any]:
-        """Run an owner-pinned consumer with no arguments. Nexus may select a project. Success only."""
+        """Run an owner-pinned consumer. Nexus may select a project. Only success or a fixed failure category."""
         return run_consumer(consumer, project_id)
 
     @api.tool()
@@ -200,7 +206,7 @@ def server(root, project):
     def maven_recall(
         command: str = '/recall',
         harness: str = 'generic',
-        harness_session_id: str = 'mcp',
+        harness_session_id: str | None = None,
         model_window: int = 200000,
         current_tokens: int | None = None,
         current_utilization_pct: float | None = None,
@@ -218,7 +224,7 @@ def server(root, project):
         args = {
             'command': command,
             'harness': harness,
-            'harness_session_id': harness_session_id,
+            'harness_session_id': recall_session if harness_session_id is None else harness_session_id,
             'model_window': model_window,
         }
         if current_tokens is not None:

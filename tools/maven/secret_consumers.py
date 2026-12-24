@@ -1,7 +1,7 @@
 """Named, locally reviewed consumers. Never pass values through runtime IPC or MCP."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -23,6 +23,21 @@ _SCHEMA = '''CREATE TABLE IF NOT EXISTS maven_secret_consumers(
     PRIMARY KEY(device, project, name))'''
 _NAME = re.compile(r'[a-zA-Z][a-zA-Z0-9_.-]{0,47}')
 _TOKEN = '1password:service_account_token'
+
+
+class ConsumerError(ValueError):
+    """Only a fixed failure category may cross the CLI or MCP boundary."""
+
+
+@contextmanager
+def _stage(category):
+    try:
+        yield
+    except subprocess.TimeoutExpired:
+        raise ConsumerError(category + '_timeout') from None
+    except (OSError, ValueError, TypeError, SyntaxError, KeyError, sqlite3.Error, subprocess.SubprocessError):
+        # Provider errors, bad UTF-8, parser diagnostics and child exceptions can contain private data.
+        raise ConsumerError(category) from None
 
 
 def _backend():
@@ -102,60 +117,60 @@ _BOOT = 'import sys,json;exec(compile(json.loads(sys.stdin.readline()),"<approve
 
 
 def _execute(store, project, name, source):
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        raise ValueError('Select a named consumer.')
-    grant = _grant(store, project, name)
-    _check(store, project, name, grant, source)
-    program, pin = _program(grant['program'])
-    if pin != grant['sha256']:
-        raise ValueError('Consumer changed. Request a new owner review.')
-    values = {}
-    for field, entry in grant['inputs'].items():
-        raw, meta = secrets.resolve_secret_bytes(store, dict(project_id=project, secret_id=entry['id'],
-            consumer_id=name, purpose='approved_project_consumer', unattended=True))
-        if not raw or len(raw) > secrets.MAX_SECRET_BYTES or meta['mode'] != '1password':
-            raise ValueError('Credential is unavailable.')
-        values[field] = raw.decode('utf-8')
-    payload = (json.dumps(program.decode('utf-8')) + '\n' + json.dumps(values) + '\n').encode('ascii')
+    with _stage('approval'):
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
+            raise ValueError('Select a named consumer.')
+        grant = _grant(store, project, name)
+        _check(store, project, name, grant, source)
+    with _stage('program'):
+        program, pin = _program(grant['program'])
+        if pin != grant['sha256']:
+            raise ValueError('Consumer changed. Request a new owner review.')
+    with _stage('provider'):
+        values = {}
+        for field, entry in grant['inputs'].items():
+            raw, meta = secrets.resolve_secret_bytes(store, dict(project_id=project, secret_id=entry['id'],
+                consumer_id=name, purpose='approved_project_consumer', unattended=True))
+            if not raw or len(raw) > secrets.MAX_SECRET_BYTES or meta['mode'] != '1password':
+                raise ValueError('Credential is unavailable.')
+            values[field] = raw.decode('utf-8')
+        payload = (json.dumps(program.decode('utf-8')) + '\n' + json.dumps(values) + '\n').encode('ascii')
     # A withdrawal, workspace change or replacement during provider I/O invalidates this run.
-    with store.transaction():
+    with _stage('reauthorization'), store.transaction():
         _check(store, project, name, grant, source)
         secrets._audit(store, event_type='consumer.run', project_id=project, secret_id=None,
                        consumer_id=name, status='authorized')
-    result = subprocess.run([sys.executable, '-ISB', '-c', _BOOT], input=payload, cwd='/',
-                            env={'PATH': '/usr/bin:/bin'}, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, timeout=60, start_new_session=True)
+    with _stage('execution'):
+        result = subprocess.run([sys.executable, '-ISB', '-c', _BOOT], input=payload, cwd='/',
+                                env={'PATH': '/usr/bin:/bin'}, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=60, start_new_session=True)
     ok = result.returncode == 0
-    with store.transaction():
+    with _stage('outcome_unknown'), store.transaction():
         secrets._audit(store, event_type='consumer.run', project_id=project, secret_id=None,
                        consumer_id=name, status='success' if ok else 'failed')
-    return {'success': ok}
+    return {'success': True} if ok else {'success': False, 'failure': 'nonzero_exit'}
 
 
 def run(root, project, name=None, *, instance=None, device=None, target=None):
     """No caller-selected arguments, references, grant flags, files or output channel."""
-    status = service.request(root, 'system.status', {}, instance=instance)
-    if device is not None and status['device_id'] != device:
-        raise ValueError('MAVEN device changed. Reconnect this project.')
-    path, _ = daemon._validate_root(root, expected_device=status['device_id'], uid=os.geteuid(), platform_name=sys.platform)
-    with closing(Store(path)) as store:
-        if store.device_id != status['device_id']:
-            raise ValueError('Local device identity changed.')
+    with _stage('workspace'):
+        status = service.request(root, 'system.status', {}, instance=instance)
+        if device is not None and status['device_id'] != device:
+            raise ValueError('MAVEN device changed. Reconnect this project.')
+        path, _ = daemon._validate_root(root, expected_device=status['device_id'], uid=os.geteuid(), platform_name=sys.platform)
         source = project
         if target is not None:
             project = portfolio.uid(target)
-        with store.transaction(write=False):
+        store = Store(path)
+    with closing(store):
+        with _stage('workspace'), store.transaction(write=False):
+            if store.device_id != status['device_id']:
+                raise ValueError('Local device identity changed.')
             _scope(store, project, source)
-            if not _has_grants_table(store):
-                if name is None:
-                    return {'consumers': []}
-                raise ValueError('No local consumers enrolled for this device.')
             if name is None:
+                if not _has_grants_table(store):
+                    return {'consumers': []}
                 rows = store.db.execute('SELECT name FROM maven_secret_consumers WHERE device=? AND project=? ORDER BY name',
                                         (store.device_id, project))
                 return {'consumers': [row[0] for row in rows]}
-        try:
-            return _execute(store, project, name, source)
-        except (OSError, ValueError, SyntaxError, KeyError, sqlite3.Error, subprocess.SubprocessError):
-            # Provider errors, bad UTF-8, parser diagnostics and child exceptions can contain private data.
-            raise ValueError('Consumer unavailable or outcome unknown. Check local approval, binding and provider status before retrying.') from None
+        return _execute(store, project, name, source)

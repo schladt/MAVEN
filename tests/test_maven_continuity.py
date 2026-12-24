@@ -455,6 +455,29 @@ class TestBudgetsRecallCompactionAndDelivery(unittest.TestCase):
         self.assertEqual(st['mode'], 'status')
         self.assertIn('states', st['status'])
 
+    def test_recall_and_restore_deduplicate_by_source_but_charge_one_receiver_window(self) -> None:
+        for project in ('home', 'other'):
+            continuity.handle(self.store, 'turn.append', {
+                'project_id': project, 'turn_id': 'same-id', 'harness': 'omp', 'harness_session_id': 'old',
+                'role': 'owner', 'content': f'{project} milestone', 'workstream_id': 'default',
+            })
+        session = dict(project_id='home', harness='omp', harness_session_id='receiver', model_window=20000)
+        other = dict(session, target_project_id='other')
+        foreign = continuity.handle(self.store, 'memory.recall', other)
+        self.assertIn('other milestone', foreign['rendered_context'])
+        local = continuity.handle(self.store, 'memory.restore', dict(session, current_tokens=100))
+        self.assertIn('home milestone', local['rendered_context'])
+        charged = foreign['consumption']['total_tokens'] + local['consumption']['total_tokens']
+        for request in (session, other):
+            repeated = continuity.handle(self.store, 'memory.recall', request)
+            self.assertEqual(repeated['recalled_count'], 0)
+            self.assertEqual(repeated['budgets']['budgeted_occupancy_tokens'], 10000 + charged)
+
+        second = dict(session, harness_session_id='second-receiver')
+        self.assertIn('home milestone', continuity.handle(self.store, 'memory.recall', second)['rendered_context'])
+        remote = continuity.handle(self.store, 'memory.recall', dict(second, target_project_id='other'))
+        self.assertIn('other milestone', remote['rendered_context'])
+
     def test_compaction_preserves_originals_and_guards_loops(self) -> None:
         before_turns = continuity.handle(self.store, 'turn.list', {'project_id': 'proj-1'})['turns']
         c1 = continuity.handle(self.store, 'turn.compact', {

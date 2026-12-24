@@ -14,7 +14,7 @@ from .store import Store
 def _workspace(store, project):
     # Store.list omits conflicted documents. Include every visible head so a
     # disputed nested binding cannot silently fall through to an ancestor.
-    cwd = Path.cwd()
+    cwd = Path.cwd().resolve(strict=True)
     rows = [json.loads(row[0]) for row in store.db.execute(
         "SELECT body FROM hm_revisions WHERE visible=1 AND kind='workspace'")]
     if resolve_workspace_project(cwd, rows, store.device_id) != project:

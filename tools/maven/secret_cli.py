@@ -185,6 +185,9 @@ def main(argv=None):
             result = _owner(options)
         else:
             result = consumers.run(options.root, options.project, getattr(options, 'name', None))
+    except consumers.ConsumerError as exc:
+        print(json.dumps({'status': 'held', 'failure': str(exc), 'next_action': 'Inspect before retrying.'}))
+        return 2
     except (ValueError, TypeError, KeyError, OSError, EOFError, SyntaxError, sqlite3.Error, subprocess.SubprocessError,
             getpass.GetPassWarning, KeyboardInterrupt):
         print(json.dumps({'status': 'held', 'next_action': 'Check workspace, device, owner terminal, approved program and dedicated local vault. Inspect before retrying.'}))

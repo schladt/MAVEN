@@ -71,7 +71,7 @@ class LocalConsumers(unittest.TestCase):
         exported = json.dumps(self.store.export_records())
         for forbidden in ('ops_synthetic_bootstrap', 'synthetic-value', str(self.script)):
             self.assertNotIn(forbidden, exported)
-        self.assertRaisesRegex(ValueError, 'dedicated local vault|outcome unknown', consumers.run, self.root, self.project, 'other')
+        self.assertRaisesRegex(consumers.ConsumerError, '^approval$', consumers.run, self.root, self.project, 'other')
 
     def test_nexus_uses_target_grant_and_rechecks_its_own_binding_after_provider_io(self):
         workspace = self.ws.parent / 'control'
@@ -96,7 +96,7 @@ class LocalConsumers(unittest.TestCase):
         self.install()
         self.driver.reset_mock()
         self.script.write_text('raise SystemExit(0)')
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(consumers.ConsumerError, '^program$'):
             consumers.run(self.root, self.project, 'read')
         with chdir(self.ws.parent), patch.dict(os.environ, MAVEN_PROJECT_ID=self.project), self.assertRaisesRegex(ValueError, 'workspace'):
             consumers.run(self.root, self.project, 'read')
@@ -127,9 +127,41 @@ class LocalConsumers(unittest.TestCase):
             secrets.handle(self.store, 'secret.revoke', dict(project_id=self.project, secret_id=entry['id']))
             return {'value_bytes': b'synthetic-value'}
         self.driver.side_effect = revoke
-        with patch.object(subprocess,'run') as child, self.assertRaises(ValueError):
+        with patch.object(subprocess,'run') as child, self.assertRaisesRegex(consumers.ConsumerError, '^reauthorization$'):
             consumers.run(self.root,self.project,'read')
         child.assert_not_called()
+
+    def test_consumer_failures_expose_only_fixed_categories(self):
+        self.script.write_text('import sys\nprint(sys.stdin.read())\nprint("private diagnostic", file=sys.stderr)\nsys.exit(7)')
+        self.install()
+        args = ['--root', str(self.root), '--project', self.project, 'use', 'read']
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.main(args), 1)
+        self.assertEqual(json.loads(output.getvalue()), {'success': False, 'failure': 'nonzero_exit'})
+        with patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('private command', 60)):
+            with self.assertRaisesRegex(consumers.ConsumerError, '^execution_timeout$'):
+                consumers.run(self.root, self.project, 'read')
+        self.driver.side_effect = ValueError('private diagnostic')
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.main(args), 2)
+        self.assertEqual(json.loads(output.getvalue())['failure'], 'provider')
+        self.assertNotIn('private diagnostic', output.getvalue())
+
+    def test_re_registration_rejects_newer_revoked_revision(self):
+        self.install()
+        sid = consumers._grant(self.store, self.project, 'read')['inputs']['key']['id']
+        with patch.object(cli.cli, '_reviewer', return_value=lambda *_: True), redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(['--root', str(self.root), '--project', self.project, 'remove', 'read']), 0)
+        review = cli._plan(self.store, self.project, self.plan)
+        newer = secrets.handle(self.store, 'secret.revoke', dict(project_id=self.project, secret_id=sid,
+                                                                 reason='second review'))
+        with self.assertRaisesRegex(ValueError, 'Stale'):
+            cli._install(self.store, self.project, self.plan, review, 'test-foreground')
+        self.assertIsNone(consumers._grant(self.store, self.project, 'read'))
+        self.assertEqual(self.store.get(self.project, secrets.KIND_ENTRY, sid)['revision'], newer['revision'])
+        self.assertEqual(self.install()['consumers'], ['read'])
 
     def test_stale_owner_review(self):
         review = cli._plan(self.store,self.project,self.plan)

@@ -1693,23 +1693,30 @@ def _context_budget(args: dict[str, Any], window: int, current: int | None, prio
     }
 
 
-def _previously_delivered_ids(store: Any, project_id: str, harness: str, harness_session_id: str) -> tuple[set[str], set[str], int]:
+def _previously_delivered_ids(
+    store: Any, project_id: str, harness: str, harness_session_id: str, *, source_project_id: str | None = None,
+) -> tuple[set[str], set[str], int]:
     epoch, policy = _sweep_stale_deliveries(store)
+    source = source_project_id or project_id
     rows = store.db.execute(
         '''
-        SELECT included_turn_ids_json, included_memory_ids_json, delivered_tokens
+        SELECT included_turn_ids_json, included_memory_ids_json, delivered_tokens,
+               coalesce(json_extract(freshness_json, '$.source_project_id'), project_id) AS source
         FROM hm_continuity_deliveries
         WHERE project_id = ? AND harness = ? AND harness_session_id = ?
           AND projection_epoch = ? AND policy_digest = ?
           AND status IN ('prepared', 'loaded', 'partial')
         ''',
         (project_id, harness, harness_session_id, epoch, policy),
-    ).fetchall()
+    )
     turn_ids: set[str] = set()
     mem_ids: set[str] = set()
     prior_tokens = 0
     for row in rows:
+        # Every delivery consumes the receiver's window, but IDs are local to its source.
         prior_tokens += row['delivered_tokens']
+        if row['source'] != source:
+            continue
         try:
             turn_ids.update(json.loads(row['included_turn_ids_json']))
             mem_ids.update(json.loads(row['included_memory_ids_json']))
@@ -2215,7 +2222,12 @@ def _op_memory_recall(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError('harness_max_pct must be between 1 and 100')
 
     reserve_ceiling = int(model_window * (100 - cfg['reserve_pct']) / 100)
-    prior_turns_sent, _, prior_tokens = _previously_delivered_ids(store, project_id, harness, harness_session_id)
+    source_project_id = str(effective.get('target_project_id') or project_id).strip()
+    cross_project = source_project_id != project_id
+    _require_project_model_permitted(store, source_project_id)
+    prior_turns_sent, _, prior_tokens = _previously_delivered_ids(
+        store, project_id, harness, harness_session_id, source_project_id=source_project_id,
+    )
     context = _context_budget(args, model_window, current_tokens, prior_tokens)
     hard_ceiling = min(model_window * harness_max_pct // 100, context['harness_limit_tokens'])
     default_delta = int(model_window * cfg['recall_delta_pct'] / 100)
@@ -2255,9 +2267,6 @@ def _op_memory_recall(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         )
     reserve_limited = allowed_tokens < requested_tokens
 
-    source_project_id = str(effective.get('target_project_id') or project_id).strip()
-    cross_project = source_project_id != project_id
-    _require_project_model_permitted(store, source_project_id)
     all_turns = _project_turns(store, source_project_id)
     all_by_id = {
         t['turn_id']: {k: v for k, v in t.items() if k != '_revision'}

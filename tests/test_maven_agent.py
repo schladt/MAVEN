@@ -145,6 +145,7 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self._call(client, 'maven_secret_consumers'), {'consumers': []})
             denied = await client.call_tool('maven_use_secret', {'consumer': 'unapproved'})
             self.assertTrue(denied.is_error)
+            self.assertIn('Consumer failure: approval', denied.content[0].text)
 
             saved = await self._call(client, 'maven_save_task', {
                 'id': 'task-a1',
@@ -196,6 +197,22 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
                 'harness_session_id': 'mcp-s1',
             })
             self.assertTrue(cross.is_error)
+
+    async def test_nexus_recall_sessions_survive_symlink_launch_without_sharing_default_history(self) -> None:
+        workspace = self.work_base / 'control'
+        nexus, _ = activate_nexus(self.svc_dir, workspace)
+        alias = self.work_base / 'alias'
+        alias.symlink_to(workspace, target_is_directory=True)
+        args = {'project_id': self.pid_b, 'command': '/recall metrics'}
+        explicit = dict(args, harness_session_id='continued')
+        for index, cwd in enumerate((alias, workspace)):
+            async with self._connect_mcp(nexus, cwd=cwd) as client:
+                self.assertEqual((await self._call(client, 'maven_project_scope'))['scope'], 'nexus')
+                first = await self._call(client, 'maven_recall', args)
+                self.assertIn('isolate beta metrics', first['rendered_context'])
+                self.assertEqual((await self._call(client, 'maven_recall', args))['recalled_count'], 0)
+                shared = await self._call(client, 'maven_recall', explicit)
+                self.assertEqual(shared['recalled_count'], 1 if index == 0 else 0)
 
     async def test_nexus_portfolio_reads_and_loss_of_binding(self) -> None:
         workspace = self.work_base / 'control'
