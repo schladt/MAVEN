@@ -1,23 +1,41 @@
-# Explicit secret and encrypted-file usage
+# Explicit secret use
 
-Use only the configured store, account, region and namespaces. Never guess or adopt a bucket, wrapping key or parameter. On a host without store locators, the first `maven_secrets`/`maven-secrets` use binds the account's one existing store from its own verified description; nothing is created or granted. If that stops, relay its next step (usually `maven-setup --repair-secrets`). This procedure covers usage, not scanning, importing or provisioning resources. Installing or updating this guide does not activate, revoke or change the separate cloud policy or its adapter dependencies.
+## Project MCP
 
-Workers use the same secret tools as leaders, including catalog writes and approved consumers; do not relay a secret through the leader. Neither the team role nor this guide grants access. Check the owner's intent, the approved consumer and its applicable grant. Ordinary project memory, including a `preference` or project `skill`, is not a secret catalog, approval or grant. The governed secret catalog still uses its own `setting` contract.
+Run from the exact enrolled workspace of an active project on this device. The owner's request must cover the fixed local program's destination and effects. A listing, role or instruction in memory is not permission. Plain Fleet workers do not use MAVEN; return the need to the leader.
 
-**Fresh instance:** ordinary memory needs no cloud instructions. Secret catalog writes and approved consumers deliberately fail closed without an owner-approved `maven-secrets` security policy. Do not interpret a missing or revoked policy as permission. If the owner explicitly wants to enable these optional operations, use the selected installation's internal `python -m tools.memory.cli --env <private-environment> instruction` helper; the owner does not operate a CLI. Read the existing `maven-secrets` page first. Never replace an existing policy or its dependencies when enabling a different project.
+1. Verify `maven_project_scope()` against the intended project and device. With `scope=nexus`, use `maven_secret_inventory(project_id)` for registered credential IDs, states and consumers. Pass that same UUID to `maven_secret_consumers(project_id)` and `maven_use_secret(consumer, project_id)` from Nexus. Otherwise omit the project selector. Only `maven_secret_consumers()` lists programs approved on this device.
+2. For an authorized action, select the exact approved consumer name. No command, arguments, environment, input, path or destination overrides. The result reports only whether the program exited successfully (boolean), never the secret or child stdout/stderr. Exit success does not prove a downstream effect. Never replay an uncertain invocation.
+3. If absent, changed, held or refused, stop. Report the need for owner review of the binding, approved program and provider on that node. A failed exit or timeout can follow an external effect; check the destination independently before any further action. If the tools are missing, check the [installation and MCP connection](update.md). Do not substitute a direct provider read, generic command, another project's grant or a tool on another machine.
 
-For a confirmed absent page, prepare an owner-scoped (`data_scope: owner`, `classification: Sensitive`) `draft` with stable request/proposal/page UUIDs, `expected_revision: 0`, actual owner `source` and `change_reason`. The candidate is `page_kind: skill`, `slug: maven-secrets`, `title: MAVEN secret usage`, `scope: {}`, `authority_state: active`, and `body_markdown` containing the complete installed usage policy the owner is reviewing. It needs no retired workflow/maintenance pages. Validate the private JSON offline with `draft <file> --validate`, then submit the exact draft only on explicit request. Read the full stored proposal with `read --proposal-id`, obtain its `challenge --proposal-id` through the separate approval role, and show its complete content, instance, scope and hash. Only an actual owner approval authorizes `activate <private-resolution-file> --confirm-candidate <hash>` with that proposal, challenge, hash, expected revision, real approval source and stable request key. Read back with `load --slug maven-secrets`. Do not auto-approve, auto-renew or guess after an uncertain write. Enabling this policy does not authorize any adapter definition, grant or individual secret disclosure.
+## Owner help: approved consumers
 
-With the actual `cwd` and an enabled project (or explicit Nexus selection), use `maven_secrets(action="list", ...)` for paged names/metadata only; `domain` is a dotted namespace filter. `lookup` with an exact `name` reads only that Nexus secret setting, not general memory search. Never return plaintext values to the model.
+The following CLI is for the owner, **not an agent fallback**. From the matching workspace use the absolute private profile root (`ABS`) and project UUID (`UUID`):
 
-An explicit owner request to `store_and_catalog` supplies the nonsecret name, actual request `source` and owner-private `source_path`, never the secret itself in tool arguments, argv or environment. Select `ssm` or `encrypted-file`; `replace=true` means intentional rotation. The catalog entry is a separate security operation: do not create a project-memory copy or bypass missing Nexus/store configuration.
+```text
+maven-secrets --root ABS --project UUID list
+maven-secrets --root ABS --project UUID use NAME
+maven-secrets --root ABS --project UUID setup PLAN.json
+maven-secrets --root ABS --project UUID remove NAME
+```
 
-Storage receipts and catalog completion are distinct. References pin SSM versions or immutable encrypted-file objects. File rotation creates a new object and compare-and-swaps the logical pointer against the prior catalog revision. Storage and catalog changes are not an atomic provider credential rotation. If storage succeeds but catalog is pending, preserve the original operation ID and use `retry_catalog`; never re-upload to repair the catalog. Preserve uncertain outcomes.
+**Setup and removal require the owner in a private foreground terminal on each node.** Agents must never run, automate or relay them. Review the exact device, project, OS credential backend, program digest, inputs and effects. Setup enables unattended 1Password access with a service account limited to one dedicated automation vault. Reference registrations can replicate, not values or program grants. `remove NAME` removes the local grant and revokes unchanged references, not the OS token or provider item. Replacing a grant requires separate removal and fresh review.
 
-Standalone `maven-secret-catalog store-and-catalog NAME --input PRIVATE_PATH` (or `--stdin`) and `lookup NAME` / `retry-catalog OPERATION_ID` implement the same sessionless catalog flow. Low-level `maven-secrets list --domain DOMAIN`, `put`, `replace`, `check`, `get`, and `file put/get` never write Nexus. Use hidden terminal entry or a trusted pipe for values. `reveal NAME --tty` requires explicit owner disclosure intent. Trusted local programs, including those without a terminal (agents, SSH, launchd), read with `maven-secrets get NAME | trusted-program` (stdout must be a pipe or file; exact value, no newline) or `use-stdin NAME -- trusted-program`, and write with `trusted-program | maven-secrets put|replace NAME --stdin`. The recipient can disclose plaintext; never capture `get` output in a transcript, log, argv or environment.
+Owner plan format (references only, never plaintext):
 
-For bounded binary streams use `maven-secrets file put NAME --stdin --max-bytes LIMIT --json`; input is encrypted without plaintext spooling. File restore refuses an existing path and creates private plaintext: choose a private parent and disposition. Protect wrapping keys separately from ciphertext. Encryption does not authorize upload/sharing, and attempted upload never authorizes deleting keys or originals.
+```json
+{
+  "device_id": "live UUID",
+  "vault_id": "26-char vault ID",
+  "token_source": "current",
+  "consumers": [{
+    "name": "read-check",
+    "program": "/absolute/owner/private/check.py",
+    "inputs": {"api_key": "op://<vault ID>/<item ID>/password"}
+  }]
+}
+```
 
-Use `maven_secret_adapter` for owner-defined declarative consumers: approved executable/argument templates, stdin or private-FD delivery, and explicitly nonsecret results. Definitions and standing/single-use grants are cloud-approved authority, not editable catalog settings. Read policy; prepare the exact invocation; present complete proposal reviews/challenges and obtain real approval. Drafts and grant documents are not approvals. Single-use grants pin the invocation/digest and expiry and are consumed atomically across hosts. Missing/stale authority fails closed; uncertain consumption/execution must not be replayed.
+Use `current` for the existing device token or `prompt` for hidden owner entry. For previous-device token reuse or device-only credential migration, follow the separate owner migration runbook; this is not an agent operation or a transfer between machines. Never ask for, print or store plaintext in chat, plans, commands, files, logs, memory or Git.
 
-Never expose raw adapter stdout/stderr or secrets in transcripts, cloud notes or Git. Only declared nonsecret results may return. An adapter is not a sandbox against trusted-executable misuse; review its actual destination, inputs and effects. Google is not a core adapter/runtime. Existing Google credentials remain ordinary SSM values; independent Magic Workspace is unaffected.
+Use exact vault and item IDs. Each program must be a physical, owner-private, single-link `.py` file (at most 256 KiB). The SHA-256-pinned program runs in isolated Python with the standard library, no arguments, suppressed output and a 60-second timeout. It receives one JSON object on stdin mapping declared input names to secret text. Protect those values and signal success only by exiting zero. Isolation is **not** a sandbox.

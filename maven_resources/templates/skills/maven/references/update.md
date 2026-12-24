@@ -1,33 +1,18 @@
 # Update MAVEN
 
-Only an explicit request to update installed MAVEN software starts or resumes this operation. “Update this brief” is a local memory edit. Editing a checkout does not authorize installation or cloud changes. Use `maven_admin` reviews and the owner's actual answers; never invent approvals, run AWS sign-in yourself, or search the filesystem for MAVEN source.
+Only an explicit request to update installed MAVEN software starts or resumes this operation. “Update this brief” is a local memory edit. Editing a checkout does not authorize installation, service changes, grants or deployment.
 
-## 0. Choose the version
+## Reconnect without changing a binding
 
-The update brings the installation to the MAVEN checkout recorded by the installer (or an explicit absolute `checkout`). If the owner wants the newest published MAVEN, update that checkout first and only with consent: confirm `git -C <checkout> status` is clean, then `git -C <checkout> pull --ff-only`. Never stash, reset, discard or merge the owner's local changes; if the pull cannot fast-forward, stop and report.
+Use the intended enrolled workspace and its own project MCP. Have the owner verify `maven --root ABS status` against the private profile, device and live instance. For a managed service, `maven-daemon status --root ABS --expected-device DEVICE_UUID` checks service and database health. The workspace server command is `maven --root ABS mcp --project PROJECT_UUID` using the matching installed executable; do not run a second server to bypass a failed connection.
 
-## 1. Begin or resume
+Refresh in place first. In OMP use `/reload` to refresh the prompt, skills, commands and MCP discovery. In Antigravity use `/skills reload` and review the project server in `/mcp`. Do not clear history. A newly installed extension or hook may require a separate restart with the original session resumed.
 
-Call `maven_admin` with `action="begin"`, `kind="setup"`, `parameters={"mode": "update"}` (add `"checkout": "<absolute path>"` only when the owner chose a different checkout). Retain the returned `operation_id` and tell the owner it, because step 2 needs a harness restart. If begin reports an unresolved setup operation, resume that exact operation ID with `action="status"`/`"advance"` instead of starting another. Each later call uses `action="respond"` for a pending interaction, otherwise `action="advance"`.
+Verify `maven_project_scope()` and `maven_tasks()` from a real session in that workspace. A changed instance requires fresh context. A wrong device, project, missing tool or unbound workspace needs [target review](project.md), not a guessed replacement. Report the stale component and next step; never test by running a consumer or making a write.
 
-## 2. Local software and harness skills
+## Owner-reviewed update, one device at a time
 
-The first stage compares the installed software and installer-owned skills with the checkout.
-
-- A form `Update local MAVEN software` shows the differences; relay them and ask whether to update or continue without it.
-- A `local_update` handoff gives the exact installer command. It must run in a separate terminal because it replaces the software this MCP server runs from and refreshes recorded skills, configuration and the standard OMP Fleet extension. Give the owner the command; they choose **Update → Update local software only** and review its changes there. Then restart the affected harnesses and continue the same operation ID. If advance says the process is still running old software, the restart has not happened yet.
-- Skills the owner modified, or that another installation shares, are preserved and reported, not overwritten.
-- Review retirement of old installer-owned turn hooks with the other local changes. Preserve unrelated configuration. Keep the selected home, recorded destinations and update operation ID.
-
-## 3. Sign-in and reviews
-
-- For owner-requested administration pass `interactive_login=true` when beginning, responding or advancing. An `aws_login` handoff can also be opened with `maven_admin(action="login", operation_id=…, revision=…)`. Show the purpose and selected profile; only the owner may press a key or complete sign-in. If no terminal opens, give them the returned `terminal_command` or exact `sign_in_command`. After authentication check status/receipts of the **same** operation. A sign-in does not authorize an effect or its replay.
-- Reviews: show the complete review, including SQL file names for the schema and every changed resource and replacement flag for the service. Respond only with the owner's real decision: `{approved, review_digest, source: {origin, excerpt}, confirmations}`. Declining pauses the operation; it does not silently skip an effect.
-- After local software, inspect the deployed schema. If `026_reviewed_redaction.sql` is pending, deploy the reviewed serving gate and IAM/bucket protections **first**. Service intentionally refuses traffic until the separately reviewed SQL migration establishes the independent ledger. Allow a maintenance window. Other ordered upgrades can apply SQL first. The service change set refuses removal or replacement of a database, secret, bucket or key. This operation is not authorized to import or delete legacy memory.
-- Service comparison uses exact template and parameter values. Newly built packages omit the generated wrapper’s final LF so they match what CloudFormation returns; embedded module source and internal line breaks are preserved. Previously reviewed packages retain their original hashes.
-- Error `warming`: the Aurora database is resuming from auto-pause. Use the returned bounded read-only retry path when available. It spaces probes but is not a hard transport deadline. Never retry an uncertain mutation as a readiness probe; reconcile its original receipt.
-- `uncertain` state: an effect may have reached AWS. Advance the same operation to reconcile it; never begin a replacement.
-
-## 4. Finish
-
-Report the verified outcomes from the operation receipts: local software and harness integration, schema, service and final readiness. Distinguish skipped or preserved items from changes applied. Remind the owner to restart affected harnesses.
+1. Pin the release, existing absolute profile root, device, installed executables, extensions, service options, peer routes, harness profiles, workspaces and skill destinations. Preserve owner edits, private rollback bundles, prior environment and a verified recovery path. Do not copy credentials or replace a profile.
+2. Install the reviewed release side by side in a fresh private environment (`python -m pip install '.[local]'` from the selected source). Keep required local extensions compatible. For an existing managed service use `maven-daemon update --root ABS --executable NEW_MAVEN --expected-device DEVICE_UUID` with the reviewed installation options: `--public-only` for a public-only service or the matching `--extension NAME` selections. Preserve any custom service identity. A changed receiver path requires separate route review. For a managed Herdr overlay preview `maven --root ABS herdr upgrade --dry-run` before an authorized `upgrade --verify`; preserve any project pin.
+3. Inspect `maven-harness status --root ABS --project-workspace UUID=ABS_DIR`. Preview OMP and AGY linkage with `maven-harness plan --root ABS --maven-bin NEW_MAVEN --project-workspace UUID=ABS_DIR --phase stage --out PLAN`. Repeat the mapping for each intended workspace. Review exact files, ownership and conflicts; preserve Fleet and unrelated customization. After edits, `maven-harness seal --plan PLAN --in-place` refreshes the digest. Apply only the reviewed plan with `maven-harness apply --plan PLAN --confirm-digest DIGEST --rollback-out BUNDLE`. Review activation separately with `--phase activate` and its own plan, approval and bundle. Never overwrite unexplained drift.
+4. Confirm matching installed skills separately; a harness plan is not proof of skill refresh. Reconnect as above and check local health, context, continuity and enabled routes. Report installed, reconnected, preserved and unchecked items per node. On failure stop rollout, inspect changes and preview `maven-harness rollback --rollback BUNDLE` before any separately confirmed rollback. Keep the prior environment available; a harness rollback does not restore a service, database or peer route.

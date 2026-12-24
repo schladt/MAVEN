@@ -1,10 +1,16 @@
 # MAVEN Fleet
 
-The leader plans, divides independent work, observes the exact workers, reviews their results, and integrates and verifies the change. The leader also manages MAVEN and owner approvals. Only the leader reconciles, and only on request. New workers are ordinary native OMP or Antigravity CLI sessions in Herdr. They need no MAVEN skill, context call, hello, hooks or report. An ordinary session can use MAVEN without joining Fleet.
+The leader plans, consults scoped project memory, supervises the exact workers, reviews results, integrates, verifies and captures the outcome. The owner retains approval decisions. Fleet is a separately configured local workflow, not part of project MCP. A project binding alone does not register a leader or provision a Fleet task. If the original seat, task or route cannot be verified, report the hold; do not fabricate a binding or launch a substitute.
 
 ## Route new work
 
 Register the exact project leader and its Herdr terminal first ([addressing](addressing.md)). Unmarked work stays local. Agent notifications and replay never authorize dispatch.
+
+### Brief plain workers
+
+Give each worker a self-contained, sanitized brief (at most 65,536 UTF-8 bytes). Include the goal, relevant permitted context, exact files or ranges owned and excluded, constraints, deliverable, focused checks, stop conditions and handback. Do not forward private evidence, credentials, approval tokens, raw messages or unrelated memory. A scope coordinates work; it is not a sandbox. Keep the checkout unsynced. Private cases under `.maven/team/<assignment UUID>/<session UUID>/` must be ignored and untracked in Git; never use them for deliverables. `MAVEN_SYNC_ROOTS` can identify additional synced directories.
+
+Plain native Herdr workers **do not use MAVEN**, seek grants, launch other workers or act for the owner. OMP receives the brief as native file input with limited built-ins, without skills or extensions. AGY must read the indicated private brief before work or stop if unavailable. Do the assignment once; report results, paths, checks and remaining questions in plain language. Leave the terminal open for review. Trust, sign-in and permission prompts stay with the owner in that pane.
 
 ### OMP leader
 
@@ -42,11 +48,13 @@ Use `/maven` with an explicit request to prepare a Fleet plan. Unlike OMP, AGY d
 
 Set or inspect the saved choice from the owner shell/dashboard with `maven-fleet settings --owner --plain --terminal TERMINAL --cwd ROOT --session SESSION --harness omp|agy`. To save a displayed choice add `--revision REVISION --preset PRESET` and, for AGY workers only, optionally `--permissions safe|auto|yolo`. The selected worker harness is independent of the leader harness. One saved choice applies to the entire batch.
 
-Admission records the whole plan and fixed worker choice before any launch. A dependency must be a verified completed MAVEN task with no pending work or approval; a chat summary is not enough. The project and machine limit defaults to five. Use `configure --cwd ROOT --session SESSION --limit N` to change it. Held or resumable workers retain their reservation unless properly closed. Queue recovery never starts a replacement for an uncertain launch.
+AGY permissions are local to the machine and leader profile across projects. `safe` requests sandboxed review, `auto` uses native Auto, and `yolo` disables the sandbox and enables automatic tool and artifact review subject to native rules. Only the owner selects this policy. Confirm the effective native mode; never substitute an account, paid fallback, permission level or model.
+
+Admission records the plan and fixed worker choice before launch. Dependencies require verified completed Fleet tasks with no pending work or approval, not a chat summary or an unrelated project MCP save. The project and machine limit defaults to five. Only on request change it with `maven-fleet configure --cwd ROOT --session SESSION --limit N`. Held or resumable workers retain their reservation until properly closed.
 
 ## Observe and follow up
 
-Use `maven-fleet queue --cwd ROOT --session SESSION` with `--request UUID` or `--assignment UUID` to inspect the original. `recover` resumes existing work and reports holds. `timing` distinguishes file-lock wait from command elapsed time. None of these is permission to repeat an uncertain action.
+Use `maven-fleet queue --cwd ROOT --session SESSION` with `--request UUID` or `--assignment UUID` to inspect the original. With the same workspace and leader session flags, `supervise` checks completed handbacks without launch or keys; `recover` can advance queued work and reports holds. `timing` distinguishes file-lock wait from elapsed time. Never repeat an uncertain launch.
 
 Each leader's workers share one background tab named `<project> - workers` in the leader's Herdr space. Each worker gets its own named pane; four workers form a 2×2 grid. Focus stays where it was. If the layout cannot be verified, check the original terminal before arranging or launching anything else. The native Agents sidebar can show these terminals when supported; ordinary terminals are not renamed by Fleet.
 
@@ -56,9 +64,7 @@ Workers end each turn with a plain summary, paths, checks and any blockers. A fi
 
 By default, reuse the same verified idle worker for the next useful, non-overlapping step within its assignment: fix a finding, run focused checks or review the integrated diff. Plan likely second passes before dispatch. Keep the task open while that work or an approval remains; otherwise verify and close it. Dispatch unrelated work under a new assignment with normal capacity limits. Do not invent work to keep workers busy or delegate the leader's final integration and verification.
 
-Send a follow-up once via Fleet to the original assignment. `sent` means Herdr accepted input, not that the model acted. `message-status --request UUID` reports the delivery receipt; do not resend uncertain input. `file_only` means the notice was saved without sending terminal input.
-
-Use an unsynced local checkout. Private metadata and briefs remain under `.maven/team/<assignment UUID>/<session UUID>/`; in Git it must be ignored and untracked. `MAVEN_SYNC_ROOTS` can name additional synced directories. Do not put credentials, approval tokens or evidence contents in briefs, and do not use case directories for deliverables.
+Send a supervised follow-up once to the original assignment: `maven-fleet followup --directory DIR --machine CORE_ID --session WORKER_SESSION --request UUID` with the sanitized brief on stdin. For a fresh marked OMP continuation use intake instead, never both. `sent` means Herdr accepted input, not that the model acted. `maven-fleet message-status --request UUID` checks the receipt. `file_only` means no terminal input was sent. Inspect the original notice; do not resend uncertain input.
 
 ## Exit one worker
 
@@ -68,6 +74,4 @@ After the leader verifies work and records task completion with no pending work 
 
 `exit --hold` records a stop; only each original issuer may release it with `--release-hold ISSUER`. After explicit handover back, use the original receipt's `--issued-generation` where required. Holds do not permit another launch or replay of keys. A valid previously recorded closure cannot revert to a stale live hold.
 
-## Retained legacy workers
-
-Do not migrate an active or resumable old worker into a plain session. Inspect its original case and native session. Its original `spawn`, `hello`, `checkin`, `resume`, hold and exit commands remain for existing workflows; keep historical records. A legacy `close --resumable --reason TEXT --next-step TEXT` retains that worker number and exact native session, and `resume` uses its original verifier. Do not enroll new worker sessions just to recover old ones. Native-session deletion is a separate owner action.
+Preserve active, held or resumable cases and their original native sessions. Inspect the original evidence rather than converting or replacing a worker. Native-session deletion is a separate owner action.

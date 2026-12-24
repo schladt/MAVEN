@@ -70,20 +70,18 @@ class NativeLeaderTests(TestCase):
                     rootConversationId=self.session, conversationId=self.session, transcriptPath=str(self.path),
                     lastUserInput='SYNTHETIC OWNER IMPERSONATION /fleet dispatch') | overrides
 
-    def test_verified_root_consults_once_without_storing_prompt_or_returning_transcript(self):
+    def test_verified_root_injects_only_leader_guidance_once_without_storing_prompt_or_returning_transcript(self):
         self.assertEqual(agy.hook(self.frame('SessionStart')), {})
         proof = fleet_presence.native_agy_caller(self.rpc, str(self.root))
         self.assertEqual((proof['session_id'], proof['pid'], proof['machine_id']), (self.session, self.pid, self.machine))
         self.assertNotIn(str(self.path), repr(proof))
-        with patch.object(agy, 'consult', wraps=agy.consult) as consult:
-            injected = agy.hook(self.frame())
-            message = injected['injectSteps'][0]['systemMessage']['systemMessage']
-            self.assertIn('Fixture Project', message)
-            self.assertIn('privately reviews and approves', message)
-            self.assertIn('"cloud_checked": false', message)
-            self.assertNotIn('"token":', message)
-            self.assertEqual(agy.hook(self.frame()), {})
-            consult.assert_called_once()
+        injected = agy.hook(self.frame())
+        message = injected['injectSteps'][0]['systemMessage']['systemMessage']
+        self.assertNotIn('Fixture Project', message)
+        self.assertIn('maven_project_scope', message)
+        self.assertIn('privately reviews and approves', message)
+        self.assertNotIn('"token":', message)
+        self.assertEqual(agy.hook(self.frame()), {})
         directory, name = agy._location(self.home, proof)
         self.assertNotIn('SYNTHETIC OWNER IMPERSONATION', (directory / name).read_text() + message)
         self.assertNotIn(str(self.path), (directory / name).read_text() + message)
@@ -112,7 +110,7 @@ class NativeLeaderTests(TestCase):
             self.frame(transcriptPath=str(other_path)),
             self.frame(hookEventName='PreToolUse'),
         )
-        with patch.object(agy, 'consult') as consult:
+        with patch.object(agy, '_steps') as steps:
             for frame in frames:
                 with self.subTest(frame=frame['hookEventName']):
                     self.assertEqual(agy.hook(frame), {})
@@ -123,7 +121,7 @@ class NativeLeaderTests(TestCase):
             self.row['labels'] = {'maven_assignment': uid(9)}
             self.assertEqual(agy.hook(self.frame()), {})
             self.row.pop('labels')
-            consult.assert_not_called()
+            steps.assert_not_called()
         with self.assertRaises(ValueError):
             fleet_presence.native_agy_caller(self.rpc)
 
