@@ -64,31 +64,57 @@ def _frame(call, original, *, empty=False):
     return lines, row['cols']
 
 
+def _omp_tail(lines, command=''):
+    """Two possible receipt lines, blank gap, band and prompt; never skip draft lines."""
+    end = len(lines)
+    if end and re.fullmatch(r'⇄ [a-zA-Z0-9][a-zA-Z0-9_-]*…', lines[-1]):
+        end -= 1
+    if command:
+        # The selected native completion must immediately follow the command.
+        i = end - 1
+        while i >= 0 and lines[i].startswith('  '):
+            i -= 1
+        if i < 1 or not re.match(r'❯ ↻ +reload +Reload:', lines[i]):
+            return []
+        end = i
+    if end < 3 or not re.fullmatch(r' π > .+ > .+▶.*─+', lines[end-2]):
+        return []
+    gap = end - 3
+    if re.fullmatch(r' {4,}\U0001f511 WORK: \S.*', lines[gap]):
+        gap -= 1
+    if gap < 0 or lines[gap]:
+        return []
+    return lines[max(0, gap-2):gap+1] + lines[end-2:end]
+
+
+_AGY_STATUS = re.compile(r' {2,}auto · [\w .+-]+ · (?:none|low|medium|high|xhigh|max) · [▁-█] (?:100|[0-9]{1,2})%\([0-9]+[dhm]\)')
+
+
 def _editor(lines, app, cols, command, ready=False):
     if app == 'agy':
         if len(lines) < 4 or not isinstance(cols, int) or cols < 40:
             return False
-        top, text, bottom, footer = lines[-4:]
+        footer = lines[-1]
+        if command == '/mcp' and footer.startswith('esc to cancel'):
+            if (len(lines) < 7 or not _AGY_STATUS.fullmatch(footer.removeprefix('esc to cancel'))
+                    or lines[-4:-1] != ['> /mcp  Manage MCP servers', '', '  ↑/↓ Navigate · enter Select · tab Complete']):
+                return False
+            top, text, bottom = lines[-7:-4]
+        else:
+            if not (re.fullmatch(r'\? for shortcuts {2,}\S.+', footer)
+                    or (command == '/skills reload' and _AGY_STATUS.fullmatch(footer))):
+                return False
+            top, text, bottom = lines[-4:-1]
         return (top == '─' * cols and len(bottom) == cols and re.fullmatch(r'─+(?: ctx (?:100|[0-9]{1,2})% ─+)?', bottom)
-                and re.fullmatch(r'\? for shortcuts {2,}\S.+', footer) is not None
                 and text == ('> ' + command if command else '>'))
-    if command:
-        # Recognize the native completion itself, not a slash-like chat message.
-        indexes = [i for i, text in enumerate(lines) if text == '╰─ /reload']
-        if not indexes:
-            return False
-        i = indexes[-1]
-        if not (i + 1 < len(lines) and re.match(r'❯ ↻ +reload +Reload:', lines[i+1])
-                and all(line.startswith('  ') for line in lines[i+2:])):
-            return False
-        lines = lines[:i+1]
-    if len(lines) < 3 or lines[-3] or not re.fullmatch(r' π > .+ > .+▶.*─+', lines[-2]):
+    tail = _omp_tail(lines, command)
+    if not tail:
         return False
     if command:
-        return lines[-1] == '╰─ ' + command
+        return command == '/reload' and tail[-1] == '╰─ /reload'
     # A first-turn hint looks like right-aligned draft text. Require a second,
     # native witness that the actual editor buffer is empty for this case.
-    return lines[-1] == '╰─' or bool(ready and re.fullmatch(r'╰─ {4,}⇧⇥ to change thinking effort', lines[-1]))
+    return tail[-1] == '╰─' or bool(ready and re.fullmatch(r'╰─ {4,}⇧⇥ to change thinking effort', tail[-1]))
 
 
 def _keys(call, row, keys):
@@ -122,11 +148,12 @@ def _reload(call, row):
         if not _editor(lines, row['harness'], cols, '', ready=omp and bool(row.get('instance'))):
             return False
         if omp:
-            return (len(lines) >= 5 and lines[-5:-3] != before[-5:-3]
-                    and lines[-5].startswith((' Applied the held context changes.',
-                                              ' Nothing to apply; the model already has the current context.',
-                                              ' Reloaded; the model already has the current context.'))
-                    and lines[-4] == ' Extension hooks and tools are unchanged; restart omp to apply their changes.')
+            tail = _omp_tail(lines)
+            return (len(tail) == 5 and tail[:2] != _omp_tail(before)[-5:-3]
+                    and tail[0].startswith((' Applied the held context changes.',
+                                            ' Nothing to apply; the model already has the current context.',
+                                            ' Reloaded; the model already has the current context.'))
+                    and tail[1] == ' Extension hooks and tools are unchanged; restart omp to apply their changes.')
         answer = '\n'.join(lines[:-4]).rstrip()
         match = re.search(r'(?:^|\n)> /skills reload\n +⎿ +Reloaded [0-9]+ skills:[^\n]*\.(?:\n [^\n]*)*$', answer)
         return match and not '\n'.join(before[:-4]).rstrip().endswith(match[0].strip())
@@ -138,10 +165,10 @@ def _reload(call, row):
 def _panel(lines, actions):
     # Deliberately do not navigate. A different selection, disabled entry or
     # unfamiliar layout is never an invitation to try another key.
-    body = [line.strip() for line in lines if line.strip()]
-    if not body or not body[-1].startswith('? for shortcuts'):
+    if not lines or not (re.fullmatch(r'\? for shortcuts {2,}\S.+', lines[-1]) or _AGY_STATUS.fullmatch(lines[-1])):
         return False
-    tail = body[-6 if actions else -5:-1]
+    body = [line.strip() for line in lines[:-1] if line.strip()]
+    tail = body[-5 if actions else -4:]
     return (len(tail) == (5 if actions else 4) and tail[:2] == ['MCP Servers', 'Plugins (~/.gemini/config/plugins)']
             and re.fullmatch(r'>  ✓ maven  Tools: maven_[^\n]+', tail[2]) is not None
             and tail[3:] == (['[Restart]   Disable', 'Keyboard: ↑/↓ Navigate  ←/→ Action  enter Select  esc Cancel']

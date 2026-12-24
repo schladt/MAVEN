@@ -15,6 +15,12 @@ BAND = ' π > Offline model > folder ▶───────'
 FOOTER = '? for shortcuts   model · high'
 AGY = ['─'*60, '>', '─'*48 + ' ctx 83% ' + '─'*3, FOOTER]
 OMP = ['', BAND, '╰─']
+TITLE = ' '*36 + '\U0001f511 WORK: Example project'
+PEER = '⇄ sample-mac-l…'
+STATUS = 'auto · Gemini Neon · high · ▄ 50%(4d)'
+AGY_WIDE = ['─'*153, '>', '─'*142 + ' ctx 83% ──', FOOTER]
+MCP_MENU = ['> /mcp  Manage MCP servers', '', '  ↑/↓ Navigate · enter Select · tab Complete',
+            'esc to cancel' + STATUS.rjust(140)]
 PANEL = ['MCP Servers', '', 'Plugins (~/.gemini/config/plugins)', '>  ✓ maven  Tools: maven_tasks, +7 more',
          '', 'Keyboard: ↑/↓ Navigate  enter Actions  esc Exit', '', FOOTER]
 ACTIONS = PANEL[:4] + ['    [Restart]   Disable', 'Keyboard: ↑/↓ Navigate  ←/→ Action  enter Select  esc Cancel', FOOTER]
@@ -67,12 +73,12 @@ class NativeRefresh(unittest.TestCase):
             screen[1] += ' ' + key
         elif key == 'esc':
             screen = AGY
-        elif screen == ACTIONS:
+        elif screen[:-1] == ACTIONS[:-1]:
             screen = PANEL
             row = self.inventory['sessions'][0]
             row['mcp'][0].update(launcher=str(self.launcher), pid=400, status='path_match')
             row['mcp_status'] = 'path_match'
-        elif screen == PANEL:
+        elif screen[:-1] == PANEL[:-1]:
             screen = ACTIONS
         elif '> /mcp' in screen:
             screen = PANEL
@@ -116,6 +122,66 @@ class NativeRefresh(unittest.TestCase):
         self.assertFalse(report['complete'])
         self.assertEqual(self.keys, [])
         self.assertNotIn('private draft', json.dumps(report))
+
+    def test_decorated_omp_reload_and_ack(self):
+        t = self.add('omp')['terminal']
+        def decorate(t, key):
+            screen = self.screens[t]
+            screen.insert(screen.index(BAND), TITLE)
+            screen.append(PEER)
+        decorate(t, '')
+        self.on_key = decorate
+        report = self.run_refresh()
+        self.assertTrue(report['complete'], report)
+        self.assertEqual(self.keys, [(t, '/reload'), (t, 'enter')])
+
+    def test_decorations_do_not_hide_drafts_jobs_or_old_receipts(self):
+        for screen in (['', TITLE, BAND, '╰─ draft', PEER], ['', TITLE, BAND, '╰─', '  second line', PEER],
+                       ['', TITLE, BAND, '╰─', '⇄ peer… pending'], ['  ⟳ Job    25s', TITLE, BAND, '╰─', PEER],
+                       ['', '   pending approval', BAND, '╰─', PEER]):
+            self.screens[self.add('omp')['terminal']] = screen
+        self.assertFalse(self.run_refresh()['complete'])
+        self.assertEqual(self.keys, [])
+        t = self.add('omp')['terminal']
+        self.screens[t] = [' Applied the held context changes. Updated.',
+                           ' Extension hooks and tools are unchanged; restart omp to apply their changes.',
+                           '', TITLE, BAND, '╰─', PEER]
+        result = self.run_refresh()
+        self.assertEqual(self.keys, [(t, '/reload'), (t, 'enter')])
+        self.assertFalse(result['sessions'][-1]['refresh']['acknowledged'])
+
+    def test_agy_status_and_selected_completion_are_command_only(self):
+        idle = AGY_WIDE[:-1] + [STATUS.rjust(153)]
+        self.assertFalse(refresh._editor(idle, 'agy', 153, ''))
+        for draft in ('> draft', '> /skills reload', '> /mcp'):
+            self.assertFalse(refresh._editor([AGY_WIDE[0], draft, *AGY_WIDE[2:]], 'agy', 153, ''))
+        menu = [AGY_WIDE[0], '> /mcp', AGY_WIDE[2], *MCP_MENU]
+        self.assertFalse(refresh._editor(menu, 'agy', 153, ''))
+        for i, text in [(1, '> /mcp extra'), (3, '> /mcp  Disable server'), (4, '  other'),
+                        (5, '  enter Confirm'), (6, 'esc to cancel    unknown')]:
+            wrong = menu.copy()
+            wrong[i] = text
+            self.assertFalse(refresh._editor(wrong, 'agy', 153, '/mcp'))
+        self.assertFalse(refresh._panel(ACTIONS[:-1] + ['    pending approval'], True))
+
+    def test_agy_wide_native_commands_panel_and_restart(self):
+        self.stale_agy()
+        t, = self.rows
+        self.rows[t]['cols'] = 153
+        self.screens[t] = AGY_WIDE.copy()
+        def wide(t, key):
+            screen = self.screens[t]
+            if key in ('/skills reload', '/mcp'):
+                suffix = MCP_MENU if key == '/mcp' else [STATUS.rjust(153)]
+                self.screens[t] = [AGY_WIDE[0], '> '+key, AGY_WIDE[2], *suffix]
+            elif screen in (PANEL, ACTIONS):
+                screen[-1] = STATUS.rjust(153)
+            else:
+                screen[-4:] = AGY_WIDE
+        self.on_key = wide
+        report = self.run_refresh()
+        self.assertTrue(report['complete'], report)
+        self.assertEqual([k for _, k in self.keys], ['/skills reload', 'enter', '/mcp', 'enter', 'enter', 'enter', 'esc'])
 
     def test_typed_command_changed_before_enter(self):
         row = self.add('omp')
