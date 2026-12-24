@@ -1,5 +1,9 @@
 # Harness and optional service integrations
 
+For 0.2.0 use `maven-harness --help` for local harness setup and `maven --root ABS mcp --project UUID` for project-scoped stdio. Check the returned scope after changing the local workspace or Nexus setting. Configure a named credential consumer with `maven-secrets --root ABS --project UUID setup --help`. The agent gets consumer names and success status, not values.
+
+## Legacy cloud integrations
+
 ## Harness capability matrix
 
 The baseline is a client-launched local **stdio** MCP process, using the installed

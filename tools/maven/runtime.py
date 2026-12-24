@@ -95,7 +95,7 @@ def _agent(store, op, args):
     return {'items': _task_summaries(visible) if op == 'agent.tasks' else visible}
 
 
-# A wire caller cannot upgrade human presence, supply an alternate service clock,
+# A wire caller cannot assert its authority, supply an alternate service clock,
 # mint receipts, or ask the service to send secret values over the client socket.
 RESERVED = {'actor_channel', 'presence_proof', 'owner_confirmed', 'owner_directed',
             'approved', 'approved_by', 'owner_approved', 'now', 'owner_proof', 'os_owner_verified'}
@@ -118,10 +118,8 @@ def _authorize(op, args, owner):
         return args
     if op in ('effect.approve', 'effect.grant.create', 'job.activate', 'inbox.approve', 'inbox.reverse_approve'):
         return dict(args, actor_channel='owner_direct')
-    if op in ('peer.admit', 'peer.herdr.configure'):
+    if op == 'peer.admit':
         return dict(args, approved=True)
-    if op == 'activation.advance' and args.get('stage') == 'active':
-        return dict(args, owner_confirmed=True)
     if op in ('local_cutover.apply', 'migration.authority.record', 'migration.rollback.apply', 'recovery.authority.release',
               'rule.put', 'rule.set_status', 'rule.rollback', 'rule.resolve_conflict'):
         return dict(args, owner_confirmed=True)
@@ -243,19 +241,17 @@ class Runtime:
                 break
         return store.changes_since(since)
 
-    def dispatch(self, op, args, *, channel='local', verified_presence=False):
+    def dispatch(self, op, args, *, channel='local'):
         if not isinstance(op, str) or not isinstance(args, dict) or not op.isascii():
             raise ValueError('Use a named operation and JSON object.')
         owner = channel == 'owner'
         args = _authorize(op, args, owner)
         if op in ('calendar.ingest', 'vault.connector_invoke', 'vault.write'):
             raise ValueError('Use the registered device collector for ingestion.')
-        if owner and op == 'effect.approve' and verified_presence:
-            args = dict(args, actor_channel='owner_os_presence', presence_proof=token_hex(24))
         allowed = UI if channel == 'ui' else READ | EDIT | HOOKS | {'workspace.preview', 'activity.undo', 'effect.propose',
                                                                     'inbox.open', 'inbox.decide', 'inbox.analyze_request'}
         if not owner and op not in AGENT_OPS and (op not in allowed or (op == 'activity.undo' and 'preview' in args)):
-            raise ValueError('This operation needs a reviewed owner request. No change was made.')
+            raise ValueError('Use the local owner CLI for this operation. No change was made.')
         if op == 'system.status':
             return self.status()
         prefix = op.partition('.')[0]
@@ -273,7 +269,7 @@ class Runtime:
                         raise ValueError('An installed collector with local binding review is required.')
                 if (prefix in ('activation', 'local_cutover') or op == 'collect.run' or
                         (prefix == 'peer' and op not in ('peer.status', 'peer.conflicts', 'peer.herdr.preview'))) and not owner:
-                    raise ValueError('Review activation and peer changes at the owner console.')
+                    raise ValueError('Use the local owner CLI for activation and peer changes.')
                 activation.guard(store, op, args)
             if op == 'changes.read':
                 return self._changes(store, args)

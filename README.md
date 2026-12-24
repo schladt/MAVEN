@@ -33,9 +33,13 @@ Use `maven --root "$root" status` from the same environment in another terminal.
 ```
 
 - **Herdr:** select `maven-nexus`. The desktop overlay is separate from the background service. Use `herdr status`, `upgrade --verify`, `restore` or `uninstall` on the same profile. Do not overwrite unexplained local edits.
-- **Sync:** on already enrolled devices, use `"$bin/python" -IB -m tools.maven.peer_setup --help`. Pin the same receiver interpreter and profile on both devices. For managed releases use the stable `current/venv/bin/python` under the receiver's installation prefix. Confirm the receiver first, then the initiator, each in its own foreground terminal. Check Machines for confirmed revisions, remaining outbound changes and last verification. Zero outstanding records does not prove that a disconnected peer has no new work. Record sync does not copy arbitrary files or credentials.
+- **Sync:** on already enrolled devices, use `"$bin/python" -IB -m tools.maven.peer_setup --help`. Pin the same receiver interpreter and profile on both devices. For managed releases use `current/venv/bin/python` under the receiver's installation prefix. Configure the receiver first, then the initiator. Check Machines for confirmed revisions, remaining outbound changes and last verification. Zero outstanding records does not prove that a disconnected peer has no new work. Record sync does not copy arbitrary files or credentials.
 - **Harnesses:** use `maven-harness plan --help` to preview workspace-scoped OMP and AGY integration. Stage before activation, retain the rollback bundle and verify a real session in a bound workspace before retiring the old integration.
 - **Upgrade and repair:** install a new environment alongside the old one. Use `maven-daemon update` with the same arguments as install, the new executable and the existing profile. Verify the same device ID and health. Keep the prior environment for rollback. A Herdr receiver in a managed release prefix follows `current/venv/bin/python`; verify replication once both endpoints are updated. `maven-daemon remove --root "$root"` removes the managed service, not your database or backup. Never delete a profile to fix an installation.
+
+The local operator can run `maven --root "$root" call OP` with non-secret JSON arguments on stdin. The service checks the OS user on its private socket. The project MCP exposes a narrower interface. For credential consumers use `maven-secrets --root "$root" --project UUID setup --help`; supply references, never secret values.
+
+To select Nexus on each device, run `maven --root "$root" nexus PROJECT_UUID` from that project's bound workspace. Reconnect the project MCP and check `maven_project_scope()` for `scope=nexus`. A project name or an imported flag does not select Nexus.
 
 ## Legacy cloud setup
 

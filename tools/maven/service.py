@@ -20,8 +20,8 @@ from .runtime import PROTOCOL
 LIMIT = 8 * 1024 * 1024
 
 
-def console_fields(op, args):
-    """These inputs come only from the dedicated foreground console, never over IPC."""
+def private_fields(op, args):
+    """Only the local operator process handles these inputs."""
     if op in ('secret.native.set', 'secret.native.rotate', 'secret.1password.set_service_token',
               'secret.os_store.put_local'):
         return ('value',)
@@ -108,7 +108,19 @@ def _same_user(sock):
     raise ValueError('Peer credential checks are unavailable on this OS. Do not enable the socket.')
 
 
-def request(root, op, args, *, instance=None, timeout=35, review=False):
+def _wire_args(op, args):
+    if not isinstance(op, str) or not isinstance(args, dict):
+        raise ValueError('Supply a named operation and argument object.')
+    if (private_fields(op, args)
+            or (op.startswith('secret.') and args.keys() & {'value', 'value_b64', 'recovery_passphrase',
+                                                            'plaintext', 'service_account_token'})
+            or (op.startswith('recovery.') and args.keys() & {'key', 'control_key'})
+            or (op.startswith('migration.') and 'supplement_key' in args)):
+        raise ValueError('Omit secret values and keys. Use the local CLI for private input.')
+
+
+def request(root, op, args, *, instance=None, timeout=35):
+    _wire_args(op, args)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         address = _path(root)
@@ -117,7 +129,7 @@ def request(root, op, args, *, instance=None, timeout=35, review=False):
         sock.connect(address)
         if not _same_user(sock):
             raise ValueError('Unexpected runtime account. Check the profile.')
-        sock.sendall(encode(dict(protocol=PROTOCOL, instance=instance, op=op, args=args, review=review)))
+        sock.sendall(encode(dict(protocol=PROTOCOL, instance=instance, op=op, args=args)))
         reply = receive(sock)
         if reply.get('protocol') != PROTOCOL or (instance and instance != reply.get('instance')):
             raise ValueError('Runtime changed. Inspect the original operation before reconnecting.')
@@ -126,16 +138,11 @@ def request(root, op, args, *, instance=None, timeout=35, review=False):
         return reply['result']
 
 
-def _dispatch(runtime, message, approve):
+def _dispatch(runtime, message):
     if message.get('protocol') != PROTOCOL or message.get('instance') not in (None, runtime.instance):
         raise ValueError('Unsupported protocol or changed instance. Reconnect before submitting work.')
     op, args = message['op'], message['args']
-    if not isinstance(op, str) or not isinstance(args, dict):
-        raise ValueError('Supply a named operation and argument object.')
-    if ((op.startswith('secret.') and args.keys() & {'value', 'value_b64', 'recovery_passphrase'})
-            or (op.startswith('recovery.') and args.keys() & {'key', 'control_key'})
-            or (op.startswith('migration.') and 'supplement_key' in args)):
-        raise ValueError('Omit secret values and keys. Enter them privately at the review console.')
+    _wire_args(op, args)
     if op == 'ui.ticket':
         if runtime.background.get('ui') != 'started':
             raise ValueError('Start with --ui and verify the native connection first.')
@@ -143,48 +150,19 @@ def _dispatch(runtime, message, approve):
         if not isinstance(args, dict) or args.keys() - {'scope', 'project_id'}:
             raise ValueError('Choose a native view scope.')
         return ticket(runtime.root, **args)
-    if message.get('review') is True:
-        if not approve:
-            raise ValueError('Independent approval unavailable. Review on this device.')
-        previews = {'effect.approve': ('effect.get', 'preview_digest'), 'inbox.approve': ('inbox.preview', 'preview_digest'),
-                    'inbox.reverse_approve': ('inbox.reverse_preview', 'reversal_preview_digest'),
-                    'job.activate': ('job.get', 'definition_digest')}
-        preview = None
-        if op == 'peer.herdr.configure':
-            review = {k: v for k, v in args.items() if k != 'preview'}
-            preview = runtime.dispatch('peer.herdr.preview', review)
-            if not args.get('preview') or args['preview'] != preview['preview']:
-                raise ValueError('The Herdr route changed. Review the exact identities and paths again.')
-        elif op == 'local_cutover.apply':
-            review = {k: v for k, v in args.items() if k != 'review_token'}
-            preview = runtime.dispatch('local_cutover.review', review, channel='owner')
-            if not args.get('review_token') or args['review_token'] != preview['review_token']:
-                raise ValueError('Workspace state changed. Review the local differences again.')
-        elif op in previews:
-            read, field = previews[op]
-            preview = runtime.dispatch(read, args)
-            if not args.get(field) or args[field] != preview.get(field):
-                raise ValueError('Stale approval. Reload the exact preview.')
-            if op == 'effect.approve':
-                grant = args.get('grant_id') or preview.get('grant_id')
-                if grant:
-                    preview['grant'] = runtime.dispatch('effect.grant.get', {
-                        'project_id': preview['project_id'], 'grant_id': grant})
-        decision = approve(op, args, preview)
-        if decision not in (True, 'owner_os_presence'):
-            raise ValueError('Independent approval declined. Review on this device.')
-        return runtime.dispatch(op, args, channel='owner', verified_presence=decision == 'owner_os_presence')
-    return runtime.dispatch(op, args)
+    # _serve_one authenticated this local account. Agent operations keep
+    # their own fixed surface and never acquire owner write permissions.
+    return runtime.dispatch(op, args, channel='local' if op.startswith('agent.') else 'owner')
 
 
-def _serve_one(runtime, client, approve):
+def _serve_one(runtime, client):
     header = {'protocol': PROTOCOL, 'instance': runtime.instance}
     with client:
         client.settimeout(30)
         if not _same_user(client):
             return
         try:
-            result = _dispatch(runtime, receive(client), approve)
+            result = _dispatch(runtime, receive(client))
             packet = encode(dict(header, result=result))
         except (UnicodeError, json.JSONDecodeError, TypeError, KeyError, OverflowError, RecursionError):
             packet = encode(dict(header, error='Invalid request. Check operation, inputs and required fields.'))
@@ -217,7 +195,7 @@ def _schedule(runtime):
             runtime.stop.wait(15)
 
 
-def serve(runtime, *, approve=None, ui=False, ready=None, services=None):
+def serve(runtime, *, ui=False, ready=None, services=None):
     threads = []
     slots = threading.BoundedSemaphore(24)
 
@@ -236,7 +214,7 @@ def serve(runtime, *, approve=None, ui=False, ready=None, services=None):
 
     def process(client):
         try:
-            _serve_one(runtime, client, approve)
+            _serve_one(runtime, client)
         finally:
             slots.release()
 

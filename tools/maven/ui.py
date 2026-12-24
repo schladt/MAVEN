@@ -370,8 +370,7 @@ def _compute_approval_preview(args: dict[str, Any]) -> dict[str, Any]:
         "owner_proof": False,
         "authority": "local-ui-client",
         "approved": False,
-        "requires_independent_presence": True,
-        "note": "Preview bound to exact target and revision; independent owner confirmation is required for protected effects.",
+        "note": "Preview bound to exact target and revision; use the local owner CLI for protected effects.",
     }
 
 
@@ -1460,7 +1459,7 @@ class _UIHub:
         current_epoch = await asyncio.to_thread(self._read_policy_epoch)
         self._sync_policy_epoch(current_epoch)
 
-        # Never allow applying undo over the UI wire; only preview is permitted without owner console review.
+        # The UI previews undo. Only the local operator may apply it.
         if op == "activity.undo" and "preview" in args:
             await session.send_json({
                 "type": "res",
@@ -1468,7 +1467,7 @@ class _UIHub:
                 "ok": False,
                 "error": {
                     "code": "owner_review_required",
-                    "message": "Applying activity.undo requires independent owner console review; UI supports preview only",
+                    "message": "Apply activity.undo with the local owner CLI; UI supports preview only",
                 },
             })
             return

@@ -89,16 +89,7 @@ FORBIDDEN_PAYLOAD_KEYS = frozenset({
     "session_cookie", "paid_fallback",
 })
 
-ALLOWED_APPROVAL_CHANNELS = frozenset({
-    "owner_direct",
-    "owner_os_presence",
-    "owner_provider_presence",
-})
-
-HIGH_ASSURANCE_CHANNELS = frozenset({
-    "owner_os_presence",
-    "owner_provider_presence",
-})
+ALLOWED_APPROVAL_CHANNELS = frozenset({"owner_direct"})
 
 FORBIDDEN_APPROVAL_CHANNELS = frozenset({
     "agent", "agent_message", "terminal_focus", "replayed_grant",
@@ -479,7 +470,6 @@ def _handle_grant_create(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     expires_at = _optional_str(args.get("expires_at"), "expires_at")
     if expires_at is not None:
         expires_at = _parse_iso(expires_at, "expires_at").isoformat().replace("+00:00", "Z")
-    requires_presence = _require_bool(args.get("requires_owner_presence", False), "requires_owner_presence")
     workflow_id = _optional_str(args.get("workflow_id"), "workflow_id")
     current_gen, _ = _get_generation_record(store)
     generation = _require_int(args.get("recovery_generation", current_gen), "recovery_generation", minimum=1)
@@ -499,7 +489,6 @@ def _handle_grant_create(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         "max_uses": max_uses,
         "cost_limit": cost_limit,
         "expires_at": expires_at,
-        "requires_owner_presence": requires_presence,
         "workflow_id": workflow_id,
         "recovery_generation": generation,
         "actor_channel": actor_channel,
@@ -696,7 +685,6 @@ def _preview_object(
     workflow_id: str | None,
     step_id: str | None,
     recovery_generation: int,
-    requires_owner_presence: bool,
     preview_summary: str,
 ) -> dict[str, Any]:
     # Note: workflow_revision is intentionally excluded from the duplicate key,
@@ -715,7 +703,6 @@ def _preview_object(
         "workflow_id": workflow_id,
         "step_id": step_id,
         "recovery_generation": recovery_generation,
-        "requires_owner_presence": requires_owner_presence,
         "preview_summary": preview_summary,
     }
 
@@ -802,9 +789,6 @@ def _handle_effect_propose(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     step_id = _optional_str(args.get("step_id"), "step_id")
     assigned_peer = _optional_str(args.get("assigned_peer"), "assigned_peer")
     grant_id = _optional_str(args.get("grant_id"), "grant_id")
-    requires_presence = _require_bool(args.get("requires_owner_presence", False), "requires_owner_presence")
-    if requires_presence:
-        requires_approval = True
     preview_summary = _require_nonempty_str(
         args.get("preview_summary", f"{action_type} on {target}"),
         "preview_summary",
@@ -844,7 +828,6 @@ def _handle_effect_propose(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         workflow_id=workflow_id,
         step_id=step_id,
         recovery_generation=recovery_generation,
-        requires_owner_presence=requires_presence,
         preview_summary=preview_summary,
     )
     preview_digest = _compute_preview_digest(preview_obj)
@@ -986,7 +969,6 @@ def _handle_effect_approve(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     actor_channel = _require_nonempty_str(args.get("actor_channel"), "actor_channel")
     grant_id = _optional_str(args.get("grant_id"), "grant_id")
     occurrence_id = _optional_str(args.get("occurrence_id"), "occurrence_id")
-    presence_proof = _optional_str(args.get("presence_proof"), "presence_proof")
     now = _now_iso(args.get("now"))
     req_id = _optional_str(args.get("request_id"), "request_id")
 
@@ -1025,17 +1007,8 @@ def _handle_effect_approve(store: Any, args: dict[str, Any]) -> dict[str, Any]:
                 f"approval rejected: grant_id {grant_id!r} does not match bound grant {data['grant_id']!r}"
             )
 
-        requires_presence = bool(data.get("requires_owner_presence"))
         if effective_grant_id is not None:
-            grant_rec = _validate_grant_for_effect(store, project_id, effective_grant_id, data, now=now)
-            if grant_rec["data"].get("requires_owner_presence"):
-                requires_presence = True
-
-        if requires_presence:
-            if actor_channel not in HIGH_ASSURANCE_CHANNELS or not presence_proof:
-                raise ValueError(
-                    "high-assurance approval requires independent owner presence channel and presence_proof; preview retained without execution"
-                )
+            _validate_grant_for_effect(store, project_id, effective_grant_id, data, now=now)
 
         existing_approval = data.get("approval")
         if existing_approval is not None:
@@ -1058,7 +1031,6 @@ def _handle_effect_approve(store: Any, args: dict[str, Any]) -> dict[str, Any]:
             "grant_id": effective_grant_id,
             "occurrence_id": occurrence_id,
             "actor_channel": actor_channel,
-            "presence_verified": bool(requires_presence and presence_proof),
             "approved_at": now,
             "approved_on_device": store.device_id,
         }
@@ -1291,8 +1263,6 @@ def _handle_effect_submit(store: Any, args: dict[str, Any]) -> dict[str, Any]:
             approver_dev = approval.get("approved_on_device")
             if not isinstance(approver_dev, str) or not approver_dev or store.revoked(approver_dev):
                 raise ValueError(f"approval authority revoked: device {approver_dev!r} is revoked")
-            if data.get("requires_owner_presence") and not approval.get("presence_verified"):
-                raise ValueError("high-assurance effect missing verified owner presence")
 
         # 7. Scoped grant re-check & single reservation per (grant_id, operation_id)
         grant_id = data.get("grant_id")
@@ -1710,7 +1680,6 @@ def _validate_steps_dag(raw_steps: Any) -> tuple[list[dict[str, Any]], list[list
         if not isinstance(required_caps, list) or not all(isinstance(c, str) and c.strip() for c in required_caps):
             raise ValueError(f"steps[{idx}].required_capabilities must be a list of strings")
         max_retries = _require_int(s.get("max_retries", 2 if idempotency == "repeatable_read" else 0), f"steps[{idx}].max_retries", minimum=0)
-        requires_presence = _require_bool(s.get("requires_owner_presence", False), f"steps[{idx}].requires_owner_presence")
 
         norm = {
             "step_id": step_id,
@@ -1730,8 +1699,7 @@ def _validate_steps_dag(raw_steps: Any) -> tuple[list[dict[str, Any]], list[list
             "fallback_peers": list(dict.fromkeys(fallback_peers)),
             "required_capabilities": sorted(set(required_caps)),
             "max_retries": max_retries,
-            "requires_approval": requires_approval or requires_presence,
-            "requires_owner_presence": requires_presence,
+            "requires_approval": requires_approval,
             "external": bool(action_meta["external"]),
         }
         steps.append(norm)
@@ -2001,7 +1969,7 @@ def _workflow_permission_digest(steps: list[dict[str, Any]]) -> str:
             "required_capabilities": s["required_capabilities"],
             "external": s["external"],
             "requires_ai": s["requires_ai"],
-            "requires_owner_presence": s["requires_owner_presence"],
+            "requires_approval": s["requires_approval"],
         }
         for s in steps
     ]
@@ -3394,7 +3362,6 @@ def _handle_job_run_step_start(store: Any, args: dict[str, Any]) -> dict[str, An
                 "recovery_generation": current_gen,
                 "grant_id": wf.get("grant_id"),
                 "requires_approval": step_def["requires_approval"],
-                "requires_owner_presence": step_def["requires_owner_presence"],
                 "now": now,
                 "request_id": f"{occurrence_id}:{step_id}:propose",
             })

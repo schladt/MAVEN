@@ -33,9 +33,7 @@ def call(store, op, **args):
 
 
 def advance(store, stage, **args):
-    request = dict(stage=stage, **args)
-    review = call(store, 'activation.preview', **request)
-    return call(store, 'activation.advance', **request, preview=review['preview'])
+    return call(store, 'activation.advance', stage=stage, **args)
 
 
 def exchange(a, b):
@@ -104,10 +102,8 @@ class ActivationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             call(a, 'activation.preview', stage='local', owner_confirmed=True, backup_verified=True)
         a.db.execute('ALTER TABLE absent RENAME TO hm_authority')
-        review = call(a, 'activation.preview', stage='local')
-        a.db.execute('UPDATE hm_authority SET decision=?', ('c' * 64,))
-        with self.assertRaises(ValueError):
-            call(a, 'activation.advance', stage='local', preview=review['preview'])
+        call(a, 'activation.preview', stage='local')
+        self.assertEqual(call(a, 'activation.status')['stage'], 'verified')
         advance(a, 'local')
         for field, value in (('decision', 'bad'), ('decision', 'd' * 64), ('manifest', '0' * 64),
                              ('device_id', self.b.device_id), ('peer_id', a.device_id)):
@@ -127,15 +123,14 @@ class ActivationTest(unittest.TestCase):
         for s, target in ((a, 'pairing'), (b, 'local'), (a, 'network'), (b, 'converged'), (a, 'provider')):
             with self.subTest(stage=target), self.assertRaises(ValueError):
                 advance(s, target)
-        preview = call(a, 'activation.preview', stage='local')['preview']
         for extra in ({'backup_verified': True}, {'decision': 'b' * 64}, {'owner': True}, {'peer_id': b.device_id}):
             with self.assertRaises(ValueError):
-                call(a, 'activation.advance', stage='local', preview=preview, **extra)
+                advance(a, 'local', **extra)
         with self.assertRaises(ValueError):
             call(a, 'activation.advance', stage='local', preview=True)
-        call(a, 'activation.advance', stage='local', preview=preview)
+        advance(a, 'local')
         with self.assertRaises(ValueError):
-            call(a, 'activation.advance', stage='local', preview=preview)
+            advance(a, 'local')
         activation.guard(a, 'task.save', {})
         self.assertFalse(activation.held(a, None))
         self.assertTrue(activation.held(a, 'network'))
@@ -194,7 +189,7 @@ class ActivationTest(unittest.TestCase):
         peer_identity.revoke(b, a.device_id)
         self.locked(b)
 
-    def test_single_source_requires_fresh_proof_and_an_exact_recomputed_preview(self):
+    def test_single_source_requires_fresh_proof_and_current_agreement(self):
         self.pair()
         a, b = self.a, self.b
         with self.assertRaises(ValueError):
@@ -208,12 +203,11 @@ class ActivationTest(unittest.TestCase):
                         {'sources': ['*']}, {'sources': ['mail'], 'calendars': []}, {'sources': ['mail'], 'force': True}):
             with self.subTest(args=invalid), self.assertRaises(ValueError):
                 advance(a, 'provider', **invalid)
-        review = call(a, 'activation.preview', stage='provider', sources=['mail'])
-        with self.assertRaises(ValueError):
-            call(a, 'activation.advance', stage='provider', calendars=['mail'], preview=review['preview'])
+        call(a, 'activation.preview', stage='provider', sources=['mail'])
+        self.deny(a, 'collect.run', sources=['mail'])
         a.put('p', 'task', 'later', {'title': 'Pending'}, expected=None, request_id='pending')
         with self.assertRaises(ValueError):
-            call(a, 'activation.advance', stage='provider', sources=['mail'], preview=review['preview'])
+            advance(a, 'provider', sources=['mail'])
         exchange(a, b)
         advance(a, 'provider', sources=['mail'])
         activation.guard(a, 'collect.run', {'sources': ['mail']})
@@ -261,19 +255,19 @@ class ActivationTest(unittest.TestCase):
             call(a, 'activation.preview', stage='active')
         review = call(a, 'activation.preview', stage='provider', sources=['same'])
         versions['sources', 'same'] += 1
-        with self.assertRaisesRegex(ValueError, 'Stale'):
-            call(a, 'activation.advance', stage='provider', sources=['same'], preview=review['preview'])
         advance(a, 'provider', sources=['same'])
+        current = call(a, 'activation.status')['providers']['sources']['same']
+        self.assertNotEqual(current, review['binding_pin'])
         activation.guard(a, 'collect.run', selection)
         with self.assertRaisesRegex(ValueError, 'fresh'):
             call(a, 'activation.preview', stage='active')
         exchange(a, b)
-        review = call(a, 'activation.preview', stage='active')
+        call(a, 'activation.preview', stage='active')
         versions['calendars', 'same'] += 1
         with self.assertRaisesRegex(ValueError, 'binding'):
-            call(a, 'activation.advance', stage='active', preview=review['preview'], owner_confirmed=True)
+            advance(a, 'active')
         versions['calendars', 'same'] -= 1
-        call(a, 'activation.advance', stage='active', preview=review['preview'], owner_confirmed=True)
+        advance(a, 'active')
         activation.guard(a, 'collect.run', selection)
         versions['sources', 'same'] += 1
         self.deny(a, 'collect.run', **selection)
@@ -284,7 +278,7 @@ class ActivationTest(unittest.TestCase):
         self.deny(a, 'vault.connector_invoke')
         self.deny(self.open('primary'), 'collect.run', calendars=['same'])
 
-    def test_active_requires_direct_agreement_owner_and_surviving_authority(self):
+    def test_active_requires_direct_agreement_and_surviving_authority(self):
         self.pair()
         a, b = self.a, self.b
         with self.assertRaises(ValueError):
@@ -297,18 +291,17 @@ class ActivationTest(unittest.TestCase):
             call(b, 'activation.preview', stage='active')
         exchange(a, b)
         for node in (a, b):
-            review = call(node, 'activation.preview', stage='active')
-            args = dict(stage='active', preview=review['preview'])
-            for extra in ({}, {'owner_confirmed': False}, {'owner_confirmed': 1}, {'owner_confirmed': True, 'force': True}):
+            args = dict(stage='active')
+            for extra in ({'owner_confirmed': True}, {'force': True}):
                 with self.assertRaises(ValueError):
                     call(node, 'activation.advance', **args, **extra)
             with patch.object(activation, 'datetime', wraps=datetime) as clock:
                 clock.now.return_value = datetime.now(timezone.utc) + timedelta(minutes=6)
                 with self.assertRaisesRegex(ValueError, 'fresh'):
-                    call(node, 'activation.advance', **args, owner_confirmed=True)
+                    advance(node, 'active')
             self.assertTrue(recovery.held(node, capability='jobs'))
             self.deny(node, 'job.run_now')
-            call(node, 'activation.advance', **args, owner_confirmed=True)
+            advance(node, 'active')
             node = self.open(node.root.name)
             self.assertEqual(call(node, 'activation.status')['stage'], 'active')
             for capability in (None, 'network', 'jobs'):
@@ -325,7 +318,7 @@ class ActivationTest(unittest.TestCase):
             self.assertTrue(activation.managed(node))
             self.assertTrue(recovery.held(node, capability='jobs'))
             self.locked(node)
-            self.deny(node, 'activation.advance', **args, owner_confirmed=True)
+            self.deny(node, 'activation.advance', **args)
             self.deny(node, 'job.run_now')
             self.assertEqual(call(node, 'activation.status')['stage'], 'held')
             self.assertEqual(call(node, 'activation.stop')['stage'], 'stopped')

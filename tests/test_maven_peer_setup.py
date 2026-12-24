@@ -1,9 +1,8 @@
-"""Offline review and CAS tests. No challenge callbacks, terminal input or OS keychain."""
+"""Offline signed route configuration and conflict tests."""
 from contextlib import closing, contextmanager, redirect_stderr
 import io
 import os
 from pathlib import Path
-import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -13,7 +12,7 @@ from uuid import uuid4
 from tests.maven_keys import MemoryKeys
 from tests.test_maven_peer_transport import _pair
 from tools.maven import peer_hc, peer_herdr, peer_identity, peer_setup, peer_routes
-from tools.maven.peer_revision import canonical, digest
+from tools.maven.peer_revision import canonical
 from tools.maven.store import Store
 
 
@@ -43,8 +42,6 @@ class PeerSetup(unittest.TestCase):
         return peer_setup._route(self.local, self.local.device_id, {**self.args, **changes}, replace)
 
     def fixture(self, db, review):
-        # Simulate the already enrolled route or concurrent setup on a second
-        # connection, without exercising or impersonating any owner prompt.
         config = str(uuid4())
         signature = peer_identity.sign(self.local, peer_herdr._approval(review, config))
         db.execute('INSERT OR REPLACE INTO hm_herdr(peer,configuration,review,signature,receiver) VALUES(?,?,?,?,?)',
@@ -61,22 +58,27 @@ class PeerSetup(unittest.TestCase):
         for flag in ('--approved', '--code', '--preview', '--program', '--token', '--replace'):
             with self.subTest(flag), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parser.parse_args([*argv, flag, 'yes'])
-        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'foreground'):
-            peer_setup._run(options)
-        self.assertIsNone(self.local.db.execute('SELECT 1 FROM hm_herdr').fetchone())
+        with patch.object(peer_setup, 'Store', lambda root: Store(root, key_store=self.keys)):
+            first = peer_setup._run(options)
+            again = peer_setup._run(options)
+        self.assertEqual(first['state'], 'configured')
+        self.assertEqual(again, dict(state='already_configured', configuration=first['configuration']))
+        review, config = peer_herdr._authorized(self.local, self.peer.device_id, False)
+        self.assertEqual(config, first['configuration'])
+        self.assertEqual(review['remote_core'], self.args['remote_core'])
 
     def test_preview_pins_both_enrolled_endpoints_without_keys_or_writes(self):
         before = self.local.db.total_changes
-        preview, existing = self.proposed()
+        review, prior, existing = self.proposed()
         self.assertIsNone(existing)
+        self.assertIsNone(prior)
         self.assertEqual(self.local.db.total_changes, before)
-        self.assertEqual(preview['preview'], digest(preview['review']))
         for key, value in self.args.items():
-            self.assertEqual(preview['review'][key], value)
+            self.assertEqual(review[key], value)
         for name, store in [('local', self.local), ('remote', self.peer)]:
-            self.assertEqual(preview['review'][name + '_pin'], peer_identity.identity(store)['fingerprint'])
-        self.assertEqual(preview['review']['device_id'], self.local.device_id)
-        self.assertNotIn('certificate', preview['review'])
+            self.assertEqual(review[name + '_pin'], peer_identity.identity(store)['fingerprint'])
+        self.assertEqual(review['device_id'], self.local.device_id)
+        self.assertNotIn('certificate', review)
         with self.assertRaises(ValueError):
             self.proposed(remote_core='c' * 32)
         with self.assertRaises(ValueError):
@@ -102,22 +104,22 @@ class PeerSetup(unittest.TestCase):
             self.proposed()
 
     def test_physical_pin_and_new_release_share_one_installed_route(self):
-        proposed, _ = self.proposed()
-        old = dict(proposed['review'], remote_python='/opt/releases/v1/venv/bin/python')
+        proposed, _, _ = self.proposed()
+        old = dict(proposed, remote_python='/opt/releases/v1/venv/bin/python')
         config = self.fixture(self.local.db, old)
         before = self.local.db.total_changes
-        self.assertEqual(self.proposed(), (proposed, config))
-        self.assertEqual(self.proposed(remote_python='/opt/releases/v2/venv/bin/python'), (proposed, config))
+        self.assertEqual(self.proposed()[2], config)
+        self.assertEqual(self.proposed(remote_python='/opt/releases/v2/venv/bin/python')[2], config)
         self.assertEqual(self.local.db.total_changes, before)
         with self.assertRaisesRegex(ValueError, 'Route already installed'):
             self.proposed(remote_python='/other/releases/v1/venv/bin/python')
 
-    def test_rerun_preserves_receipts_and_only_explicit_rotation_is_reviewable(self):
-        proposed, _ = self.proposed()
-        config = self.fixture(self.local.db, proposed['review'])
+    def test_rerun_preserves_receipts_and_only_explicit_rotation_is_allowed(self):
+        proposed, _, _ = self.proposed()
+        config = self.fixture(self.local.db, proposed)
         self.local.db.execute('UPDATE hm_herdr SET verified=300,watermark=70')
         before = self.local.db.total_changes
-        self.assertEqual(self.proposed(), (proposed, config))
+        self.assertEqual(self.proposed()[2], config)
         self.assertEqual(self.local.db.total_changes, before)
         new = '/other/current/venv/bin/python'
         for replace in (None, str(uuid4())):
@@ -126,33 +128,27 @@ class PeerSetup(unittest.TestCase):
         for changes in (dict(interval=120), dict(remote_root='/different')):
             with self.assertRaisesRegex(ValueError, 'Only the installed'):
                 self.proposed(config, remote_python=new, **changes)
-        rotation, pending = self.proposed(config, remote_python=new)
+        rotation, prior, pending = self.proposed(config, remote_python=new)
         self.assertIsNone(pending)
-        self.assertEqual(rotation['replaces']['review'], proposed['review'])
-        self.assertNotEqual(rotation['preview'], proposed['preview'])
-        peer_setup._guard(self.local, self.peer.device_id, rotation)
         self.local.db.execute('UPDATE hm_herdr SET watermark=71')
-        installed = self.fixture(self.local.db, rotation['review'])
-        self.assertEqual(self.proposed(remote_python=new)[1], installed)
+        installed = peer_herdr._configure(self.local, rotation, prior, sole_peer=True)
+        self.assertEqual(self.proposed(remote_python=new)[2], installed['configuration'])
 
     def test_compare_at_insert_rejects_intervening_create_or_rotation(self):
         other = self.open('local')
-        proposed, _ = self.proposed()
-        peer_setup._guard(self.local, self.peer.device_id, proposed)
-        old = self.fixture(other.db, proposed['review'])
-        with self.assertRaisesRegex(sqlite3.IntegrityError, 'Stale route'):
-            self.fixture(self.local.db, proposed['review'])
-        self.local = self.open('local')
-        rotation, _ = self.proposed(old, remote_python='/other/current/venv/bin/python')
-        peer_setup._guard(self.local, self.peer.device_id, rotation)
-        newer = self.fixture(other.db, proposed['review'])
-        with self.assertRaisesRegex(sqlite3.IntegrityError, 'Stale route'):
-            self.fixture(self.local.db, rotation['review'])
-        self.assertEqual(self.proposed()[1], newer)
+        proposed, prior, _ = self.proposed()
+        old = self.fixture(other.db, proposed)
+        with self.assertRaisesRegex(ValueError, 'Route changed'):
+            peer_herdr._configure(self.local, proposed, prior, sole_peer=True)
+        rotation, prior, _ = self.proposed(old, remote_python='/other/current/venv/bin/python')
+        newer = self.fixture(other.db, proposed)
+        with self.assertRaisesRegex(ValueError, 'Route changed'):
+            peer_herdr._configure(self.local, rotation, prior, sole_peer=True)
+        self.assertEqual(self.proposed()[2], newer)
 
     def test_modified_signed_evidence_not_treated_as_idempotent(self):
-        proposed, _ = self.proposed()
-        self.fixture(self.local.db, proposed['review'])
+        proposed, _, _ = self.proposed()
+        self.fixture(self.local.db, proposed)
         self.local.db.execute("UPDATE hm_herdr SET signature='untrusted'")
         with self.assertRaises(ValueError):
             self.proposed()

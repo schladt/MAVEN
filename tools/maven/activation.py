@@ -12,7 +12,7 @@ from . import peer_identity, peer_stream, portfolio
 from .peer_revision import canonical, digest, identifier, revision_id
 
 
-_CONSOLE = {'activation.status', 'activation.preview', 'activation.advance', 'activation.stop'}
+_OPERATIONS = {'activation.status', 'activation.preview', 'activation.advance', 'activation.stop'}
 _NETWORK = {'network', 'converged', 'provider', 'active'}
 _PAIR = {'peer.identity', 'peer.preview', 'peer.admit'}
 _DIRECT = {'peer.configure', 'peer.sync', 'peer.listen', 'peer.disable', 'peer.object.pull', 'peer.object.serve',
@@ -111,13 +111,9 @@ def _binding(store, kind, value):
 
 
 def _providers(state):
-    providers = state.get('providers')
-    if providers is None:
-        # Older receipts approved only the last selector, not its predecessors.
-        providers = {'sources': {}, 'calendars': {}}
-        if state['stage'] == 'provider':
-            kind, value = _single(state['source'])
-            providers[kind][value] = state.get('binding_pin')
+    if state['stage'] not in ('provider', 'active'):
+        return {'sources': {}, 'calendars': {}}
+    providers = state['providers']
     _require(isinstance(providers, dict) and providers.keys() == {'sources', 'calendars'})
     for kind, pins in providers.items():
         _require(isinstance(pins, dict))
@@ -141,7 +137,7 @@ def _pins(store, peer):
              'Enroll only the reviewed counterpart and verify both identity fingerprints.')
     local = store.db.execute('SELECT certificate FROM hm_identities WHERE device_id=? AND NOT revoked',
                              (store.device_id,)).fetchone()
-    _require(local, 'Prime the local identity at the owner console.')
+    _require(local, 'Initialize the local identity first.')
     return {'local': peer_identity._public(store.device_id, local[0])['fingerprint'], 'remote': rows[0]['fingerprint']}
 
 
@@ -197,7 +193,7 @@ def guard(store, op, args):
     except (KeyError, TypeError, sqlite3.Error):
         raise ValueError('Unreadable activation state. Keep the candidate stopped.') from None
     if op in ('activation.preview', 'activation.advance'):
-        return  # handle rechecks the evidence inside the review transaction.
+        return  # handle rechecks the evidence inside the stage transaction.
     stage, peer = state['stage'], candidate['peer_id']
     _require(isinstance(args, dict) and stage != 'verified', 'Review the first activation stage on this device.')
     if op in _PAIR and stage in ('local', 'pairing'):
@@ -229,7 +225,7 @@ def guard(store, op, args):
     if stage == 'active' and op not in ('peer.admit', 'calendar_adapter.collect', 'vault.connector_invoke'):
         # Runtime still applies channel restrictions, grants and effect approvals.
         return
-    raise ValueError('Operation not enabled at this activation stage. Review the exact scope at the owner console.')
+    raise ValueError('Operation not enabled at this activation stage. Check activation.status.')
 
 
 def _convergence(store, peer, since):
@@ -283,8 +279,8 @@ def _save(store, state):
 
 
 def handle(store, op, args):
-    """Owner console only. A preview is a compare-and-swap pin, not authority."""
-    _require(op in _CONSOLE and isinstance(args, dict), 'Choose a supported owner activation command.')
+    """Evaluate the requested stage against current evidence in one transaction."""
+    _require(op in _OPERATIONS and isinstance(args, dict), 'Choose a supported activation command.')
     write = op in ('activation.advance', 'activation.stop')
     try:
         with store.transaction(write=write):
@@ -305,14 +301,9 @@ def handle(store, op, args):
                 except ValueError as exc:
                     return {'stage': 'held', 'reason': str(exc)}
                 return dict(candidate, stage=state['stage'], source=state.get('source'), providers=_providers(state), receipt=receipt)
+            review = _review(store, args)
             if op == 'activation.preview':
-                review = _review(store, args)
-                return dict(review, preview=digest(review))
-            request = {k: v for k, v in args.items() if k != 'preview'}
-            if request.get('stage') == 'active':
-                _require(request.pop('owner_confirmed', None) is True, 'Confirm final activation at the owner console.')
-            review = _review(store, request)
-            _require(args.get('preview') == digest(review), 'Stale activation review. Preview the exact stage again.')
+                return review
             state = dict(review, advanced_at=datetime.now(timezone.utc).isoformat())
             _save(store, state)
             return {'stage': state['stage'], 'receipt': digest(state), 'source': state.get('source')}

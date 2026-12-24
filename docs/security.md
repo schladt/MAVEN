@@ -2,6 +2,10 @@
 
 ## Trust boundaries
 
+In 0.2.0 the local OS account controls its private profile and operator socket. Processes running as that user are not isolated from one another. Keep untrusted programs out of the account. Project MCP tools do not expose the general operator interface. Sensitive input is collected locally, never as a service argument. Backup encryption protects contents; archive hashes check integrity, not who approved a schedule.
+
+## Legacy cloud trust boundaries
+
 The owner selects the cloud account, region, endpoint, named AWS profiles and project.
 Runtime access is separate from enrollment/deployment administration. Missing or wrong
 identity blocks access; MAVEN does not fall back to a default/root profile, log in

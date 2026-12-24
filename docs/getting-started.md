@@ -1,5 +1,9 @@
 # Getting started
 
+For **0.2.0**, follow the [local release instructions](../README.md#local-release-020). Start one service per profile, check `maven --root ABS status`, then [bind the workspace](workflow.md#choose-the-project). No cloud stack is required.
+
+## Legacy cloud installation
+
 Install/connect the selected instance, then enable the intended folder. The installer creates the private installation home; it never automatically registers its source checkout. See the [prerequisites](../README.md#before-you-start). Once a folder is enabled, reading its brief and saving local work do not require AWS to be online.
 
 ## Guided first-time setup

@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+import getpass
 import json
 import os
 from pathlib import Path
 import signal
 import sqlite3
 import sys
+import warnings
 
-from .portfolio import digest
 from .runtime import Runtime, adapters
-from .service import LIMIT, console_fields, request, serve
+from .service import LIMIT, private_fields, request, serve
+from .store import Store
 
 
 def emit(value):
@@ -28,78 +31,32 @@ def _body():
     return body
 
 
-def _presence(request_hash):
-    """Use a fresh OS-authenticated challenge; a typed reply is never OS presence."""
-    import threading
-    if sys.platform != 'darwin':
-        return False
+def _call(root, op, args, instance):
+    fields = private_fields(op, args)
+    if not fields:
+        return request(root, op, args, instance=instance)
+    if args.keys() & {'value', 'value_b64', 'plaintext', 'service_account_token',
+                      'recovery_passphrase', 'control_key', 'supplement_key', *fields}:
+        raise ValueError('Omit secret material from JSON. Enter it at the hidden prompt.')
+    # Keep private input in this process; never serialize it onto the service socket.
+    live = request(root, 'system.status', {}, instance=instance)
+    runtime = Runtime(root)
+    if runtime.device != live['device_id']:
+        raise ValueError('Device changed. Check the selected profile.')
     try:
-        from LocalAuthentication import LAContext, LAPolicyDeviceOwnerAuthentication
-    except ImportError:
-        return False
-    settled = threading.Event()
-    accepted = False
-
-    def completed(success, error):
-        nonlocal accepted
-        accepted = bool(success) and error is None
-        settled.set()
-
-    context = LAContext.alloc().init()
-    try:
-        context.evaluatePolicy_localizedReason_reply_(
-            LAPolicyDeviceOwnerAuthentication, 'Approve MAVEN operation ' + request_hash, completed)
-        return settled.wait(60) and accepted
-    finally:
-        context.invalidate()
-
-
-def _reviewer():
-    # This is the independent service operator console, never stdin of an agent or a mod.
-    import getpass
-    import threading
-    import select
-    import termios
-    import secrets
-    import time
-    if not sys.stdin.isatty() or not sys.stderr.isatty() or os.tcgetpgrp(0) != os.getpgrp():
-        raise ValueError('Open the review console in a dedicated foreground terminal.')
-    lock = threading.Lock()
-
-    def review(op, args, preview):
-        if not lock.acquire(blocking=False):
-            return False
-        try:
-            if not isinstance(op, str) or not isinstance(args, dict) or os.tcgetpgrp(0) != os.getpgrp():
-                return False
-            details = {'op': op, 'args': args, 'current_preview': preview}
-            body = json.dumps(details, ensure_ascii=True, sort_keys=True, indent=2)
-            if len(body) > 256 * 1024:
-                raise ValueError('This review is too large to display in full. Select a smaller group.')
-            challenge = secrets.token_hex(4)
-            termios.tcflush(0, termios.TCIFLUSH)
-            end = time.monotonic() + 60
-            request_hash = digest(details)
-            print(f'\nLocal request (untrusted data)\n{body}\nSHA256 {request_hash}\n'
-                  f'For this exact request only, type {challenge} in 60s or Enter to decline.',
-                  file=sys.stderr, flush=True)
-            if (not select.select([sys.stdin], [], [], 60)[0] or sys.stdin.readline().strip() != challenge
-                    or time.monotonic() >= end or os.tcgetpgrp(0) != os.getpgrp()):
-                return False
-            if op == 'effect.approve' and (preview.get('requires_owner_presence')
-                                           or preview.get('grant', {}).get('requires_owner_presence')):
-                if not _presence(request_hash):
-                    return False
-                return 'owner_os_presence'
-            for field in console_fields(op, args):
-                value = getpass.getpass(f'Private {field} for {op} (blank cancels): ')
-                if not value or os.tcgetpgrp(0) != os.getpgrp():
-                    return False
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', getpass.GetPassWarning)
+            for field in fields:
+                value = getpass.getpass(f'Private {field} (blank cancels): ')
+                if not value:
+                    raise EOFError
                 args[field] = value
-            return True
-        finally:
-            lock.release()
-    return review
+    except (getpass.GetPassWarning, EOFError, KeyboardInterrupt):
+        raise ValueError('Private entry cancelled or unavailable. No input saved.') from None
+    try:
+        return runtime.dispatch(op, args, channel='owner')
+    except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, TypeError):
+        raise ValueError('Private operation failed. Check the profile, input and local receipt before retrying.') from None
 
 
 def _stage(root, project, destination, executable):
@@ -171,11 +128,11 @@ def main(argv=None):
     daemon = commands.add_parser('serve', help='Open one service, never enroll peers implicitly')
     daemon.add_argument('--extension', action='append', default=[])
     daemon.add_argument('--ui', action='store_true', help='Enable the local native adapter')
-    daemon.add_argument('--review-console', action='store_true', help='Review protected requests in this dedicated operator terminal')
+    nexus = commands.add_parser('nexus', help='Select this device’s Nexus from its bound workspace')
+    nexus.add_argument('project', metavar='UUID')
     call = commands.add_parser('call', help='Send a JSON argument object on stdin')
     call.add_argument('op')
     call.add_argument('--instance', help='Fail if the service restarted')
-    call.add_argument('--request-review', action='store_true', help='Request separate review, not an approval flag')
     ticket = commands.add_parser('ui-ticket', help='Get a short-lived native attach ticket')
     ticket.add_argument('--scope', choices=('ui.read', 'ui.read_write', 'ui.companion'), default='ui.read_write')
     ticket.add_argument('--project')
@@ -200,11 +157,14 @@ def main(argv=None):
         root = options.root.expanduser().absolute()
         if options.command == 'serve':
             os.umask(0o077)
-            review = _reviewer() if options.review_console else None
             runtime = Runtime(root, adapters(options.extension))
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, lambda *_: runtime.stop.set())
-            serve(runtime, approve=review, ui=options.ui, ready=emit)
+            serve(runtime, ui=options.ui, ready=emit)
+        elif options.command == 'nexus':
+            from .nexus_scope import configure
+            with closing(Store(root)) as store:
+                emit(configure(store, options.project))
         elif options.command == 'herdr':
             from . import herdr_install as overlay
             action = options.action
@@ -227,8 +187,7 @@ def main(argv=None):
         elif options.command == 'stage':
             emit(_stage(root, options.project, options.destination, options.helper))
         elif options.command == 'call':
-            emit(request(root, options.op, _body(), instance=options.instance,
-                         timeout=720 if options.request_review else 35, review=options.request_review))
+            emit(_call(root, options.op, _body(), options.instance))
         elif options.command == 'mcp':
             from .agent import server
             server(root, options.project).run(transport='stdio')

@@ -5,7 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from tests.maven_keys import MemoryKeys
-from tests.test_maven_activation import advance, call, candidate, exchange
+from tests.test_maven_activation import advance, candidate, exchange
 from tests.test_maven_nexus_scope import seed_nexus
 from tests.test_maven_peer_transport import _pair
 from tools.maven.store import Store
@@ -25,6 +25,5 @@ def activate_nexus(root, workspace):
         for node in (primary, replica):
             advance(node, 'network')
         exchange(primary, replica)
-        review = call(primary, 'activation.preview', stage='active')
-        call(primary, 'activation.advance', stage='active', preview=review['preview'], owner_confirmed=True)
+        advance(primary, 'active')
     return project, binding

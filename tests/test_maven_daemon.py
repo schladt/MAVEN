@@ -354,7 +354,6 @@ class LaunchdLifecycleTests(DaemonTestBase):
             installed["argv"],
             [str(self.exe), "--root", str(self.profile), "serve", "--extension", "nexus", "--ui"],
         )
-        self.assertNotIn("--review-console", installed["argv"])
         self.assertTrue(installed["live"]["verified"])
         self.assertEqual(installed["live"]["device_id"], self.device_id)
         self.assertTrue(installed["environment"]["hc_discoverable"])
@@ -398,7 +397,6 @@ class LaunchdLifecycleTests(DaemonTestBase):
         self.assertTrue(st["socket"]["device_verified"])
         self.assertTrue(st["socket"]["ui_verified"])
         self.assertTrue(st["launcher"]["valid"])
-        self.assertFalse(st["launcher"]["drifted"])
         self.assertEqual(st["issues"], [])
 
         # Idempotent start when already running
@@ -419,7 +417,6 @@ class LaunchdLifecycleTests(DaemonTestBase):
             self.profile, self.exe_v2, runner=runner, platform_name="darwin", home=self.home, user="testuser"
         )
         self.assertEqual(updated["executable"], str(self.exe_v2))
-        self.assertNotEqual(updated["launcher_sha256"], installed["launcher_sha256"])
         self.assertNotEqual(updated["live"]["instance"], second_instance)
 
         # Stop releases lock & socket
@@ -489,7 +486,10 @@ class SystemdUserLifecycleTests(DaemonTestBase):
         self.assertIn('Environment="XDG_RUNTIME_DIR=/run/user/1000"', unit_text)
         self.assertIn('Environment="MAVEN_DAEMON_MANAGED=1"', unit_text)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", unit_text)
-        self.assertNotIn("--review-console", unit_text)
+
+        # Existing managed headers can carry additional metadata.
+        tag = daemon.MANAGED_COMMENT_TAG
+        unit_path.write_text(unit_text.replace(tag, tag + " build=old"))
 
         st = daemon.status(
             self.profile, runner=runner, platform_name="linux", home=self.home, uid=os.geteuid(), user="testuser", env=linux_env
@@ -766,16 +766,18 @@ class SafetyAndRollbackTests(DaemonTestBase):
         st = daemon.status(self.profile, runner=runner, platform_name="darwin", home=self.home, user="u")
         self.assertEqual(st["state"], "running")
 
-    def test_status_detects_launcher_drift_and_wrong_root_refusal(self):
+    def test_launcher_upgrade_preserves_root_binding(self):
         self._make_harness(self.profile)
-        runner = _FakeLaunchdRunner(self.harnesses)
-        daemon.install(self.profile, self.exe, runner=runner, platform_name="darwin", home=self.home, user="u")
-
-        # Mutate launcher content after install -> status detects digest drift
-        self.exe.write_text("#!/bin/sh\n# tampered\n", encoding="utf-8")
-        st = daemon.status(self.profile, runner=runner, platform_name="darwin", home=self.home, user="u")
-        self.assertEqual(st["state"], "degraded")
-        self.assertTrue(st["launcher"]["drifted"])
+        options = dict(runner=_FakeLaunchdRunner(self.harnesses), platform_name="darwin", home=self.home, user="u")
+        installed = daemon.install(self.profile, self.exe, **options)
+        plist = Path(installed["unit_path"])
+        tag = daemon.MANAGED_COMMENT_TAG
+        plist.write_text(plist.read_text().replace(tag, tag + " build=old"))
+        self.exe.write_text("#!/bin/sh\n# updated in place\n", encoding="utf-8")
+        self.assertEqual(daemon.status(self.profile, **options)["state"], "running")
+        updated = daemon.update(self.profile, self.exe, **options)
+        self.assertNotEqual(updated["live"]["instance"], installed["live"]["instance"])
+        self.assertNotIn("build=old", plist.read_text())
 
         # Another profile root cannot stop/remove the unit bound to self.profile
         other_profile = self.base / "prof2"
@@ -783,9 +785,9 @@ class SafetyAndRollbackTests(DaemonTestBase):
         with closing(Store(other_profile)):
             pass
         with self.assertRaisesRegex(daemon.DaemonError, "bound to root"):
-            daemon.stop(other_profile, runner=runner, platform_name="darwin", home=self.home, user="u")
+            daemon.stop(other_profile, **options)
         with self.assertRaisesRegex(daemon.DaemonError, "bound to root"):
-            daemon.remove(other_profile, runner=runner, platform_name="darwin", home=self.home, user="u")
+            daemon.remove(other_profile, **options)
 
     def test_root_and_immutable_launcher_validations(self):
         runner = _FakeLaunchdRunner(self.harnesses)
@@ -842,12 +844,12 @@ class SafetyAndRollbackTests(DaemonTestBase):
             daemon.install(self.profile, in_root_exe, runner=runner, platform_name="darwin", home=self.home, user="u")
         in_root_exe.unlink()
 
-        # Review console flag rejected via extensions
+        # Flags cannot be injected via extension names.
         with self.assertRaisesRegex(daemon.DaemonError, "Invalid extension"):
             daemon.install(
                 self.profile,
                 self.exe,
-                extensions=["--review-console"],
+                extensions=["--ui"],
                 runner=runner,
                 platform_name="darwin",
                 home=self.home,
@@ -1296,7 +1298,6 @@ class PassTwoVerificationAndSmokeTests(DaemonTestBase):
         self.assertIn(f'Environment="{daemon.LOG_MAX_FILES_ENV}=4"', unit_text)
         self.assertNotIn("OP_SERVICE_ACCOUNT_TOKEN", unit_text)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", unit_text)
-        self.assertNotIn("--review-console", unit_text)
 
     def test_real_process_disposable_smoke_long_venv_pip_launcher_log_rotation_and_crash_recovery(self):
         """Spawn a real >127-char pip trampoline child process (no live OS service registration)."""
@@ -1352,7 +1353,6 @@ class PassTwoVerificationAndSmokeTests(DaemonTestBase):
             log_dir=log_dir,
             max_log_bytes=64,
             max_log_files=2,
-            launcher_sha256=exe_info["sha256"],
         )
         argv = daemon._build_command_argv(exe_info["path"], self.profile, ("nexus",), True)
         plist_bytes = daemon._render_launchd_plist(
@@ -1362,7 +1362,6 @@ class PassTwoVerificationAndSmokeTests(DaemonTestBase):
             stdout_log=stdout_log,
             stderr_log=stderr_log,
             service_env=service_env,
-            launcher_sha256=exe_info["sha256"],
         )
         parsed = plistlib.loads(plist_bytes)
 

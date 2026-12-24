@@ -1,4 +1,4 @@
-"""Named, locally reviewed consumers. Never pass values through runtime IPC or MCP."""
+"""Named, device-local consumer bindings. Never pass values through runtime IPC or MCP."""
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
@@ -46,6 +46,21 @@ def _backend():
     if sys.platform.startswith('linux'):
         return 'linux_secret_service'
     raise ValueError('Use an enrolled Mac or Linux workstation.')
+
+
+@contextmanager
+def _profile(root, *, instance=None, device=None):
+    with _stage('workspace'):
+        status = service.request(root, 'system.status', {}, instance=instance)
+        if device is not None and status['device_id'] != device:
+            raise ValueError('MAVEN device changed. Reconnect this project.')
+        path, _ = daemon._validate_root(root, expected_device=status['device_id'], uid=os.geteuid(), platform_name=sys.platform)
+        store = Store(path)
+    with closing(store):
+        with _stage('workspace'):
+            if store.device_id != status['device_id']:
+                raise ValueError('Local device identity changed.')
+        yield store
 
 
 def _scope(store, project, source=None):
@@ -102,7 +117,7 @@ def _check(store, project, name, grant, source):
     for entry in grant['inputs'].values():
         record = store.get(project, secrets.KIND_ENTRY, entry['id'])
         if not record or record['revision'] != entry['revision']:
-            raise ValueError('A reviewed credential reference changed or was revoked.')
+            raise ValueError('A bound credential reference changed or was revoked.')
         data = record['data']
         if (data['mode'] != '1password' or data['access_mode'] != 'service_account_unattended'
                 or data['vault'] != grant['vault_id'] or data['created_by_device'] != store.device_id
@@ -111,7 +126,7 @@ def _check(store, project, name, grant, source):
             raise ValueError('Credential not approved on this device.')
 
 
-# Read the exact reviewed bytes, never reopen the script after validating its digest.
+# Execute the exact pinned bytes, never reopen the script after validating its digest.
 # Use the same buffered stream for the script and the adapter's subsequent JSON input.
 _BOOT = 'import sys,json;exec(compile(json.loads(sys.stdin.readline()),"<approved consumer>","exec"),{"__name__":"__main__"})'
 
@@ -125,7 +140,7 @@ def _execute(store, project, name, source):
     with _stage('program'):
         program, pin = _program(grant['program'])
         if pin != grant['sha256']:
-            raise ValueError('Consumer changed. Request a new owner review.')
+            raise ValueError('Consumer changed. Remove and set up the binding again.')
     with _stage('provider'):
         values = {}
         for field, entry in grant['inputs'].items():
@@ -153,19 +168,11 @@ def _execute(store, project, name, source):
 
 def run(root, project, name=None, *, instance=None, device=None, target=None):
     """No caller-selected arguments, references, grant flags, files or output channel."""
-    with _stage('workspace'):
-        status = service.request(root, 'system.status', {}, instance=instance)
-        if device is not None and status['device_id'] != device:
-            raise ValueError('MAVEN device changed. Reconnect this project.')
-        path, _ = daemon._validate_root(root, expected_device=status['device_id'], uid=os.geteuid(), platform_name=sys.platform)
+    with _profile(root, instance=instance, device=device) as store:
         source = project
         if target is not None:
-            project = portfolio.uid(target)
-        store = Store(path)
-    with closing(store):
+            project = target
         with _stage('workspace'), store.transaction(write=False):
-            if store.device_id != status['device_id']:
-                raise ValueError('Local device identity changed.')
             _scope(store, project, source)
             if name is None:
                 if not _has_grants_table(store):

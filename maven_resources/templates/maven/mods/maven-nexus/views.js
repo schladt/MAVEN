@@ -8,7 +8,7 @@
 // - Knowledge & Inventory: knowledge search/list/propose (knowledge.save), inventory global/project/health/conflicts, workspaces
 // - Workforce: runtime workers & Herdr native terminal agents
 // - Machines & Transport: machine.list, machine.health, machine.diagnose, machine.status, peer.status, peer.conflicts
-// - Activity & Undo: changes.read log, record revision history, activity.undo preview (never applies without owner console),
+// - Activity & Undo: changes.read log, record revision history, activity.undo preview only,
 //   operation.lookup, effects/jobs summary
 // - System & Health: session boundary, capabilities, held notices, background services
 // - Settings: runtime root & reconnect/ping test, persisted non-sensitive UI preferences, catalog/vault/recovery status
@@ -535,7 +535,7 @@ export function renderInboxView(ctx, t, m) {
           .child(statusBadge(t, "held", "OWNER CONTROL REQUIRED · PREVIEW ONLY"))
           .child(pillButton(t, "inbox-prev-close", "Dismiss", (_e, cx) => ctx.clearInboxPreview(cx))))
         .child(div().text_size(11.5).text_color(t.blocked).child(
-          "Preview bound to exact review rows and target revisions (owner_proof=false). Not approved, not executed, and not verified — approve at the independent owner console."
+          "Preview bound to exact rows and revisions. Not approved, not executed, and not verified. Use the local owner CLI to approve."
         ))
         .child(div().text_size(11.5).text_color(t.foreground).child(
           `Review ${preview.review_id} · ${preview.row_count} row(s) [${(preview.numbers || []).map(n => `#${n}`).join(", ")}] · ${preview.effect_count} planned effect(s) · digest ${String(preview.preview_digest || "").slice(0, 16)}`
@@ -1240,7 +1240,7 @@ export function renderMachinesView(ctx, t, m) {
           )
         )))
       .when(peers.length === 0, el => el.child(
-        div().text_size(11.5).text_color(t.dim).child("Local-only deployment (no remote peers enrolled). Peer admission/revocation uses the owner console.")
+        div().text_size(11.5).text_color(t.dim).child("No remote peers enrolled. Use the local owner CLI to manage peers.")
       ))
       .children(peers.map((p, i) => {
         const r = p.route && typeof p.route === "object" ? p.route : {};
@@ -1344,7 +1344,7 @@ export function renderActivityView(ctx, t, m) {
     .when(Boolean(undoPrev), el => el.child(
       v_flex().p(m.pad).gap(6).rounded(8).bg(t.surface).border_1().border_color(t.blocked)
         .child(h_flex().justify_between().items_center()
-          .child(statusBadge(t, "held", "UNDO PREVIEW ONLY · OWNER CONSOLE REQUIRED"))
+          .child(statusBadge(t, "held", "UNDO PREVIEW ONLY"))
           .child(pillButton(t, "undo-clear", "Dismiss", (_e, cx) => { ctx.undoPreview = null; cx.notify(); })))
         .child(div().text_size(11.5).text_color(t.foreground).child(
           `${undoPrev.kind} ${undoPrev.id} (project ${undoPrev.project_id}) · restore fields: ${formatHumanValue(undoPrev.restore)} · held fields: ${formatHumanValue(undoPrev.held)}`
@@ -1353,7 +1353,7 @@ export function renderActivityView(ctx, t, m) {
           `before ${String(undoPrev.before || "").slice(0, 12)} → after ${String(undoPrev.after || "").slice(0, 12)} · expected ${String(undoPrev.expected || "").slice(0, 12)}${undoPrev.preview ? ` · token ${String(undoPrev.preview).slice(0, 16)}` : " · local diff preview"}`
         ))
         .child(div().text_size(11).text_color(t.blocked).child(
-          "Undo is never applied automatically from the UI (owner_proof=false). Review and apply via the independent owner console: maven --root <profile> call activity.undo --request-review"
+          "To apply this undo, pass the current preview to maven --root <profile> call activity.undo."
         ))
     ))
     .when(Boolean(histTarget), el => el.child(

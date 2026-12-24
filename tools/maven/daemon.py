@@ -1,8 +1,8 @@
 """Clean, reversible per-user daemon management for MAVEN (macOS launchd & Linux systemd --user).
 
 Manages a foreground ``maven --root <ABS> serve --extension nexus --ui`` process
-(never ``--review-console``, never a login shell, never secrets in service
-environment) bound to an explicit owner-selected profile root and an absolute,
+(without a login shell or secrets in the service environment) bound to an
+explicit owner-selected profile root and an absolute,
 canonical, immutable installed launcher path.
 
 Safety invariants:
@@ -25,7 +25,6 @@ from contextlib import closing
 from dataclasses import dataclass
 import errno
 import fcntl
-import hashlib
 from importlib import metadata as importlib_metadata
 import json
 import os
@@ -72,13 +71,11 @@ MANAGED_MARKER_VALUE = "1"
 LOG_DIR_ENV = "MAVEN_DAEMON_LOG_DIR"
 LOG_MAX_BYTES_ENV = "MAVEN_DAEMON_LOG_MAX_BYTES"
 LOG_MAX_FILES_ENV = "MAVEN_DAEMON_LOG_MAX_FILES"
-LAUNCHER_SHA256_ENV = "MAVEN_DAEMON_LAUNCHER_SHA256"
 MANAGED_COMMENT_TAG = "MAVEN-DAEMON-MANAGED: v1"
 
 _LAUNCHD_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 _SYSTEMD_UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,190}\.service$")
 _EXTENSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _DBUS_UNIX_RE = re.compile(r"^unix:path=/[^\x00-\x1f\s;,]+$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
@@ -102,7 +99,6 @@ _ALLOWED_ENV_KEYS = frozenset({
     LOG_DIR_ENV,
     LOG_MAX_BYTES_ENV,
     LOG_MAX_FILES_ENV,
-    LAUNCHER_SHA256_ENV,
     "HOME",
     "USER",
     "LOGNAME",
@@ -406,12 +402,7 @@ def _validate_executable(executable: str | Path, *, root: Path, uid: int) -> dic
         if not executable_ok:
             raise DaemonError(f"Installed launcher is not executable by this user: {path}")
 
-        digest = hashlib.sha256()
-        head = bytearray()
-        while chunk := os.read(fd, 65536):
-            if len(head) < 1024:
-                head.extend(chunk[: 1024 - len(head)])
-            digest.update(chunk)
+        head = os.read(fd, 1024)
         after = os.fstat(fd)
         if any(
             getattr(after, attr) != getattr(info, attr)
@@ -421,12 +412,11 @@ def _validate_executable(executable: str | Path, *, root: Path, uid: int) -> dic
     finally:
         os.close(fd)
 
-    script_info = _inspect_launcher_header(bytes(head), path=path, uid=uid)
+    script_info = _inspect_launcher_header(head, path=path, uid=uid)
     package_version = _discover_launcher_package_version(path, script_info.get("interpreter"))
 
     return {
         "path": str(path),
-        "sha256": digest.hexdigest(),
         "mode": mode,
         "uid": info.st_uid,
         "dev": info.st_dev,
@@ -629,7 +619,6 @@ def _build_service_env(
     log_dir: Path | None = None,
     max_log_bytes: int | None = None,
     max_log_files: int | None = None,
-    launcher_sha256: str | None = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     path_entries: list[str] = []
 
@@ -691,8 +680,6 @@ def _build_service_env(
         service_env[LOG_MAX_BYTES_ENV] = str(max_log_bytes)
     if max_log_files is not None:
         service_env[LOG_MAX_FILES_ENV] = str(max_log_files)
-    if launcher_sha256 is not None:
-        service_env[LAUNCHER_SHA256_ENV] = launcher_sha256
 
     keyring_info: dict[str, Any]
     if platform_name == "linux":
@@ -740,8 +727,6 @@ def _build_command_argv(executable_path: str, root: Path, extensions: tuple[str,
         argv.extend(["--extension", ext])
     if ui:
         argv.append("--ui")
-    if "--review-console" in argv:
-        raise DaemonError("Daemon must never enable --review-console.")
     return argv
 
 
@@ -1000,8 +985,6 @@ def _parse_argv_config(argv: Sequence[str]) -> dict[str, Any]:
     if not isinstance(argv, (list, tuple)) or len(argv) < 4:
         raise DaemonError("Malformed daemon ProgramArguments/ExecStart.")
     executable = str(argv[0])
-    if "--review-console" in argv:
-        raise DaemonError("Managed unit must never include --review-console.")
     if Path(executable).name.lower() in _FORBIDDEN_SHELL_NAMES:
         raise DaemonError("Managed unit must never invoke a shell wrapper.")
     if argv[1] != "--root" or argv[3] != "serve":
@@ -1015,13 +998,14 @@ def _parse_argv_config(argv: Sequence[str]) -> dict[str, Any]:
         if tok == "--extension":
             if i + 1 >= len(argv):
                 raise DaemonError("Dangling --extension in managed unit.")
-            extensions.append(str(argv[i + 1]))
+            extensions.append(argv[i + 1])
             i += 2
         elif tok == "--ui":
             ui = True
             i += 1
         else:
             raise DaemonError(f"Unexpected argument in managed unit: {tok!r}")
+    _validate_extensions(extensions)
     return {
         "executable": executable,
         "root": root_str,
@@ -1042,10 +1026,7 @@ def _render_launchd_plist(
     stdout_log: Path,
     stderr_log: Path,
     service_env: Mapping[str, str],
-    launcher_sha256: str,
 ) -> bytes:
-    if not _HEX64_RE.fullmatch(launcher_sha256):
-        raise DaemonError("Invalid launcher digest.")
     payload = {
         "Label": label,
         "ProgramArguments": list(argv),
@@ -1062,7 +1043,7 @@ def _render_launchd_plist(
         "EnvironmentVariables": dict(service_env),
     }
     raw = plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
-    comment = f"<!-- {MANAGED_COMMENT_TAG} sha256={launcher_sha256} -->\n".encode("ascii")
+    comment = f"<!-- {MANAGED_COMMENT_TAG} -->\n".encode("ascii")
     doctype = b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
     if doctype in raw:
         return raw.replace(doctype, doctype + comment, 1)
@@ -1101,10 +1082,7 @@ def _inspect_launchd_unit(plist_path: Path, *, label: str, uid: int) -> dict[str
             "path": str(plist_path),
             "reason": "Existing launchd plist is unreadable or not valid XML plist.",
         }
-    comment_match = re.search(
-        rf"<!--\s*{re.escape(MANAGED_COMMENT_TAG)}\s+sha256=([0-9a-f]{{64}})\s*-->",
-        text,
-    )
+    comment_match = re.search(rf"<!--\s*{re.escape(MANAGED_COMMENT_TAG)}\s", text)
     env_vars = data.get("EnvironmentVariables") if isinstance(data, dict) else None
     if (
         not isinstance(data, dict)
@@ -1138,7 +1116,6 @@ def _inspect_launchd_unit(plist_path: Path, *, label: str, uid: int) -> dict[str
         "foreign": False,
         "path": str(plist_path),
         "raw_bytes": raw,
-        "recorded_launcher_sha256": comment_match.group(1),
         "label": label,
         "executable": parsed["executable"],
         "root": parsed["root"],
@@ -1181,15 +1158,12 @@ def _render_systemd_unit(
     stdout_log: Path,
     stderr_log: Path,
     service_env: Mapping[str, str],
-    launcher_sha256: str,
 ) -> bytes:
-    if not _HEX64_RE.fullmatch(launcher_sha256):
-        raise DaemonError("Invalid launcher digest.")
     exec_start = " ".join(_systemd_escape_arg(part) for part in argv)
     stdout_spec = f"append:{str(stdout_log).replace('%', '%%')}"
     stderr_spec = f"append:{str(stderr_log).replace('%', '%%')}"
     lines = [
-        f"# {MANAGED_COMMENT_TAG} sha256={launcher_sha256}",
+        f"# {MANAGED_COMMENT_TAG}",
         "# Managed by tools.maven.daemon; do not edit manually.",
         "[Unit]",
         "Description=MAVEN Local Service (managed)",
@@ -1258,12 +1232,7 @@ def _inspect_systemd_unit(unit_path: Path, *, unit_name: str, uid: int) -> dict[
             "path": str(unit_path),
             "reason": "Existing systemd unit is unreadable.",
         }
-    header_match = re.search(
-        rf"^#\s*{re.escape(MANAGED_COMMENT_TAG)}\s+sha256=([0-9a-f]{{64}})\s*$",
-        text,
-        re.MULTILINE,
-    )
-    if not header_match:
+    if not re.search(rf"^#\s*{re.escape(MANAGED_COMMENT_TAG)}(?:\s|$)", text, re.MULTILINE):
         return {
             "exists": True,
             "managed": False,
@@ -1334,7 +1303,6 @@ def _inspect_systemd_unit(unit_path: Path, *, unit_name: str, uid: int) -> dict[
         "foreign": False,
         "path": str(unit_path),
         "raw_bytes": raw,
-        "recorded_launcher_sha256": header_match.group(1),
         "unit": unit_name,
         "executable": parsed["executable"],
         "root": parsed["root"],
@@ -1775,8 +1743,6 @@ def _process_matches_launcher(
 
     argv = proc_info.get("argv")
     if isinstance(argv, list) and argv:
-        if "--review-console" in argv:
-            return False, "Running daemon process unexpectedly enables --review-console."
         if argv[0] == exe_path and argv[1:] == expected_tail:
             return True, None
         if len(argv) >= 2 and argv[1] == exe_path and argv[2:] == expected_tail:
@@ -1787,8 +1753,6 @@ def _process_matches_launcher(
 
     cmdline = proc_info.get("cmdline")
     if isinstance(cmdline, str) and cmdline:
-        if "--review-console" in cmdline.split():
-            return False, "Running daemon process unexpectedly enables --review-console."
         tail_str = " ".join([exe_path, *expected_tail])
         if cmdline == tail_str:
             return True, None
@@ -2146,7 +2110,6 @@ def install(
         log_dir=resolved_log_dir,
         max_log_bytes=max_bytes,
         max_log_files=max_files,
-        launcher_sha256=exe_info["sha256"],
     )
     rotations = {
         "stdout": _rotate_single_log(
@@ -2165,7 +2128,6 @@ def install(
             stdout_log=stdout_log,
             stderr_log=stderr_log,
             service_env=service_env,
-            launcher_sha256=exe_info["sha256"],
         )
     else:
         unit_bytes = _render_systemd_unit(
@@ -2174,7 +2136,6 @@ def install(
             stdout_log=stdout_log,
             stderr_log=stderr_log,
             service_env=service_env,
-            launcher_sha256=exe_info["sha256"],
         )
 
     unit_written = False
@@ -2241,7 +2202,6 @@ def install(
         "unit_path": str(ctx["unit_path"]),
         "root": str(validated_root),
         "executable": exe_info["path"],
-        "launcher_sha256": exe_info["sha256"],
         "argv": argv,
         "log_dir": str(resolved_log_dir),
         "logs": {"stdout": str(stdout_log), "stderr": str(stderr_log), "rotation": rotations},
@@ -2321,7 +2281,6 @@ def update(
         log_dir=resolved_log_dir,
         max_log_bytes=max_bytes,
         max_log_files=max_files,
-        launcher_sha256=exe_info["sha256"],
     )
 
     if ctx["platform"] == "darwin":
@@ -2332,7 +2291,6 @@ def update(
             stdout_log=stdout_log,
             stderr_log=stderr_log,
             service_env=service_env,
-            launcher_sha256=exe_info["sha256"],
         )
     else:
         unit_bytes = _render_systemd_unit(
@@ -2341,7 +2299,6 @@ def update(
             stdout_log=stdout_log,
             stderr_log=stderr_log,
             service_env=service_env,
-            launcher_sha256=exe_info["sha256"],
         )
 
     # Stop the previous managed service and wait for lock/socket release before replacing.
@@ -2435,7 +2392,6 @@ def update(
         "unit_path": str(ctx["unit_path"]),
         "root": str(validated_root),
         "executable": exe_info["path"],
-        "launcher_sha256": exe_info["sha256"],
         "argv": argv,
         "started": bool(start_service),
         "log_dir": str(resolved_log_dir),
@@ -2504,7 +2460,6 @@ def start(
             "service_name": ctx["service_name"],
             "unit_path": str(ctx["unit_path"]),
             "root": str(validated_root),
-            "launcher_sha256": exe_info["sha256"],
             "live": live,
         }
 
@@ -2552,7 +2507,6 @@ def start(
         "service_name": ctx["service_name"],
         "unit_path": str(ctx["unit_path"]),
         "root": str(validated_root),
-        "launcher_sha256": exe_info["sha256"],
         "logs": {"rotation": rotations},
         "live": live,
     }
@@ -2686,7 +2640,6 @@ def restart(
         "unit_path": str(ctx["unit_path"]),
         "root": str(validated_root),
         "previous_instance": previous_instance,
-        "launcher_sha256": exe_info["sha256"],
         "logs": {"rotation": rotations},
         "live": live,
     }
@@ -2857,8 +2810,6 @@ def status(
         try:
             exe_check = _validate_executable(unit_info["executable"], root=validated_root, uid=ctx["uid"])
             launcher_pkg_version = exe_check.get("package_version")
-            recorded_sha = unit_info.get("recorded_launcher_sha256")
-            drifted = bool(recorded_sha and exe_check["sha256"] != recorded_sha)
             process_match: bool | None = None
             process_match_error: str | None = None
             mgr_pid = mgr_info.get("pid")
@@ -2880,23 +2831,16 @@ def status(
             launcher_integrity = {
                 "valid": True,
                 "path": exe_check["path"],
-                "sha256": exe_check["sha256"],
-                "recorded_sha256": recorded_sha,
-                "drifted": drifted,
                 "launcher_kind": exe_check["launcher_kind"],
                 "interpreter": exe_check["interpreter"],
                 "package_version": launcher_pkg_version,
                 "process_match": process_match,
                 "process_match_error": process_match_error,
             }
-            if drifted:
-                issues.append("Installed launcher digest changed since unit was written; run update.")
         except DaemonError as exc:
             launcher_integrity = {
                 "valid": False,
                 "path": unit_info.get("executable"),
-                "recorded_sha256": unit_info.get("recorded_launcher_sha256"),
-                "drifted": None,
                 "error": str(exc),
             }
             issues.append(f"Launcher integrity check failed: {exc}")

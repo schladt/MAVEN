@@ -30,8 +30,7 @@ class OwnerTransition(unittest.TestCase):
             return node.dispatch(op, args, channel='owner')
 
         def advance(node, stage):
-            review = owner(node, 'activation.preview', stage=stage)
-            args = dict(stage=stage, preview=review['preview'])
+            args = dict(stage=stage)
             with self.assertRaises(ValueError):
                 node.dispatch('activation.advance', args, channel='ui')
             self.assertEqual(owner(node, 'activation.advance', **args)['stage'], stage)
@@ -65,9 +64,7 @@ class OwnerTransition(unittest.TestCase):
         self.assertTrue(recovery.held(a, capability='network'))
 
 
-    def test_herdr_configuration_reviews_live_endpoints_without_granting_wire_authority(self):
-        import sys
-        from unittest.mock import patch
+    def test_herdr_configuration_uses_enrolled_endpoints_from_local_operator_only(self):
         from contextlib import nullcontext
         from tests.maven_keys import MemoryKeys
         from tests.test_maven_peer_transport import _pair
@@ -83,26 +80,22 @@ class OwnerTransition(unittest.TestCase):
         a, b = [self.enterContext(closing(factory(root / name))) for name in ('host', 'passive')]
         _pair(a, b)
         runtime = Runtime(b.root, store_factory=factory)
+        python = root / 'fixture/bin/python'
+        python.parent.mkdir(parents=True)
+        python.symlink_to(Path(sys.executable).resolve())
+        self.enterContext(patch.object(sys, 'executable', str(python)))
         route = dict(peer_id=a.device_id, local_core='a' * 32, remote_core='b' * 32, receiver=True,
-                     route='counterpart', remote_root=str(b.root), remote_python=sys.executable)
+                     route='counterpart', remote_root=str(b.root), remote_python=str(python))
         self.enterContext(patch.object(peer_hc, 'channel', return_value=nullcontext()))
-        args = dict(route, preview=runtime.dispatch('peer.herdr.preview', route)['preview'])
-        message = dict(op='peer.herdr.configure', args=args, protocol=1, review=True)
-        reviewed = []
-        def approve(op, args, preview):
-            reviewed.append(preview['review'])
-            return True
+        message = dict(op='peer.herdr.configure', args=route, protocol=1)
         with self.assertRaises(ValueError):
-            _dispatch(runtime, dict(message, review=False), approve)
+            runtime.ui_call(message['op'], route)
         with self.assertRaises(ValueError):
-            _dispatch(runtime, dict(message, args=dict(args, remote_core='c' * 32)), approve)
-        self.assertFalse(reviewed)
+            _dispatch(runtime, dict(message, args=dict(route, peer_id=str(uuid4()))))
         self.assertFalse(runtime.dispatch('peer.status', {})['peers'][0]['route']['enabled'])
-        result = _dispatch(runtime, message, approve)
+        result = _dispatch(runtime, message)
         self.assertTrue(result['enabled'])
-        self.assertEqual(reviewed[0]['remote_core'], route['remote_core'])
-        self.assertEqual(reviewed[0]['peer_id'], a.device_id)
-        self.assertEqual(reviewed[0]['device_id'], b.device_id)
+        self.assertEqual(result['peer_id'], a.device_id)
 
 
 class LocalWork(unittest.TestCase):
@@ -295,18 +288,17 @@ class LocalWork(unittest.TestCase):
         cap = self.q('workforce.list')['capacity']
         self.assertEqual((cap['active'], cap['known_cost_micros']), (6, 17))
 
-    def test_untrusted_authority_and_console_input(self):
+    def test_untrusted_authority_and_private_input(self):
         from tools.maven.service import _dispatch
-        reviewed = []
-        def review(op, args, preview):
-            reviewed.append(op)
-            return True
-
         for op, field in [('recovery.restore', 'key'), ('secret.native.set', 'value_b64'),
+                          ('secret.1password.register', 'service_account_token'),
                           ('secret.1password.set_service_token', 'value')]:
+            args = {field: 'synthetic'}
             with self.assertRaisesRegex(ValueError, 'Omit secret'):
-                _dispatch(self.runtime, dict(protocol=1, review=True, op=op, args={field: 'synthetic'}), review)
-        self.assertEqual(reviewed, [])
+                _dispatch(self.runtime, dict(protocol=1, op=op, args=args))
+            with patch('socket.socket', side_effect=AssertionError('opened wire for private input')):
+                with self.assertRaisesRegex(ValueError, 'Omit secret'):
+                    request(self.root, op, args)
         for op, args in [('effect.approve', {'actor_channel': 'owner_direct'}), ('job.schedule_tick', {'now': '2030'}),
                          ('effect.record_outcome', {}), ('inbox.execute', {'outcomes': {}}),
                          ('peer.admit', {'approved': True}), ('ui.discuss.receipt', {})]:
@@ -314,49 +306,40 @@ class LocalWork(unittest.TestCase):
                 self.runtime.dispatch(op, args, channel='owner')
         self.assertEqual(self.q('machine.status')['device_id'], self.runtime.device)
 
-    def test_approval_console_sees_current_target_no_wire_presence(self):
+    def test_local_secret_never_sent_to_service_or_echoed_on_failure(self):
+        from tools.maven import cli
+        value = 'disposable-sensitive-input'
+        op = 'secret.os_store.put_local'
+        with patch.object(cli, 'request', return_value=self.runtime.status()) as wire, \
+                patch.object(cli.getpass, 'getpass', return_value=value):
+            result = cli._call(self.root, op, {'key': 'example'}, None)
+            self.assertTrue(result['stored'])
+            self.assertNotIn(value, json.dumps(result))
+            wire.assert_called_once_with(self.root, 'system.status', {}, instance=None)
+            with patch.object(Runtime, 'dispatch', side_effect=ValueError(value)):
+                with self.assertRaisesRegex(ValueError, 'Private operation failed') as error:
+                    cli._call(self.root, op, {'key': 'example'}, None)
+            self.assertNotIn(value, str(error.exception))
+            self.assertNotIn(value, str(wire.call_args_list))
+
+    def test_local_effect_decision_keeps_scope_and_rejects_stale_preview(self):
         from tools.maven.service import _dispatch
         proposed = self.q('effect.propose', operation_id='op1', action_type='mail.move', target='message',
                           payload={'folder': 'Review'}, target_versions={'version': 'a'},
-                          requires_owner_presence=True, assigned_peer=self.runtime.device,
+                          assigned_peer=self.runtime.device,
                           recovery_generation=self.q('effect.generation.get')['generation'])
-        args = dict(project_id=self.pid, operation_id='op1', approval_id='reviewed', preview_digest='stale')
-        request_data = dict(protocol=1, op='effect.approve', args=args, review=True, verified_presence=True)
-        seen = []
-        def confirm(op, args, preview):
-            seen.append((preview['target'], preview['payload']))
-            return True
-        with self.assertRaisesRegex(ValueError, 'Stale approval'):
-            _dispatch(self.runtime, request_data, confirm)
-        self.assertEqual(seen, [])
+        args = dict(project_id=self.pid, operation_id='op1', approval_id='decision', preview_digest='stale')
+        message = dict(protocol=1, op='effect.approve', args=args)
+        with self.assertRaisesRegex(ValueError, 'preview_digest'):
+            _dispatch(self.runtime, message)
         args['preview_digest'] = proposed['preview_digest']
-        with self.assertRaisesRegex(ValueError, 'presence'):
-            _dispatch(self.runtime, request_data, confirm)
-        self.assertEqual(seen, [('message', {'folder': 'Review'})])
+        with self.assertRaises(ValueError):
+            self.runtime.ui_call('effect.approve', args)
         self.assertEqual(self.q('effect.get', operation_id='op1')['status'], 'proposed')
-        accepted = _dispatch(self.runtime, request_data, lambda op, args, preview: 'owner_os_presence')
-        self.assertTrue(accepted['approval']['presence_verified'])
+        self.assertEqual(_dispatch(self.runtime, message)['approval']['actor_channel'], 'owner_direct')
         with self.assertRaisesRegex(ValueError, 'dedicated'):
             self.runtime.dispatch('effect.resolve_uncertain', {'operation_id': 'op1',
                                   'verified_outcome': 'confirmed_applied'}, channel='owner')
-
-    def test_console_uses_resolved_project_for_default_grant(self):
-        from tools.maven.service import _dispatch
-        self.runtime.dispatch('effect.grant.create', {
-            'grant_id': 'one', 'action_types': ['mail.move'], 'targets': ['m1'], 'max_uses': 1,
-            'expires_at': '2099-01-01T00:00:00Z',
-        }, channel='owner')
-        effect = self.runtime.dispatch('effect.propose', {
-            'operation_id': 'default', 'action_type': 'mail.move', 'target': 'm1',
-            'payload': {'folder': 'Review'}, 'grant_id': 'one', 'assigned_peer': self.runtime.device,
-            'recovery_generation': 1,
-        }, channel='owner')
-        seen = []
-        with self.assertRaisesRegex(ValueError, 'declined'):
-            _dispatch(self.runtime, {'op': 'effect.approve', 'protocol': 1, 'review': True,
-                      'args': {'operation_id': 'default', 'preview_digest': effect['preview_digest']}},
-                      lambda op, args, preview: seen.append(preview['grant']['grant_id']))
-        self.assertEqual(seen, ['one'])
 
     def test_binding_replacement_and_signoff(self):
         project = self.root.parent / 'bound'
@@ -406,9 +389,8 @@ class LocalWork(unittest.TestCase):
             change = request(self.root, 'changes.read', {'sequence': 1, 'wait': 2})
             self.assertEqual(change['items'][0]['id'], 'a')
             self.assertTrue(request(self.root, 'task.save', args)['replayed'])
-            for options in ({'instance': 'stale'}, {'review': True}):
-                with self.assertRaises(ValueError):
-                    request(self.root, 'task.save', dict(args, id='b', request_id='blocked'), **options)
+            with self.assertRaises(ValueError):
+                request(self.root, 'task.save', dict(args, id='b', request_id='blocked'), instance='stale')
             self.assertEqual(request(self.root, 'task.list', {})['counts'], {'open': 1})
             with socket.socket(socket.AF_UNIX) as client:
                 client.connect(str(self.root / 'h.sock'))

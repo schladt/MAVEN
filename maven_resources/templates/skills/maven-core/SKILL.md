@@ -27,6 +27,8 @@ For `/review`, follow `maven-review` and return findings to the requester withou
 
 ## Owner requests
 
+Local operator commands act directly. The OS account and authenticated Herdr route identify the caller; they do not expand a request or make a peer message owner approval. Use the project MCP within its returned scope. Do not substitute operator commands for missing agent permissions.
+
 - **Project, setup or lifecycle:** [Choose a project and review workspace changes](references/project.md). Portfolio reads are not administration. Git publication, deployment, disclosure, deletion and policy changes each need their own authority.
 - **Reconcile or engagement reconcile:** [Review local evidence and report peer verification separately](references/reconcile.md#reconcile-and-engagement-review). For communications alone follow the installed `nexus-vault` skill, starting with stored coverage.
 - **Secrets:** [Use an approved consumer](references/secrets.md) by exact name, only for authorized effects. Setup and removal belong to the owner on that device.

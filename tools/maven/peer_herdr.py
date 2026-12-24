@@ -1,4 +1,4 @@
-"""Owner-reviewed record-only routes between two already enrolled devices."""
+"""Signed record-only routes between two already enrolled devices."""
 from __future__ import annotations
 
 from contextlib import closing, nullcontext
@@ -81,7 +81,14 @@ def _proof(store, args, *, wake=True):
     return proof
 
 
+def _installed(store, peer):
+    # Exclude mutable liveness and receipt fields from the compare-and-swap.
+    return store.db.execute('SELECT configuration,review,signature,receiver FROM hm_herdr WHERE peer=?',
+                            (peer,)).fetchone()
+
+
 def _review(store, args):
+    _require(isinstance(args, dict))
     _require(not store.db.in_transaction, 'End the transaction before verifying Herdr')
     args = {'interval': 60, **args}
     _require(args.keys() == _FIELDS and type(args['receiver']) is bool
@@ -107,10 +114,11 @@ def _review(store, args):
         _receiver_venv(Path(args['remote_python']))
     with store.transaction(write=False):
         review = _proof(store, args)
+        prior = _installed(store, args['peer_id'])
     with peer_hc.channel(args['local_core']) as call:
         if not args['receiver']:
             peer_hc.connected(call, route, args['remote_core'])
-    return review
+    return review, prior
 
 
 def _approval(review, config):
@@ -118,27 +126,30 @@ def _approval(review, config):
 
 
 def setup(store, op, args):
-    _require(isinstance(args, dict))
-    args = dict(args)
-    configure = op == 'peer.herdr.configure'
-    if configure:
-        _require(args.pop('approved', None) is True, 'Review the exact Herdr route at the native owner console')
-        preview = args.pop('preview', None)
-    review = _review(store, args)
-    pin = digest(review)
-    if not configure:
-        return dict(review=review, preview=pin)
-    _require(preview == pin, 'Peer or route changed since the native review')
+    review, prior = _review(store, args)
+    if op == 'peer.herdr.preview':
+        return dict(review=review)
+    _require(op == 'peer.herdr.configure')
+    return _configure(store, review, prior)
+
+
+def _configure(store, review, prior, *, sole_peer=False):
     config = str(uuid4())
     signature = identity.sign(store, _approval(review, config))
     peer = review['peer_id']
     with store.transaction():
+        _require(_installed(store, peer) == prior, 'Route changed during configuration')
+        if sole_peer:
+            _require(store.db.execute('SELECT device FROM hm_profile WHERE singleton=1').fetchone()[0]
+                     == review['device_id'] and
+                     store.db.execute('SELECT count(*) FROM hm_identities WHERE NOT revoked').fetchone()[0] == 2,
+                     'Enrolled pair changed during configuration')
         _require(_proof(store, {k: review[k] for k in _FIELDS}) == review)
         _require(not store.db.execute('SELECT 1 FROM hm_routes WHERE peer=?', (peer,)).fetchone(),
                  'Disable the existing TCP route before changing carriers')
         store.db.execute('''INSERT OR REPLACE INTO hm_herdr(peer,configuration,review,signature,receiver)
                             VALUES(?,?,?,?,?)''', (peer, config, canonical(review), signature, review['receiver']))
-    return dict(enabled=True, peer_id=peer, transport='herdr', preview=pin, configuration=config)
+    return dict(enabled=True, peer_id=peer, transport='herdr', configuration=config)
 
 
 def _authorized(store, peer, receiver, config=None):

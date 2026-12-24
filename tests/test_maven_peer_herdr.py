@@ -88,8 +88,7 @@ class HerdrExchange(unittest.TestCase):
     def configure(self, receiver, **changes):
         store = self.b if receiver else self.a
         args = {**self.args(receiver), **changes}
-        preview = sync.handle(store, 'peer.herdr.preview', args)
-        return sync.handle(store, 'peer.herdr.configure', dict(args, preview=preview['preview'], approved=True))
+        return sync.handle(store, 'peer.herdr.configure', args)
 
     def routes(self):
         self.configure(True)
@@ -188,13 +187,14 @@ class HerdrExchange(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(peer_herdr.receiver_python(path), path)
 
-    def test_exact_native_review_is_required_on_both_sides(self):
+    def test_exact_matching_routes_are_required_on_both_sides(self):
         args = self.args(False)
-        review = sync.handle(self.a, 'peer.herdr.preview', args)
-        for changes in ({}, {'approved': 1}, {'approved': True, 'interval': 40}, {'approved': True, 'argv': ['other']},
-                        {'approved': True, 'remote_python': '/bin/sh'}, {'approved': True, 'route': '-other'}):
+        review = sync.handle(self.a, 'peer.herdr.preview', args)['review']
+        self.assertEqual(review['remote_root'], str(self.b.root))
+        self.assertIsNone(self.a.db.execute('SELECT 1 FROM hm_herdr').fetchone())
+        for changes in ({'interval': 5}, {'argv': ['other']}, {'remote_python': '/bin/sh'}, {'route': '-other'}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
-                sync.handle(self.a, 'peer.herdr.configure', {**args, 'preview': review['preview'], **changes})
+                sync.handle(self.a, 'peer.herdr.configure', {**args, **changes})
         self.configure(False)
         self.add(self.a, 'a')
         self.assertEqual(self.step(), 'unconfirmed')

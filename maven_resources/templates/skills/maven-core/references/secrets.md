@@ -15,27 +15,12 @@ The following CLI is for the owner, **not an agent fallback**. From the matching
 ```text
 maven-secrets --root ABS --project UUID list
 maven-secrets --root ABS --project UUID use NAME
-maven-secrets --root ABS --project UUID setup PLAN.json
+maven-secrets --root ABS --project UUID setup NAME --program ABS.py --vault-id VAULT_ID --input FIELD=op://VAULT_ID/ITEM_ID/password
 maven-secrets --root ABS --project UUID remove NAME
 ```
 
-**Setup and removal require the owner in a private foreground terminal on each node.** Agents must never run, automate or relay them. Review the exact device, project, OS credential backend, program digest, inputs and effects. Setup enables unattended 1Password access with a service account limited to one dedicated automation vault. Reference registrations can replicate, not values or program grants. `remove NAME` removes the local grant and revokes unchanged references, not the OS token or provider item. Replacing a grant requires separate removal and fresh review.
+Setup and removal act directly on this device. Set up one consumer at a time with 1–16 `--input` references to a dedicated automation vault. Use `--token-source current` for the existing device token or `--token-source prompt` for hidden owner entry. Never put values or tokens in chat, arguments, logs, files, memory or Git.
 
-Owner plan format (references only, never plaintext):
-
-```json
-{
-  "device_id": "live UUID",
-  "vault_id": "26-char vault ID",
-  "token_source": "current",
-  "consumers": [{
-    "name": "read-check",
-    "program": "/absolute/owner/private/check.py",
-    "inputs": {"api_key": "op://<vault ID>/<item ID>/password"}
-  }]
-}
-```
-
-Use `current` for the existing device token or `prompt` for hidden owner entry. For previous-device token reuse or device-only credential migration, follow the separate owner migration runbook; this is not an agent operation or a transfer between machines. Never ask for, print or store plaintext in chat, plans, commands, files, logs, memory or Git.
+Reference registrations can replicate, not values or program grants. `remove NAME` removes the local grant and revokes unchanged references, not the OS token or provider item. To replace a grant, remove it first. Previous-device credential migration is a separate owner operation.
 
 Use exact vault and item IDs. Each program must be a physical, owner-private, single-link `.py` file (at most 256 KiB). The SHA-256-pinned program runs in isolated Python with the standard library, no arguments, suppressed output and a 60-second timeout. It receives one JSON object on stdin mapping declared input names to secret text. Protect those values and signal success only by exiting zero. Isolation is **not** a sandbox.

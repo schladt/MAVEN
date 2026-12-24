@@ -1,5 +1,11 @@
 # Architecture and storage
 
+## Local 0.2.0 runtime
+
+A private profile holds local project records, device identity and workspace bindings. The service checks the OS user on a Unix socket. The operator CLI, project MCP and native UI have distinct operation sets. The local Nexus setting selects a project UUID on one device; every cross-project call still requires its current physical workspace. Authenticated peer routes exchange authorized records, not the local Nexus selection.
+
+## Legacy cloud architecture
+
 The harness runs the agent; its local `maven-mcp` process provides deterministic helpers over stdio. There is no MAVEN model loop or mandatory background service. The [reconcile procedure](../maven_resources/templates/skills/maven-core/references/reconcile.md) tells the agent how to reason about records. The helpers select the project, read inventories, perform conditional writes and verify the result. They do not decide what a proposal means or grant permission to act on it.
 
 ## Storage and identity

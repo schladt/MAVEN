@@ -478,7 +478,7 @@ class TestIntegratedRuntimeDiscussionP4a(unittest.TestCase):
         self.srv_thread = threading.Thread(
             target=service.serve,
             args=(self.rt,),
-            kwargs={'approve': lambda _op, _args, _preview: True, 'ready': lambda _: self.ready.set()},
+            kwargs={'ready': lambda _: self.ready.set()},
             daemon=True,
         )
         self.srv_thread.start()
@@ -513,34 +513,29 @@ class TestIntegratedRuntimeDiscussionP4a(unittest.TestCase):
             )
             _m1, _m2, r42, r107 = _seed_frozen_inbox_pair(s)
 
-        # Non-owner discussion.bind MUST be rejected by integrated Runtime.
         with self.assertRaises(ValueError):
-            service.request(self.svc_dir, 'discussion.bind', {
-                'target_kind': 'project',
-                'project_id': pid,
-                'harness': 'omp',
-                'harness_session_id': 'omp-p4a',
-            }, review=False)
+            self.rt.ui_call('discussion.bind', {'target_kind': 'project', 'project_id': pid,
+                                                 'harness': 'omp', 'harness_session_id': 'omp-p4a'})
 
-        # Owner-reviewed bindings: project OMP, global Nexus AGY, global Nexus OMP.
+        # Local operator bindings: project OMP, global Nexus AGY, global Nexus OMP.
         service.request(self.svc_dir, 'discussion.bind', {
             'target_kind': 'project',
             'project_id': pid,
             'harness': 'omp',
             'harness_session_id': 'omp-p4a',
-        }, review=True)
+        })
         service.request(self.svc_dir, 'discussion.bind', {
             'target_kind': 'nexus',
             'explicit_global_nexus': True,
             'harness': 'agy',
             'harness_session_id': 'agy-nx-p4a',
-        }, review=True)
+        })
         service.request(self.svc_dir, 'discussion.bind', {
             'target_kind': 'nexus',
             'explicit_global_nexus': True,
             'harness': 'omp',
             'harness_session_id': 'omp-nx-p4a',
-        }, review=True)
+        })
 
         env = {k: v for k, v in os.environ.items() if k not in ('MAVEN_PROJECT_ID', 'MAVEN_ROOT')}
         maven_wrapper = self.profile / 'maven'
@@ -731,7 +726,7 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
             'project_id': pid,
             'harness': 'agy',
             'harness_session_id': 'agy-ws-disc',
-        }, review=True)
+        })
         bindings_proj = self.rt.dispatch('discussion.bindings', {'target_kind': 'project', 'harness': 'agy'}, channel='owner')
         self.assertTrue(any(b['harness_session_id'] == 'agy-ws-disc' for b in bindings_proj['bindings']))
         prev_ws = self.rt.ui_call('ui.discuss.preview', {

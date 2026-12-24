@@ -16,8 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 cloud = ["boto3[crt]>=1.41.0,<2", "aws-encryption-sdk[MPL]>=4,<5"]
-local = ["cryptography>=47", "keyring>=25", "websockets>=14,<17", "mcp>=2.3,<3",
-        "pyobjc-framework-LocalAuthentication>=10; sys_platform == 'darwin'"]
+local = ["cryptography>=47", "keyring>=25", "websockets>=14,<17", "mcp>=2.3,<3"]
 ui = ["textual>=2.1,<3"]
 mcp = ["mcp>=2.3,<3"]
 

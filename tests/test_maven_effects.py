@@ -140,41 +140,6 @@ class TestEffectsG2(unittest.TestCase):
                 "actor_channel": "owner_direct",
             })
 
-    def test_high_assurance_owner_presence_required(self) -> None:
-        self._create_grant(self.peer_a, grant_id="grant-ha", requires_owner_presence=True)
-        eff = effects.handle(self.peer_a, "effect.propose", {
-            "project_id": "proj-1",
-            "operation_id": "op-ha",
-            "action_type": "mail.send",
-            "target": "msg-100",
-            "assigned_peer": self.peer_a.device_id,
-            "recovery_generation": 1,
-            "grant_id": "grant-ha",
-            "requires_owner_presence": True,
-        })
-        with self.assertRaisesRegex(ValueError, "independent owner presence"):
-            effects.handle(self.peer_a, "effect.approve", {
-                "project_id": "proj-1",
-                "operation_id": "op-ha",
-                "approval_id": "app-ha-bad",
-                "preview_digest": eff["preview_digest"],
-                "grant_id": "grant-ha",
-                "actor_channel": "owner_direct",
-            })
-        with self.assertRaisesRegex(ValueError, "requires owner approval"):
-            effects.handle(self.peer_a, "effect.submit", {"project_id": "proj-1", "operation_id": "op-ha"})
-
-        approved = effects.handle(self.peer_a, "effect.approve", {
-            "project_id": "proj-1",
-            "operation_id": "op-ha",
-            "approval_id": "app-ha-ok",
-            "preview_digest": eff["preview_digest"],
-            "grant_id": "grant-ha",
-            "actor_channel": "owner_os_presence",
-            "presence_proof": "os-presence-nonce-xyz",
-        })
-        self.assertTrue(approved["approval"]["presence_verified"])
-
     def test_forbid_restrictive_policy_override_and_require_peer_generation(self) -> None:
         # Cannot override requires_approval=False on restrictive action
         for action in ("mail.send", "mail.move", "provider.write", "agent.judgment"):
@@ -1714,7 +1679,6 @@ class TestJobsAR(unittest.TestCase):
             "max_uses": 3,
             "cost_limit": None,
             "expires_at": None,
-            "requires_owner_presence": False,
             "workflow_id": None,
             "recovery_generation": 1,
             "actor_channel": "owner_direct",

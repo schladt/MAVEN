@@ -1,6 +1,6 @@
 # Project memory
 
-Start with `maven_project_scope()` on the intended connection. Confirm home UUID, device, service instance and [workspace selection](project.md). Use evidence within the returned scope, not a database, owner console or private session files.
+Start with `maven_project_scope()` on the intended connection. Confirm project UUID, device, service instance and [workspace selection](project.md). Use evidence within the returned scope, not a database, owner CLI or private session files.
 
 With `scope=nexus`, `maven_search(query)` includes all local projects, sensitive project evidence, working memory and captured turns. Pass `project_id` to focus on one project. `maven_tasks`, `maven_continuity_status` and `maven_recall` take the same UUID and default to Nexus. For complete records use `maven_records(project_id, kind)` with optional `record_id`; add `history=true` for revisions of that record. Follow `next_offset` with `offset` to continue search or record pages. Attribute evidence to the returned source project, not the home workspace.
 

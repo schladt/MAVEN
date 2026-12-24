@@ -57,11 +57,7 @@ VALID_OS_BACKENDS = frozenset({
     "os_auto",
 })
 
-ALLOWED_APPROVAL_CHANNELS = frozenset({
-    "owner_direct",
-    "owner_os_presence",
-    "owner_provider_presence",
-})
+ALLOWED_APPROVAL_CHANNELS = frozenset({"owner_direct"})
 FORBIDDEN_APPROVAL_CHANNELS = frozenset({
     "agent", "agent_message", "terminal_focus", "replayed_grant",
     "edited_preview", "email_content", "file_content", "untrusted_data",

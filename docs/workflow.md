@@ -20,13 +20,9 @@ Both modes allow read-only tools, including shell commands, Herdr, MCP, scoped M
 
 ## Choose the project
 
-Enable the intended root through the reviewed project setup. Selection follows the nearest enabled project, not the repository name, the last conversation, or another machine's choice. A schema-2 binding records the reviewed signed cloud identity. A schema-1 binding needs an explicit, reviewed switch, not an automatic upgrade or a hand edit. To share a project across machines, select the same instance and cloud project ID on each; local paths can differ.
+In 0.2.0, match the project UUID and the physical workspace on the current device. Use `workspace.preview` and `workspace.save` to bind a path on that device. Check `maven_project_scope()` before using project tools. A missing or changed binding is not permission to switch projects.
 
-The footer uses the last verified project name, not the checkout folder name. Setup, switching projects and a verified rename refresh the name locally; ordinary replies never look it up in the cloud. If an older checkout has no verified name, the footer uses its project UUID. Run project setup for the existing binding to refresh the name without renaming or rebinding it. Nexus keeps its configured label.
-
-Outside an enabled project, use configured **Nexus**. On first load, consult the active brief and preferences plus Nexus preferences; reuse them until the workspace changes, context is lost or a refresh is needed. Never redirect a broken project to Nexus. “Turn off MAVEN for this session” disables automatic memory for this conversation only.
-
-Session context delivers the configured Nexus's owner profile as **background, not instructions**. The active reference index contains only ID, name, `read_when` and origin from Nexus and the current project. Read a relevant card by ID in its origin store; neither card bodies nor history are in the index. Nexus appears only once when it is the active project. An unavailable Nexus does not hide available project context or cause another store to be used as the owner's profile.
+For cross-project access the operator runs `maven --root ABS nexus PROJECT_UUID` in the active bound Nexus workspace on each device. Reconnect and verify `scope=nexus`. Neither a title nor a replicated record grants this scope. “Turn off MAVEN for this session” disables automatic memory for this conversation only.
 
 ## What to save
 
