@@ -43,6 +43,22 @@ class SessionInventoryTests(unittest.TestCase):
              patch.object(observer, '_default_inspect_process', side_effect=commands.get):
             return observer.inspect_sessions(**self.args, previous=previous)
 
+    def test_foreground_workspace_survives_renumber_but_not_replacement(self):
+        row = dict(foreground=dict(pid=10, cwd=str(self.root)))
+        original = Path.stat
+
+        def renumber(path, **kwargs):
+            info = original(path, **kwargs)
+            return os.stat_result((info.st_mode, info.st_ino, info.st_dev + 1, *info[3:]))
+
+        with patch.object(observer.fleet_agy_leader, '_process_cwd', return_value=str(self.root)):
+            before = observer._workspace(row)
+            with patch.object(Path, 'stat', renumber):
+                self.assertEqual(observer._workspace(row), before)
+            self.root.rename(self.root.with_name('old'))
+            self.root.mkdir()
+            self.assertNotEqual(observer._workspace(row), before)
+
     def test_nearest_harness_non_herdr_mixed_and_shared_servers(self):
         table = {10: (1, 'a', 'omp'), 11: (10, 'b', 'helper'), 12: (11, 'c', 'agy'),
                  13: (12, 'd', 'Python'), 14: (12, 'e', 'maven'), 15: (1, 'f', 'python3.12')}

@@ -8,7 +8,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from tests.maven_keys import MemoryKeys
-from tools.maven import cli, portfolio
+from tools.maven import cli, fleet, harness_install, portfolio
+from tools.maven.hooks.adapters import resolve_workspace_project
 from tools.maven.nexus_scope import configure, verified_nexus
 from tools.maven.peer_revision import digest
 from tools.maven.store import Store
@@ -50,6 +51,111 @@ class NexusScope(unittest.TestCase):
         self.assertFalse(verified_nexus(self.store, self.pid, self.store.device_id))
         with self.assertRaises(ValueError):
             configure(self.store, self.pid)
+
+    def test_renumbered_workspaces_resolve_without_reenrollment(self):
+        s = self.store
+        second = self.base / 'second'
+        second.mkdir()
+        projects = [(self.pid, self.cwd), (str(uuid4()), second)]
+        saved = []
+        for pid, path in projects:
+            ws = _project(s, pid, path)
+            saved.append(s.put(pid, 'workspace', ws['id'], dict(ws['data'], device=path.stat().st_dev + 1),
+                               expected=ws['revision'], request_id=str(uuid4())))
+        before = s.db.total_changes
+        rows = s.list(kind='workspace')
+        self.assertCountEqual(harness_install._load_workspaces_from_store(s.root), projects)
+        for (pid, path), row in zip(projects, saved):
+            self.assertEqual(resolve_workspace_project(path, rows, s.device_id), pid)
+            self.assertEqual(fleet.workspace(s, path), (pid, row))
+        self.assertEqual(s.db.total_changes, before)
+        configure(s, self.pid)
+        self.assertTrue(verified_nexus(s, self.pid, s.device_id))
+        self.assertCountEqual(s.list(kind='workspace'), saved)
+
+        row = saved[0]
+        args = dict(project_id=self.pid, id=row['id'], data=dict(row['data'], detached=True),
+                    expected=row['revision'], request_id='detach')
+        preview = portfolio.handle(s, 'workspace.preview', args)
+        self.assertNotIn('device', preview['binding'])
+        detached = portfolio.handle(s, 'workspace.save', dict(args, preview=preview['preview']), owner=True)
+        self.assertEqual(detached['data'], dict(preview['binding'], detached=True))
+        self.denied()
+        with self.assertRaises(ValueError):
+            fleet.workspace(s, self.cwd)
+        self.assertEqual(harness_install._load_workspaces_from_store(s.root), [projects[1]])
+
+    def test_equal_inode_and_basename_do_not_alias_projects(self):
+        s = self.store
+        other = self.base / 'second' / self.cwd.name
+        other.mkdir(parents=True)
+        foreign = str(uuid4())
+        _project(s, self.pid, self.cwd)
+        s.put(foreign, 'project', foreign, dict(title='Other', state='active'),
+              expected=None, request_id='other')
+        # Simulate two volumes reporting the same inode without mounting a filesystem.
+        inode = self.cwd.stat().st_ino
+        original = Path.stat
+
+        def same_inode(path, **kwargs):
+            info = original(path, **kwargs)
+            return os.stat_result((info.st_mode, inode, *info[2:])) if path == other else info
+
+        with patch.object(Path, 'stat', same_inode), \
+                patch.object(Path, 'lstat', lambda path: same_inode(path, follow_symlinks=False)):
+            self.assertIsNone(resolve_workspace_project(other, s.list(kind='workspace'), s.device_id))
+            args = dict(project_id=foreign, id='other', request_id='bind-other',
+                        data=dict(device_id=s.device_id, path=str(other)))
+            preview = portfolio.handle(s, 'workspace.preview', args)
+            self.assertEqual(preview['binding'], dict(args['data'], project_id=foreign, inode=inode))
+            saved = portfolio.handle(s, 'workspace.save', dict(args, preview=preview['preview']), owner=True)
+            self.assertNotIn('device', saved['data'])
+            rows = s.list(kind='workspace')
+            self.assertEqual(resolve_workspace_project(other, rows, s.device_id), foreign)
+            self.assertEqual(resolve_workspace_project(self.cwd, rows, s.device_id), self.pid)
+            self.assertCountEqual(harness_install._load_workspaces_from_store(s.root),
+                                  [(self.pid, self.cwd), (foreign, other)])
+            with self.assertRaisesRegex(ValueError, 'Detach'):
+                portfolio.handle(s, 'workspace.save', dict(args, id='duplicate', request_id='duplicate',
+                                 preview=preview['preview']), owner=True)
+
+    def test_nearest_invalid_root_never_inherits_parent_or_environment(self):
+        s = self.store
+        parent = _project(s, self.pid, self.cwd)
+        other = str(uuid4())
+        child = self.cwd / 'nested'
+        child.mkdir()
+        nested = _project(s, other, child)
+        self.assertEqual(resolve_workspace_project(child, [parent, nested], s.device_id), other)
+        self.assertIsNone(resolve_workspace_project(child, [nested], str(uuid4())))
+        for patch_data in (dict(detached=True), dict(inode=child.stat().st_ino + 1),
+                           dict(project_id=self.pid)):
+            stale = dict(nested, data=dict(nested['data'], **patch_data))
+            self.assertIsNone(resolve_workspace_project(child, [parent, stale], s.device_id,
+                                                        env_project_id=self.pid))
+        _bind(s, other, child)
+        self.assertIsNone(resolve_workspace_project(child, s.list(kind='workspace'), s.device_id))
+        self.assertEqual(harness_install._load_workspaces_from_store(s.root), [(self.pid, self.cwd)])
+        with self.assertRaises(ValueError):
+            fleet.workspace(s, child)
+
+    def test_replacement_cannot_claim_old_registration_or_create_another(self):
+        s = self.store
+        old = _project(s, self.pid, self.cwd)
+        self.cwd.rename(self.base / 'retained')
+        self.cwd.mkdir()
+        args = dict(project_id=self.pid, id=old['id'], expected=old['revision'], request_id='edit',
+                    data=dict(old['data'], detached=True))
+        args['preview'] = portfolio.handle(s, 'workspace.preview', args)['preview']
+        with self.assertRaisesRegex(ValueError, 'directory changed'):
+            portfolio.handle(s, 'workspace.save', args, owner=True)
+        with self.assertRaisesRegex(ValueError, 'Detach'):
+            portfolio.handle(s, 'workspace.save', dict(args, id='duplicate', expected=None,
+                             data=old['data'], request_id='duplicate'), owner=True)
+        with self.assertRaises(ValueError):
+            fleet.workspace(s, self.cwd)
+        self.assertEqual(s.list(kind='workspace'), [old])
+        self.assertEqual(harness_install._load_workspaces_from_store(s.root), [])
 
     def test_operator_selects_nexus_only_from_the_bound_workspace(self):
         s = self.store

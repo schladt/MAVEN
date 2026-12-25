@@ -321,26 +321,16 @@ def _load_workspaces_from_store(runtime_root: Path) -> list[tuple[str, Path]]:
               (SELECT count(*) FROM hm_revisions p WHERE p.visible=1 AND p.kind='project'
                AND p.project_id=w.project_id AND p.id=w.project_id)=1
             GROUP BY w.doc HAVING count(*)=1""")
-        for (body,) in rows:
-            rec = json.loads(body)
-            data = rec.get('data') or {}
-            if data.get('detached') or data.get('device_id') != local_dev:
-                continue
-            pid = rec.get('project_id')
-            raw_path = data.get('path')
-            dev = data.get('device')
-            ino = data.get('inode')
-            if not isinstance(pid, str) or not isinstance(raw_path, str):
+        roots = adapters.workspace_roots((json.loads(body) for (body,) in rows), local_dev)
+        for raw_path, active in roots.items():
+            if not active:
                 continue
             try:
-                pid = _canonical_uuid(pid)
                 p = Path(raw_path).resolve(strict=True)
-                st = p.stat()
             except (ValueError, OSError):
                 continue
-            if str(p) != raw_path or not p.is_dir() or (st.st_dev, st.st_ino) != (dev, ino):
-                continue
-            results.append((pid, p))
+            if str(p) == raw_path and (pid := adapters.workspace_at(p, active)):
+                results.append((pid, p))
     results.sort(key=lambda item: (item[0], str(item[1])))
     return results
 
@@ -1092,7 +1082,7 @@ def main(argv: list[str] | None = None) -> int:
             '  - Per-project MCP uses `maven --root ABS mcp --project UUID` in <workspace>/.omp/mcp.json\n'
             '    and <workspace>/.agents/mcp_config.json (never pinned globally in user MCP configs).\n'
             '  - Global continuity/recall hooks run workspace-scoped (resolving project UUID via verified\n'
-            '    local device+inode workspace bindings). Fleet uses OMP maven-fleet.js and the AGY maven hook.\n'
+            '    local device UUID, path and inode bindings). Fleet uses OMP maven-fleet.js and the AGY maven hook.\n'
             '  - Apply checks for conflicts and writes a private rollback bundle before changing targets.\n\n'
             'Examples (plan is optional, and never writes a file):\n'
             '  plan   --root ABS --maven-bin ABS --profile-home ABS --from-store --phase stage\n'

@@ -3,7 +3,7 @@
 // and canonical project UUID (when target_kind === 'project').
 // Calls `maven --root PATH call OP` (which routes through tools.maven.service.request).
 // Never uses shell interpolation, whitespace splitting, env command override, or basename inference.
-// In 'workspace' mode, resolves project scope dynamically from verified local (device_id, dev, ino)
+// In 'workspace' mode, resolves project scope dynamically from verified local (device_id, path, inode)
 // workspace.list bindings without globally pinning a single project UUID.
 // Never caches rendered context bodies across turns; holds proof markers/digests only.
 import { spawn } from 'node:child_process';
@@ -163,7 +163,7 @@ function scanNexusTranscriptMarkers(transcriptPath) {
   return markers;
 }
 
-// Resolve project UUID strictly from verified local (device_id, dev, ino) workspace.list bindings.
+// Resolve the closest enrolled directory. Detached or replaced roots cannot inherit a parent.
 // Never infers from basenames or picks a default project.
 async function resolveWorkspaceProjectId(cwd) {
   const rawEnv = typeof process.env.MAVEN_PROJECT_ID === 'string' ? process.env.MAVEN_PROJECT_ID.trim() : '';
@@ -179,26 +179,13 @@ async function resolveWorkspaceProjectId(cwd) {
 
   const wsRes = await runOp('workspace.list', {});
   const items = wsRes.ok && Array.isArray(wsRes.data?.items) ? wsRes.data.items : [];
-  const byIno = new Map();
+  const roots = new Map();
   for (const rec of items) {
-    const data = rec?.data && typeof rec.data === 'object' ? rec.data : rec;
-    if (!data || data.detached || data.device_id !== deviceId) continue;
-    const pid = typeof data.project_id === 'string' ? data.project_id : rec?.project_id;
-    if (typeof pid !== 'string' || !UUID_RE.test(pid)) continue;
-    if (typeof data.path !== 'string' || !path.isAbsolute(data.path)) continue;
-    if (!Number.isSafeInteger(data.device) || !Number.isSafeInteger(data.inode)) continue;
-    try {
-      const realP = fs.realpathSync(data.path);
-      if (realP !== data.path) continue;
-      const st = fs.statSync(realP);
-      if (!st.isDirectory() || st.dev !== data.device || st.ino !== data.inode) continue;
-      const key = `${st.dev}:${st.ino}`;
-      const set = byIno.get(key) || new Set();
-      set.add(pid);
-      byIno.set(key, set);
-    } catch {
-      continue;
-    }
+    const data = rec?.data ?? rec;
+    if (data?.device_id !== deviceId || typeof data.path !== 'string' ||
+        !path.isAbsolute(data.path) || data.path === '/') continue;
+    if (!roots.has(data.path)) roots.set(data.path, []);
+    if (!data.detached) roots.get(data.path).push(rec);
   }
 
   if (typeof cwd === 'string' && cwd.trim() && path.isAbsolute(cwd)) {
@@ -207,13 +194,16 @@ async function resolveWorkspaceProjectId(cwd) {
       const st0 = fs.statSync(cur);
       if (st0.isDirectory()) {
         while (true) {
-          const st = fs.statSync(cur);
-          const pids = byIno.get(`${st.dev}:${st.ino}`);
-          if (pids && pids.size) {
-            if (pids.size !== 1) return null;
-            const resolved = [...pids][0];
-            if (envPid && envPid !== resolved) return null;
-            return resolved;
+          const active = roots.get(cur);
+          if (active) {
+            if (active.length !== 1) return null;
+            const [rec] = active;
+            const data = rec.data ?? rec;
+            const pid = data.project_id ?? rec.project_id;
+            if (typeof pid !== 'string' || !UUID_RE.test(pid) ||
+                (rec.project_id !== undefined && rec.project_id !== pid) || (envPid && envPid !== pid)) return null;
+            const st = fs.lstatSync(cur);
+            return st.isDirectory() && Number.isSafeInteger(data.inode) && st.ino === data.inode ? pid : null;
           }
           const parent = path.dirname(cur);
           if (parent === cur) break;
@@ -221,7 +211,7 @@ async function resolveWorkspaceProjectId(cwd) {
         }
       }
     } catch {
-      // Unreadable or non-existent cwd cannot match a bound workspace.
+      return null;
     }
   }
   return envPid;

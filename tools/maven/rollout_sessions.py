@@ -74,7 +74,7 @@ def _workspace(row):
     if not directory or not Path(directory).is_absolute() or Path(directory).resolve(strict=True) != actual:
         raise ValueError('Foreground workspace not verified')
     info = actual.stat()
-    return hashlib.sha256(os.fsencode(f'{info.st_dev}:{info.st_ino}:{actual}')).hexdigest()
+    return hashlib.sha256(os.fsencode(f'{info.st_ino}:{actual}')).hexdigest()
 
 
 def _foreground(row, app):

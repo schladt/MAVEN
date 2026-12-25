@@ -132,6 +132,44 @@ def render_mcp_server(
     return entry
 
 
+def workspace_roots(workspaces, device_id):
+    """Index local paths, including detached boundaries that must not inherit a parent."""
+    roots = {}
+    for rec in workspaces:
+        if not isinstance(rec, dict):
+            continue
+        data = rec.get('data', rec)
+        if not isinstance(data, dict) or data.get('device_id') != device_id:
+            continue
+        path = data.get('path')
+        if not isinstance(path, str) or not path.startswith('/') or path == '/' or '\x00' in path:
+            continue
+        active = roots.setdefault(path, [])
+        if not data.get('detached'):
+            active.append((rec.get('project_id'), data))
+    return roots
+
+
+def workspace_at(path: Path, active: list) -> str | None:
+    """Check one canonical directory, never an inode shared by an unrelated path."""
+    if len(active) != 1:
+        return None
+    project, data = active[0]
+    if data['path'] != str(path):
+        return None
+    try:
+        pid = _canonical_uuid(data.get('project_id', project))
+        if project is not None and project != pid:
+            return None
+        info = path.lstat()
+    except (OSError, ValueError):
+        return None
+    inode = data.get('inode')
+    if stat.S_ISDIR(info.st_mode) and type(inode) is int and info.st_ino == inode:
+        return pid
+    return None
+
+
 def resolve_workspace_project(
     cwd: str | Path | None,
     workspaces: list[dict[str, Any]],
@@ -140,12 +178,12 @@ def resolve_workspace_project(
     workspace_paths: list[str | Path] | None = None,
     env_project_id: str | None = None,
 ) -> str | None:
-    """Resolve a canonical project UUID from verified local (device_id, st_dev, st_ino) workspace bindings.
+    """Resolve the closest local project by device UUID, canonical path and inode.
 
     Fail-closed invariants:
     - Never infers a project from directory basenames or picks a default project.
     - Matches only active (`not detached`), locally owned (`device_id == local`) workspaces whose
-      canonical path on disk still matches its recorded `(device, inode)`.
+      canonical directory still has its recorded inode.
     - Returns None on unbound directories (unless a valid `env_project_id` is explicitly supplied for
       a folderless project), on ambiguous multi-project bindings, or when `env_project_id` conflicts
       with the bound workspace's project UUID.
@@ -159,50 +197,12 @@ def resolve_workspace_project(
 
     if not isinstance(device_id, str) or not device_id.strip():
         return None
-    local_dev_id = device_id.strip()
-
-    by_ino: dict[tuple[int, int], set[str]] = {}
-    for rec in workspaces or []:
-        if not isinstance(rec, dict):
-            continue
-        data = rec.get('data') if isinstance(rec.get('data'), dict) else rec
-        if not isinstance(data, dict) or data.get('detached'):
-            continue
-        if data.get('device_id') != local_dev_id:
-            continue
-        raw_pid = data.get('project_id') or rec.get('project_id')
-        try:
-            pid = _canonical_uuid(str(raw_pid))
-        except ValueError:
-            continue
-        raw_path = data.get('path')
-        dev = data.get('device')
-        ino = data.get('inode')
-        if (
-            not isinstance(raw_path, str)
-            or not raw_path.strip()
-            or type(dev) is not int
-            or type(ino) is not int
-        ):
-            continue
-        p = Path(raw_path)
-        if not p.is_absolute() or '..' in p.parts:
-            continue
-        try:
-            resolved_p = p.resolve(strict=True)
-            if str(resolved_p) != raw_path or not resolved_p.is_dir():
-                continue
-            st = resolved_p.stat()
-        except OSError:
-            continue
-        if (st.st_dev, st.st_ino) != (dev, ino):
-            continue
-        by_ino.setdefault((dev, ino), set()).add(pid)
+    roots = workspace_roots(workspaces or [], device_id.strip())
 
     def _match_dir(raw_dir: str | Path | None) -> tuple[str, str | None]:
         if raw_dir is None:
             return 'unbound', None
-        raw_s = str(raw_dir).strip()
+        raw_s = str(raw_dir)
         if not raw_s or '\x00' in raw_s:
             return 'unbound', None
         cand_path = Path(raw_s)
@@ -215,15 +215,10 @@ def resolve_workspace_project(
         except OSError:
             return 'unbound', None
         for ancestor in (real_dir, *real_dir.parents):
-            try:
-                st = ancestor.stat()
-            except OSError:
-                break
-            pids = by_ino.get((st.st_dev, st.st_ino))
-            if pids:
-                if len(pids) == 1:
-                    return 'bound', next(iter(pids))
-                return 'ambiguous', None
+            active = roots.get(str(ancestor))
+            if active is not None:
+                pid = workspace_at(ancestor, active)
+                return ('bound', pid) if pid else ('ambiguous', None)
         return 'unbound', None
 
     if cwd is not None and str(cwd).strip():
@@ -272,7 +267,7 @@ def render_omp_extension(
     target_kind:
     - 'project': single explicit project UUID (or MAVEN_PROJECT_ID env override).
     - 'workspace': global per-workspace dynamic resolution via verified local `workspace.list`
-      device+inode bindings (never globally pins a project UUID; falls back to MAVEN_PROJECT_ID
+      path and inode bindings (never globally pins a project UUID; falls back to MAVEN_PROJECT_ID
       only in unbound directories for folderless projects).
     - 'nexus': dedicated global Nexus leader session (no project_id).
 

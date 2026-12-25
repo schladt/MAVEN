@@ -5,7 +5,6 @@ import sqlite3
 
 from .private_files import read_private, save_private
 from . import portfolio
-from .hooks.adapters import resolve_workspace_project
 from .store import Store
 
 
@@ -15,8 +14,6 @@ def _workspace(store, project):
     cwd = Path.cwd().resolve(strict=True)
     rows = [json.loads(row[0]) for row in store.db.execute(
         "SELECT body FROM hm_revisions WHERE visible=1 AND kind='workspace'")]
-    if resolve_workspace_project(cwd, rows, store.device_id) != project:
-        return False
     for path in (cwd, *cwd.parents):
         matches = [r for r in rows if r['data'].get('device_id') == store.device_id
                    and r['data'].get('path') == str(path)]
@@ -28,7 +25,8 @@ def _workspace(store, project):
         row = active[0]
         data = row['data']
         return (row['project_id'] == project and row['origin'] == store.device_id
-                and data == dict(portfolio._binding(store, project, data), detached=False)
+                and data.get('detached') is False
+                and portfolio._binding(store, project, data).items() <= data.items()
                 and store.get(project, 'workspace', row['id'])['revision'] == row['revision'])
     return False
 

@@ -1,6 +1,7 @@
 """Focused tests for tools.maven.continuity and tools.maven.hooks (G3, KM-11..18)."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -1432,6 +1433,12 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
                 }
                 prev = rt.dispatch('workspace.preview', args)['preview']
                 rt.dispatch('workspace.save', {**args, 'preview': prev}, channel='owner')
+
+            # Alpha predates disk renumbering. Beta uses the current stamp.
+            with closing(Store(svc_dir)) as store:
+                row = store.get(pid_a, 'workspace', 'ws-a')
+                store.put(pid_a, 'workspace', 'ws-a', dict(row['data'], device=ws_a.stat().st_dev + 1),
+                          expected=row['revision'], request_id='historical-alpha')
 
             # Seed distinct turns into Alpha and Beta.
             omp_sessions = self.profile / '.omp' / 'agent' / 'sessions'

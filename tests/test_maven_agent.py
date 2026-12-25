@@ -125,6 +125,10 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
         return res.structured_content
 
     async def test_stdio_mcp_end_to_end_tasks_propose_continuity_and_single_project_recall(self) -> None:
+        with closing(Store(self.svc_dir)) as store:
+            row = store.get(self.pid_a, 'workspace', 'ws-a')
+            store.put(self.pid_a, 'workspace', 'ws-a', dict(row['data'], device=self.ws_a.stat().st_dev + 1),
+                      expected=row['revision'], request_id='historical-alpha')
         async with self._connect_mcp(self.pid_a, cwd=self.ws_a) as client:
             tool_names = {t.name for t in (await client.list_tools()).tools}
             self.assertTrue({

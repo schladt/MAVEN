@@ -130,9 +130,8 @@ def _binding(store, project, data):
         raise ValueError('Choose a real, canonical, non-root directory.')
     if path.is_relative_to(store.root.resolve()) or store.root.resolve().is_relative_to(path):
         raise ValueError('Keep the private profile outside project directories.')
-    stamp = path.stat()
     return {'project_id': project, 'device_id': store.device_id, 'path': str(path),
-            'device': stamp.st_dev, 'inode': stamp.st_ino}
+            'inode': path.stat().st_ino}
 
 
 def _validate(store, p, kind, key, data, old, owner):
@@ -195,13 +194,13 @@ def _save(store, kind, args, owner):
         if not owner or p == INBOX:
             raise ValueError('Select the real project and review the workspace locally.')
         stamp = _binding(store, p, data)
-        if args.get('preview') != digest(stamp) or (old and any(old[k] != v for k, v in stamp.items())):
+        if args.get('preview') != digest(stamp) or (current and not stamp.items() <= old.items()):
             raise ValueError('The directory changed. Review workspace.preview on this device.')
         if not data.get('detached'):
             for other in store.list(kind='workspace'):
                 d = other['data']
-                if (other['project_id'], other['id']) != (p, key) and not d.get('detached') and all(
-                        d[k] == stamp[k] for k in ('device_id', 'device', 'inode')):
+                if ((other['project_id'], other['id']) != (p, key) and not d.get('detached')
+                        and d.get('device_id') == store.device_id and d.get('path') == stamp['path']):
                     raise ValueError('Detach the existing workspace binding first.')
         data = {**stamp, 'detached': bool(data.get('detached'))}
     _validate(store, p, kind, key, data, old, owner)
