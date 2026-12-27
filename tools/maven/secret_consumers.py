@@ -48,9 +48,24 @@ def _backend():
     raise ValueError('Use an enrolled Mac or Linux workstation.')
 
 
+def _installation_root():
+    """Use the same per-user data directory as the managed service."""
+    if root := os.environ.get('MAVEN_ROOT'):
+        return Path(root)
+    home = Path.home()
+    unit = daemon._inspect_unit(daemon._unit_context(
+        platform_name=None, name=None, home=home, uid=None, user=None, env=None))
+    if unit['exists']:
+        if not unit['managed']:
+            raise ValueError('Cannot identify the managed MAVEN service.')
+        return Path(unit['root'])
+    return home / '.local/share/maven/profile'
+
+
 @contextmanager
-def _profile(root, *, instance=None, device=None):
+def _installation(root=None, *, instance=None, device=None):
     with _stage('workspace'):
+        root = root or _installation_root()
         status = service.request(root, 'system.status', {}, instance=instance)
         if device is not None and status['device_id'] != device:
             raise ValueError('MAVEN device changed. Reconnect this project.')
@@ -118,6 +133,7 @@ def _check(store, project, name, grant, source, *, service_workspace=None):
     if not grant or grant != _grant(store, project, name):
         raise ValueError('No current local approval for this consumer.')
     cfg = secrets._get_local_config(store)
+    secrets._require_access(cfg, grant['vault_id'])
     if (cfg['os_backend'] != _backend() or cfg['os_store_locked'] or not cfg['unattended_enabled']
             or grant['vault_id'] not in cfg['1password_allowed_vaults']):
         raise ValueError('The local service-account binding is missing or changed.')
@@ -177,7 +193,7 @@ def _execute(store, project, name, source):
 
 def run(root, project, name=None, *, instance=None, device=None, target=None):
     """No caller-selected arguments, references, grant flags, files or output channel."""
-    with _profile(root, instance=instance, device=device) as store:
+    with _installation(root, instance=instance, device=device) as store:
         source = project
         if target is not None:
             project = target

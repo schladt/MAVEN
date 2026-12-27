@@ -27,7 +27,7 @@ READ = {'system.status', 'changes.read', 'view.snapshot', 'operation.lookup', 'k
         'machine.policy', 'machine.rollout.preview', 'machine.rollout.status',
         'effect.get', 'effect.list', 'effect.generation.get', 'effect.grant.list', 'effect.grant.get',
         'job.get', 'job.list', 'job.preview', 'job.dry_run', 'job.exceptions', 'job.run.list', 'job.run.get',
-        'secret.os_store.status', 'secret.list', 'secret.config.get', 'secret.recipient.list',
+        'secret.os_store.status', 'secret.list', 'secret.config.get', 'secret.access.get', 'secret.recipient.list',
         'recovery.authority.status', 'recovery.authority.check', 'recovery.quarantine.list',
         'recovery.protection.check', 'recovery.drill.list',
         'recovery.backup.list', 'recovery.retention.preview',
@@ -45,7 +45,7 @@ HOOKS = {'memory.restore', 'memory.recall', 'memory.confirm_delivery', 'memory.s
          'discussion.pending', 'discussion.received'}
 UI = (READ - {'peer.herdr.preview'}) | EDIT | {'activity.undo', 'inbox.open', 'inbox.decide', 'inbox.analyze_request',
                     'ui.state.get', 'ui.state.save', 'ui.context.resolve', 'ui.discuss.preview',
-                    'ui.discuss.request', 'ui.approval.preview', 'ui.templates.info'}
+                    'ui.discuss.request', 'ui.approval.preview', 'ui.templates.info', 'secret.access.set'}
 AGENT_OPS = {'agent.tasks': 'task.list', 'agent.search': 'knowledge.search',
              'agent.task': 'task.save', 'agent.propose': 'knowledge.save'}
 

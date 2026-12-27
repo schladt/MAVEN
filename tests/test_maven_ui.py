@@ -1567,6 +1567,13 @@ console.log("JS_UI_METHODS_OK");
                     })
                     self.assertFalse(pref_bad["ok"])
 
+                    initial = await _rpc(ws_nx, {"type": "req", "id": "s8", "op": "secret.access.get", "args": {}})
+                    self.assertEqual(initial["result"], {"mode": "unconfigured", "vaults": []})
+                    restricted = {"mode": "restricted", "vaults": ["a" * 26]}
+                    saved = await _rpc(ws_nx, {"type": "req", "id": "s9", "op": "secret.access.set",
+                                               "args": dict(restricted, request_id=str(uuid4()))})
+                    self.assertEqual(saved["result"], restricted)
+
                     # 5. Companion Scope Guards on New Ops
                     c_know_ok = await _rpc(ws_comp, {"type": "req", "id": "c1", "op": "knowledge.list", "args": {"project_id": proj_a}})
                     self.assertTrue(c_know_ok["ok"])
@@ -1579,6 +1586,8 @@ console.log("JS_UI_METHODS_OK");
                         ("machine.list", {}),
                         ("peer.status", {}),
                         ("secret.os_store.status", {}),
+                        ("secret.access.get", {}),
+                        ("secret.access.set", {"mode": "full", "vaults": [], "request_id": str(uuid4())}),
                     ):
                         bad_res = await _rpc(ws_comp, {"type": "req", "id": f"cb-{bad_op}", "op": bad_op, "args": bad_args})
                         self.assertFalse(bad_res["ok"], f"Companion must not execute {bad_op} with {bad_args}")
@@ -1599,6 +1608,7 @@ console.log("JS_UI_METHODS_OK");
                         "changes": ch["result"]["items"],
                         "task_history": th["result"]["items"],
                         "task_target": {"project_id": proj_a, "kind": "task", "id": task_a},
+                        "access": saved["result"],
                         "settings_data": {
                             "skills": sk["result"].get("items", []),
                             "rules": rl["result"].get("items", []),
@@ -1669,6 +1679,8 @@ export default class OpsSpecCheck extends View {{
       preview: "abc123def4567890",
     }};
     this.nx.settingsData = DATA.settings_data;
+    this.nx.client.isConnected = () => true;
+    this.nx._showAccess(DATA.access);
   }}
   render() {{
     const t = theme();
@@ -1694,10 +1706,14 @@ export default class OpsSpecCheck extends View {{
             "DIAGNOSTICS (READ-ONLY)",
             "PEER TRANSPORT & REPLICATION",
             "UNDO PREVIEW ONLY",
-            "maven --root <profile> call activity.undo",
+            "maven --root <data-directory> call activity.undo",
             "REVISION HISTORY",
             "RECENT STORE ACTIVITY",
             "RUNTIME CONNECTION",
+            "1Password access",
+            "Current access: Restricted",
+            "Vault IDs only",
+            "Save access",
             "WORKSPACE PREFERENCES (LOCAL UI STATE)",
             "SECURITY, RECOVERY & CATALOG (READ-ONLY)",
         ):
@@ -1937,6 +1953,41 @@ assert.ok(nx.undoPreview.restore.includes("state"));
 nx.loadSettingsView(cx);
 await drain();
 assert.equal(nx.settingsData.templatesInfo.exists.layout, true);
+assert.equal(nx.access.mode, "restricted");
+assert.equal(nx.access.input.value(), "a".repeat(26));
+const request = nx.client.request.bind(nx.client);
+const writes = [];
+nx.client.request = (op, args) => {{
+  if (op === "secret.access.set") writes.push(args);
+  return request(op, args);
+}};
+for (const invalid of ["", ", ", "A".repeat(26), "a".repeat(25), "0".repeat(26)]) {{
+  nx.access.input._v = invalid;
+  nx.saveAccess(cx);
+  await drain();
+  assert.match(nx.access.notice, /26-character/);
+}}
+assert.equal(writes.length, 0);
+nx.access.input._v = ["b".repeat(26), "c".repeat(26)].join(", ") + " " + "d".repeat(26);
+await nx._fetchSettingsData();
+nx.saveAccess(cx);
+await drain();
+assert.deepEqual(nx.access.policy.vaults, ["b", "c", "d"].map(c => c.repeat(26)));
+for (const mode of ["full", "disabled"]) {{
+  nx.access.mode = mode;
+  nx.saveAccess(cx);
+  await drain();
+  assert.deepEqual(await request("secret.access.get", {{}}), {{ mode, vaults: [] }});
+}}
+assert.equal(new Set(writes.map(w => w.request_id)).size, 3);
+nx.client.request = async () => {{ throw new Error("untrusted detail"); }};
+nx.access.mode = "full";
+nx.saveAccess(cx);
+await drain();
+assert.equal(nx.access.policy.mode, "disabled");
+assert.match(nx.access.notice, /Refresh/);
+assert.ok(!nx.access.notice.includes("untrusted detail"));
+nx.client.request = request;
 nx.updateUiPreference("inboxPageSize", 25, cx);
 await drain();
 assert.equal(nx.inboxPageSize, 25);
@@ -2677,7 +2728,7 @@ export default class SettingsErrCheck extends View {
     this.nx = new MavenNexus();
     this.nx.init(p, cx);
     this.nx.client.status = "error";
-    this.nx.client.lastError = "Start the local MAVEN service for this profile.";
+    this.nx.client.lastError = "Start your local MAVEN service.";
   }
   render() {
     return renderSettingsView(this.nx, theme(), densityMetrics("comfortable"), {});
@@ -2688,7 +2739,7 @@ export default class SettingsErrCheck extends View {
         )
         spec_res = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(spec_res.returncode, 0, f"Settings error spec check failed:\n{spec_res.stdout}\n{spec_res.stderr}")
-        self.assertIn("Last error: Start the local MAVEN service for this profile.", spec_res.stdout)
+        self.assertIn("Last error: Start your local MAVEN service.", spec_res.stdout)
 
 
 if __name__ == "__main__":

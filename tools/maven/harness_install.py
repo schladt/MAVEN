@@ -1200,7 +1200,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest='command', required=True)
     targets = argparse.ArgumentParser(add_help=False)
-    targets.add_argument('--root', type=Path, required=True, help='Absolute private MAVEN profile root')
+    targets.add_argument('--root', type=Path, required=True, help='Absolute path to the private MAVEN data directory')
     targets.add_argument('--profile-home', type=Path, help='Absolute harness profile home')
     targets.add_argument('--project-workspace', action='append', default=[], metavar='UUID=ABS_DIR',
                          help='Bound project workspace mapping; repeatable')

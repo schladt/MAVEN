@@ -97,6 +97,7 @@ READ_OPS = frozenset({
     "recovery.backup.list",
     "secret.os_store.status",
     "secret.config.get",
+    "secret.access.get",
     "local_binding.capabilities",
     "local_binding.readiness",
     "calendar_adapter.capabilities",
@@ -118,6 +119,7 @@ READ_OPS = frozenset({
 # Note: ui.discuss.receipt is intentionally excluded from wire WRITE_OPS;
 # only verified native receipt paths calling ui.handle(store, ...) may set it.
 WRITE_OPS = frozenset({
+    "secret.access.set",
     "project.save",
     "container.save",
     "task.save",
@@ -130,6 +132,7 @@ WRITE_OPS = frozenset({
     "ui.discuss.request",
 })
 COMPANION_FORBIDDEN_WRITE_OPS = frozenset({
+    "secret.access.set",
     "project.save",
     "container.save",
     "inbox.open",
@@ -167,6 +170,7 @@ COMPANION_FORBIDDEN_READ_OPS = frozenset({
     "recovery.backup.list",
     "secret.os_store.status",
     "secret.config.get",
+    "secret.access.get",
     "local_binding.capabilities",
     "local_binding.readiness",
     "calendar_adapter.capabilities",

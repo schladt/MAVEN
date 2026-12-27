@@ -20,8 +20,9 @@ _ID = re.compile(r'[a-z2-7]{26}')
 def _inputs(options):
     if not consumers._NAME.fullmatch(options.name) or not _ID.fullmatch(options.vault_id) or len(options.input) > 16:
         raise ValueError('Use a consumer name, exact vault ID and 1–16 inputs.')
-    if options.token_source not in ('prompt', 'current') or (not options.skill and (options.profile or options.service)):
-        raise ValueError('Select local token and consumer options.')
+    if options.token_source not in ('prompt', 'current') or bool(options.skill) != options.service or (
+            options.program and options.profile):
+        raise ValueError('Select a fixed program or a service skill.')
     refs = {}
     for item in options.input:
         field, _, reference = item.partition('=')
@@ -39,6 +40,8 @@ def _binding_state(store, options, ids):
     if consumers._grant(store, options.project, options.name):
         raise consumers.ConsumerError('already_configured')
     cfg = secrets._get_local_config(store)
+    with consumers._stage('access'):
+        secrets._require_access(cfg, options.vault_id)
     if (cfg['os_store_locked']
             or cfg['os_backend'] not in ('isolated_file', 'os_auto', consumers._backend())):
         raise consumers.ConsumerError('device_policy')
@@ -167,21 +170,62 @@ class _Parser(argparse.ArgumentParser):
         super().error('Invalid arguments. See --help. Never pass tokens or plaintext values.')
 
 
+def _choose_access(store, mode=None, vaults=None):
+    if mode is None:
+        if not sys.stdin.isatty():
+            raise consumers.ConsumerError('access')
+        print('1Password for your MAVEN installation on this machine: full (all desktop vaults), '
+              'restricted (vault IDs), or disabled (desktop and service accounts)?', file=sys.stderr)
+        mode = input().strip().lower()
+        if mode == 'restricted' and not vaults:
+            print('Allowed vault IDs, separated by spaces or commas:', file=sys.stderr)
+            vaults = input().replace(',', ' ').split()
+    if mode == 'show' and not vaults:
+        return secrets.handle(store, 'secret.access.get')
+    with consumers._stage('access'):
+        return secrets.handle(store, 'secret.access.set', dict(mode=mode, vaults=vaults or []))
+
+
+def _manage(store, options):
+    if options.action == 'access':
+        return _choose_access(store, options.mode, options.vault)
+    if options.action == 'unlink':
+        return skill_secrets.unlink(store, options.skill, options.profile)
+    if options.action == 'remove':
+        return _remove(store, options.project, options.name)
+    if secrets.handle(store, 'secret.access.get')['mode'] == 'unconfigured':
+        _choose_access(store)
+    if options.action == 'link':
+        with skill_secrets._safe('Check the installed skill and use only op:// vault, item and field references.'):
+            return skill_secrets.link(store, options.skill, options.profile, options.input)
+    return _install(store, options)
+
+
 def main(argv=None):
     parser = _Parser(prog='maven-secrets', description='Manage named local 1Password consumers. No plaintext get.')
-    parser.add_argument('--root', type=Path, default=Path.home() / '.local/share/maven/profile',
-                        help='Private profile (default: %(default)s)')
-    parser.add_argument('--project', required=True, metavar='UUID', help='Project bound to this workspace')
+    parser.add_argument('--root', type=Path, help='Data directory if not using the installed user service')
+    parser.add_argument('--project', metavar='UUID', help='Project for a fixed program or unattended service')
     actions = parser.add_subparsers(dest='action', required=True)
+    access = actions.add_parser('access', help='Choose or show 1Password access for this user on this machine',
+                                description='Applies to all your projects here. Full permits all desktop vaults; '
+                                            'unattended work always needs its own service account. Disabled blocks both.')
+    access.add_argument('mode', nargs='?', choices=('show', 'full', 'restricted', 'disabled'))
+    access.add_argument('--vault', action='append', metavar='ID', help='Repeat for each allowed vault in restricted mode')
+    for action in ('link', 'unlink'):
+        cmd = actions.add_parser(action, allow_abbrev=False, help=f'{action.capitalize()} a skill account across projects')
+        cmd.add_argument('skill', metavar='SLUG')
+        cmd.add_argument('profile', metavar='ACCOUNT', help='Named sign-in profile of this connector')
+        if action == 'link':
+            cmd.add_argument('--input', action='append', required=True, metavar='FIELD=op://VAULT/ITEM/FIELD')
     actions.add_parser('list', help='List names approved on this device')
     actions.add_parser('use', help='Run the pinned program with its bound inputs').add_argument('name')
-    setup = actions.add_parser('setup', allow_abbrev=False, help='Bind a program to a dedicated automation vault',
+    setup = actions.add_parser('setup', allow_abbrev=False, help='Bind an unattended program or --service skill',
                                description='Enable unattended access for this program. It is not sandboxed.')
     setup.add_argument('name')
     target = setup.add_mutually_exclusive_group(required=True)
     target.add_argument('--program', metavar='ABS.py', help='Absolute, owner-private Python file')
     target.add_argument('--skill', metavar='SLUG', help='Installed managed skill, never an executable path')
-    setup.add_argument('--profile', help='Exact managed skill profile')
+    setup.add_argument('--profile', metavar='ACCOUNT', help='Named sign-in profile of this connector')
     setup.add_argument('--service', action='store_true', help='Separate unattended service grant from the selected Nexus workspace')
     setup.add_argument('--vault-id', required=True, help='Exact 26-character automation vault ID')
     setup.add_argument('--input', action='append', required=True, metavar='FIELD=op://VAULT_ID/ITEM_ID/FIELD',
@@ -190,16 +234,23 @@ def main(argv=None):
                        help='Use this device’s current service token or enter it privately')
     actions.add_parser('remove', help='Remove the binding and revoke unchanged references only').add_argument('name')
     options = parser.parse_args(argv)
+    if options.action in ('setup', 'remove', 'list', 'use') and not options.project:
+        parser.error('Supply --project UUID for project consumers.')
+    if options.action in ('link', 'unlink') and options.project:
+        parser.error('Desktop links apply across projects on this device.')
     try:
-        if options.action in ('setup', 'remove'):
-            with consumers._profile(options.root) as store:
-                result = (_install(store, options) if options.action == 'setup'
-                          else _remove(store, options.project, options.name))
-        else:
+        if options.action in ('list', 'use'):
             result = consumers.run(options.root, options.project, getattr(options, 'name', None))
+        else:
+            with consumers._installation(options.root) as store:
+                result = _manage(store, options)
+    except skill_secrets.SkillError as exc:
+        print(json.dumps({'status': 'held', 'next_action': str(exc)}))
+        return 2
     except consumers.ConsumerError as exc:
         next_action = {
-            'inputs': 'See maven-secrets --project UUID setup --help. Use distinct fields and exact vault and item IDs.',
+            'access': 'Choose 1Password access in Nexus Settings or run maven-secrets access full, disabled, or restricted --vault ID (repeat --vault as needed).',
+            'inputs': 'Use link SLUG ACCOUNT for desktop access. For service accounts use --project UUID setup --help.',
             'already_configured': 'Use list to inspect bindings. To replace one, remove NAME first.',
             'skill': 'Check installed skill integrity, profile and existing grants. --service requires the selected Nexus workspace.',
             'skill_inputs': 'Use the exact documented skill fields with a separate op://VAULT_ID/ITEM_ID/password per field.',
@@ -210,7 +261,7 @@ def main(argv=None):
             'token': 'Check the OS credential or use --token-source prompt for hidden entry. No token was replaced.',
             'vault': 'Check that the service account sees only the selected dedicated automation vault.',
             'binding_changed': 'Check the program, references and OS credential. No binding was installed.',
-            'workspace': 'Run from the enrolled workspace with its project UUID and running profile.',
+            'workspace': 'Check the local MAVEN service. Project commands also require the enrolled workspace and UUID.',
         }.get(str(exc), 'Inspect the binding and any external effects before retrying.')
         print(json.dumps({'status': 'held', 'failure': str(exc), 'next_action': next_action}))
         return 2

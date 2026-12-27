@@ -3100,7 +3100,7 @@ def rotate_logs(
 
 
 def _add_common_root_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--root", type=Path, required=True, help="Explicit absolute path to private 0700 MAVEN profile")
+    parser.add_argument("--root", type=Path, required=True, help="Absolute path to the user's private MAVEN data directory (0700)")
     parser.add_argument("--name", help="Override launchd label (macOS) or systemd user unit name (Linux)")
 
 

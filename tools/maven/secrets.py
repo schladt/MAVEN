@@ -1,8 +1,8 @@
 """1Password and native encrypted secret management with OS-backed local storage.
 
 Implements G6, HM-09, HM-10, HM-11, and HM-12:
-- 1Password mode: replicates references and version requirements only. Dedicated
-  service-account bootstrap tokens stay in local OS storage.
+- 1Password: each user chooses full, restricted or disabled access locally. Interactive
+  skills use the desktop app; unattended work never falls back to it.
 - Native encrypted mode: AES-256-GCM authenticated encryption with per-recipient
   X25519 + HKDF-SHA256 key wrapping for authorized portable secrets, strictly
   local-only secrets that never replicate, recipient revocation + restore-attack
@@ -682,22 +682,34 @@ def _get_os_store(store: Any) -> Any:
 # 1Password CLI driver (fixed argv, shell=False, zero auto-auth)
 # ---------------------------------------------------------------------------
 
-def _op_cli(service_token: str) -> tuple[str, dict[str, str]]:
+def _op_environment():
     import shutil
+    binary = shutil.which("op", path=OP_PATH)
+    if not binary:
+        raise ValueError("1password_provider_unavailable: install the 1Password CLI")
+    env = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                                      "DISPLAY", "WAYLAND_DISPLAY") if k in os.environ}
+    env["PATH"] = OP_PATH
+    return binary, env
 
+
+def _desktop_cli():
+    binary, env = _op_environment()
+    env["OP_BIOMETRIC_UNLOCK_ENABLED"] = "true"
+    return binary, env
+
+
+def _op_cli(service_token: str) -> tuple[str, dict[str, str]]:
     if not service_token or not service_token.startswith("ops_") or not service_token.isascii() or any(
             c.isspace() for c in service_token):
         raise ValueError("1password_service_token_missing: provision the local device service account")
-    op_bin = shutil.which("op", path=OP_PATH)
-    if not op_bin:
-        raise ValueError("1password_provider_unavailable: install the 1Password CLI")
-    env = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR") if k in os.environ}
-    env.update(PATH=OP_PATH, OP_SERVICE_ACCOUNT_TOKEN=service_token, OP_BIOMETRIC_UNLOCK_ENABLED="false")
+    op_bin, env = _op_environment()
+    env.update(OP_SERVICE_ACCOUNT_TOKEN=service_token, OP_BIOMETRIC_UNLOCK_ENABLED="false")
     return op_bin, env
 
 
 def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
-    """Invoke the 1Password CLI without shell or auto-auth."""
+    """Select one authentication route. Never retry using another identity."""
     import subprocess
 
     access_mode = request["access_mode"]
@@ -706,9 +718,12 @@ def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
     item = request["item"]
     service_token = request.get("service_account_token")
 
-    if access_mode != "service_account_unattended":
-        raise ValueError("Use a dedicated 1Password service account on this device.")
-    op_bin, env = _op_cli(service_token)
+    if access_mode == "desktop_interactive" and not request.get("unattended") and not service_token:
+        op_bin, env = _desktop_cli()
+    elif access_mode == "service_account_unattended":
+        op_bin, env = _op_cli(service_token)
+    else:
+        raise ValueError("Select the correct 1Password authentication route.")
 
     # Fetch item metadata first to verify version when required.
     reported_version: str | None = None
@@ -773,6 +788,7 @@ def _resolve_via_1password(store: Any, entry: dict[str, Any], *, unattended: boo
     if vault.lower() in FORBIDDEN_1P_SERVICE_VAULTS:
         raise ValueError("1password_vault_forbidden: service accounts cannot access built-in vaults")
     cfg = _get_local_config(store)
+    _require_access(cfg, vault)
     if vault not in cfg["1password_allowed_vaults"]:
         raise ValueError("1password_vault_not_allowed: select the dedicated automation vault")
     if cfg["os_store_locked"]:
@@ -794,6 +810,7 @@ def _resolve_via_1password(store: Any, entry: dict[str, Any], *, unattended: boo
         "unattended": unattended,
         "service_account_token": service_token,
     })
+    _require_access(_get_local_config(store), vault)
     if not isinstance(resp, dict) or not isinstance(resp.get("value_bytes"), bytes):
         raise ValueError("1password_provider_unavailable: invalid provider response")
     provider_ver = resp.get("version")
@@ -1124,6 +1141,39 @@ def _verify_consumer_approval(
 # Handlers
 # ---------------------------------------------------------------------------
 
+def _access_get(store, args):
+    return _get_local_config(store).get("1password_access", {"mode": "unconfigured", "vaults": []})
+
+
+def _access_set(store, args):
+    mode = args.get("mode")
+    vaults = args.get("vaults", [])
+    if (args.keys() - {"mode", "vaults", "request_id"} or mode not in ("full", "restricted", "disabled")
+            or not isinstance(vaults, list) or bool(vaults) != (mode == "restricted")
+            or any(not isinstance(v, str) or not re.fullmatch("[a-z2-7]{26}", v) for v in vaults)):
+        raise ValueError("Choose full, disabled, or restricted with one or more 26-character vault IDs.")
+    access = {"mode": mode, "vaults": sorted(set(vaults))}
+    _ensure_local_schema(store)
+    with store.transaction():
+        _set_local_config_key(store, "1password_access", access, _now_iso())
+    return access
+
+
+class AccessError(ValueError):
+    """Owner-facing policy guidance, without references or provider details."""
+
+
+def _require_access(config, vault=None):
+    access = config.get("1password_access")
+    if not access:
+        raise AccessError("Choose 1Password access in Nexus Settings or run maven-secrets access.")
+    if access["mode"] == "disabled":
+        raise AccessError("1Password is disabled. Change access in Nexus Settings or maven-secrets access.")
+    if access["mode"] != "full" and not (access["mode"] == "restricted" and access["vaults"]
+                                         and (vault is None or vault in access["vaults"])):
+        raise AccessError("1Password vault not selected. Use a permitted vault ID or change 1Password access.")
+
+
 def _handle_config_get(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     cfg = _get_local_config(store)
     os_store = _get_os_store(store)
@@ -1180,8 +1230,9 @@ def _handle_config_set(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         cfg["unattended_enabled"] = unattended
 
     with store.transaction():
-        for k, v in cfg.items():
-            _set_local_config_key(store, k, v, now)
+        for k in ("default_mode", "os_backend", "os_store_locked", "1password_allowed_vaults", "unattended_enabled"):
+            if k in args:
+                _set_local_config_key(store, k, cfg[k], now)
     return _handle_config_get(store, {})
 
 
@@ -2277,6 +2328,8 @@ def _handle_backup_inspect(store: Any, args: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _HANDLERS = {
+    "secret.access.get": _access_get,
+    "secret.access.set": _access_set,
     "secret.config.get": _handle_config_get,
     "secret.config.set": _handle_config_set,
     "secret.recipient.enroll": _handle_recipient_enroll,

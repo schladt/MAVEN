@@ -125,7 +125,7 @@ def _stage(root, project, destination, executable):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=Path, required=True, help='Private profile outside all workspaces')
+    parser.add_argument('--root', type=Path, required=True, help='Private MAVEN data directory outside all workspaces')
     commands = parser.add_subparsers(dest='command', required=True)
     daemon = commands.add_parser('serve', help='Open one service, never enroll peers implicitly')
     daemon.add_argument('--extension', action='append', default=[])

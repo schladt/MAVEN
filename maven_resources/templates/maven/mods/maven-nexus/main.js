@@ -330,6 +330,7 @@ export default class MavenNexus extends View {
       this.knowledgeBodyInput,
       this.outcomeLookupInput,
       this.runtimeRootInput,
+      this.access?.input,
     ]) {
       if (inp) {
         try { inp.release(); } catch {}
@@ -1412,7 +1413,45 @@ export default class MavenNexus extends View {
 
   // --- Settings workflows ---
 
-  async _fetchSettingsData() {
+  _showAccess(policy, notice = "") {
+    this.access?.input.release();
+    this.access = {
+      session: this.client.sessionId, policy, mode: policy.mode, notice,
+      input: InputState.new({ value: policy.vaults.join(", ") }),
+    };
+  }
+
+  saveAccess(cx) {
+    const access = this.access;
+    if (!this.client.isConnected() || access?.session !== this.client.sessionId ||
+        access.saving || access.mode === "unconfigured") return;
+    const mode = access.mode;
+    const vaults = mode === "restricted" ? [...new Set(access.input.value().split(/[,\s]+/).filter(Boolean))] : [];
+    if (mode === "restricted" && (!vaults.length || vaults.some(id => !/^[a-z2-7]{26}$/.test(id)))) {
+      access.notice = "Enter at least one 26-character vault ID using only a–z and 2–7.";
+      cx.notify();
+      return;
+    }
+    access.saving = true;
+    access.notice = "Saving…";
+    cx.notify();
+    cx.spawn(async innerCx => {
+      try {
+        if (access.session !== this.client.sessionId) return;
+        const policy = await this.client.request("secret.access.set", {
+          mode, vaults, request_id: makeRequestId("access"),
+        });
+        if (access === this.access) this._showAccess(policy, "Saved on this device.");
+      } catch {
+        access.notice = "Could not confirm the change. Refresh to check current access.";
+      } finally {
+        access.saving = false;
+        innerCx.notify();
+      }
+    });
+  }
+
+  async _fetchSettingsData(refreshAccess = false) {
     const data = {};
     try {
       const sk = await this.client.request("skill.list", {});
@@ -1432,6 +1471,20 @@ export default class MavenNexus extends View {
     try { data.localBindingReadiness = await this.client.request("local_binding.readiness", {}); } catch {}
     try { data.mailAdapterReadiness = await this.client.request("mail_adapter.readiness", {}); } catch {}
     try { data.templatesInfo = await this.client.request("ui.templates.info", { kind: "all" }); } catch {}
+    const previous = this.access;
+    const session = this.client.sessionId;
+    // Background projection refreshes must not replace an in-progress vault list.
+    if (previous?.session !== session || (refreshAccess && !previous.saving)) {
+      let policy;
+      try { policy = await this.client.request("secret.access.get", {}); } catch {}
+      if (session === this.client.sessionId && previous === this.access && !previous?.saving) {
+        if (policy) this._showAccess(policy);
+        else {
+          previous?.input.release();
+          this.access = null;
+        }
+      }
+    }
     this.settingsData = data;
   }
 
@@ -1441,7 +1494,7 @@ export default class MavenNexus extends View {
     cx.notify();
     cx.spawn(async (innerCx) => {
       try {
-        await this._fetchSettingsData();
+        await this._fetchSettingsData(true);
       } finally {
         this.busyAction = null;
       }
@@ -1465,7 +1518,7 @@ export default class MavenNexus extends View {
   applyRuntimeRoot(cx) {
     const next = String(this.runtimeRootDraft || "").trim();
     if (!next.startsWith("/")) {
-      this.statusNotice = "Profile root must be an absolute path starting with /";
+      this.statusNotice = "Data directory must be an absolute path starting with /";
       cx.notify();
       return;
     }
@@ -1473,7 +1526,7 @@ export default class MavenNexus extends View {
     if (!checking()) {
       try { localStorage.setItem("maven.root", next); } catch {}
     }
-    this.statusNotice = `Switched profile root to ${next}`;
+    this.statusNotice = `Using MAVEN data directory ${next}`;
     this.reconnectNow(cx);
   }
 

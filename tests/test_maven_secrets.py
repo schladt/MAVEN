@@ -1,6 +1,7 @@
 """Isolated unit tests for tools.maven.secrets (G6, HM-09..12, P4b)."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -302,6 +303,8 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.peer_a = _make_store(self._tmp.name, "peer_a")
         self.peer_b = _make_store(self._tmp.name, "peer_b")
+        for peer in (self.peer_a, self.peer_b):
+            secrets.handle(peer, "secret.access.set", {"mode": "full"})
 
     def tearDown(self) -> None:
         for s in (self.peer_a, self.peer_b):
@@ -309,6 +312,35 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
             secrets.unregister_1password_driver(s.root)
             s.close()
         self._tmp.cleanup()
+
+    def test_access_is_local_persistent_and_restricted_by_exact_id(self):
+        root = Path(self._tmp.name) / "other-user"
+        with closing(Store(root)) as other:
+            self.assertEqual(secrets.handle(other, "secret.access.get")["mode"], "unconfigured")
+            with self.assertRaisesRegex(ValueError, "maven-secrets access"):
+                secrets._require_access(secrets._get_local_config(other), "Private")
+            selected = ["b"*26, "a"*26]
+            secrets.handle(other, "secret.access.set", {"mode": "restricted", "vaults": selected})
+            for vaults in ([], ["Private"], ["A"*26], ["a"*25], ["a"*26, "bad"]):
+                with self.assertRaises(ValueError):
+                    secrets.handle(other, "secret.access.set", {"mode": "restricted", "vaults": vaults})
+            self.assertNotIn(selected[0], json.dumps(other.export_records()))
+        with closing(Store(root)) as other:
+            self.assertEqual(secrets.handle(other, "secret.access.get")["vaults"], sorted(selected))
+            cfg = secrets._get_local_config(other)
+            for bad in ("Private", "a"*25, "c"*26):
+                with self.assertRaises(ValueError):
+                    secrets._require_access(cfg, bad)
+        self.assertEqual(secrets.handle(self.peer_a, "secret.access.get")["mode"], "full")
+
+    def test_no_desktop_fallback_for_background_or_missing_service_token(self):
+        args = dict(reference="op://Private/Work/password", vault="Private", item="Work", unattended=True)
+        with mock.patch.object(secrets, "_desktop_cli") as desktop, mock.patch("subprocess.run") as run:
+            for mode in ("desktop_interactive", "service_account_unattended"):
+                with self.assertRaises(ValueError):
+                    secrets._default_1password_driver(dict(args, access_mode=mode))
+            desktop.assert_not_called()
+            run.assert_not_called()
 
     def test_1password_service_only_and_approval_binding(self) -> None:
         # Reject shell-injection / malformed references

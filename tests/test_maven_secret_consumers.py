@@ -46,6 +46,7 @@ class LocalConsumers(unittest.TestCase):
         self.verify = self.enterContext(patch.object(cli, '_verify_vault'))
         self.driver = self.enterContext(patch.object(secrets, '_default_1password_driver', return_value={'value_bytes':b'synthetic-value'}))
         self.vault = 'a' * 26
+        secrets.handle(self.store, 'secret.access.set', dict(mode='restricted', vaults=[self.vault]))
         self.script = base / 'check.py'
         self.script.write_text('import json,os,sys\nvals=json.load(sys.stdin)\nprint(vals)\nprint(vals,file=sys.stderr)\n'
                                'sys.exit(0 if vals=={"key":"synthetic-value"} and not any(k.startswith("OP_") for k in os.environ) else 1)')
@@ -64,6 +65,25 @@ class LocalConsumers(unittest.TestCase):
 
     def install(self, *, code=0):
         return self.command(*self.setup, '--token-source', 'prompt', code=code)
+
+    def test_policy_changes_cover_existing_programs_and_new_setup(self):
+        self.install()
+        self.driver.reset_mock()
+        for mode in [('disabled',), ('restricted', '--vault', 'b'*26)]:
+            self.command('access', *mode)
+            self.assertEqual(self.command('use', 'read', code=2)['failure'], 'approval')
+            self.assertEqual(self.command(*self.setup[:1], 'other', *self.setup[2:], code=2)['failure'], 'access')
+            self.driver.assert_not_called()
+        self.command('access', 'full')
+        self.assertEqual(self.command('use', 'read'), {'success': True})
+
+    def test_uses_the_installed_service_directory_without_a_project_selector(self):
+        output = io.StringIO()
+        with patch.dict(os.environ, {'MAVEN_ROOT': ''}), patch.object(
+                consumers.daemon, '_inspect_unit', return_value=dict(exists=True, managed=True, root=str(self.root))
+        ), redirect_stdout(output):
+            self.assertEqual(cli.main(['access', 'show']), 0)
+        self.assertEqual(json.loads(output.getvalue()), {'mode': 'restricted', 'vaults': [self.vault]})
 
     def test_local_registration_roundtrip_and_no_agent_secret_output(self):
         self.assertEqual(self.install(), {'status': 'configured', 'consumers': ['read']})

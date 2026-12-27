@@ -445,7 +445,7 @@ export function renderInboxView(ctx, t, m) {
         }))
     ))
     .when(!inboxEnabled, el => el.child(
-      capabilityBanner(t, m, "CAPABILITY OFF", "Inbox extension is not enabled on this profile. Local project and task work remains available.", "disconnected")
+      capabilityBanner(t, m, "CAPABILITY OFF", "Inbox extension is not enabled here. Local project and task work remains available.", "disconnected")
     ))
     .when(Boolean(inboxNotice) && !hasReview, el => el.child(capabilityBanner(t, m, "INBOX HELD", inboxNotice, "held")))
     .when(hasReview, el => el.child(
@@ -657,7 +657,7 @@ export function renderCalendarView(ctx, t, m) {
         .child(pillButton(t, "cal-reload", "Reload", (_e, cx) => ctx.loadCalendarView(cx), { disabled: readOnly || !calEnabled }))
     ))
     .when(!calEnabled, el => el.child(
-      capabilityBanner(t, m, "CAPABILITY OFF", "Calendar extension is not enabled on this profile.", "disconnected")
+      capabilityBanner(t, m, "CAPABILITY OFF", "Calendar extension is not enabled here.", "disconnected")
     ))
     .when(Boolean(calNotice) && !ctx.calendarRows, el => el.child(capabilityBanner(t, m, "CALENDAR HELD", calNotice, "held")))
     .when(Boolean(freshness?.stale_count > 0 || freshness?.status === "stale"), el => el.child(
@@ -1353,7 +1353,7 @@ export function renderActivityView(ctx, t, m) {
           `before ${String(undoPrev.before || "").slice(0, 12)} → after ${String(undoPrev.after || "").slice(0, 12)} · expected ${String(undoPrev.expected || "").slice(0, 12)}${undoPrev.preview ? ` · token ${String(undoPrev.preview).slice(0, 16)}` : " · local diff preview"}`
         ))
         .child(div().text_size(11).text_color(t.blocked).child(
-          "To apply this undo, pass the current preview to maven --root <profile> call activity.undo."
+          "To apply this undo, pass the current preview to maven --root <data-directory> call activity.undo."
         ))
     ))
     .when(Boolean(histTarget), el => el.child(
@@ -1492,6 +1492,36 @@ export function renderHealthView(ctx, t, m) {
 // 10. Settings (NEW)
 // ---------------------------------------------------------------------------
 
+function accessCard(ctx, t, m) {
+  const access = ctx.access;
+  const card = v_flex().gap(8).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(t.border)
+    .child(div().text_size(11.5).font_semibold().text_color(t.accent).child("1Password access"))
+    .child(div().text_size(11.5).text_color(t.foreground).child("Which vaults can MAVEN use across your projects on this machine?"));
+  if (!access || !ctx.client.isConnected() || access.session !== ctx.client.sessionId) {
+    return card.child(div().text_size(11).text_color(t.dim).child("Current access unavailable. Connect and refresh Settings."));
+  }
+  const labels = { full: "Full", restricted: "Restricted", disabled: "Disabled" };
+  const current = labels[access.policy.mode] || "Not configured · no access";
+  return card
+    .child(div().text_size(11.5).text_color(t.foreground).child(`Current access: ${current}`))
+    .child(div().text_size(11).text_color(t.muted).child("Full includes all vaults your desktop account can access. Restricted allows only listed vaults."))
+    .child(div().text_size(11).text_color(t.muted).child("Background work requires a service account. Disabled blocks both desktop and service accounts."))
+    .child(h_flex().gap(6).items_center().children(Object.keys(labels).map(mode =>
+      pillButton(t, `set-access-${mode}`, labels[mode], (_e, cx) => {
+        access.mode = mode;
+        access.notice = "";
+        cx.notify();
+      }, { primary: access.mode === mode, disabled: access.saving }))))
+    .when(access.mode === "restricted" && !access.saving, el => el
+      .child(div().text_size(11).text_color(t.muted).child("Vault IDs only, separated by commas or spaces. Never enter secrets."))
+      .child(Input.new(access.input).h(28).w_full().px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(11.5).text_color(t.foreground)))
+    .child(h_flex().gap(6).items_center()
+      .child(pillButton(t, "set-access-save", "Save access", (_e, cx) => ctx.saveAccess(cx), {
+        primary: true, disabled: access.saving || access.mode === "unconfigured",
+      }))
+      .when(Boolean(access.notice), el => el.child(div().text_size(11).text_color(t.foreground).child(access.notice))));
+}
+
 export function renderSettingsView(ctx, t, m, layoutOpts = {}) {
   const readOnly = !ctx.client.isConnected();
   const info = ctx.settingsData || {};
@@ -1502,7 +1532,7 @@ export function renderSettingsView(ctx, t, m, layoutOpts = {}) {
   return v_flex().w_full().gap(m.gap + 4)
     .child(sectionHeader(
       t, m, "Settings",
-      "Local runtime connection · UI preferences · read-only security & catalog status",
+      "Local runtime connection · 1Password access · UI preferences · catalog status",
       h_flex().gap(6)
         .child(pillButton(t, "set-ping", "Ping", (_e, cx) => ctx.pingRuntime(cx), { disabled: readOnly }))
         .child(pillButton(t, "set-reconnect", "Reconnect", (_e, cx) => ctx.reconnectNow(cx), { primary: readOnly }))
@@ -1518,13 +1548,14 @@ export function renderSettingsView(ctx, t, m, layoutOpts = {}) {
       ))
       .when(Boolean(ctx.runtimeRootInput), el => el.child(
         h_flex().gap(6).items_center()
-          .child(div().text_size(11).text_color(t.dim).child("Profile root:"))
+          .child(div().text_size(11).text_color(t.dim).child("Data directory:"))
           .child(Input.new(ctx.runtimeRootInput).h(28).flex_1().px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(11.5).text_color(t.foreground))
           .child(pillButton(t, "set-apply-root", "Apply & Reconnect", (_e, cx) => ctx.applyRuntimeRoot(cx), {
             primary: true,
-            hint: "Save non-sensitive profile path to localStorage and reconnect",
+            hint: "Save the local service data directory and reconnect",
           }))
       )))
+    .child(accessCard(ctx, t, m))
     .child(v_flex().gap(8).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(t.border)
       .child(div().text_size(11.5).font_semibold().text_color(t.accent).child("WORKSPACE PREFERENCES (LOCAL UI STATE)"))
       .child(div().text_size(11.5).text_color(t.muted).child(
