@@ -4,7 +4,7 @@ Keep the profile in an owner-only directory outside repositories and synced fold
 
 A project MCP is narrower than the local operator CLI. Bind it to the exact workspace and UUID. A device-local Nexus selection enables broader access only while that workspace is valid. A project name, message or imported property is not authority. Worker briefs must not contain credentials or private files unrelated to the assignment.
 
-Use `maven-secrets --help` for named consumers. Pass references, not values. Do not put secret values in chat, arguments, receipts, logs or project records. Changing a peer grant cannot recall copies someone already made.
+Use [MAVEN Secret Store](../maven_resources/templates/skills/maven-core/references/secrets.md) for named skill and program grants. Each 1Password service account is restricted to its dedicated automation vault on one device. The OS holds its bootstrap token, not copies of provider credentials. A workspace grant does not authorize background collection. Do not put values in chat, arguments, receipts, logs or project records. Changing a peer grant cannot recall copies someone already made.
 
 ## Recovery
 

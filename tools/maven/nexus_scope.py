@@ -8,10 +8,12 @@ from . import portfolio
 from .store import Store
 
 
-def _workspace(store, project):
+def _workspace(store, project, directory=None):
     # Store.list omits conflicts. A disputed, detached or replaced nested
     # workspace must not silently fall through to an authorized ancestor.
-    cwd = Path.cwd().resolve(strict=True)
+    cwd = (directory or Path.cwd()).resolve(strict=True)
+    if directory is not None and cwd != directory:
+        return False
     rows = [json.loads(row[0]) for row in store.db.execute(
         "SELECT body FROM hm_revisions WHERE visible=1 AND kind='workspace'")]
     for path in (cwd, *cwd.parents):

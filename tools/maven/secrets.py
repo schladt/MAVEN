@@ -1,9 +1,8 @@
 """1Password and native encrypted secret management with OS-backed local storage.
 
 Implements G6, HM-09, HM-10, HM-11, and HM-12:
-- 1Password mode: replicates references and version requirements only; supports
-  desktop interactive integration and dedicated-vault service accounts (rejecting
-  built-in vaults) with bootstrap tokens kept strictly in local OS storage.
+- 1Password mode: replicates references and version requirements only. Dedicated
+  service-account bootstrap tokens stay in local OS storage.
 - Native encrypted mode: AES-256-GCM authenticated encryption with per-recipient
   X25519 + HKDF-SHA256 key wrapping for authorized portable secrets, strictly
   local-only secrets that never replicate, recipient revocation + restore-attack
@@ -47,7 +46,7 @@ KIND_EFFECT_OP = "effect_operation"
 
 VALID_MODES = frozenset({"1password", "native"})
 VALID_SCOPES = frozenset({"portable", "local_only"})
-VALID_1P_ACCESS_MODES = frozenset({"desktop_interactive", "service_account_unattended"})
+OP_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" if sys.platform == "darwin" else "/usr/bin:/usr/local/bin:/bin"
 FORBIDDEN_1P_SERVICE_VAULTS = frozenset({"personal", "private", "employee", "shared"})
 VALID_OS_BACKENDS = frozenset({
     "isolated_file",
@@ -683,19 +682,17 @@ def _get_os_store(store: Any) -> Any:
 # 1Password CLI driver (fixed argv, shell=False, zero auto-auth)
 # ---------------------------------------------------------------------------
 
-def _op_cli(service_token: str | None) -> tuple[str, dict[str, str]]:
+def _op_cli(service_token: str) -> tuple[str, dict[str, str]]:
     import shutil
 
-    # The calling agent's PATH, OP_SESSION_*, Connect configuration and desktop
-    # authentication must never select a different credential source.
-    path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" if sys.platform == "darwin" else "/usr/bin:/usr/local/bin:/bin"
-    op_bin = shutil.which("op", path=path) if service_token else shutil.which("op")
+    if not service_token or not service_token.startswith("ops_") or not service_token.isascii() or any(
+            c.isspace() for c in service_token):
+        raise ValueError("1password_service_token_missing: provision the local device service account")
+    op_bin = shutil.which("op", path=OP_PATH)
     if not op_bin:
         raise ValueError("1password_provider_unavailable: install the 1Password CLI")
     env = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR") if k in os.environ}
-    env["PATH"] = path
-    if service_token:
-        env.update(OP_SERVICE_ACCOUNT_TOKEN=service_token, OP_BIOMETRIC_UNLOCK_ENABLED="false")
+    env.update(PATH=OP_PATH, OP_SERVICE_ACCOUNT_TOKEN=service_token, OP_BIOMETRIC_UNLOCK_ENABLED="false")
     return op_bin, env
 
 
@@ -709,10 +706,9 @@ def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
     item = request["item"]
     service_token = request.get("service_account_token")
 
-    unattended = access_mode == "service_account_unattended"
-    if unattended and not service_token:
-        raise ValueError("1password_service_token_missing: local OS service-account token is required")
-    op_bin, env = _op_cli(service_token if unattended else None)
+    if access_mode != "service_account_unattended":
+        raise ValueError("Use a dedicated 1Password service account on this device.")
+    op_bin, env = _op_cli(service_token)
 
     # Fetch item metadata first to verify version when required.
     reported_version: str | None = None
@@ -728,8 +724,6 @@ def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
         )
         if meta_res.returncode != 0:
             err = meta_res.stderr.decode("utf-8", errors="ignore").lower()
-            if not unattended and ("lock" in err or "not signed in" in err or "biometric" in err):
-                raise ValueError("1password_desktop_locked: 1Password is locked or requires interactive unlock")
             if "not found" in err or "doesn't exist" in err:
                 raise ValueError("1password_reference_not_found: referenced item not found")
             raise ValueError("1password_provider_unavailable: could not verify 1Password item version")
@@ -751,8 +745,6 @@ def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
     )
     if read_res.returncode != 0:
         err = read_res.stderr.decode("utf-8", errors="ignore").lower()
-        if not unattended and ("lock" in err or "not signed in" in err or "biometric" in err):
-            raise ValueError("1password_desktop_locked: 1Password is locked; unlock interactively to proceed")
         if "not found" in err or "isn't an item" in err:
             raise ValueError("1password_reference_not_found: referenced secret not found or revoked")
         raise ValueError("1password_provider_unavailable: failed to resolve reference via 1Password CLI")
@@ -763,33 +755,32 @@ def _default_1password_driver(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def service_key(config, vault):
+    """The device's first vault owns the original slot. Other vaults never share its account."""
+    primary = config.get('1password_primary_vault')
+    if not primary:
+        allowed = config['1password_allowed_vaults']
+        primary = allowed[0] if len(allowed) == 1 else vault if not allowed else None
+    key = '1password:service_account_token'
+    return key if vault == primary else f'{key}:{vault}'
+
+
 def _resolve_via_1password(store: Any, entry: dict[str, Any], *, unattended: bool, expected_version: str | None) -> tuple[bytes, str | None]:
     access_mode = entry["access_mode"]
     vault = entry["vault"]
-    if access_mode == "desktop_interactive" and unattended:
-        raise ValueError(
-            "1password_interactive_required: reference uses desktop_interactive mode and cannot run unattended"
-        )
-    if access_mode == "service_account_unattended":
-        if vault.lower() in FORBIDDEN_1P_SERVICE_VAULTS:
-            raise ValueError(
-                f"1password_vault_forbidden: service accounts cannot access built-in vault {vault!r}"
-            )
-        cfg = _get_local_config(store)
-        allowed_vaults = cfg.get("1password_allowed_vaults") or []
-        if vault not in allowed_vaults:
-            raise ValueError(
-                f"1password_vault_not_allowed: vault {vault!r} is not in local allowed service-account vaults"
-            )
-        os_store = _get_os_store(store)
-        token_bytes = os_store.get("1password:service_account_token")
-        if not token_bytes:
-            raise ValueError(
-                "1password_service_token_missing: no local service account bootstrap token in OS credential store"
-            )
-        service_token = token_bytes.decode("utf-8")
-    else:
-        service_token = None
+    if access_mode != "service_account_unattended":
+        raise ValueError("Rebind this reference to the device service account.")
+    if vault.lower() in FORBIDDEN_1P_SERVICE_VAULTS:
+        raise ValueError("1password_vault_forbidden: service accounts cannot access built-in vaults")
+    cfg = _get_local_config(store)
+    if vault not in cfg["1password_allowed_vaults"]:
+        raise ValueError("1password_vault_not_allowed: select the dedicated automation vault")
+    if cfg["os_store_locked"]:
+        raise ValueError("1password_service_token_missing: local OS store is locked")
+    token_bytes = _get_os_store(store).get(service_key(cfg, vault))
+    if not token_bytes:
+        raise ValueError("1password_service_token_missing: provision this device's service account")
+    service_token = token_bytes.decode("ascii")
 
     req_version = expected_version if expected_version is not None else entry.get("required_version")
     driver = _1P_DRIVER_OVERRIDES.get(str(Path(store.root).resolve()), _default_1password_driver)
@@ -1725,10 +1716,10 @@ def _handle_1password_register(store: Any, args: dict[str, Any]) -> dict[str, An
     project_id = _project_id(args)
     secret_id = _require_id(args.get("secret_id"), "secret_id")
     parsed = _parse_1password_ref(args.get("reference"))
-    access_mode = _require_str(args.get("access_mode", "desktop_interactive"), "access_mode")
-    if access_mode not in VALID_1P_ACCESS_MODES:
-        raise ValueError(f"access_mode must be one of {sorted(VALID_1P_ACCESS_MODES)}")
-    if access_mode == "service_account_unattended" and parsed["vault"].lower() in FORBIDDEN_1P_SERVICE_VAULTS:
+    access_mode = args.get("access_mode", "service_account_unattended")
+    if access_mode != "service_account_unattended":
+        raise ValueError("Only service_account_unattended is supported.")
+    if parsed["vault"].lower() in FORBIDDEN_1P_SERVICE_VAULTS:
         raise ValueError(
             f"1password_vault_forbidden: service accounts cannot use built-in vault {parsed['vault']!r}; "
             "use a dedicated vault"

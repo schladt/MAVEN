@@ -38,8 +38,8 @@ class LocalConsumers(unittest.TestCase):
         self.store.put(self.project, 'workspace', 'here', dict(binding, detached=False), expected=None, request_id='binding')
         self.request = self.enterContext(patch.object(consumers.service, 'request', return_value=rt.status()))
         self.ring = Ring()
-        self.previous = Ring({consumers._TOKEN: b'ops_synthetic_bootstrap'})
-        self.enterContext(patch.object(cli, '_keyring', side_effect=lambda device: {rt.device:self.ring, self.old:self.previous}[device]))
+        self.enterContext(patch.object(cli, '_keyring', side_effect=lambda device: {rt.device:self.ring}[device]))
+        self.enterContext(patch.object(cli.getpass, 'getpass', return_value='ops_synthetic_bootstrap'))
         secrets.register_os_backend(self.root, self.ring)
         self.addCleanup(secrets.unregister_os_backend, self.root)
         self.verify_real = cli._verify_vault
@@ -63,11 +63,11 @@ class LocalConsumers(unittest.TestCase):
         return json.loads(output.getvalue())
 
     def install(self, *, code=0):
-        return self.command(*self.setup, '--token-source', self.old, code=code)
+        return self.command(*self.setup, '--token-source', 'prompt', code=code)
 
-    def test_prior_registration_roundtrip_and_no_agent_secret_output(self):
+    def test_local_registration_roundtrip_and_no_agent_secret_output(self):
         self.assertEqual(self.install(), {'status': 'configured', 'consumers': ['read']})
-        self.assertEqual(self.ring[consumers._TOKEN], self.previous[consumers._TOKEN])
+        self.assertEqual(self.ring[consumers._TOKEN], b'ops_synthetic_bootstrap')
         self.assertEqual(self.command('list'), {'consumers': ['read']})
         self.assertEqual(self.command('use', 'read'), {'success': True})
         self.assertEqual(self.driver.call_args.args[0]['service_account_token'], 'ops_synthetic_bootstrap')
@@ -110,7 +110,7 @@ class LocalConsumers(unittest.TestCase):
 
     def test_roll_back_missing_reference_and_refuse_overwrite(self):
         self.driver.side_effect = [{'value_bytes': b'synthetic-value'}, ValueError('private diagnostic')]
-        result = self.command(*self.setup, '--token-source', self.old, '--input', f'second={self.ref}', code=2)
+        result = self.command(*self.setup, '--token-source', 'prompt', '--input', f'second={self.ref}', code=2)
         self.assertEqual(result['failure'], 'provider')
         self.assertNotIn('private diagnostic', str(result))
         self.assertFalse(self.ring)
@@ -123,7 +123,7 @@ class LocalConsumers(unittest.TestCase):
     def test_device_vault_and_invalid_input_refusals(self):
         for args in (['--input', f'key={self.ref}'], ['--input', 'other=plaintext'],
                      ['--input', f'other=op://{self.vault}/not-an-id/password'],
-                     ['--token-source', 'ops_not_a_source']):
+                     ['--token-source', self.old], ['--token-source', 'ops_not_a_source']):
             with self.subTest(args=args):
                 result = self.command(*self.setup, *args, code=2)
                 self.assertEqual(result['failure'], 'inputs')
@@ -178,7 +178,7 @@ class LocalConsumers(unittest.TestCase):
         sid = consumers._grant(self.store, self.project, 'read')['inputs']['key']['id']
         self.assertEqual(self.command('remove', 'read'), {'status': 'removed'})
         self.assertTrue(self.store.get(self.project, secrets.KIND_ENTRY, sid)['data']['revoked'])
-        self.assertEqual(self.ring[consumers._TOKEN], self.previous[consumers._TOKEN])
+        self.assertEqual(self.ring[consumers._TOKEN], b'ops_synthetic_bootstrap')
         newer = {}
 
         def revoke(_):

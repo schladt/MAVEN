@@ -1,4 +1,8 @@
-# Explicit secret use
+# MAVEN Secret Store (MSS)
+
+Managed provider credentials live in 1Password. The OS credential store holds the **device service-account bootstrap**, not provider tokens. Never retrieve a value, ask for a token in chat, try a desktop login or substitute another profile. A provider consent request is separate from authorizing access to its stored credential.
+
+For a managed skill, verify project scope, use its documented profile and run its installed entry point with the paired MAVEN interpreter from the enrolled project. A skill binding authorizes only that skill and profile; `maven_use_secret` is for fixed programs, not a way to invoke a skill. For a missing grant report the skill, profile, project and the command the owner needs. Stop before any provider operation.
 
 ## Project MCP
 
@@ -16,11 +20,14 @@ The following CLI is for the owner, **not an agent fallback**. From the matching
 maven-secrets --root ABS --project UUID list
 maven-secrets --root ABS --project UUID use NAME
 maven-secrets --root ABS --project UUID setup NAME --program ABS.py --vault-id VAULT_ID --input FIELD=op://VAULT_ID/ITEM_ID/password
+maven-secrets --root ABS --project UUID setup NAME --skill SLUG --profile PROFILE --vault-id VAULT_ID --input FIELD=op://VAULT_ID/ITEM_ID/password
 maven-secrets --root ABS --project UUID remove NAME
 ```
 
 Setup and removal act directly on this device. Set up one consumer at a time with 1–16 `--input` references to a dedicated automation vault. Use `--token-source current` for the existing device token or `--token-source prompt` for hidden owner entry. Never put values or tokens in chat, arguments, logs, files, memory or Git.
 
-Reference registrations can replicate, not values or program grants. `remove NAME` removes the local grant and revokes unchanged references, not the OS token or provider item. To replace a grant, remove it first. Previous-device credential migration is a separate owner operation.
+Each device service account must see exactly its dedicated vault. Keep read-only inputs separate from writable OAuth state and from recovery or personal vaults. Pre-create one Password item per documented field. Where the skill rotates a field, allow updates only in its dedicated automation vault. For the first use of each vault add `--token-source prompt` in the owner's terminal. No service token is copied from another device.
+
+For unattended collection, the owner runs the skill setup command separately from the selected Nexus workspace with `--service` and a distinct consumer name. That grant is unavailable to an ordinary project invocation. Reference metadata can replicate, not values or grants. `remove NAME` revokes the local grant and unchanged references, not the provider item or OS bootstrap. Replace an incorrect binding by removing it and setting it up again.
 
 Use exact vault and item IDs. Each program must be a physical, owner-private, single-link `.py` file (at most 256 KiB). The SHA-256-pinned program runs in isolated Python with the standard library, no arguments, suppressed output and a 60-second timeout. It receives one JSON object on stdin mapping declared input names to secret text. Protect those values and signal success only by exiting zero. Isolation is **not** a sandbox.

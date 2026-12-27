@@ -396,12 +396,14 @@ def _make_action(
     elif before_bytes == after_bytes:
         op = 'noop'
         after_sha = before_sha
+    elif category == 'retired_entry':
+        op = 'retire'
     else:
         op = 'create' if before_bytes is None else 'update'
         after_sha = _sha256_bytes(after_bytes)
     return {
         'action_id': action_id,
-        'enabled': op in ('create', 'update'),
+        'enabled': op in ('create', 'update', 'retire'),
         'harness': harness,
         'scope': scope,
         'project_id': project_id,
@@ -476,6 +478,10 @@ def _append_skill_receipt(actions, root, raw, owned):
     # Record exact matches too, so the next upgrade can safely replace them.
     changed = False
     for act in actions:
+        if act['operation'] == 'retire':
+            if owned.pop(act['path'], None) is not None:
+                changed = True
+            continue
         if act['category'] != 'skill' and not (act['harness'] == 'omp' and act['category'] == 'continuity_hook'):
             continue
         if not (act['enabled'] or act['operation'] == 'noop'):
@@ -510,6 +516,83 @@ def _plan_skills(actions, base, harness, bodies, owned, project_id=None):
     for relative, body in _skill_files(harness, bodies, workspace=project_id is not None):
         _plan_managed_file(actions, base / relative, body, owned, action_id=f'{prefix}:skill:{relative}',
                            harness=harness, category='skill', project_id=project_id)
+
+
+def _retire_cloud(actions, profile, owned, harnesses):
+    """Deactivate only unchanged, receipted entry points; never traverse or remove a runtime."""
+    from .private_files import read_private
+
+    home = profile / '.maven'
+    manifest = home / 'installation.json'
+    installed = read_private(manifest) if os.path.lexists(manifest) else {}
+    if installed and (installed.get('schema') != 1 or installed.get('home') != str(home)):
+        raise ValueError('Invalid previous installation receipt; preserve it for owner review.')
+    if not installed.get('active'):
+        installed = {}
+    records = installed.get('owned', {})
+    shared = set()
+    registry = profile / '.maven-installations/installations.json'
+    if installed and os.path.lexists(registry):
+        index = read_private(registry)
+        if index.get('schema') != 1 or not isinstance(index.get('homes'), list):
+            raise ValueError('Unknown installation owners; inspect the local installation registry.')
+        for other in index['homes']:
+            if other == str(home):
+                continue
+            path = Path(other) / 'installation.json'
+            if not path.is_absolute() or not os.path.lexists(path):
+                raise ValueError('Unverified shared ownership; inspect the local installation registry.')
+            receipt = read_private(path)
+            if receipt.get('schema') != 1 or receipt.get('home') != other:
+                raise ValueError('Invalid shared installation receipt.')
+            if receipt.get('active'):
+                shared.update(receipt['skill_references'])
+
+    candidates = {}
+    roots = {profile / adapters.HARNESS_ADAPTER_PATHS[h]['skills'] for h in harnesses}
+    if 'agy' in harnesses:
+        roots.update(agy_skill_roots(profile))
+    roots.update(profile / name for name in ('.claude/skills', '.copilot/skills', '.maven/skills'))
+    old_names = ('maven', 'maven-setup', 'maven-connect', 'maven-skill-use', 'maven-start-work',
+                 'maven-checkpoint', 'maven-stop-work', 'maven-maintenance', 'maven-reconcile',
+                 'maven-secrets', 'maven-update', 'maven-aws-login')
+    references = set(installed.get('skill_references', ()))
+    active_roots = {profile / adapters.HARNESS_ADAPTER_PATHS[h]['skills'] for h in SUPPORTED_HARNESSES}
+    for root in roots:
+        names = old_names
+        if root not in active_roots:
+            names += ('maven-core', 'maven-recall', 'maven-approver', 'maven-review')
+        for slug in names:
+            path = root / slug / 'SKILL.md'
+            if str(path) in owned or str(path) in references:
+                candidates[path] = records.get(str(path), {}).get('')
+    runtime = home / 'venv'
+    inventory = records.get(str(runtime), {})
+    for name in ('maven-login', 'maven-aws-login', 'maven-setup', 'maven-secrets', 'maven-secret-catalog',
+                 'maven-mcp', 'maven-project', 'maven-portfolio', 'maven-handoff', 'maven-proposal',
+                 'maven-taxonomy', 'maven-statusline', 'maven-uninstall', 'maven-git'):
+        leaf = 'bin/' + name
+        if leaf in inventory:
+            candidates[runtime / leaf] = inventory[leaf]
+    activation = home / 'activate'
+    if str(activation) in records:
+        candidates[activation] = records[str(activation)].get('')
+    for path, receipt in candidates.items():
+        raw, mode = _read_safe_bytes(path)
+        if raw is None:
+            continue
+        expected = owned.get(str(path))
+        if expected is None and receipt and receipt.get('type') == 'file':
+            info = path.lstat()
+            if (receipt.get('mode'), receipt.get('uid'), receipt.get('ino'), receipt.get('size')) == (
+                    mode, info.st_uid, info.st_ino, len(raw)):
+                expected = receipt.get('sha256')
+        conflict = None
+        if str(path) in shared or expected != _sha256_bytes(raw):
+            conflict = f'Edited, shared or unverified old MAVEN entry preserved: {path}. Review it outside discovery.'
+        actions.append(_make_action(action_id=f'retire:{path.relative_to(profile)}', harness='shared',
+                       scope='profile', project_id=None, category='retired_entry', path=path, before_bytes=raw,
+                       after_text=None, conflict=conflict, summary='Retire obsolete MAVEN entry with rollback.'))
 
 
 def _global_mcp(path):
@@ -579,6 +662,8 @@ def plan_install(
 
     # --- 1. Global Profile Scope (NEVER globally pin a single project UUID!) ---
     if prof is not None:
+        if phase == 'activate':
+            _retire_cloud(actions, prof, owned, selected)
         if 'omp' in selected:
             # 1a. OMP continuity extension (workspace-scoped or explicit nexus; NEVER globally pinned UUID).
             omp_ext_path = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['extension']
@@ -857,9 +942,12 @@ def apply_install(*, rollback_path: str | Path, **options: Any) -> dict[str, Any
             current = _sha256_bytes(raw) if raw is not None else None
             if mode != entry['before_mode'] or current != action['before_sha256']:
                 raise ValueError(f'Target changed during apply: {target}. Rollback bundle: {rb_path}')
-            entry['created_dirs'] = _atomic_write_bytes(
-                target, action['after_content'].encode(), mode=mode if mode is not None else 0o600, create=raw is None,
-            )
+            if action['operation'] == 'retire':
+                target.unlink()
+            else:
+                entry['created_dirs'] = _atomic_write_bytes(
+                    target, action['after_content'].encode(), mode=mode if mode is not None else 0o600, create=raw is None,
+                )
             completed += 1
     finally:
         # On a partial failure, untouched targets must not prevent recovery of the written prefix.

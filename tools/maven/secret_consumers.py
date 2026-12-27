@@ -63,13 +63,20 @@ def _profile(root, *, instance=None, device=None):
         yield store
 
 
-def _scope(store, project, source=None):
+def _scope(store, project, source=None, *, service_workspace=None):
     portfolio.uid(project)
     rec = store.get(project, 'project', project)
     if (not rec or rec['data'].get('state') != 'active' or store.revoked(store.device_id)
             or not store.permitted(project, 'project', project, destination='model')
             or recovery.held(store, capability='jobs') or recovery.held(store, capability='network')):
         raise ValueError('This project or device is not active for approved consumers.')
+    if service_workspace is not None:
+        from .nexus_scope import _workspace
+        from .private_files import read_private
+        if (read_private(store.root / 'nexus-project') != dict(device_id=store.device_id, project_id=project)
+                or not _workspace(store, project, Path(service_workspace))):
+            raise ValueError('Restore the authorized Nexus service workspace.')
+        return
     if source is not None and source != project:
         from .nexus_memory import authorized
         if not authorized(store, source, store.device_id):
@@ -106,13 +113,13 @@ def _grant(store, project, name):
     return json.loads(row[0]) if row else None
 
 
-def _check(store, project, name, grant, source):
-    _scope(store, project, source)
+def _check(store, project, name, grant, source, *, service_workspace=None):
+    _scope(store, project, source, service_workspace=service_workspace)
     if not grant or grant != _grant(store, project, name):
         raise ValueError('No current local approval for this consumer.')
     cfg = secrets._get_local_config(store)
     if (cfg['os_backend'] != _backend() or cfg['os_store_locked'] or not cfg['unattended_enabled']
-            or cfg['1password_allowed_vaults'] != [grant['vault_id']]):
+            or grant['vault_id'] not in cfg['1password_allowed_vaults']):
         raise ValueError('The local service-account binding is missing or changed.')
     for entry in grant['inputs'].values():
         record = store.get(project, secrets.KIND_ENTRY, entry['id'])
@@ -136,6 +143,8 @@ def _execute(store, project, name, source):
         if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise ValueError('Select a named consumer.')
         grant = _grant(store, project, name)
+        if grant and 'skill' in grant:
+            raise ValueError('Use the installed skill, not a generic program.')
         _check(store, project, name, grant, source)
     with _stage('program'):
         program, pin = _program(grant['program'])

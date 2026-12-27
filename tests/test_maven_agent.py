@@ -257,6 +257,7 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self._call(client, 'maven_continuity_status', target))['project_id'], self.pid_b)
             inventory = await self._call(client, 'maven_secret_inventory', target)
             self.assertEqual(inventory['items'][0]['secret_id'], 'billing')
+            self.assertEqual(inventory['items'][0]['access_mode'], 'service_account_unattended')
             self.assertNotIn('op://', json.dumps(inventory))
             self.assertTrue((await client.call_tool('maven_records', dict(target, kind='secret_entry'))).is_error)
             self.assertTrue((await client.call_tool('maven_tasks', {'project_id': self.pid_a})).is_error)

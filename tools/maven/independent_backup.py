@@ -49,7 +49,7 @@ import tempfile
 from typing import Any, Callable, Iterable
 from uuid import uuid4
 
-from . import recovery
+from . import recovery, secrets
 from .store import Store
 
 WITNESS_FORMAT_VERSION = 1
@@ -62,9 +62,7 @@ _WITNESS_KDF_DOMAIN = b"maven-recovery-v3:control-witness-scrypt:"
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _OP_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,127}$")
-_OP_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _SHELL_META_RE = re.compile(r"[;&|`$<>\\'\n\r\t\x00]")
-_FORBIDDEN_SERVICE_VAULTS = frozenset({"personal", "private", "employee", "shared"})
 
 _FORBIDDEN_CREDENTIAL_MARKERS = (
     "/.ssh",
@@ -162,120 +160,20 @@ def parse_op_ref(reference: Any) -> dict[str, str]:
         )
     for part in parts:
         if not part or part.startswith("-") or ".." in part or not _OP_SEGMENT_RE.match(part):
-            raise ValueError(f"invalid 1Password reference segment: {part!r}")
+            raise ValueError("invalid 1Password reference segment")
     vault, item = parts[0], parts[1]
+    if vault.strip().casefold() in secrets.FORBIDDEN_1P_SERVICE_VAULTS:
+        raise ValueError("1Password service-account mode forbids built-in vaults; use a dedicated recovery vault")
     field = "/".join(parts[2:])
     return {"reference": ref, "vault": vault, "item": item, "field": field}
 
 
-def _validate_op_account(account: str | None) -> str | None:
-    if account is None:
-        return None
-    acct = _require_nonempty_str(account, "op_account", max_len=128)
-    if acct.startswith("-") or _SHELL_META_RE.search(acct) or not _OP_ACCOUNT_RE.match(acct):
-        raise ValueError("invalid 1Password account identifier")
-    return acct
-
-
-def _service_token(allow_service_account: bool, account: str | None) -> str | None:
-    """Opt-in selects a required credential source, never a fallback order."""
-    if type(allow_service_account) is not bool:
-        raise ValueError("allow_service_account must be a boolean")
-    if not allow_service_account:
-        return None
-    if account is not None:
-        raise ValueError("service-account mode forbids an op_account selector")
-    token = os.environ.get("OP_SERVICE_ACCOUNT_TOKEN")
-    if not token or any(c.isspace() for c in token):
-        raise ValueError("1password_service_token_missing: require OP_SERVICE_ACCOUNT_TOKEN in the environment")
+def _service_token() -> str:
+    """Recovery is independent of the lost profile and any local consumer grants."""
+    token = os.environ.get("OP_SERVICE_ACCOUNT_TOKEN", "")
+    if not token.startswith("ops_") or not token.isascii() or not token.isprintable() or " " in token:
+        raise ValueError("1password_service_token_missing: supply the recovery service token via the device wrapper")
     return token
-
-
-def resolve_op_ref(
-    reference: str,
-    *,
-    op_bin: str | None = None,
-    account: str | None = None,
-    allow_service_account: bool = False,
-    runner: Callable[..., Any] | None = None,
-    timeout: int = 15,
-) -> str:
-    """Resolve a 1Password CLI reference via ``op read --no-newline`` without secrets in argv."""
-    parsed = parse_op_ref(reference)
-    if allow_service_account is True and parsed["vault"].casefold() in _FORBIDDEN_SERVICE_VAULTS:
-        raise ValueError(
-            f"1Password service-account mode forbids built-in vault {parsed['vault']!r}; "
-            "use a dedicated recovery vault"
-        )
-
-    token = _service_token(allow_service_account, account)
-    if token is not None and (op_bin is not None or runner is not None):
-        raise ValueError("service-account mode forbids alternate op_bin and runner")
-    acct = _validate_op_account(account)
-    if op_bin is not None:
-        exe = _require_nonempty_str(op_bin, "op_bin", max_len=300)
-        if _SHELL_META_RE.search(exe):
-            raise ValueError("invalid op_bin path")
-    else:
-        exe = shutil.which("op") or ""
-        if not exe:
-            raise ValueError(
-                "1password_cli_unavailable: 1Password CLI ('op') is not installed or not on PATH"
-            )
-
-    env: dict[str, str] = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-    for key in ("HOME", "USER", "TMPDIR", "XDG_CONFIG_HOME", "OP_CONFIG_DIR", "OP_BIOMETRIC_UNLOCK_ENABLED"):
-        if key in os.environ:
-            env[key] = os.environ[key]
-
-    if token is not None:
-        env["OP_SERVICE_ACCOUNT_TOKEN"] = token
-        env["OP_BIOMETRIC_UNLOCK_ENABLED"] = "false"
-
-    cmd = [exe, "read", "--no-newline", parsed["reference"]]
-    if acct is not None:
-        cmd.extend(["--account", acct])
-
-    exec_fn = runner if runner is not None else subprocess.run
-    try:
-        proc = exec_fn(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            timeout=timeout,
-            check=False,
-        )
-    except OSError as exc:
-        raise ValueError("1password_cli_unavailable: failed to execute 1Password CLI ('op')") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError("1password_cli_timeout: 1Password CLI timed out waiting for unlock or response") from exc
-
-    if proc.returncode != 0:
-        if token is not None:
-            raise ValueError("1password_service_read_failed: verify the service token and recovery vault access")
-        err = (proc.stderr or b"").decode("utf-8", errors="ignore").lower()
-        if "lock" in err or "not signed in" in err or "biometric" in err or "sign in" in err:
-            raise ValueError(
-                "1password_locked_or_signed_out: sign in or unlock 1Password interactively; "
-                "automatic sign-in is disabled"
-            )
-        if "not found" in err or "isn't an item" in err or "doesn't exist" in err:
-            raise ValueError(f"1password_ref_not_found: {parsed['reference']}")
-        raise ValueError(f"1password_read_failed: could not read {parsed['reference']} via 1Password CLI")
-
-    raw_out = proc.stdout
-    if isinstance(raw_out, bytes):
-        value = raw_out.decode("utf-8")
-    elif isinstance(raw_out, str):
-        value = raw_out
-    else:
-        raise ValueError("1password_read_failed: unexpected CLI output type")
-
-    if not value or not value.strip():
-        raise ValueError(f"1password_empty_secret: reference {parsed['reference']} resolved to an empty value")
-    return value
 
 
 def _resolve_secret(
@@ -283,25 +181,24 @@ def _resolve_secret(
     *,
     label: str,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> tuple[str, dict[str, str]]:
     parsed = parse_op_ref(reference)
-    if key_resolver is not None:
-        if allow_service_account is not False:
-            raise ValueError("key_resolver requires interactive mode (allow_service_account=False)")
-        val = key_resolver(parsed["reference"])
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(f"{label} reference {parsed['reference']} resolved to an empty value")
-        return val, parsed
-    val = resolve_op_ref(
-        parsed["reference"],
-        op_bin=op_bin,
-        account=op_account,
-        allow_service_account=allow_service_account,
-    )
-    return val, parsed
+    if key_resolver is None:
+        token = _service_token()
+        try:
+            result = secrets._default_1password_driver(dict(
+                parsed, access_mode="service_account_unattended", service_account_token=token,
+            ))
+            value = result["value_bytes"].decode("utf-8")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise ValueError(
+                "1password_service_read_failed: check the 1Password CLI, recovery service token and vault access"
+            ) from None
+    else:
+        value = key_resolver(parsed["reference"])
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} resolved to an empty value")
+    return value, parsed
 
 
 # ---------------------------------------------------------------------------
@@ -739,9 +636,6 @@ def load_witness_pin(
     witness_path: str | Path | None = None,
     witness_ref: str | None = None,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
     profile_root: Path | None = None,
     storage_root: Path | None = None,
     control_log_path: Path | None = None,
@@ -770,15 +664,13 @@ def load_witness_pin(
             witness_ref,
             label="witness_ref",
             key_resolver=key_resolver,
-            op_bin=op_bin,
-            op_account=op_account,
-            allow_service_account=allow_service_account,
         )
         try:
-            ref_doc = json.loads(raw_json)
-        except Exception as exc:
-            raise ValueError(f"corrupt witness pin JSON at {parsed_ref['reference']}: {exc}") from exc
-        pins.append((f"op:{parsed_ref['reference']}", verify_witness_pin_doc(ref_doc, control_key)))
+            pin = verify_witness_pin_doc(json.loads(raw_json), control_key)
+        except (ValueError, TypeError, RecursionError):
+            # A misdirected reference can contain arbitrary credentials, not a pin.
+            raise ValueError("Invalid 1Password witness pin. Check the recovery reference and control key.") from None
+        pins.append((f"op:{parsed_ref['reference']}", pin))
 
     primary_src, primary_pin = pins[0]
     for other_src, other_pin in pins[1:]:
@@ -1043,9 +935,9 @@ def _summarize_witness_pin(pin: dict[str, Any]) -> dict[str, Any]:
 # Operator dependencies, limits, and safe invocation report
 # ---------------------------------------------------------------------------
 
-def dependencies_and_limits(*, op_bin: str | None = None) -> dict[str, Any]:
+def dependencies_and_limits() -> dict[str, Any]:
     """Read-only report of runtime dependencies, limits, and safe CLI invocations."""
-    op_found = shutil.which(op_bin) if op_bin else shutil.which("op")
+    op_found = shutil.which("op", path=secrets.OP_PATH)
     try:
         import cryptography  # noqa: F401
         crypto_ok = True
@@ -1064,7 +956,7 @@ def dependencies_and_limits(*, op_bin: str | None = None) -> dict[str, Any]:
         },
         "dependencies": [
             "Python 3.11+ with cryptography (scrypt + AES-256-GCM + HKDF)",
-            "1Password CLI ('op') installed and independently unlocked/signed in by the operator (no auto-signin)",
+            "1Password CLI ('op') and a device wrapper supplying OP_SERVICE_ACCOUNT_TOKEN for the dedicated recovery vault",
             "Distinct 1Password references (op://<vault>/<item>/<field>) for backup key and control log key",
             "Explicit independent storage directory outside profile/repos/exchange (e.g. designated Google Drive for Desktop folder or external volume)",
             "External control witness pin stored outside local profile and OS keychain (preferably on a separate medium or 1Password item)",
@@ -1072,7 +964,7 @@ def dependencies_and_limits(*, op_bin: str | None = None) -> dict[str, Any]:
         "limits": [
             "No direct cloud/Drive REST API uploads or live OAuth credential access; writes encrypted packages atomically to an explicit local/mounted storage path.",
             "Two folders under one Google Drive login do not protect against losing that account; a separately controlled second copy is required for account independence.",
-            "Clean-machine recovery requires independent access to the 1Password account (including required MFA factors, not only an Emergency Kit) and independent access to the designated storage destination without either laptop or its local keychain.",
+            "Clean-machine recovery requires independently provisioning a recovery service token and accessing the storage destination without the lost laptop, its profile or its keychain.",
             "Local-only erasures that never reached the independent control log before total loss cannot be proven by an older backup or witness pin.",
             "Clean-machine restore always starts in a new authority generation with held=True, network_effects_enabled=False, and jobs_enabled=False; external providers and lost devices must be fenced independently before recovery.authority.release.",
             "Rehearsal/migration profiles (maven_rehearsal or migration_manifests) cannot be backed up as production profiles by this tool.",
@@ -1161,9 +1053,6 @@ def bootstrap_control_log(
     exchange_dir: str | Path | None = None,
     require_separate_witness_medium: bool = False,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> dict[str, Any]:
     """Read-only bootstrap of a new independent control log and witness pin from a frozen Store's exact controls.
 
@@ -1203,9 +1092,6 @@ def bootstrap_control_log(
         control_key_ref,
         label="control_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     secrets_used = (control_key,)
 
@@ -1333,9 +1219,6 @@ def record_control(
     require_separate_witness_medium: bool = False,
     exchange_dir: str | Path | None = None,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> dict[str, Any]:
     """Apply a real Store control, append to the independent control log, and advance the witness pin."""
     prof = _validate_existing_profile(profile_root)
@@ -1362,9 +1245,6 @@ def record_control(
         control_key_ref,
         label="control_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     secrets_used = (control_key,)
 
@@ -1452,9 +1332,6 @@ def update_witness(
     storage_root: str | Path | None = None,
     require_separate_witness_medium: bool = False,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> dict[str, Any]:
     """Verify the independent control log (and optional backup) and monotonically advance witness_path."""
     prof = _explicit_absolute_path(profile_root, "profile_root") if profile_root is not None else None
@@ -1465,9 +1342,6 @@ def update_witness(
         control_key_ref,
         label="control_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     secrets_used: list[str] = [control_key]
 
@@ -1480,9 +1354,6 @@ def update_witness(
                 backup_key_ref,
                 label="backup_key_ref",
                 key_resolver=key_resolver,
-                op_bin=op_bin,
-                op_account=op_account,
-                allow_service_account=allow_service_account,
             )
             secrets_used.append(backup_key)
             if hmac.compare_digest(backup_key, control_key):
@@ -1530,9 +1401,6 @@ def verify_witness(
     backup_dir: str | Path | None = None,
     backup_key_ref: str | None = None,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> dict[str, Any]:
     """Clean-machine verification of the independent control log against external witness pin(s)."""
     log_path = _explicit_absolute_path(control_log_path, "control_log_path")
@@ -1540,9 +1408,6 @@ def verify_witness(
         control_key_ref,
         label="control_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     secrets_used: list[str] = [control_key]
 
@@ -1552,9 +1417,6 @@ def verify_witness(
             witness_path=witness_path,
             witness_ref=witness_ref,
             key_resolver=key_resolver,
-            op_bin=op_bin,
-            op_account=op_account,
-            allow_service_account=allow_service_account,
             control_log_path=log_path,
         )
         pin = loaded["pin"]
@@ -1569,9 +1431,6 @@ def verify_witness(
                 backup_key_ref,
                 label="backup_key_ref",
                 key_resolver=key_resolver,
-                op_bin=op_bin,
-                op_account=op_account,
-                allow_service_account=allow_service_account,
             )
             secrets_used.append(backup_key)
             if hmac.compare_digest(backup_key, control_key):
@@ -1628,9 +1487,6 @@ def create_independent_backup(
     verify_restore_drill: bool = True,
     require_separate_witness_medium: bool = False,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> dict[str, Any]:
     """Create a verified Format v3 encrypted backup in explicit independent storage."""
     prof = _validate_existing_profile(profile_root)
@@ -1694,17 +1550,11 @@ def create_independent_backup(
         backup_key_ref,
         label="backup_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     control_key, ctrl_ref_meta = _resolve_secret(
         control_key_ref,
         label="control_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     secrets_used = (backup_key, control_key)
 
@@ -1723,9 +1573,6 @@ def create_independent_backup(
                 witness_path=wpath if (wpath is not None and wpath.exists()) else None,
                 witness_ref=witness_ref,
                 key_resolver=key_resolver,
-                op_bin=op_bin,
-                op_account=op_account,
-                allow_service_account=allow_service_account,
                 profile_root=prof,
                 storage_root=primary_root,
                 control_log_path=log_path,
@@ -1909,9 +1756,6 @@ def verify_independent_backup(
     witness_path: str | Path | None = None,
     witness_ref: str | None = None,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> dict[str, Any]:
     """Verify an encrypted backup package (and optional control log + external witness) without a source profile."""
     bdir = _explicit_absolute_path(backup_dir, "backup_dir")
@@ -1919,9 +1763,6 @@ def verify_independent_backup(
         backup_key_ref,
         label="backup_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     secrets_used: list[str] = [backup_key]
 
@@ -1941,9 +1782,6 @@ def verify_independent_backup(
                 control_key_ref,
                 label="control_key_ref",
                 key_resolver=key_resolver,
-                op_bin=op_bin,
-                op_account=op_account,
-                allow_service_account=allow_service_account,
             )
             secrets_used.append(control_key)
             if hmac.compare_digest(backup_key, control_key):
@@ -1960,9 +1798,6 @@ def verify_independent_backup(
                     witness_path=witness_path,
                     witness_ref=witness_ref,
                     key_resolver=key_resolver,
-                    op_bin=op_bin,
-                    op_account=op_account,
-                    allow_service_account=allow_service_account,
                     storage_root=bdir.parent,
                     control_log_path=log_path,
                 )
@@ -2057,10 +1892,7 @@ def verify_candidate_backup(
     control_key_ref: str,
     witness_path: str | Path | None = None,
     witness_ref: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
 ) -> dict[str, Any]:
     """Verify an independent backup matches the CURRENT frozen candidate Store and latest external witness.
 
@@ -2089,9 +1921,6 @@ def verify_candidate_backup(
                 ref,
                 label="1Password reference",
                 key_resolver=key_resolver,
-                op_bin=op_bin,
-                op_account=op_account,
-                allow_service_account=allow_service_account,
             )
             resolved_cache[ref] = val
         return resolved_cache[ref]
@@ -2104,8 +1933,7 @@ def verify_candidate_backup(
             control_key_ref=control_key_ref,
             witness_path=witness_path,
             witness_ref=witness_ref,
-            # This private cache routes every miss through the selected mode
-            # above, including witness refs. Never mix it with a second route.
+            # Use the same resolved keys for the verification and comparison.
             key_resolver=_cached_resolver,
         )
         if not ver.get("verified"):
@@ -2275,9 +2103,6 @@ def clean_machine_restore(
     allow_quarantine: bool = False,
     allow_older_backup: bool = False,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> dict[str, Any]:
     """Clean-machine restore with external witness rollback protection, atomic staged publish, and held authority."""
     if mode not in recovery._RESTORE_MODES:
@@ -2290,17 +2115,11 @@ def clean_machine_restore(
         backup_key_ref,
         label="backup_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     control_key, ctrl_ref_meta = _resolve_secret(
         control_key_ref,
         label="control_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     secrets_used = (backup_key, control_key)
 
@@ -2332,9 +2151,6 @@ def clean_machine_restore(
                 witness_path=witness_path,
                 witness_ref=witness_ref,
                 key_resolver=key_resolver,
-                op_bin=op_bin,
-                op_account=op_account,
-                allow_service_account=allow_service_account,
                 profile_root=tprof,
                 storage_root=bdir.parent,
                 control_log_path=log_path,
@@ -2496,9 +2312,6 @@ def release_quarantine(
     witness_path: str | Path | None = None,
     witness_ref: str | None = None,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> dict[str, Any]:
     """Release quarantined records/objects once the full control log matches the external witness pin."""
     prof = _validate_existing_profile(profile_root)
@@ -2508,17 +2321,11 @@ def release_quarantine(
         control_key_ref,
         label="control_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     backup_key, bkp_ref_meta = _resolve_secret(
         backup_key_ref,
         label="backup_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     secrets_used = (control_key, backup_key)
 
@@ -2531,9 +2338,6 @@ def release_quarantine(
             witness_path=witness_path,
             witness_ref=witness_ref,
             key_resolver=key_resolver,
-            op_bin=op_bin,
-            op_account=op_account,
-            allow_service_account=allow_service_account,
             profile_root=prof,
             control_log_path=log_path,
         )
@@ -2595,9 +2399,6 @@ def run_isolated_drill(
     expected_object_digests: list[str] | None = None,
     host_profile_root: str | Path | None = None,
     key_resolver: Callable[[str], str] | None = None,
-    op_bin: str | None = None,
-    op_account: str | None = None,
-    allow_service_account: bool = False,
 ) -> dict[str, Any]:
     """Run an isolated clean-machine restore drill without touching any live or target profile."""
     bdir = _explicit_absolute_path(backup_dir, "backup_dir")
@@ -2605,9 +2406,6 @@ def run_isolated_drill(
         backup_key_ref,
         label="backup_key_ref",
         key_resolver=key_resolver,
-        op_bin=op_bin,
-        op_account=op_account,
-        allow_service_account=allow_service_account,
     )
     secrets_used: list[str] = [backup_key]
 
@@ -2625,9 +2423,6 @@ def run_isolated_drill(
                 control_key_ref,
                 label="control_key_ref",
                 key_resolver=key_resolver,
-                op_bin=op_bin,
-                op_account=op_account,
-                allow_service_account=allow_service_account,
             )
             ctrl_ref_str = ctrl_meta["reference"]
             secrets_used.append(control_key)
@@ -2643,9 +2438,6 @@ def run_isolated_drill(
                     witness_path=witness_path,
                     witness_ref=witness_ref,
                     key_resolver=key_resolver,
-                    op_bin=op_bin,
-                    op_account=op_account,
-                    allow_service_account=allow_service_account,
                     storage_root=bdir.parent,
                     control_log_path=log_path,
                 )
@@ -2726,14 +2518,9 @@ def _emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False), flush=True)
 
 
-def _add_op_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--op-bin", help="Explicit path to 1Password CLI ('op'); defaults to PATH lookup")
-    parser.add_argument("--op-account", help="Optional 1Password account shorthand/UUID")
-    parser.add_argument(
-        "--allow-service-account",
-        action="store_true",
-        help="Require OP_SERVICE_ACCOUNT_TOKEN only (no desktop, --op-account, --op-bin or built-in vaults)",
-    )
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("Invalid arguments. See --help; never pass credential values.")
 
 
 def _add_witness_read_flags(parser: argparse.ArgumentParser) -> None:
@@ -2742,17 +2529,16 @@ def _add_witness_read_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="python -m tools.maven.independent_backup",
         description=(
             "Production MAVEN independent backup, external control witness pin, and clean-machine restore. "
-            "Never pass raw secret values on argv; use 1Password CLI references (op://...)."
+            "Use the recovery service-account wrapper and 1Password references (op://...), never raw values."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_info = sub.add_parser("info", help="Report dependencies, hard limits, and safe operator invocations")
-    p_info.add_argument("--op-bin", help="Optional 1Password CLI path to inspect")
+    sub.add_parser("info", help="Report dependencies, hard limits, and safe operator invocations")
 
     p_ctrl = sub.add_parser("control-record", help="Record a Store control to independent log and advance witness pin")
     p_ctrl.add_argument("--profile", required=True, help="Absolute path to initialized MAVEN profile")
@@ -2763,7 +2549,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ctrl.add_argument("--witness-path", help="External control witness pin file path to update")
     p_ctrl.add_argument("--exchange-dir", help="Optional peer pickup/exchange folder to guard against overlap")
     p_ctrl.add_argument("--require-separate-witness-medium", action="store_true")
-    _add_op_flags(p_ctrl)
 
     p_wupd = sub.add_parser("witness-update", help="Monotonically advance an external control witness pin")
     p_wupd.add_argument("--control-log", required=True, help="Explicit independent control log path")
@@ -2774,7 +2559,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wupd.add_argument("--backup-key-ref", help="1Password CLI ref (op://...) for backup key (with --backup-dir)")
     p_wupd.add_argument("--storage-root", help="Optional backup storage root for independence check")
     p_wupd.add_argument("--require-separate-witness-medium", action="store_true")
-    _add_op_flags(p_wupd)
 
     p_wver = sub.add_parser("witness-verify", help="Verify independent control log against external witness pin")
     p_wver.add_argument("--control-log", required=True, help="Explicit independent control log path")
@@ -2782,7 +2566,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wver.add_argument("--backup-dir", help="Optional backup directory to verify against witness latest_backup pin")
     p_wver.add_argument("--backup-key-ref", help="1Password CLI ref (op://...) for backup key")
     _add_witness_read_flags(p_wver)
-    _add_op_flags(p_wver)
 
     p_bkp = sub.add_parser("backup", help="Create verified encrypted backup in explicit independent storage")
     p_bkp.add_argument("--profile", required=True, help="Absolute path to initialized MAVEN profile")
@@ -2801,7 +2584,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bkp.add_argument("--skip-drill", action="store_true", help="Skip immediate isolated restore drill")
     p_bkp.add_argument("--require-separate-witness-medium", action="store_true")
     _add_witness_read_flags(p_bkp)
-    _add_op_flags(p_bkp)
 
     p_ver = sub.add_parser("verify", help="Verify encrypted backup package, control log, and witness on clean machine")
     p_ver.add_argument("--backup-dir", required=True, help="Path to encrypted backup directory (bkp-...)")
@@ -2809,7 +2591,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--control-log", help="Optional independent control log path")
     p_ver.add_argument("--control-key-ref", help="1Password CLI ref (op://...) for control key")
     _add_witness_read_flags(p_ver)
-    _add_op_flags(p_ver)
 
     p_res = sub.add_parser("restore", help="Clean-machine restore with rollback protection and held authority")
     p_res.add_argument("--backup-dir", required=True, help="Path to encrypted backup directory (bkp-...)")
@@ -2829,7 +2610,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow restoring an earlier verified backup snapshot while still requiring full latest witness controls",
     )
     _add_witness_read_flags(p_res)
-    _add_op_flags(p_res)
 
     p_qrel = sub.add_parser("quarantine-release", help="Release quarantined records once witnessed control log is complete")
     p_qrel.add_argument("--profile", required=True, help="Absolute path to restored MAVEN profile")
@@ -2837,7 +2617,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qrel.add_argument("--control-key-ref", required=True, help="1Password CLI ref (op://...) for control key")
     p_qrel.add_argument("--backup-key-ref", required=True, help="1Password CLI ref (op://...) for backup key")
     _add_witness_read_flags(p_qrel)
-    _add_op_flags(p_qrel)
 
     p_drill = sub.add_parser("drill", help="Run an isolated clean-machine restore drill")
     p_drill.add_argument("--backup-dir", required=True, help="Path to encrypted backup directory")
@@ -2848,7 +2627,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_drill.add_argument("--simulate-missing-control-tail", action="store_true")
     p_drill.add_argument("--expect-object", action="append", default=[], help="Expected pinned object sha256")
     _add_witness_read_flags(p_drill)
-    _add_op_flags(p_drill)
 
     p_auth = sub.add_parser("authority-status", help="Inspect recovery hold, authority generation, and quarantine")
     p_auth.add_argument("--profile", required=True, help="Absolute path to MAVEN profile")
@@ -2865,18 +2643,11 @@ def main(
     args = parser.parse_args(argv)
     try:
         if args.command == "info":
-            _emit(dependencies_and_limits(op_bin=args.op_bin))
+            _emit(dependencies_and_limits())
             return 0
         if args.command == "authority-status":
             _emit(inspect_authority(profile_root=args.profile))
             return 0
-
-        op_kwargs = {
-            "key_resolver": key_resolver,
-            "op_bin": args.op_bin,
-            "op_account": args.op_account,
-            "allow_service_account": args.allow_service_account,
-        }
 
         if args.command == "control-record":
             try:
@@ -2895,7 +2666,7 @@ def main(
                     witness_path=args.witness_path,
                     require_separate_witness_medium=args.require_separate_witness_medium,
                     exchange_dir=args.exchange_dir,
-                    **op_kwargs,
+                    key_resolver=key_resolver,
                 )
             )
             return 0
@@ -2911,7 +2682,7 @@ def main(
                     backup_key_ref=args.backup_key_ref,
                     storage_root=args.storage_root,
                     require_separate_witness_medium=args.require_separate_witness_medium,
-                    **op_kwargs,
+                    key_resolver=key_resolver,
                 )
             )
             return 0
@@ -2925,7 +2696,7 @@ def main(
                     witness_ref=args.witness_ref,
                     backup_dir=args.backup_dir,
                     backup_key_ref=args.backup_key_ref,
-                    **op_kwargs,
+                    key_resolver=key_resolver,
                 )
             )
             return 0
@@ -2950,7 +2721,7 @@ def main(
                     backup_id=args.backup_id,
                     verify_restore_drill=not args.skip_drill,
                     require_separate_witness_medium=args.require_separate_witness_medium,
-                    **op_kwargs,
+                    key_resolver=key_resolver,
                 )
             )
             return 0
@@ -2964,7 +2735,7 @@ def main(
                     control_key_ref=args.control_key_ref,
                     witness_path=args.witness_path,
                     witness_ref=args.witness_ref,
-                    **op_kwargs,
+                    key_resolver=key_resolver,
                 )
             )
             return 0
@@ -2982,7 +2753,7 @@ def main(
                     mode=args.mode,
                     allow_quarantine=args.allow_quarantine,
                     allow_older_backup=args.allow_older_backup,
-                    **op_kwargs,
+                    key_resolver=key_resolver,
                 )
             )
             return 0
@@ -2996,7 +2767,7 @@ def main(
                     backup_key_ref=args.backup_key_ref,
                     witness_path=args.witness_path,
                     witness_ref=args.witness_ref,
-                    **op_kwargs,
+                    key_resolver=key_resolver,
                 )
             )
             return 0
@@ -3013,7 +2784,7 @@ def main(
                     simulate_missing_control_tail=args.simulate_missing_control_tail,
                     expected_object_digests=args.expect_object or None,
                     host_profile_root=args.host_profile,
-                    **op_kwargs,
+                    key_resolver=key_resolver,
                 )
             )
             return 0

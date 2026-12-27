@@ -310,7 +310,7 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
             s.close()
         self._tmp.cleanup()
 
-    def test_1password_desktop_interactive_and_locked_and_approval_binding(self) -> None:
+    def test_1password_service_only_and_approval_binding(self) -> None:
         # Reject shell-injection / malformed references
         for bad_ref in ("http://example.com", "op://Vault/Item;rm -rf /", "op://-flag/Item/field", "op://Vault/..bad/field"):
             with self.assertRaises(ValueError):
@@ -331,11 +331,15 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
                 "authorized_consumers": ["c1"],
             })
 
+        with self.assertRaisesRegex(ValueError, 'service_account_unattended'):
+            secrets.handle(self.peer_a, "secret.1password.register", {
+                "project_id": "proj-1", "secret_id": "mail-api", "reference": "op://TeamVault/MailAPI/credential",
+                "access_mode": "desktop_interactive", "authorized_consumers": ["mail-adapter"]})
         reg = secrets.handle(self.peer_a, "secret.1password.register", {
             "project_id": "proj-1",
             "secret_id": "mail-api",
             "reference": "op://TeamVault/MailAPI/credential",
-            "access_mode": "desktop_interactive",
+            "access_mode": "service_account_unattended",
             "required_version": "4",
             "authorized_consumers": ["mail-adapter"],
             "requires_approval": True,
@@ -375,7 +379,7 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
 
         def fake_1p_driver(req: dict) -> dict:
             if state["locked"]:
-                raise ValueError("1password_desktop_locked: desktop app is locked")
+                raise ValueError("1password_provider_unavailable")
             return {"value_bytes": state["value"], "version": state["version"]}
 
         secrets.register_1password_driver(self.peer_a.root, fake_1p_driver)
@@ -387,8 +391,8 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
             "effect_operation_id": "op-mail-1",
         }
 
-        # Desktop interactive refuses unattended=True
-        with self.assertRaisesRegex(ValueError, "desktop_interactive"):
+        secrets.handle(self.peer_a, "secret.config.set", {"1password_allowed_vaults": ["TeamVault"]})
+        with self.assertRaisesRegex(ValueError, "1password_service_token_missing"):
             secrets.handle(self.peer_a, "secret.resolve", {
                 "project_id": "proj-1",
                 "secret_id": "mail-api",
@@ -397,7 +401,7 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
                 "unattended": True,
             })
 
-        # Authorized interactive resolution succeeds and returns zero leaked copies in backup/store
+        secrets.handle(self.peer_a, "secret.1password.set_service_token", {"value": "ops_test"})
         raw, meta = secrets.resolve_secret_bytes(self.peer_a, {
             "project_id": "proj-1",
             "secret_id": "mail-api",
@@ -422,9 +426,8 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
             })
         state["version"] = "4"
 
-        # Locked desktop blocks ONLY dependent 1Password work (HM-A10); unrelated local work unaffected
         state["locked"] = True
-        with self.assertRaisesRegex(ValueError, "1password_desktop_locked"):
+        with self.assertRaisesRegex(ValueError, "1password_provider_unavailable"):
             secrets.handle(self.peer_a, "secret.resolve", {
                 "project_id": "proj-1",
                 "secret_id": "mail-api",
@@ -554,13 +557,13 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
                 "field": "field",
                 "access_mode": "service_account_unattended",
                 "required_version": None,
-                "service_account_token": "tok-env-only",
+                "service_account_token": "ops_env_only",
             })
             self.assertEqual(out["value_bytes"], b"resolved-cli-val")
             args, kwargs = mrun.call_args
             self.assertEqual(args[0], ["/usr/local/bin/op", "read", "--no-newline", "op://AutoVault/Item/field"])
             self.assertNotIn("shell", kwargs)
-            self.assertEqual(kwargs["env"]["OP_SERVICE_ACCOUNT_TOKEN"], "tok-env-only")
+            self.assertEqual(kwargs["env"]["OP_SERVICE_ACCOUNT_TOKEN"], "ops_env_only")
             self.assertEqual(kwargs["env"]["OP_BIOMETRIC_UNLOCK_ENABLED"], "false")
 
     def test_handle_contract_json_safety_and_reopen_persistence(self) -> None:

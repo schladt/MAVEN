@@ -11,7 +11,7 @@ import subprocess
 import sys
 import warnings
 
-from . import portfolio, secret_consumers as consumers, secrets
+from . import secret_consumers as consumers, secrets, skill_secrets
 
 
 _ID = re.compile(r'[a-z2-7]{26}')
@@ -20,8 +20,8 @@ _ID = re.compile(r'[a-z2-7]{26}')
 def _inputs(options):
     if not consumers._NAME.fullmatch(options.name) or not _ID.fullmatch(options.vault_id) or len(options.input) > 16:
         raise ValueError('Use a consumer name, exact vault ID and 1–16 inputs.')
-    if options.token_source not in ('prompt', 'current'):
-        portfolio.uid(options.token_source)
+    if options.token_source not in ('prompt', 'current') or (not options.skill and (options.profile or options.service)):
+        raise ValueError('Select local token and consumer options.')
     refs = {}
     for item in options.input:
         field, _, reference = item.partition('=')
@@ -39,7 +39,7 @@ def _binding_state(store, options, ids):
     if consumers._grant(store, options.project, options.name):
         raise consumers.ConsumerError('already_configured')
     cfg = secrets._get_local_config(store)
-    if (cfg['os_store_locked'] or cfg['1password_allowed_vaults'] not in ([], [options.vault_id])
+    if (cfg['os_store_locked']
             or cfg['os_backend'] not in ('isolated_file', 'os_auto', consumers._backend())):
         raise consumers.ConsumerError('device_policy')
     if cfg['os_backend'] == 'isolated_file' and (cfg['unattended_enabled'] or store.db.execute(
@@ -52,9 +52,14 @@ def _binding_state(store, options, ids):
             if not old['data'].get('revoked') or old['data'].get('created_by_device') != store.device_id:
                 raise consumers.ConsumerError('reference_conflict')
             revisions[sid] = old['revision']
-    with consumers._stage('program'):
-        _, pin = consumers._program(options.program)
-    return pin, cfg['os_backend'], revisions
+    if options.skill:
+        with consumers._stage('skill'):
+            target = skill_secrets.setup_target(store, options)
+    else:
+        with consumers._stage('program'):
+            _, pin = consumers._program(options.program)
+        target = dict(program=options.program, sha256=pin)
+    return target, cfg, revisions
 
 
 def _keyring(device):
@@ -67,10 +72,8 @@ def _token(source, current):
         with warnings.catch_warnings():
             warnings.simplefilter('error', getpass.GetPassWarning)
             value = getpass.getpass('Device service-account token (hidden): ').strip().encode()
-    elif source == 'current':
-        value = current
     else:
-        value = _keyring(source).get(consumers._TOKEN)
+        value = current
     if not value or not value.startswith(b'ops_') or not value.isascii() or any(c <= 32 for c in value):
         raise ValueError('A valid local service-account credential is required.')
     if current is not None and current != value:
@@ -93,10 +96,15 @@ def _install(store, options):
     with consumers._stage('inputs'):
         refs = _inputs(options)
     ids = {field: f'{store.device_id}:{options.name}:{field}' for field in refs}
-    pin, backend, revisions = _binding_state(store, options, ids)
+    binding, cfg, revisions = _binding_state(store, options, ids)
+    slot = secrets.service_key(cfg, options.vault_id)
+    if options.skill and (set(refs) != set(binding['fields']) or
+                          any(ref['field'] != 'password' for ref in refs.values()) or
+                          len({ref['item'] for ref in refs.values()}) != len(refs)):
+        raise consumers.ConsumerError('skill_inputs')
     with consumers._stage('token'):
         target = _keyring(store.device_id)
-        existing = target.get(consumers._TOKEN)
+        existing = target.get(slot)
         token = _token(options.token_source, existing)
     with consumers._stage('vault'):
         _verify_vault(token, options.vault_id)
@@ -109,25 +117,31 @@ def _install(store, options):
                 raise ValueError('Invalid credential size.')
             result['value_bytes'].decode('utf-8')
     with store.transaction():
-        if (_binding_state(store, options, ids) != (pin, backend, revisions)
-                or target.get(consumers._TOKEN) != existing):
+        if (_binding_state(store, options, ids) != (binding, cfg, revisions)
+                or target.get(slot) != existing):
             raise consumers.ConsumerError('binding_changed')
+        vaults = cfg['1password_allowed_vaults']
+        if not cfg.get('1password_primary_vault'):
+            if len(vaults) > 1:
+                raise consumers.ConsumerError('device_policy')
+            secrets._set_local_config_key(store, '1password_primary_vault',
+                                          vaults[0] if vaults else options.vault_id, secrets._now_iso())
         secrets.handle(store, 'secret.config.set', dict(default_mode='1password', os_backend=consumers._backend(),
-            unattended_enabled=True, **{'1password_allowed_vaults': [options.vault_id]}))
+            unattended_enabled=True, **{'1password_allowed_vaults': [*vaults, options.vault_id]}))
         entries = {}
         for field, sid in ids.items():
             saved = secrets.handle(store, 'secret.1password.register', dict(project_id=options.project, secret_id=sid,
                 reference=refs[field]['reference'], access_mode='service_account_unattended',
                 authorized_consumers=[options.name], requires_approval=False))
             entries[field] = dict(id=sid, revision=saved['revision'])
-        grant = dict(program=options.program, sha256=pin, inputs=entries, vault_id=options.vault_id)
+        grant = dict(binding, inputs=entries, vault_id=options.vault_id)
         store.db.execute(consumers._SCHEMA)
         store.db.execute('INSERT INTO maven_secret_consumers VALUES(?,?,?,?)',
                          (store.device_id, options.project, options.name, json.dumps(grant)))
         # Write last: a failed commit can leave the identical OS token, never a partial grant.
         if existing is None:
-            secrets.handle(store, 'secret.1password.set_service_token', {'value': token.decode('ascii')})
-        if target.get(consumers._TOKEN) != token:
+            target.put(slot, token)
+        if target.get(slot) != token:
             raise consumers.ConsumerError('token_readback')
     return {'status': 'configured', 'consumers': [options.name]}
 
@@ -164,12 +178,16 @@ def main(argv=None):
     setup = actions.add_parser('setup', allow_abbrev=False, help='Bind a program to a dedicated automation vault',
                                description='Enable unattended access for this program. It is not sandboxed.')
     setup.add_argument('name')
-    setup.add_argument('--program', required=True, metavar='ABS.py', help='Absolute, owner-private Python file')
+    target = setup.add_mutually_exclusive_group(required=True)
+    target.add_argument('--program', metavar='ABS.py', help='Absolute, owner-private Python file')
+    target.add_argument('--skill', metavar='SLUG', help='Installed managed skill, never an executable path')
+    setup.add_argument('--profile', help='Exact managed skill profile')
+    setup.add_argument('--service', action='store_true', help='Separate unattended service grant from the selected Nexus workspace')
     setup.add_argument('--vault-id', required=True, help='Exact 26-character automation vault ID')
     setup.add_argument('--input', action='append', required=True, metavar='FIELD=op://VAULT_ID/ITEM_ID/FIELD',
                        help='Repeat for 1–16 distinct inputs; references only')
-    setup.add_argument('--token-source', default='current', metavar='current|prompt|PREVIOUS_DEVICE_UUID',
-                       help='Use the current OS token (default), hidden entry, or a previous device token stored here')
+    setup.add_argument('--token-source', default='current', metavar='current|prompt',
+                       help='Use this device’s current service token or enter it privately')
     actions.add_parser('remove', help='Remove the binding and revoke unchanged references only').add_argument('name')
     options = parser.parse_args(argv)
     try:
@@ -181,8 +199,13 @@ def main(argv=None):
             result = consumers.run(options.root, options.project, getattr(options, 'name', None))
     except consumers.ConsumerError as exc:
         next_action = {
-            'inputs': 'See maven-secrets setup --help. Use distinct fields and exact vault and item IDs.',
+            'inputs': 'See maven-secrets --project UUID setup --help. Use distinct fields and exact vault and item IDs.',
             'already_configured': 'Use list to inspect bindings. To replace one, remove NAME first.',
+            'skill': 'Check installed skill integrity, profile and existing grants. --service requires the selected Nexus workspace.',
+            'skill_inputs': 'Use the exact documented skill fields with a separate op://VAULT_ID/ITEM_ID/password per field.',
+            'device_policy': 'Check the local OS store and the single dedicated automation vault for this device.',
+            'provider': 'Check the service account can read the exact item and field in the dedicated vault.',
+            'provider_timeout': '1Password did not respond. Check connectivity and access before retrying.',
             'not_configured': 'Use list to see bindings on this device.',
             'token': 'Check the OS credential or use --token-source prompt for hidden entry. No token was replaced.',
             'vault': 'Check that the service account sees only the selected dedicated automation vault.',

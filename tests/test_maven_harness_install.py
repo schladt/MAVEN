@@ -132,6 +132,46 @@ class TestHarnessInstall(unittest.TestCase):
         with patch.object(hi, 'skill_bodies', return_value=third):
             self._apply_skills('third-again')
 
+    def test_retire_only_owned_cloud_launchers_and_guides_with_rollback(self):
+        home = self.profile_home / '.maven'
+        runtime = home / 'venv'
+        login = runtime / 'bin/maven-login'
+        unrelated = runtime / 'bin/aws'
+        old = self.profile_home / '.omp/agent/skills/maven-setup/SKILL.md'
+        custom = self.profile_home / '.agents/skills/maven-setup/SKILL.md'
+        evidence = home / 'runtime/backup.zip'
+        for path in (login, unrelated, old, custom, evidence):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'original')
+            path.chmod(0o700 if path == login else 0o600)
+
+        def entry(path):
+            return dict(type='file', mode=path.stat().st_mode & 0o777, uid=os.getuid(), ino=path.stat().st_ino,
+                        size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+        receipt = dict(schema=1, active=True, home=str(home), skill_references=[str(old)],
+                       owned={str(old): {'': entry(old)}, str(runtime): {'bin/maven-login': entry(login),
+                                                                      'bin/aws': entry(unrelated)}})
+        manifest = home / 'installation.json'
+        manifest.write_text(json.dumps(receipt))
+        manifest.chmod(0o600)
+        old.write_bytes(b'owner edits')
+        with self.assertRaisesRegex(ValueError, 'preserved'):
+            hi.apply_install(**self.skill_options, rollback_path=self.tmp / 'held')
+        self.assertEqual(old.read_bytes(), b'owner edits')
+        self.assertTrue(login.exists())
+        old.write_bytes(b'original')
+        rollback = self.tmp / 'undo'
+        hi.apply_install(**self.skill_options, rollback_path=rollback)
+        for path in (old, login):
+            self.assertFalse(path.exists())
+        for path in (unrelated, custom, evidence):
+            self.assertEqual(path.read_bytes(), b'original')
+        hi.apply_rollback(json.loads(rollback.read_bytes()))
+        self.assertEqual(old.read_bytes(), b'original')
+        self.assertEqual(login.read_bytes(), b'original')
+        self.assertEqual(login.stat().st_mode & 0o777, 0o700)
+
     def test_owner_edits_block_entire_upgrade_with_observed_hashes(self):
         self._apply_skills('original')
         receipt = self.runtime_root / 'harness-skills.json'

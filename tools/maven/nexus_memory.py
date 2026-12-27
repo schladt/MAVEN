@@ -90,7 +90,7 @@ def records(store, project_id, kind, record_id, history, limit, offset):
 
 def secret_inventory(store, entries):
     # Do not return provider references, vault/item paths, envelopes, or local keys.
-    fields = ('project_id', 'secret_id', 'mode', 'scope', 'version', 'authorized_consumers',
+    fields = ('project_id', 'secret_id', 'mode', 'access_mode', 'scope', 'version', 'authorized_consumers',
               'requires_approval', 'revoked', 'rotation_required', 'updated_at')
-    return {'items': [{key: entry[key] for key in fields} for entry in entries
+    return {'items': [{key: entry[key] for key in fields if key in entry} for entry in entries
                       if store.permitted(entry['project_id'], 'secret_entry', entry['secret_id'], destination='model')]}

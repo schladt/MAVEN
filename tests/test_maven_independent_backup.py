@@ -53,7 +53,8 @@ with log_path.open("a", encoding="utf-8") as fh:
         "argv": argv,
         "has_sa_token": "OP_SERVICE_ACCOUNT_TOKEN" in os.environ,
         "biometric": os.environ.get("OP_BIOMETRIC_UNLOCK_ENABLED"),
-        "has_selector": any(k in os.environ for k in ("OP_ACCOUNT", "OP_SESSION", "OP_CONNECT_TOKEN", "OP_CONNECT_HOST")),
+        "has_selector": any(k in os.environ for k in ("OP_ACCOUNT", "OP_SESSION", "OP_CONFIG_DIR", "OP_CONNECT_TOKEN", "OP_CONNECT_HOST")),
+        "inherited_path": os.environ.get("PATH") == str(log_path.parent),
         "has_unrelated_env": "UNRELATED_PARENT_SECRET" in os.environ,
     }}) + "\\n")
 
@@ -260,66 +261,41 @@ class IndependentBackupTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ib.parse_op_ref(bad)
 
-        # Real subprocess invocation of fake op CLI: argv contains ONLY ref, NEVER secret value,
-        # and unrelated parent environment variables are stripped!
-        os.environ["UNRELATED_PARENT_SECRET"] = "do-not-leak-to-op-child"
-        try:
-            val = ib.resolve_op_ref(self.backup_ref, op_bin=str(self.fake_op), account="my.1password.com")
-        finally:
-            os.environ.pop("UNRELATED_PARENT_SECRET", None)
-        self.assertEqual(val, self.backup_secret)
-        calls = [json.loads(ln) for ln in self.op_log_file.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(
-            calls[-1]["argv"],
-            ["read", "--no-newline", self.backup_ref, "--account", "my.1password.com"],
-        )
-        self.assertFalse(calls[-1]["has_sa_token"])
-        self.assertFalse(calls[-1]["has_unrelated_env"])
-        self.assertNotIn(self.backup_secret, json.dumps(calls))
-
-        # Built-in vault forbidden in service-account mode.
         with self.assertRaisesRegex(ValueError, "built-in vault"):
-            ib.resolve_op_ref("op://Personal/Item/field", op_bin=str(self.fake_op), allow_service_account=True)
+            ib.parse_op_ref("op://Personal/Item/field")
 
-        # Service account token passed ONLY via env (never argv).
-        (self.tmp / "op").symlink_to(self.fake_op)
-        service = dict(PATH=str(self.tmp), OP_SERVICE_ACCOUNT_TOKEN="ops_synthetic_test_token_never_on_argv",
-                       OP_BIOMETRIC_UNLOCK_ENABLED="true", OP_ACCOUNT="other", OP_SESSION="unrelated",
-                       OP_CONNECT_TOKEN="unrelated", OP_CONNECT_HOST="unrelated")
-        with mock.patch.dict(os.environ, service, clear=True):
-            val2 = ib.resolve_op_ref(self.control_ref, allow_service_account=True)
-            self.assertEqual(val2, self.control_secret)
-            calls = [json.loads(ln) for ln in self.op_log_file.read_text(encoding="utf-8").splitlines()]
-            self.assertTrue(calls[-1]["has_sa_token"])
-            self.assertEqual(calls[-1]["biometric"], "false")
-            self.assertFalse(calls[-1]["has_selector"])
-            self.assertEqual(calls[-1]["argv"], ["read", "--no-newline", self.control_ref])
-            self.assertNotIn("ops_synthetic_test_token_never_on_argv", json.dumps(calls))
-            for bad in (dict(op_bin=str(self.fake_op)), dict(account="other"), dict(runner=subprocess.run)):
-                with self.assertRaises(ValueError):
-                    ib.resolve_op_ref(self.control_ref, allow_service_account=True, **bad)
-            for flag in (None, 1, 0, "false", "true"):
-                with self.assertRaisesRegex(ValueError, "boolean"):
-                    ib.resolve_op_ref(self.control_ref, allow_service_account=flag)
-            with self.assertRaisesRegex(ValueError, "key_resolver"):
-                ib.run_isolated_drill(backup_dir=self.tmp, backup_key_ref=self.backup_ref,
-                                      allow_service_account=True, key_resolver=self._resolver)
+        service = dict(PATH=str(self.tmp), OP_BIOMETRIC_UNLOCK_ENABLED="true", OP_ACCOUNT="other",
+                       OP_SESSION="unrelated", OP_CONFIG_DIR="unrelated", OP_CONNECT_TOKEN="unrelated",
+                       OP_CONNECT_HOST="unrelated", UNRELATED_PARENT_SECRET="unrelated")
+        with mock.patch.dict(os.environ, service, clear=True), mock.patch("shutil.which", return_value=str(self.fake_op)):
+            for invalid in ("", "desktop", "ops_bad value"):
+                os.environ["OP_SERVICE_ACCOUNT_TOKEN"] = invalid
+                with self.assertRaisesRegex(ValueError, "1password_service_token_missing"):
+                    ib._resolve_secret(self.control_ref, label="control")
+            self.assertFalse(self.op_log_file.exists())
+            os.environ["OP_SERVICE_ACCOUNT_TOKEN"] = "ops_synthetic_test_token_never_on_argv"
+            value, _ = ib._resolve_secret(self.control_ref, label="control")
+            self.assertEqual(value, self.control_secret)
+            call = json.loads(self.op_log_file.read_text())
+            self.assertTrue(call["has_sa_token"])
+            self.assertEqual(call["biometric"], "false")
+            self.assertFalse(call["has_selector"] or call["has_unrelated_env"] or call["inherited_path"])
+            self.assertEqual(call["argv"], ["read", "--no-newline", self.control_ref])
             self.op_lock_flag.touch()
+            with self.assertRaisesRegex(ValueError, "1password_service_read_failed") as failed:
+                ib._resolve_secret(self.control_ref, label="control")
+            self.assertNotIn("biometric", str(failed.exception))
+            self.assertEqual(len(self.op_log_file.read_text().splitlines()), 2)
+            self.op_lock_flag.unlink()
             with self.assertRaisesRegex(ValueError, "1password_service_read_failed"):
-                ib.resolve_op_ref(self.control_ref, allow_service_account=True)
-            self.assertEqual(len(self.op_log_file.read_text().splitlines()), len(calls) + 1)
+                ib._resolve_secret("op://MAVEN-Recovery/Missing/field", label="control")
 
-        # Locked 1Password maps cleanly without auto-signin.
-        self.op_lock_flag.write_text("1", encoding="utf-8")
-        try:
-            with self.assertRaisesRegex(ValueError, "1password_locked_or_signed_out"):
-                ib.resolve_op_ref(self.backup_ref, op_bin=str(self.fake_op))
-        finally:
-            self.op_lock_flag.unlink(missing_ok=True)
-
-        # Missing op reference maps cleanly.
-        with self.assertRaisesRegex(ValueError, "1password_ref_not_found"):
-            ib.resolve_op_ref("op://MAVEN-Recovery/Missing/field", op_bin=str(self.fake_op))
+    def test_misdirected_witness_reference_never_echoes_credential_fields(self) -> None:
+        self.secret_map[self.witness_ref] = json.dumps({"format_version": self.backup_secret})
+        with self.assertRaisesRegex(ValueError, "Invalid 1Password witness pin") as err:
+            ib.load_witness_pin(control_key=self.control_secret, witness_ref=self.witness_ref,
+                                key_resolver=self._resolver)
+        self.assertNotIn(self.backup_secret, str(err.exception))
 
     def test_storage_validation_drive_classification_and_same_account_honesty(self) -> None:
         prof, _ = self._make_populated_profile("storage_prof")
@@ -945,25 +921,25 @@ class IndependentBackupTests(unittest.TestCase):
         witness_file = self.tmp / "CLI_Witness" / "witness.json"
         clean_target = self.tmp / "CLI_CleanProfile"
 
-        env = dict(os.environ)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        repo_root = str(Path(__file__).resolve().parents[1])
-        existing_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+        env = {"HOME": str(self.tmp), "OP_SERVICE_ACCOUNT_TOKEN": "ops_synthetic"}
 
         def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+            # Replace CLI discovery only in the disposable process, not via a runtime override.
+            command = (
+                "import sys, unittest.mock as mock; "
+                "from tools.maven.independent_backup import main; "
+                "mock.patch('shutil.which', return_value=sys.argv.pop(1)).start(); sys.exit(main())"
+            )
             return subprocess.run(
-                [sys.executable, "-B", "-m", "tools.maven.independent_backup", *cli_args],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=30,
-                check=False,
+                [sys.executable, "-B", "-c", command, str(self.fake_op), *cli_args],
+                capture_output=True, text=True, env=env, cwd=Path(__file__).resolve().parents[1], timeout=30,
             )
 
-        # 1) info command reports dependencies, limits, and safe invocations.
-        p_info = run_cli("info", "--op-bin", str(self.fake_op))
+        p_info = run_cli("info")
         self.assertEqual(p_info.returncode, 0, p_info.stderr)
+        rejected = run_cli("info", "--op-account", "untrusted-argument")
+        self.assertEqual(rejected.returncode, 2)
+        self.assertNotIn("untrusted-argument", rejected.stderr + rejected.stdout)
         info_data = json.loads(p_info.stdout)
         self.assertTrue(info_data["environment"]["cryptography_available"])
         self.assertTrue(info_data["environment"]["op_cli_available"])
@@ -980,7 +956,6 @@ class IndependentBackupTests(unittest.TestCase):
             "--control-key-ref", self.control_ref,
             "--witness-path", str(witness_file),
             "--require-separate-witness-medium",
-            "--op-bin", str(self.fake_op),
         )
         self.assertEqual(p_ctrl.returncode, 0, p_ctrl.stdout + p_ctrl.stderr)
         self.assertNotIn(self.control_secret, p_ctrl.stdout + p_ctrl.stderr)
@@ -995,7 +970,6 @@ class IndependentBackupTests(unittest.TestCase):
             "--control-key-ref", self.control_ref,
             "--witness-path", str(witness_file),
             "--require-separate-witness-medium",
-            "--op-bin", str(self.fake_op),
         )
         self.assertEqual(p_bkp.returncode, 0, p_bkp.stdout + p_bkp.stderr)
         self.assertNotIn(self.backup_secret, p_bkp.stdout + p_bkp.stderr)
@@ -1012,7 +986,6 @@ class IndependentBackupTests(unittest.TestCase):
             "--backup-key-ref", self.backup_ref,
             "--control-key-ref", self.control_ref,
             "--witness-path", str(witness_file),
-            "--op-bin", str(self.fake_op),
         )
         self.assertEqual(p_ver.returncode, 0, p_ver.stdout + p_ver.stderr)
         self.assertTrue(json.loads(p_ver.stdout)["coverage_complete"])
@@ -1025,7 +998,6 @@ class IndependentBackupTests(unittest.TestCase):
             "--control-key-ref", self.control_ref,
             "--witness-path", str(witness_file),
             "--simulate-missing-control-tail",
-            "--op-bin", str(self.fake_op),
         )
         self.assertEqual(p_drill_tail.returncode, 0, p_drill_tail.stdout + p_drill_tail.stderr)
         drill_tail_data = json.loads(p_drill_tail.stdout)
@@ -1042,7 +1014,6 @@ class IndependentBackupTests(unittest.TestCase):
             "--backup-key-ref", self.backup_ref,
             "--control-key-ref", self.control_ref,
             "--witness-path", str(witness_file),
-            "--op-bin", str(self.fake_op),
         )
         self.assertEqual(p_res.returncode, 0, p_res.stdout + p_res.stderr)
         res_data = json.loads(p_res.stdout)
@@ -1064,10 +1035,13 @@ class IndependentBackupTests(unittest.TestCase):
             "verify",
             "--backup-dir", backup_dir,
             "--backup-key-ref", "not-an-op-ref",
-            "--op-bin", str(self.fake_op),
         )
         self.assertEqual(p_bad.returncode, 2)
         self.assertEqual(json.loads(p_bad.stdout)["status"], "error")
+        del env["OP_SERVICE_ACCOUNT_TOKEN"]
+        denied = run_cli("verify", "--backup-dir", backup_dir, "--backup-key-ref", self.backup_ref)
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn("1password_service_token_missing", denied.stdout)
 
         # Confirm NO secret value ever appeared in ANY recorded fake_op argv!
         op_log_text = self.op_log_file.read_text(encoding="utf-8")
@@ -1103,18 +1077,18 @@ class IndependentBackupTests(unittest.TestCase):
                                               verify_restore_drill=False, **common)
         args = dict(common, backup_dir=backup["backup"]["backup_dir"])
         del args["key_resolver"]
-        (self.tmp / "op").symlink_to(self.fake_op)
+        self.enterContext(mock.patch("shutil.which", return_value=str(self.fake_op)))
         with closing(Store(profile)) as candidate, mock.patch.dict(
             os.environ, {"PATH": str(self.tmp), "OP_SERVICE_ACCOUNT_TOKEN": "ops_synthetic"}, clear=True
         ):
-            proof = ib.verify_candidate_backup(candidate, **args, allow_service_account=True)
+            proof = ib.verify_candidate_backup(candidate, **args)
             self.assertEqual((proof["object_bindings_count"], proof["objects_verified"]), (2, 1))
             calls = [json.loads(line) for line in self.op_log_file.read_text().splitlines()]
             self.assertEqual([c["argv"][2] for c in calls], [self.backup_ref, self.control_ref])
             self.assertTrue(all(c["has_sa_token"] and c["biometric"] == "false" for c in calls))
             candidate.put("vault", "vault_message", "new", raw, expected=None, request_id="unpinned")
             with self.assertRaisesRegex(ValueError, "unpinned Vault"):
-                ib.verify_candidate_backup(candidate, **args, allow_service_account=True)
+                ib.verify_candidate_backup(candidate, **args)
 
     def test_verify_candidate_backup_exact_match_disallowed_objects_and_stale_or_wrong_refusal(self) -> None:
         prof, meta = self._make_populated_profile("cand_prof")
@@ -1271,7 +1245,7 @@ class IndependentBackupTests(unittest.TestCase):
 
         with closing(Store(prof)) as frozen:
             # 1) Happy path: succeeds with disallowed/excluded/git objects present, calls verify_independent_backup,
-            #    and returns verified=True, manifest_sha256, backup_id (using exact requested kwargs + fake op_bin).
+            #    and returns verified=True, manifest_sha256, backup_id.
             with mock.patch.object(ib, "verify_independent_backup", wraps=ib.verify_independent_backup) as spy:
                 ok = ib.verify_candidate_backup(
                     frozen,
@@ -1281,8 +1255,7 @@ class IndependentBackupTests(unittest.TestCase):
                     control_key_ref=self.control_ref,
                     witness_path=witness_file,
                     witness_ref=self.witness_ref,
-                    op_account="my.1password.com",
-                    op_bin=str(self.fake_op),
+                    key_resolver=self._resolver,
                 )
                 self.assertEqual(spy.call_count, 1)
             self.assertTrue(ok["verified"])
