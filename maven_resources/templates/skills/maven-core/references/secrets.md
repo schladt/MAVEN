@@ -6,7 +6,7 @@ In **Nexus → Settings → 1Password access**, select a mode and save. Or run `
 
 - **Full** (`access full`): all vaults available to the signed-in desktop account, including built-in vaults.
 - **Restricted** (`access restricted --vault ID --vault ID`): one or more exact vault IDs, not names. Include any automation vaults you need.
-- **Disabled** (`access disabled`): blocks desktop and service-account access without deleting links or credentials. Offline disaster recovery stays independent.
+- **Disabled** (`access disabled`): blocks new desktop and service-account reads, setup and rotation. It does not clear cached credentials, interrupt work or revoke OAuth grants. Offline disaster recovery stays independent.
 
 For direct skill use, enable [1Password desktop CLI integration](https://www.1password.dev/cli/app-integration). Link each connector account once with `maven-secrets link SLUG ACCOUNT --input FIELD=op://VAULT/ITEM/FIELD`. Repeat `--input` for all documented fields. Linking stores only references. Use exact vault and item IDs and a separate Password item for each rotating field. `maven-secrets unlink SLUG ACCOUNT` removes the link, not the item.
 

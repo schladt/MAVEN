@@ -1505,7 +1505,8 @@ function accessCard(ctx, t, m) {
   return card
     .child(div().text_size(11.5).text_color(t.foreground).child(`Current access: ${current}`))
     .child(div().text_size(11).text_color(t.muted).child("Full includes all vaults your desktop account can access. Restricted allows only listed vaults."))
-    .child(div().text_size(11).text_color(t.muted).child("Background work requires a service account. Disabled blocks both desktop and service accounts."))
+    .child(div().text_size(11).text_color(t.muted).child("Background work requires a service account. Disabled blocks new 1Password reads, setup and rotation for both."))
+    .child(div().text_size(11).text_color(t.muted).child("Cached sessions and work in progress continue. OAuth grants are not revoked."))
     .child(h_flex().gap(6).items_center().children(Object.keys(labels).map(mode =>
       pillButton(t, `set-access-${mode}`, labels[mode], (_e, cx) => {
         access.mode = mode;

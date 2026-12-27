@@ -175,7 +175,7 @@ def _choose_access(store, mode=None, vaults=None):
         if not sys.stdin.isatty():
             raise consumers.ConsumerError('access')
         print('1Password for your MAVEN installation on this machine: full (all desktop vaults), '
-              'restricted (vault IDs), or disabled (desktop and service accounts)?', file=sys.stderr)
+              'restricted (vault IDs), or disabled (no new access; cached sessions continue)?', file=sys.stderr)
         mode = input().strip().lower()
         if mode == 'restricted' and not vaults:
             print('Allowed vault IDs, separated by spaces or commas:', file=sys.stderr)
@@ -208,7 +208,9 @@ def main(argv=None):
     actions = parser.add_subparsers(dest='action', required=True)
     access = actions.add_parser('access', help='Choose or show 1Password access for this user on this machine',
                                 description='Applies to all your projects here. Full permits all desktop vaults; '
-                                            'unattended work always needs its own service account. Disabled blocks both.')
+                                            'unattended work always needs its own service account. Disabled blocks new '
+                                            '1Password reads, setup and rotation for both. Cached sessions and work in '
+                                            'progress continue; OAuth grants are not revoked.')
     access.add_argument('mode', nargs='?', choices=('show', 'full', 'restricted', 'disabled'))
     access.add_argument('--vault', action='append', metavar='ID', help='Repeat for each allowed vault in restricted mode')
     for action in ('link', 'unlink'):

@@ -1439,11 +1439,13 @@ export default class MavenNexus extends View {
       try {
         if (access.session !== this.client.sessionId) return;
         const policy = await this.client.request("secret.access.set", {
-          mode, vaults, request_id: makeRequestId("access"),
+          mode, vaults, expected: access.policy, request_id: makeRequestId("access"),
         });
         if (access === this.access) this._showAccess(policy, "Saved on this device.");
-      } catch {
-        access.notice = "Could not confirm the change. Refresh to check current access.";
+      } catch (err) {
+        access.notice = err?.message?.startsWith("1Password access changed")
+          ? "Access changed elsewhere. Nothing saved. Refresh Settings to see the new choice."
+          : "Could not confirm the change. Refresh to check current access.";
       } finally {
         access.saving = false;
         innerCx.notify();
@@ -1473,11 +1475,16 @@ export default class MavenNexus extends View {
     try { data.templatesInfo = await this.client.request("ui.templates.info", { kind: "all" }); } catch {}
     const previous = this.access;
     const session = this.client.sessionId;
-    // Background projection refreshes must not replace an in-progress vault list.
-    if (previous?.session !== session || (refreshAccess && !previous.saving)) {
+    // A clean view follows CLI changes. Only explicit Refresh discards a draft.
+    const sameSession = previous && previous.session === session;
+    const mode = previous?.mode;
+    const text = previous?.input.value();
+    const clean = sameSession && mode === previous.policy.mode && text === previous.policy.vaults.join(", ");
+    if (!sameSession || (!previous.saving && (refreshAccess || clean))) {
       let policy;
       try { policy = await this.client.request("secret.access.get", {}); } catch {}
-      if (session === this.client.sessionId && previous === this.access && !previous?.saving) {
+      if (session === this.client.sessionId && previous === this.access &&
+          (!sameSession || (!previous.saving && previous.mode === mode && previous.input.value() === text))) {
         if (policy) this._showAccess(policy);
         else {
           previous?.input.release();

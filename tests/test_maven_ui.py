@@ -1571,7 +1571,7 @@ console.log("JS_UI_METHODS_OK");
                     self.assertEqual(initial["result"], {"mode": "unconfigured", "vaults": []})
                     restricted = {"mode": "restricted", "vaults": ["a" * 26]}
                     saved = await _rpc(ws_nx, {"type": "req", "id": "s9", "op": "secret.access.set",
-                                               "args": dict(restricted, request_id=str(uuid4()))})
+                                               "args": dict(restricted, expected=initial["result"], request_id=str(uuid4()))})
                     self.assertEqual(saved["result"], restricted)
 
                     # 5. Companion Scope Guards on New Ops
@@ -1712,6 +1712,7 @@ export default class OpsSpecCheck extends View {{
             "RUNTIME CONNECTION",
             "1Password access",
             "Current access: Restricted",
+            "Cached sessions and work in progress continue.",
             "Vault IDs only",
             "Save access",
             "WORKSPACE PREFERENCES (LOCAL UI STATE)",
@@ -1980,6 +1981,23 @@ for (const mode of ["full", "disabled"]) {{
   assert.deepEqual(await request("secret.access.get", {{}}), {{ mode, vaults: [] }});
 }}
 assert.equal(new Set(writes.map(w => w.request_id)).size, 3);
+const full = {{ mode: "full", vaults: [] }};
+const disabled = {{ mode: "disabled", vaults: [] }};
+await request("secret.access.set", {{ ...full, expected: disabled, request_id: "external-full" }});
+await nx._loadActivityData("settings");
+assert.deepEqual(nx.access.policy, full);
+nx.access.mode = "restricted";
+nx.access.input._v = "e".repeat(26);
+await request("secret.access.set", {{ ...disabled, expected: full, request_id: "external-disabled" }});
+await nx._loadActivityData("settings");
+assert.equal(nx.access.input.value(), "e".repeat(26));
+nx.saveAccess(cx);
+await drain();
+assert.match(nx.access.notice, /changed elsewhere.*Refresh/);
+assert.deepEqual(await request("secret.access.get", {{}}), disabled);
+nx.loadSettingsView(cx);
+await drain();
+assert.deepEqual(nx.access.policy, disabled);
 nx.client.request = async () => {{ throw new Error("untrusted detail"); }};
 nx.access.mode = "full";
 nx.saveAccess(cx);

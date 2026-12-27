@@ -246,6 +246,8 @@ class Runtime:
             raise ValueError('Use a named operation and JSON object.')
         owner = channel == 'owner'
         args = _authorize(op, args, owner)
+        if channel == 'ui' and op == 'secret.access.set' and 'expected' not in args:
+            raise ValueError('Refresh Settings before saving 1Password access.')
         if op in ('calendar.ingest', 'vault.connector_invoke', 'vault.write'):
             raise ValueError('Use the registered device collector for ingestion.')
         allowed = UI if channel == 'ui' else READ | EDIT | HOOKS | {'workspace.preview', 'activity.undo', 'effect.propose',

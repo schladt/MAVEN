@@ -1148,13 +1148,15 @@ def _access_get(store, args):
 def _access_set(store, args):
     mode = args.get("mode")
     vaults = args.get("vaults", [])
-    if (args.keys() - {"mode", "vaults", "request_id"} or mode not in ("full", "restricted", "disabled")
+    if (args.keys() - {"mode", "vaults", "request_id", "expected"} or mode not in ("full", "restricted", "disabled")
             or not isinstance(vaults, list) or bool(vaults) != (mode == "restricted")
             or any(not isinstance(v, str) or not re.fullmatch("[a-z2-7]{26}", v) for v in vaults)):
         raise ValueError("Choose full, disabled, or restricted with one or more 26-character vault IDs.")
     access = {"mode": mode, "vaults": sorted(set(vaults))}
-    _ensure_local_schema(store)
     with store.transaction():
+        current = _access_get(store, {})
+        if "expected" in args and args["expected"] != current:
+            raise ValueError("1Password access changed. Refresh Settings before saving.")
         _set_local_config_key(store, "1password_access", access, _now_iso())
     return access
 
