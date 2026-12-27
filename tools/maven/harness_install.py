@@ -518,7 +518,22 @@ def _plan_skills(actions, base, harness, bodies, owned, project_id=None):
                            harness=harness, category='skill', project_id=project_id)
 
 
-def _retire_cloud(actions, profile, owned, harnesses):
+def _current_launcher(path, maven_bin):
+    """A forwarder to this managed prefix follows the switch; it is not an old executable."""
+    releases = maven_bin.parent.parent.parent.parent
+    current = releases.parent / 'current'
+    leaf = Path('venv/bin') / path.name
+    if releases.name != 'releases' or not current.is_symlink() or path.readlink() != current / leaf:
+        return False
+    _validate_safe_path(path.parent, expect_file=False)
+    active = current.resolve(strict=True)
+    if active.parent != releases:
+        return False
+    _validate_safe_path(active / leaf)
+    return os.access(active / leaf, os.X_OK)
+
+
+def _retire_cloud(actions, profile, owned, harnesses, maven_bin):
     """Deactivate only unchanged, receipted entry points; never traverse or remove a runtime."""
     from .private_files import read_private
 
@@ -572,8 +587,12 @@ def _retire_cloud(actions, profile, owned, harnesses):
                  'maven-mcp', 'maven-project', 'maven-portfolio', 'maven-handoff', 'maven-proposal',
                  'maven-taxonomy', 'maven-statusline', 'maven-uninstall', 'maven-git'):
         leaf = 'bin/' + name
-        if leaf in inventory:
-            candidates[runtime / leaf] = inventory[leaf]
+        if leaf not in inventory:
+            continue
+        path = runtime / leaf
+        if name == 'maven-secrets' and path.is_symlink() and _current_launcher(path, maven_bin):
+            continue
+        candidates[path] = inventory[leaf]
     activation = home / 'activate'
     if str(activation) in records:
         candidates[activation] = records[str(activation)].get('')
@@ -663,7 +682,7 @@ def plan_install(
     # --- 1. Global Profile Scope (NEVER globally pin a single project UUID!) ---
     if prof is not None:
         if phase == 'activate':
-            _retire_cloud(actions, prof, owned, selected)
+            _retire_cloud(actions, prof, owned, selected, mbin)
         if 'omp' in selected:
             # 1a. OMP continuity extension (workspace-scoped or explicit nexus; NEVER globally pinned UUID).
             omp_ext_path = prof / adapters.HARNESS_ADAPTER_PATHS['omp']['extension']

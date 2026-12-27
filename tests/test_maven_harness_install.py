@@ -172,6 +172,34 @@ class TestHarnessInstall(unittest.TestCase):
         self.assertEqual(login.read_bytes(), b'original')
         self.assertEqual(login.stat().st_mode & 0o777, 0o700)
 
+    def test_retirement_keeps_only_the_current_release_forwarder(self):
+        home = self.profile_home / '.maven'
+        old = home / 'venv/bin/maven-secrets'
+        old.parent.mkdir(parents=True)
+        manifest = home / 'installation.json'
+        manifest.write_text(json.dumps(dict(schema=1, active=True, home=str(home),
+            owned={str(home / 'venv'): {'bin/maven-secrets': {'type': 'file'}}})))
+        manifest.chmod(0o600)
+        prefix = self.tmp / 'managed'
+        slot = prefix / 'releases/first'
+        launcher = slot / 'venv/bin/maven-secrets'
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b'current')
+        launcher.chmod(0o700)
+        current = prefix / 'current'
+        current.symlink_to(slot)
+        target = current / 'venv/bin/maven-secrets'
+        old.symlink_to(target)
+        options = dict(self.skill_options, maven_bin=prefix / 'releases/second/venv/bin/maven')
+        hi.apply_install(**options, rollback_path=self.tmp / 'undo')
+        self.assertEqual(old.readlink(), target)
+        self.assertEqual(launcher.read_bytes(), b'current')
+        old.unlink()
+        old.symlink_to(self.maven_bin)
+        with self.assertRaisesRegex(ValueError, 'Symlink'):
+            hi.plan_install(**options)
+        self.assertEqual(old.readlink(), self.maven_bin)
+
     def test_owner_edits_block_entire_upgrade_with_observed_hashes(self):
         self._apply_skills('original')
         receipt = self.runtime_root / 'harness-skills.json'
