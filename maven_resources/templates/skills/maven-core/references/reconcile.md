@@ -25,7 +25,7 @@ Eligible changes can replicate automatically between configured peers. A request
 
 Only on a one-run owner request for **engagement reconcile**, and only where the project's procedure defines it, the leader:
 
-1. Checks scheduled collection, freshness and gaps using the installed `nexus-vault` skill. Only request one separate refresh when explicitly authorized for the assigned device. Do not pull providers independently, duplicate an uncertain run or broaden source access.
+1. Checks scheduled collection, freshness and gaps using the installed `nexus-vault` skill. When explicitly requested, run a one-off refresh for the exact account on a prepared active device, respecting any named execution target. It does not transfer the automatic schedule. Do not pull providers independently, duplicate an uncertain run or broaden source access.
 2. Performs the full project-defined local engagement review on authorized inputs. Save task updates and propose durable findings as above. Keep messages in the vault; use permitted source identifiers and concise evidence, not message bodies.
 3. Reviews the resulting project state and requests the required peer verification as above. If the procedure requires an unavailable operation or proof, identify it as outstanding rather than substituting a local save.
 

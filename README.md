@@ -2,6 +2,8 @@
 
 MAVEN keeps project memory on your machine. The local service works without an open assistant or a cloud account. With an approved Herdr route, two enrolled devices exchange eligible changes automatically. A local save is not a delivery receipt or a backup.
 
+Your direct instructions have equal authority on every active enrolled machine. **Sync Source** runs once here if the account is ready, without moving the timer. A preferred machine, the last writer and the original enrollment role never decide whose edits win. Check **Machines & Transport** for unresolved versions.
+
 **No dead ends.** If MAVEN can’t finish, it must tell you what to do next. When the fix is known, it gives you that fix. When the outcome is unknown, it shows you how to check what happened before repeating anything.
 
 ## Before you start

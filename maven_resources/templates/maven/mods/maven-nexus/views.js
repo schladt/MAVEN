@@ -411,7 +411,6 @@ function sourceName(meta) {
 }
 
 function sourceState(meta) {
-  if (!meta.local && meta.hold) return meta.hold;
   if (!meta.enabled) return "Disabled";
   if (meta.hold) return "Held";
   if (meta.sync?.status === "running") return "Syncing";
@@ -424,12 +423,13 @@ function inboxHeader(ctx, t, m) {
   const s = box.meta;
   const offline = !ctx.client.isConnected();
   const active = box.busy || box.loading || offline;
+  const readOnly = ctx.client.scope !== "ui.read_write";
   const panel = v_flex().gap(6).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(t.border)
     .child(h_flex().gap(6).items_center().flex_wrap()
       .child(div().text_size(m.head).font_semibold().text_color(t.foreground).child(s ? sourceName(s) : "Inbox"))
       .when(Boolean(s), el => el.child(statusBadge(t, s.hold ? "held" : s.health, sourceState(s)))))
     .when(Boolean(s), el => el.child(div().text_size(11.5).text_color(t.muted)
-      .child(`Last success: ${formatTimestamp(s.last_sync_at)} · Assigned: ${s.collector || "Not assigned"}`)))
+      .child(`Last success: ${formatTimestamp(s.last_sync_at)} · Automatic: ${s.routing_conflict ? "Route conflict" : s.collector || "Not assigned"}`)))
     .child(h_flex().gap(6).items_center().flex_wrap()
       .child(pillButton(t, "source-choose", box.choosing ? "Close sources" : "Change source", (_e, cx) => {
         box.choosing = !box.choosing;
@@ -438,10 +438,12 @@ function inboxHeader(ctx, t, m) {
       }, { disabled: offline || !box.sources.length || Boolean(box.settings) }))
       .when(Boolean(s), row => row
         .when(Boolean(s.can_connect), r => r.child(pillButton(t, "source-connect", "Connect with 1Password",
-          (_e, cx) => ctx.connectGmail(cx), { primary: true, disabled: active || Boolean(box.choosing || box.error),
+          (_e, cx) => ctx.connectGmail(cx), { primary: true, disabled: active || readOnly || Boolean(box.choosing || box.error),
             hint: "Link this Gmail account once for direct use and collection on this Mac. No messages are fetched now." })))
         .child(pillButton(t, "source-sync", box.pollAt || box.polling ? "Syncing…" : "Sync Source", (_e, cx) => ctx.syncSource(cx), {
-          primary: true, disabled: active || Boolean(box.pollAt || box.polling || box.error || !s.supported || !s.local || !s.enabled || s.hold || box.settings || box.choosing),
+          primary: true, disabled: active || readOnly || Boolean(box.pollAt || box.polling || box.error ||
+            !s.can_sync || !s.enabled || !s.revision || s.hold || box.settings || box.choosing),
+          hint: "Sync once on this machine without changing the automatic route.",
         }))
         .child(pillButton(t, "source-settings", box.settings ? "Cancel" : "Settings & troubleshoot",
           (_e, cx) => ctx.sourceSettings(cx), { disabled: offline || box.choosing }))))
@@ -459,11 +461,17 @@ function inboxHeader(ctx, t, m) {
           .on_click((_e, cx) => ctx.chooseSource(meta, cx))
           .child(div().text_size(m.text).font_medium().text_color(t.foreground).child(sourceName(meta)))
           .child(div().text_size(11).text_color(t.muted)
-            .child(`${sourceState(meta)} · ${meta.collector || "Not assigned"} · ${formatTimestamp(meta.last_sync_at)}`)))))
+            .child(`${sourceState(meta)} · Automatic: ${meta.routing_conflict ? "Route conflict" : meta.collector || "Not assigned"} · ${formatTimestamp(meta.last_sync_at)}`)))))
     .child(Scrollbar.vertical("source-choices").absolute().inset_0()));
   if (!s) return panel.child(div().text_size(m.text).text_color(t.muted).child(
     box.loading ? "Loading sources…" : box.error ? "Check the source list and connection." : "No sources configured. Register a Vault source to begin."));
-  const reason = s.hold || (!s.enabled ? "Source disabled." : !s.local ? `Sync on ${s.collector || "the assigned machine"}.` : "");
+  if (s.routing_conflict || s.schedule_hold) {
+    panel.child(div().text_size(11.5).text_color(t.blocked).child([
+      s.routing_conflict ? "Conflicting automatic routes. Review both assignments." : "Automatic sync on hold.",
+      s.schedule_hold, s.can_sync && "Sync Source still runs once here.",
+    ].filter(Boolean).join(" ")));
+  }
+  const reason = s.hold || (!s.enabled ? "Source disabled." : "");
   const warning = [reason, s.next_action, s.sync?.reason, s.sync?.next_action].filter(Boolean);
   if (warning.length || ["failed", "partial", "stale", "skipped", "delayed", "offline", "auth_required"].includes(sourceState(s))) {
     panel.child(div().text_size(11.5).text_color(t.blocked)
@@ -490,9 +498,9 @@ function inboxHeader(ctx, t, m) {
       .child(Input.new(ctx.sourceLabelInput).h(30).px(8).rounded(5).bg(t.background).text_size(m.text).text_color(t.foreground))
       .child(h_flex().gap(6).items_center().flex_wrap()
         .child(checkBox(t, "source-enabled", draft.enabled, (_e, cx) => { draft.enabled = !draft.enabled; cx.notify(); },
-          active || !s.local || !s.supported || Boolean(box.pollAt)))
-        .child(div().text_size(m.text).text_color(t.foreground).child(s.local ? "Enabled" : "Enabled · change on assigned machine"))
-        .child(pillButton(t, "source-save", "Save source", (_e, cx) => ctx.saveSource(cx), { primary: true, disabled: active }))
+          active || readOnly || !s.supported || Boolean(box.pollAt || box.polling || box.error)))
+        .child(div().text_size(m.text).text_color(t.foreground).child("Enabled"))
+        .child(pillButton(t, "source-save", "Save source", (_e, cx) => ctx.saveSource(cx), { primary: true, disabled: active || readOnly || Boolean(box.error) }))
         .child(pillButton(t, "source-recheck", "Recheck", (_e, cx) => ctx.refreshSnapshot(cx), { disabled: active }))
         .child(pillButton(t, "source-access", "1Password settings", (_e, cx) => {
           ctx.wsScrolls.settings.scroll_to_item(0);
@@ -1636,13 +1644,13 @@ export function renderMachinesView(ctx, t, m) {
   const peerSt = ctx.peerStatus || null;
   const integrity = peerSt?.integrity && typeof peerSt.integrity === "object" ? peerSt.integrity : null;
   const peers = Array.isArray(peerSt?.peers) ? peerSt.peers : [];
-  const conflicts = Array.isArray(ctx.peerConflicts) ? ctx.peerConflicts : [];
+  const conflicts = ctx.peerConflicts;
   const invHealth = ctx.inventoryHealth || null;
 
   return v_flex().w_full().gap(m.gap + 4)
     .child(sectionHeader(
       t, m, "Machines & Transport",
-      `${machines.length} enrolled · ${peers.length} peer(s) · ${conflicts.length} conflict(s)`,
+      `${machines.length} enrolled · ${peers.length} peer(s) · ${conflicts ? `${conflicts.length} conflict(s)` : "Conflicts unavailable"}`,
       h_flex().gap(6)
         .child(pillButton(t, "mach-reload", "Refresh", (_e, cx) => ctx.loadMachinesAndTransport(cx), {
           primary: true,
@@ -1655,10 +1663,18 @@ export function renderMachinesView(ctx, t, m) {
           })
         ))
     ))
+    .when(Boolean(conflicts?.length), el => el.child(
+      v_flex().gap(5).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(t.blocked)
+        .child(div().text_size(m.text).font_semibold().text_color(t.blocked).child("Concurrent changes need review"))
+        .child(div().text_size(11.5).text_color(t.muted).child(
+          "Neither machine wins automatically. Inspect all current versions with peer.conflicts before resolving."))
+        .child(communicationRows(ctx, t, conflicts, "peerConflictPage", "conflicts", item =>
+          div().text_size(m.text).text_color(t.foreground).child(
+            `${projectName(ctx, item.project_id)} · ${formatHumanValue(item.kind)} · ${item.heads.length} versions`)))))
     .when(Boolean(integrity), el => {
       const iState = String(integrity.state || "pending");
       const iTone = iState === "failed" ? "failed" : iState === "verified" ? "verified" : iState === "checking" ? "connecting" : "partial";
-      return inspectable(v_flex().id("integrity"), ctx, "integrity", integrity)
+      return el.child(inspectable(v_flex().id("integrity"), ctx, "integrity", integrity)
         .gap(5).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(iState === "failed" ? (t.ansi1 ?? t.blocked) : t.border)
         .child(h_flex().justify_between().items_center()
           .child(div().text_size(11.5).font_semibold().text_color(t.accent).child("LOCAL REVISION INTEGRITY"))
@@ -1668,7 +1684,7 @@ export function renderMachinesView(ctx, t, m) {
         ))
         .when(Boolean(integrity.error), elE => elE.child(
           div().text_size(11.5).text_color(t.ansi1 ?? t.blocked).child(String(integrity.error))
-        ));
+        )));
     })
     .child(v_flex().gap(6).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(t.border)
       .child(div().text_size(11.5).font_semibold().text_color(t.accent).child("ENROLLED MACHINES"))

@@ -333,7 +333,8 @@ class Store(peer_policy.Policy, peer_bytes.Bindings):
             doc, rid = rev.key_of(item), item['revision']
             if item['rule'] == rev.MERGE:
                 graph = self._graph(doc)
-                if not all(p in graph and graph[p]['rule'] == rev.EDIT for p in item['parents']) or rev.merge(graph, item['parents']) != item:
+                if not all(p in graph and graph[p]['rule'] == rev.EDIT for p in item['parents']) or (
+                        rev.merge(graph, item['parents'], proof=rid) != item):
                     raise ValueError('Unverified automatic merge')
                 self.db.execute('UPDATE hm_revisions SET ready=1 WHERE revision=?', (rid,))
                 if not self._heads(doc):

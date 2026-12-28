@@ -1682,6 +1682,42 @@ class IndependentBackupTests(unittest.TestCase):
             )
 
 
+    def test_replica_bootstrap_requires_active_identity_and_independent_storage(self):
+        from tests.test_maven_activation import advance, candidate, exchange
+        from tests.test_maven_peer_transport import _pair
+
+        keys = MemoryKeys()
+        profile = self.tmp / "replica"
+        log = self.tmp / "drive" / "controls.jsonl"
+        witness = self.tmp / "witness" / "pin.json"
+        log.parent.mkdir(mode=0o700)
+        witness.parent.mkdir(mode=0o700)
+        args = dict(profile_root=profile, control_log_path=log, witness_path=witness,
+                    control_key_ref=self.control_ref, key_resolver=self._resolver)
+        with closing(Store(profile, key_store=keys)) as b, closing(Store(self.tmp / "primary", key_store=keys)) as a:
+            candidate(a, b, "primary")
+            candidate(b, a, "replica")
+            advance(a, "local")
+            advance(b, "pairing")
+            _pair(a, b)
+            for node in (a, b):
+                advance(node, "network")
+            exchange(a, b)
+            advance(b, "converged")
+            with self.assertRaisesRegex(ValueError, "activation"):
+                ib.bootstrap_control_log(**args)
+            self.assertFalse(log.exists() or witness.exists())
+            exchange(a, b)
+            advance(b, "active")
+            with self.assertRaises(ValueError):
+                ib.bootstrap_control_log(**dict(args, control_log_path=profile / "controls.jsonl"))
+            self.assertTrue(ib.bootstrap_control_log(**args)["bootstrapped"])
+            self.assertTrue(log.exists() and witness.exists())
+            peer_identity.revoke(b, a.device_id)
+            with self.assertRaisesRegex(ValueError, "activation"):
+                ib.bootstrap_control_log(**dict(args, control_log_path=log.with_suffix(".new"),
+                                                witness_path=witness.with_suffix(".new")))
+
     def test_released_primary_bootstrap_requires_current_backup_authority(self):
         from tests.test_maven_activation import advance, candidate
 

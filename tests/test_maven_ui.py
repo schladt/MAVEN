@@ -887,7 +887,7 @@ export default class DailySpecCheck extends View {{
             "Change source",
             "work@example.org",
             "Last success:",
-            "Assigned:",
+            "Automatic:",
             "Settings & troubleshoot",
             "Save source",
             "1Password settings",
@@ -938,8 +938,9 @@ export default class CoverageCheck extends View {
   }
   render() {
     const show = (health, other = 0, open = false) => {
-      const meta = {source:"gmail:fixture", account:"fixture", provider:"gmail", local:true, enabled:true,
-        supported:true, health, last_sync_at:"2026-01-02", open_gaps:5 + other,
+      const meta = {source:"gmail:fixture", account:"fixture", provider:"gmail", local:false, enabled:true,
+        supported:true, can_sync:true, revision:"current", routing_conflict:open, schedule_hold:open ? "Choose a timer host." : null,
+        health, last_sync_at:"2026-01-02", open_gaps:5 + other,
         coverage:{unavailable:3, indexing:2, other, details:"private-gap-id"}};
       this.nx.inbox.meta = meta;
       this.nx.inbox.coverageOpen = open;
@@ -954,6 +955,9 @@ export default class CoverageCheck extends View {
                                   capture_output=True, text=True, timeout=15, check=True).stdout
         self.assertIn("Coverage (5)", rendered)
         self.assertIn("Coverage (9)", rendered)
+        self.assertIn("Automatic: Route conflict", rendered)
+        self.assertIn("Choose a timer host. Sync Source still runs once here.", rendered)
+        self.assertNotIn("Sync on the assigned machine", rendered)
         self.assertEqual(rendered.count("Unavailable message history: 3. This does not prove deletion."), 1)
         self.assertEqual(rendered.count("Indexing gaps: 2."), 1)
         self.assertEqual(rendered.count("Other gaps needing attention: 4"), 1)
@@ -1489,8 +1493,9 @@ assert.equal(view.inbox.rows.length, 0);
 assert.equal(view.inbox.queuedCount, 0);
 assert.ok(!operations.some(([op]) => op === "collect.sync"));
 
-const primary = {{...view.inbox.meta, local:true, enabled:true, supported:true, hold:null}};
-const secondary = {{...primary, source:"slack:other", account:"other", provider:"slack", enabled:false}};
+const primary = {{...view.inbox.meta, local:false, enabled:true, supported:true, can_sync:true, hold:null,
+                  routing_conflict:true, schedule_hold:"Conflicting timers"}};
+const secondary = {{...primary, source:"slack:other", account:"other", provider:"slack", enabled:false, can_sync:false}};
 const catalog = [primary, secondary];
 const stored = {{...open, key:"current"}};
 const pageOf = row => ({{source:row.source, rows:[row], pagination:{{page:1,total_pages:1}}, queued_count:0}});
@@ -1500,6 +1505,8 @@ view.client.request = async (op, args) => {{
   if (op === "collect.sources") return {{sources:[...catalog]}};
   if (op === "collect.sync") {{
     assert.equal(args.source, primary.source);
+    assert.equal(args.expected, primary.revision);
+    assert.deepEqual(Object.keys(args).sort(), ["expected","request_id","source"]);
     syncs++;
     return {{source:primary.source, status:"running"}};
   }}
@@ -1567,8 +1574,10 @@ view.refreshSnapshot(cx);
 await drain();
 assert.equal(view.sourceLabelInput.value(), "Other editor");
 view.sourceLabelInput.set_value("Changed locally");
+view.inbox.settings.enabled = false;
 view.saveSource(cx);
 await drain();
+assert.equal(config.enabled, false);
 assert.equal(config.expected, "updated");
 assert.equal(config.label, "Changed locally");
 view.sourceSettings(cx);
@@ -1608,15 +1617,31 @@ assert.equal(view.inbox.coverageOpen, false);
 assert.equal(view.inbox.rows[0].key, "current");
 assert.equal(view.inbox.source, primary.source);
 assert.equal(view.inbox.meta.label, "Latest account label");
-view.inbox.meta.local = false;
+view.inbox.meta.local = true;
+view.inbox.meta.can_sync = false;
 view.syncSource(cx);
 await drain();
 assert.equal(syncs, 1);
-view.inbox.meta.local = true;
+view.inbox.meta.can_sync = true;
+view.client.scope = "ui.read";
+view.syncSource(cx);
+await drain();
+assert.equal(syncs, 1);
+view.client.scope = "ui.read_write";
 view.inbox.meta.hold = "Missing connector link";
 view.syncSource(cx);
 await drain();
 assert.equal(syncs, 1);
+view.inbox.meta.hold = null;
+view.client.request = async (op,args) => {{
+  if (op === "collect.sync") throw Error("Source changed. Refresh before syncing.");
+  return normal(op,args);
+}};
+view.syncSource(cx);
+await drain();
+assert.equal(view.inbox.syncNotice, "Source changed. Refresh before syncing.");
+view.client.request = normal;
+await view.loadInbox();
 view.inbox.rows[0].discussion_ids = Array.from({{length:51}}, (_,i)=>"inbox:"+i);
 view.toggleInboxRow(null, cx);
 view.discussInbox(cx);
@@ -2841,6 +2866,8 @@ export default class ScaleSpecCheck extends View {
         },
       ],
     };
+    this.nx.peerConflicts = [{project_id:pid, kind:"collector_route", id:"private-route-id",
+      heads:[{data:{body:"private-conflict-body"}}, {data:{body:"other"}}]}];
     this.nx.machineList = [
       { device_id: "dev-local-01", local: true, revoked: false, alias: "primary" },
       { device_id: "dev-peer-02", local: false, revoked: false, alias: "workstation-b" },
@@ -2887,7 +2914,11 @@ export default class ScaleSpecCheck extends View {
         self.assertNotIn("Plan Block 2564", spec)
         self.assertIn("Inbox Subject 50", spec)
         self.assertIn("Restore the collector", spec)
-        self.assertIn("Assigned elsewhere", spec)
+        self.assertIn("2 enrolled · 2 peer(s) · 1 conflict(s)", spec)
+        self.assertIn("Concurrent changes need review", spec)
+        self.assertIn("Production Core · collector route · 2 versions", spec)
+        self.assertNotIn("private-conflict-body", spec)
+        self.assertNotIn("private-route-id", spec)
         self.assertIn("Refresh stored data", spec)
         self.assertNotIn("Queue Trash", spec)
         # Peer integrity & route progress fields wired cleanly

@@ -1223,13 +1223,13 @@ def _handle_effect_submit(store: Any, args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"effect {operation_id!r} violates restrictive idempotency policy")
         local_att = _local_attempt_get(store, operation_id)
         if not is_repeatable:
-            if data["status"] in ("submitted", "uncertain"):
+            if data["status"] in ("submitted", "uncertain", "partial"):
                 raise ValueError(
                     f"effect {operation_id!r} is held in state {data['status']!r}; verify destination before resolving"
                 )
             if data["status"] in ("verified", "cancelled"):
                 raise ValueError(f"effect {operation_id!r} is already {data['status']!r}")
-            if local_att is not None and local_att["state"] in ("in_flight", "submitted", "uncertain", "verified"):
+            if local_att is not None and local_att["state"] in ("in_flight", "submitted", "uncertain", "verified", "partial"):
                 # Persist uncertain hold if local DB shows a prior unconfirmed attempt (e.g. after crash/restart)
                 raise ValueError(
                     f"effect {operation_id!r} has local attempt in state {local_att['state']!r}; reconcile/verify before retrying"
@@ -2638,8 +2638,11 @@ def _select_peer_for_step(
     offline_peers: set[str],
     scope: str,
     workflow_assigned_peer: str | None = None,
+    manual: bool = False,
 ) -> tuple[str | None, str | None]:
-    if scope == "per_device":
+    # A new manual read can run here. Never move an exclusive step or give
+    # two disconnected executors the same non-repeatable operation.
+    if scope == "per_device" or (manual and not step.get("exclusive_peer") and step["idempotency"] == "repeatable_read"):
         caps = set((device_capabilities or {}).get(local_device_id, []))
         missing = sorted(set(step["required_capabilities"]) - caps)
         if missing and device_capabilities is not None:
@@ -2720,6 +2723,7 @@ def _create_run_record(
             offline_peers=offline,
             scope=wf["scope"],
             workflow_assigned_peer=wf.get("assigned_peer"),
+            manual=trigger_kind == "manual",
         )
         step_states[s["step_id"]] = {
             "step_id": s["step_id"],
@@ -2791,6 +2795,8 @@ def _handle_job_run_now(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         if rec is None:
             raise ValueError(f"workflow {workflow_id!r} not found")
         wf = rec["data"]
+        if "expected" in args and args["expected"] != rec["revision"]:
+            raise ValueError("Workflow changed. Reload job.get before starting a manual run.")
         if wf["status"] in ("draft", "needs_reapproval", "disabled"):
             raise ValueError(
                 f"workflow {workflow_id!r} cannot run in status {wf['status']!r}; activate or re-approve first"
@@ -3452,6 +3458,8 @@ def _handle_job_run_step_complete(store: Any, args: dict[str, Any]) -> dict[str,
         if step_id not in steps_map:
             raise ValueError(f"step {step_id!r} not found in run {occurrence_id!r}")
         st = steps_map[step_id]
+        if st["assigned_peer"] != store.device_id or st["status"] != "running":
+            raise ValueError("Only the executing peer can complete a running step.")
         op_id = st["operation_id"]
 
         eff_rec = store.get(project_id, KIND_EFFECT, op_id)
@@ -3766,8 +3774,10 @@ def guard(
     submit_res = _handle_effect_submit(store, submit_args)
     attempt = submit_res["attempt"]
     attempt_id = attempt["attempt_id"]
-    rec = store.get(project_id, KIND_EFFECT, operation_id)
-    effect_record_data = json.loads(json.dumps(rec["data"]))
+    # Dispatch the exact submitted snapshot, not a replacement arriving after commit.
+    effect_record_data = submit_res["effect"]
+    for field in ("revision", "local_attempt", "local_surrender"):
+        del effect_record_data[field]
     effect_record_data["attempt_id"] = attempt_id
     effect_record_data["attempt_number"] = attempt["attempt_number"]
 

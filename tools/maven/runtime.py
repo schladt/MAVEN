@@ -285,7 +285,7 @@ class Runtime:
                 if (prefix == 'activation' or op == 'collect.run' or
                         (prefix == 'peer' and op not in ('peer.status', 'peer.conflicts', 'peer.herdr.preview'))) and not owner:
                     raise ValueError('Use the local owner CLI for activation and peer changes.')
-                activation.guard(store, op, args)
+                activation.guard(store, op, args, manual=owner and op == 'collect.run')
             if op == 'changes.read':
                 return self._changes(store, args)
             if op in ('ui.versions', 'ui.versions.local'):

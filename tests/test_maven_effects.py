@@ -556,6 +556,24 @@ class TestEffectsG2(unittest.TestCase):
         self.assertEqual(part["outcome"]["completed_items"], ["m1", "m2"])
         self.assertEqual(part["outcome"]["uncertain_items"], ["m4"])
 
+    def test_partial_batch_cannot_replay_completed_items(self):
+        ref = dict(project_id="proj", operation_id="batch")
+        effect = effects.handle(self.peer_a, "effect.propose", dict(
+            **ref, action_type="mail.archive", target="mail", assigned_peer=self.peer_a.device_id,
+            recovery_generation=1))
+        _approve(self.peer_a, effect, "decision")
+        deliveries = []
+
+        def destination(item):
+            deliveries.append(item["operation_id"])
+            return dict(outcome="partial", completed_items=["one"], failed_items=["two"])
+
+        result = effects.guard(self.peer_a, "proj", "batch", destination)
+        self.assertEqual(result["status"], "partial")
+        with self.assertRaisesRegex(ValueError, "partial"):
+            effects.guard(self.peer_a, "proj", "batch", destination)
+        self.assertEqual(deliveries, ["batch"])
+
     def test_export_policy_and_recovery_held_enforcement(self) -> None:
         # 1. Export policy denial via real Store.restrict(..., destinations=('export',))
         eff = effects.handle(self.peer_a, "effect.propose", {

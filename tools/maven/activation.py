@@ -124,11 +124,16 @@ def _providers(state):
     return providers
 
 
-def _check_selection(store, providers, selection):
+def _check_selection(store, providers, selection, *, manual=False, disabled=None):
     for kind, value in _selectors(selection):
-        _require(value in providers[kind], 'Review this exact source before collection.')
-        _require(providers[kind][value] == _binding(store, kind, value),
-                 'The local source binding has changed since review.')
+        if disabled and value in disabled[kind]:
+            raise ValueError('Collection is disabled here. Enable this source before collecting.')
+        if value not in providers[kind]:
+            _require(manual, 'Review this exact source before scheduled collection.')
+            _require(_binding(store, kind, value) is not None, 'Verify this source on the execution device.')
+        else:
+            _require(providers[kind][value] == _binding(store, kind, value),
+                     'The local source binding has changed since review.')
 
 
 def _pins(store, peer):
@@ -183,8 +188,8 @@ def held(store, capability=None):
         return True
 
 
-def guard(store, op, args):
-    """Additional restriction, not caller authentication. Runtime still checks the channel."""
+def guard(store, op, args, *, manual=False):
+    """Manual collection is a dispatch decision, never a field supplied in a request."""
     if op in ('activation.status', 'activation.stop', 'system.status'):
         return
     try:
@@ -194,7 +199,8 @@ def guard(store, op, args):
                 # Read the selection and its current local bindings in one snapshot.
                 if state['stage'] == 'active':
                     _require(hasattr(store, 'provider_pin'), 'Restore the source binding verifier before collection.')
-                _check_selection(store, state['providers'], args)
+                _check_selection(store, state['providers'], args, manual=manual and state['stage'] == 'active',
+                                 disabled=state.get('disabled'))
                 return
     except (KeyError, TypeError, sqlite3.Error):
         raise ValueError('Unreadable activation state. Keep the candidate stopped.') from None
@@ -289,17 +295,23 @@ def set_provider(store, kind, source, *, enabled):
     _, state, _ = _load(store)
     _require(state['stage'] == 'active', 'Complete initial activation before changing collectors.')
     pins = state['providers'][kind]
+    disabled = state.setdefault('disabled', {'sources': [], 'calendars': []})[kind]
     if enabled:
         pin = _binding(store, kind, source)
         _require(pin is not None, 'Restore the source binding verifier before enabling collection.')
-        if pins.get(source) != pin:
-            pins[source] = pin
-            _save(store, state)
-        return pin
-    if source in pins:
-        del pins[source]
-        _save(store, state)
-    return None
+        if pins.get(source) == pin:
+            return pin
+        if source in disabled:
+            disabled.remove(source)
+        pins[source] = pin
+    else:
+        if source in disabled:
+            return None
+        pins.pop(source, None)
+        disabled.append(source)
+        pin = None
+    _save(store, state)
+    return pin
 
 
 def handle(store, op, args):
@@ -324,7 +336,8 @@ def handle(store, op, args):
                     candidate, state, receipt = _load(store)
                 except ValueError as exc:
                     return {'stage': 'held', 'reason': str(exc)}
-                return dict(candidate, stage=state['stage'], source=state.get('source'), providers=_providers(state), receipt=receipt)
+                return dict(candidate, stage=state['stage'], source=state.get('source'), providers=_providers(state),
+                            disabled=state.get('disabled', {'sources': [], 'calendars': []}), receipt=receipt)
             review = _review(store, args)
             if op == 'activation.preview':
                 return review

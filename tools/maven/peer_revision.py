@@ -15,6 +15,13 @@ BODY = {*KEYS, 'parents', 'data', 'origin', 'request_id', 'rule'}
 MERGE = 'fields-v1'
 EDIT = 'edit-v1'
 _ABSENT = object()
+# Provider observations are whole records, not independent user-editable fields.
+_OBSERVATION_FIELDS = {
+    'vault_message': {'collected_at', 'vault_revision'},
+    'cal_event': {'observed_at'},
+    'cal_source': {'collector_device', 'last_attempt_at', 'last_success_at'},
+    'vault_checkpoint': {'updated_at', 'device_id'},
+}
 
 
 def canonical(value):
@@ -94,8 +101,18 @@ def validate(item):
         raise ValueError('Refusing credential-shaped or deeply nested data') from exc
 
 
-def merge(graph, tips):
-    """Reduce a frontier of user edits, never a delivery-order-dependent chain of merges."""
+def _observation(kind, data):
+    ignored = _OBSERVATION_FIELDS[kind]
+    if kind == 'vault_checkpoint' and data.get('collection_model') != 'shared':
+        return canonical(data)
+    content = {k: v for k, v in data.items() if k not in ignored}
+    if kind == 'vault_message' and isinstance(data.get('location'), dict):
+        content['location'] = {k: v for k, v in data['location'].items() if k != 'observed_at'}
+    return canonical(content)
+
+
+def merge(graph, tips, *, proof=None):
+    """Reduce live tips, or verify an immutable fields-v1 ancestor without selecting it."""
     if not 2 <= len(tips) <= MAX_PARENTS:
         return None
     reach = {}
@@ -116,7 +133,23 @@ def merge(graph, tips):
     if any(isinstance(node['data'].get('_legacy'), dict) and
            node['data']['_legacy'].get('speculative_merge_prohibited') for node in graph.values()):
         return None
-    if graph[tips[0]]['kind'] in ('decision', 'instruction', 'skill', 'rule', 'grant', 'effect_grant', 'effect'):
+    first = graph[tips[0]]
+    kind = first['kind']
+    if kind in _OBSERVATION_FIELDS:
+        # Select one complete observation by stable revision, not by device or clock.
+        chosen = min(tips)
+        data = graph[chosen]['data']
+        content = _observation(kind, data)
+        if all(_observation(kind, graph[t]['data']) == content for t in tips if t != chosen):
+            observation = make(*(first[k] for k in KEYS), data, tips)
+            if proof is None or proof == observation['revision']:
+                return observation
+        if proof is None:
+            return None
+    # A persisted field merge may be the parent of a signed edit. Verify its
+    # exact derivation below even where current policy now holds the live tips.
+    if kind in ('decision', 'instruction', 'skill', 'rule', 'grant', 'effect_grant', 'effect', 'collector_route') or (
+            proof is None and kind in ('effect_operation', 'job_workflow', 'job_run')):
         if len({canonical(graph[t]['data']) for t in tips}) > 1:
             return None
     common = set.intersection(*reach.values())
@@ -152,5 +185,4 @@ def merge(graph, tips):
                     result.pop(field, None)
                 else:
                     result[field] = value
-    first = graph[tips[0]]
     return make(*(first[k] for k in KEYS), result, tips)

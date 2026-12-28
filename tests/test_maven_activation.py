@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.maven_keys import MemoryKeys
-from tools.maven import activation, peer_identity, peer_stream, recovery, sync
+from tools.maven import activation, effects, peer_identity, peer_stream, recovery, sync
 from tools.maven.peer_revision import digest
 from tools.maven.runtime import Runtime
 from tools.maven.store import Store
@@ -74,6 +74,123 @@ class ActivationTest(unittest.TestCase):
             self.deny(node, 'peer.admit', **args, approved=True)
             call(node, 'peer.admit', **args, preview=reviewed['preview'], approved=True)
             advance(node, 'network')
+
+    def activate_both(self):
+        self.pair()
+        exchange(self.a, self.b)
+        advance(self.b, 'converged')
+        exchange(self.a, self.b)
+        for node in (self.a, self.b):
+            advance(node, 'active')
+
+    def test_manual_collection_needs_local_readiness_not_a_timer_on_either_role(self):
+        self.activate_both()
+        runs = []
+
+        def collect(store, op, args):
+            runs.append((store.device_id, args))
+
+        def pin(store, selection):
+            if selection != {'sources': ['mail']}:
+                raise ValueError('Account unavailable')
+            return digest([store.device_id, selection])
+
+        collect.provider_pin = pin
+        selection = {'sources': ['mail']}
+        for node in (self.a, self.b):
+            node.provider_pin = pin
+            rt = Runtime(node.root, {'collect': collect}, store_factory=lambda root: Store(root, key_store=self.keys))
+            before = call(node, 'activation.status')
+            rt.dispatch('collect.run', selection, channel='owner')
+            activation.guard(node, 'collect.run', selection, manual=True)
+            self.assertEqual(call(node, 'activation.status'), before)
+            self.deny(node, 'collect.run', **selection)
+            for channel in ('ui', 'local', 'agent', 'peer'):
+                with self.assertRaises(ValueError):
+                    rt.dispatch('collect.run', selection, channel=channel)
+            for invalid in ({}, dict(selection, manual=True), dict(selection, scheduled=False),
+                            {'sources': ['*']}, {'sources': ['mail', 'unbound']}, {'calendars': ['mail']}):
+                with self.subTest(selection=invalid), self.assertRaises(ValueError):
+                    rt.dispatch('collect.run', invalid, channel='owner')
+            with node.transaction():
+                activation.set_provider(node, 'sources', 'mail', enabled=False)
+            with self.assertRaisesRegex(ValueError, 'disabled'):
+                rt.dispatch('collect.run', selection, channel='owner')
+            self.assertEqual(call(node, 'activation.status')['disabled'], {'sources': ['mail'], 'calendars': []})
+            with node.transaction():
+                activation.set_provider(node, 'sources', 'mail', enabled=True)
+            self.assertEqual(call(node, 'activation.status')['disabled']['sources'], [])
+            activation.guard(node, 'collect.run', selection)
+        self.assertEqual(runs, [(self.a.device_id, selection), (self.b.device_id, selection)])
+
+    def test_owner_decides_on_either_role_but_only_exact_executor_can_dispatch(self):
+        self.activate_both()
+        for owner, executor in ((self.a, self.b), (self.b, self.a)):
+            runtime = Runtime(owner.root, store_factory=lambda root: Store(root, key_store=self.keys))
+            op = 'mail-' + owner.device_id
+            proposed = effects.handle(executor, 'effect.propose', dict(
+                project_id='p', operation_id=op, action_type='mail.move', target='message',
+                target_versions={'etag': 'one'}, payload={'folder': 'Review'},
+                assigned_peer=executor.device_id, recovery_generation=1))
+            exchange(executor, owner)
+            args = dict(project_id='p', operation_id=op, approval_id='decision-' + op,
+                        preview_digest=proposed['preview_digest'])
+            for channel in ('agent', 'local', 'ui', 'peer'):
+                with self.assertRaises(ValueError):
+                    runtime.dispatch('effect.approve', args, channel=channel)
+            with self.assertRaises(ValueError):
+                runtime.dispatch('effect.approve', dict(args, preview_digest='changed'), channel='owner')
+            approved = runtime.dispatch('effect.approve', args, channel='owner')
+            self.assertEqual(approved['approval']['approved_on_device'], owner.device_id)
+            with self.assertRaisesRegex(ValueError, 'assigned'):
+                effects.guard(owner, 'p', op, self.fail)
+            exchange(owner, executor)
+            deliveries = []
+
+            def deliver(effect):
+                deliveries.append((effect['target'], effect['target_versions']))
+                return {'outcome': 'verified', 'receipt': {'delivered': True}}
+
+            self.assertEqual(effects.guard(executor, 'p', op, deliver)['status'], 'verified')
+            exchange(executor, owner)
+            runtime.dispatch('effect.approve', args, channel='owner')
+            with self.assertRaisesRegex(ValueError, 'verified'):
+                effects.guard(executor, 'p', op, deliver)
+            self.assertEqual(deliveries, [('message', {'etag': 'one'})])
+
+    def test_manual_job_reads_run_here_without_moving_exclusive_work_or_timer(self):
+        self.activate_both()
+        for owner, other in ((self.a, self.b), (self.b, self.a)):
+            address = dict(project_id='p', workflow_id='read-' + owner.device_id)
+            definition = effects.handle(other, 'job.define', dict(
+                **address, name='Review', assigned_peer=other.device_id,
+                trigger=dict(kind='schedule', cadence='daily', hour=10, minute=0, timezone='UTC'),
+                steps=[dict(step_id='read', action_type='task.read', target='p', preferred_peer=other.device_id),
+                       dict(step_id='bound', action_type='task.read', target='p', exclusive_peer=other.device_id),
+                       dict(step_id='send', action_type='mail.send', target='draft')]))
+            exchange(other, owner)
+            rt = Runtime(owner.root, store_factory=lambda root: Store(root, key_store=self.keys))
+            active = rt.dispatch('job.activate', dict(**address, approval_id='approve-' + owner.device_id,
+                                 definition_digest=definition['definition_digest']), channel='owner')
+            args = dict(**address, request_id='once-' + owner.device_id, expected=active['revision'])
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                rt.dispatch('job.run_now', dict(args, expected=definition['revision']), channel='owner')
+            with self.assertRaises(ValueError):
+                rt.dispatch('job.run_now', args, channel='agent')
+            run = rt.dispatch('job.run_now', args, channel='owner')
+            self.assertEqual({k: v['assigned_peer'] for k, v in run['steps'].items()},
+                             {'read': owner.device_id, 'bound': other.device_id, 'send': other.device_id})
+            self.assertEqual(rt.dispatch('job.run_now', args, channel='owner'), run)
+            self.assertEqual(rt.dispatch('job.get', address)['assigned_peer'], other.device_id)
+            exchange(owner, other)
+            self.assertEqual(effects.handle(other, 'job.run_now', args), run)
+            step = dict(project_id='p', occurrence_id=run['occurrence_id'], step_id='read')
+            effects.handle(owner, 'job.run.step_start', step)
+            exchange(owner, other)
+            with self.assertRaisesRegex(ValueError, 'executing peer'):
+                effects.handle(other, 'job.run.step_complete', dict(step, outcome='verified'))
+            result = effects.handle(owner, 'job.run.step_complete', dict(step, outcome='verified'))
+            self.assertEqual(result['steps']['read']['status'], 'verified')
 
     def test_no_synthetic_or_rehearsal_activation_even_with_production_shaped_tables(self):
         fresh = self.open('unmarked')
@@ -212,6 +329,10 @@ class ActivationTest(unittest.TestCase):
         exchange(a, b)
         advance(a, 'provider', sources=['mail'])
         activation.guard(a, 'collect.run', {'sources': ['mail']})
+        a.provider_pin = lambda store, selection: digest(selection)
+        with self.assertRaises(ValueError):
+            activation.guard(a, 'collect.run', {'sources': ['other']}, manual=True)
+        del a.provider_pin
         for args in ({}, {'sources': ['other']}, {'calendars': ['mail']}, {'sources': ['mail'], 'calendars': []}):
             self.deny(a, 'collect.run', **args)
         for op in ('calendar_adapter.collect', 'vault.connector_invoke', 'job.run_now', 'effect.submit', 'inbox.execute'):
@@ -297,7 +418,6 @@ class ActivationTest(unittest.TestCase):
                 self.assertEqual(pin, digest([a.device_id, {'sources': ['mail']}]))
                 writes = a.db.total_changes
                 self.assertEqual(activation.set_provider(a, 'sources', 'mail', enabled=True), pin)
-                self.assertIsNone(activation.set_provider(a, 'calendars', 'mail', enabled=False))
                 self.assertEqual(a.db.total_changes, writes)
         after = call(self.open('primary'), 'activation.status')
         self.assertEqual(after, dict(before, receipt=after['receipt'], providers={'sources': {'mail': pin}, 'calendars': {}}))

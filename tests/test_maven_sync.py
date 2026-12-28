@@ -9,7 +9,7 @@ import unittest
 
 from tests.maven_keys import MemoryKeys
 from tests.test_maven_peer_transport import HOST, _connect, _port
-from tools.maven import peer_identity, peer_routes, peer_stream, recovery, sync
+from tools.maven import peer_identity, peer_revision, peer_routes, peer_stream, recovery, sync
 from tools.maven.store import Store
 
 
@@ -87,6 +87,93 @@ class SyncTest(unittest.TestCase):
             send(sender, receiver)
         self.assertEqual(c.list(), b.list())
         self.assertEqual(a.list(), b.list())
+
+    def test_disconnected_equivalent_observations_converge_as_one_whole_record(self):
+        a, b, c = self.nodes
+        observations = [
+            ('vault_message', dict(body='Same', version=1, location=dict(bucket='inbox', observed_at='first'),
+                                   collected_at='first', vault_revision=4),
+             dict(location=dict(bucket='inbox', observed_at='second'), collected_at='second', vault_revision=2)),
+            ('cal_event', dict(title='Review', observed_at='first'), dict(observed_at='second')),
+            ('cal_source', dict(enabled=True, preferred_machine='one', collector_device='one', counts={'new': 1},
+                                window={'days': 2}, last_attempt_at='first', last_success_at='first'),
+             dict(collector_device='two', last_attempt_at='second', last_success_at='second')),
+            ('vault_checkpoint', dict(collection_model='shared', cursor='one', revision=3, held=False,
+                                      device_id='one', updated_at='first'), dict(device_id='two', updated_at='second')),
+        ]
+        for kind, left, changes in observations:
+            for node, data in ((a, left), (b, dict(left, **changes))):
+                node.put('p', kind, 'record', data, expected=None, request_id=kind)
+        send(a, b)
+        send(b, a)
+        send(b, c)
+        send(a, c)
+        for kind, left, changes in observations:
+            result = a.get('p', kind, 'record')
+            self.assertIn(result['data'], (left, dict(left, **changes)))
+            for node in self.nodes:
+                self.assertEqual(node.list('p', kind), [result])
+                self.assertEqual(len(node.history('p', kind, 'record')), 3)
+                self.assertFalse(node.conflicts())
+
+    def test_provider_and_authority_changes_never_mix_fields_across_peers(self):
+        cases = [
+            ('vault_message', {'body': 'new'}, {'collected_at': 'later'}),
+            ('vault_message', {'location': {'folders': ['Archive']}}, {'vault_revision': 3}),
+            ('vault_message', {'credential_withheld': True}, {'collected_at': 'later'}),
+            ('vault_message', {'erased': True}, {'vault_revision': 3}),
+            ('vault_message', {'_scope': {'projects': ['other']}}, {'collected_at': 'later'}),
+            ('cal_event', {'start': 'later'}, {'observed_at': 'later'}),
+            ('cal_source', {'preferred_machine': 'other'}, {'counts': {'seen': 2}}),
+            ('cal_source', {'enabled': False}, {'collector_device': 'other'}),
+            ('cal_source', {'counts': {'events': 2}}, {'last_success_at': 'later'}),
+            ('cal_source', {'window': {'days': 3}}, {'last_attempt_at': 'later'}),
+            ('vault_checkpoint', {'held': True}, {'device_id': 'other'}),
+            ('vault_checkpoint', {'cursor': 'new'}, {'updated_at': 'later'}),
+            ('vault_checkpoint', {'collection_model': 'device_local', 'device_id': 'one'},
+             {'collection_model': 'device_local', 'device_id': 'two'}),
+            ('collector_route', {'device_id': 'other'}, {'checkpoint': 'changed'}),
+            ('effect_operation', {'approval': {'actor_channel': 'owner_direct'}}, {'target': 'changed'}),
+            ('job_workflow', {'activation_approval': {'approved_on_device': 'one'}}, {'steps': ['changed']}),
+        ]
+        for index, (kind, _, _) in enumerate(cases):
+            self.a.put('p', kind, str(index), {'collection_model': 'shared'}, expected=None, request_id=str(index))
+        send(self.a, self.b)
+        for index, (kind, left, right) in enumerate(cases):
+            for node, changes in ((self.a, left), (self.b, right)):
+                base = node.get('p', kind, str(index))
+                node.put('p', kind, str(index), dict(base['data'], **changes),
+                         expected=base['revision'], request_id='update-' + str(index))
+        send(self.b, self.a)
+        send(self.a, self.b)
+        for node in (self.a, self.b):
+            self.assertEqual({(r['kind'], r['id']) for r in node.conflicts()},
+                             {(kind, str(i)) for i, (kind, _, _) in enumerate(cases)})
+            self.assertEqual(node.list('p'), [])
+
+    def test_historical_field_merge_is_verified_but_not_a_current_provider_choice(self):
+        address = ('p', 'cal_event', 'event')
+        base = self.a.put(*address, dict(title='Before', start='morning'), expected=None, request_id='base')
+        send(self.a, self.b)
+        left = self.a.put(*address, dict(title='After', start='morning'), expected=base['revision'], request_id='title')
+        right = self.b.put(*address, dict(title='Before', start='evening'), expected=base['revision'], request_id='start')
+        parents = [left['revision'], right['revision']]
+        historical = peer_revision.make(*address, dict(title='After', start='evening'), parents)
+        forged = peer_revision.make(*address, dict(title='Not observed', start='evening'), parents)
+        send(self.a, self.c)
+        send(self.b, self.c)
+        with self.assertRaisesRegex(ValueError, 'Unverified automatic merge'):
+            self.c.restore_records([forged])
+        send(self.b, self.a)
+        self.a.restore_records([historical])
+        send(self.a, self.c)
+        self.assertEqual({r['revision'] for r in self.c.conflicts()[0]['heads']}, set(parents))
+        child = peer_revision.make(*address, dict(title='Confirmed', start='evening'),
+                                   [historical['revision']], self.a.device_id, 'confirmation')
+        self.a.restore_records([child])
+        send(self.a, self.c)
+        self.assertEqual(self.c.get(*address), peer_revision.public(child))
+        self.assertIn(historical, self.c.history(*address))
 
     def test_deadline_conflict_stale_resolution_and_disjoint_progress(self):
         base = self.base_record()['data']

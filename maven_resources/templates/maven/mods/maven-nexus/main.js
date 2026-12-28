@@ -231,7 +231,7 @@ export default class MavenNexus extends View {
     this.machineDiagnose = null;
     this.machineLocalStatus = null;
     this.peerStatus = null;
-    this.peerConflicts = [];
+    this.peerConflicts = null;
 
     this.recentChanges = [];
     this.historyTarget = null;
@@ -1297,7 +1297,8 @@ export default class MavenNexus extends View {
 
   saveSource(cx) {
     const box = this.inbox;
-    if (!box.settings || box.busy || box.loading || this.fixedProject || !this.client.isConnected()) return;
+    if (!box.settings || box.busy || box.loading || box.error || this.fixedProject ||
+        this.client.scope !== "ui.read_write" || !this.client.isConnected()) return;
     const { original, enabled } = box.settings;
     if (original.revision !== box.meta.revision) {
       box.notice = "Settings changed. Cancel and reopen to compare before saving.";
@@ -1307,7 +1308,7 @@ export default class MavenNexus extends View {
     const label = this.sourceLabelInput.value().trim();
     const args = { source: box.source, expected: original.revision, request_id: makeRequestId("source") };
     if (enabled !== original.enabled) {
-      if (!box.meta.local || !box.meta.supported || box.pollAt) return;
+      if (!box.meta.supported || box.pollAt || box.polling) return;
       args.enabled = enabled;
     }
     if (label !== original.label) args.label = label;
@@ -1332,7 +1333,7 @@ export default class MavenNexus extends View {
         const reason = err?.message || "";
         box.notice = args.enabled === true && /^(Account not linked|Check 1Password access|Account mismatch|Collector not ready|Not configured here)\. /.test(reason)
           ? reason : args.enabled === true
-            ? "Enable not confirmed. Check this account’s connector link and 1Password access on the assigned machine. Recheck before retrying."
+            ? "Enable not confirmed. Check this account’s connector link and 1Password access here. Recheck before retrying."
             : "Save not confirmed. Recheck the label and source settings before retrying.";
       } finally {
         box.busy = false;
@@ -1390,7 +1391,9 @@ export default class MavenNexus extends View {
     if (box.busy || box.loading || !meta || this.fixedProject || !this.client.isConnected() ||
         this.currentActivity() !== "inbox") return;
     if (box.polling || (progress && !box.pollAt)) return;
-    if (!progress && (box.pollAt || box.error || !meta.supported || !meta.local || meta.hold || !meta.enabled)) return;
+    if (!progress && (box.pollAt || box.error || box.choosing || box.settings || this.client.scope !== "ui.read_write" ||
+        !meta.can_sync || meta.hold || !meta.enabled || !meta.revision || meta.source !== box.source)) return;
+    const session = this.client.sessionId;
     box.polling = true;
     if (!progress) {
       box.syncNotice = "Syncing source…";
@@ -1398,12 +1401,12 @@ export default class MavenNexus extends View {
     }
     cx.spawn(async inner => {
       try {
-        if (box !== this.inbox || this.currentActivity() !== "inbox") return;
+        if (box !== this.inbox || session !== this.client.sessionId || this.currentActivity() !== "inbox") return;
         const report = progress
-          ? await this.client.request("collect.progress", { source: box.source })
-          : await this.client.request("collect.sync", { source: box.source, request_id: makeRequestId("sync") });
-        if (box !== this.inbox || this.currentActivity() !== "inbox") return;
-        if (report.source !== box.source) throw new Error("Source changed");
+          ? await this.client.request("collect.progress", { source: meta.source })
+          : await this.client.request("collect.sync", { source: meta.source, expected: meta.revision, request_id: makeRequestId("sync") });
+        if (box !== this.inbox || session !== this.client.sessionId || this.currentActivity() !== "inbox") return;
+        if (report.source !== meta.source) throw new Error("Source changed");
         if (report.status === "running") {
           box.pollAt = Date.now() + 2500;
           return;
@@ -1422,9 +1425,12 @@ export default class MavenNexus extends View {
           changes, gaps, report.reason, report.next_action].filter(Boolean).join(" ");
         if (box.busy || box.loading) this._needsLightReload = true;
         else await this.loadInbox();
-      } catch {
+      } catch (error) {
+        if (box !== this.inbox || session !== this.client.sessionId) return;
         box.pollAt = undefined;
-        box.syncNotice = "Sync outcome unknown. Refresh the source status before trying again.";
+        box.syncNotice = error?.message === "Source changed. Refresh before syncing."
+          ? "Source changed. Refresh before syncing."
+          : "Sync outcome unknown. Refresh the source status before trying again.";
         box.error = "Last available Vault data shown.";
       } finally {
         box.polling = false;
@@ -1684,8 +1690,10 @@ export default class MavenNexus extends View {
     } catch {}
     try {
       const pc = await this.client.request("peer.conflicts", {});
-      this.peerConflicts = Array.isArray(pc?.items) ? pc.items : [];
-    } catch {}
+      this.peerConflicts = pc.items;
+    } catch {
+      this.peerConflicts = null;
+    }
     try {
       this.inventoryHealth = await this.client.request("inventory.health", {});
     } catch {}
