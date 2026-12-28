@@ -40,7 +40,7 @@ Ask your agent to run operations for you. For example, it can link a named conne
 
 For direct CLI use, `maven --root "$root" call OP` takes non-secret JSON arguments on stdin. The service checks the OS user on its private socket. The project MCP exposes a narrower interface.
 
-**1Password:** MAVEN uses only a service account restricted to one dedicated vault. On each machine, run `"$bin/maven-secrets" access provision --vault-id VAULT_ID` in a private terminal and enter the token at the hidden prompt. Nexus → Settings shows the provisioned vault and lets you disable or resume access. No desktop sign-in or fallback. See [service setup and connector links](maven_resources/templates/skills/maven-core/references/secrets.md).
+**1Password:** MAVEN uses the configured vault, even if the service account can access others. Ask your agent to launch `"$bin/maven-secrets" access provision --vault-id VAULT_ID` in a private terminal on each machine. Enter the token at the hidden prompt. Nexus → Settings shows the provisioned vault and lets you disable or resume access. No desktop sign-in or fallback. See [service setup and connector links](maven_resources/templates/skills/maven-core/references/secrets.md).
 
 To select Nexus on each device, run `maven --root "$root" nexus PROJECT_UUID` from that project's bound workspace. Reconnect the project MCP and check `maven_project_scope()` for `scope=nexus`. A project name or an imported flag does not select Nexus.
 

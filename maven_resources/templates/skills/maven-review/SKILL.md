@@ -15,7 +15,7 @@ Answer all four questions for the change:
 
 1. **Does it introduce a banned pattern?** In MAVEN development, hard reject any same-user approval key/HMAC, TTY challenge, digest confirmation or manual digest transfer, repeated owner/Herdr proof, defensive over-validation, compatibility shim or release hash whitelist, or unrequested gate. Check the developer constitution. Don't confuse real peer authentication, backup integrity or preservation of user edits with self-approval.
 2. **What can be deleted?** Could an existing command, transaction or direct call achieve the same result without a parallel path, wrapper, receipt or state machine?
-3. **What breaks without each remaining check?** Name a concrete input, race or failure, its user-visible consequence and the focused test that covers it. Flag checks that only defend impossible states.
+3. **What breaks without each remaining check?** Name a concrete input, race or failure, its user-visible consequence and the focused test that covers it. Flag checks that only defend impossible states. Validate the requested operation and target, not unrelated account permissions, display names or resource counts. Selecting one resource does not mean the account must see only one.
 4. **What does the operator actually have to do now?** Compare steps before and after, including retries. Which prompts, temporary files, hand-copied values or manual repairs could disappear without losing the requested behavior?
 
 Block on a banned pattern or demonstrated unnecessary complexity. Cite the exact code and smallest correction. Don't invent a hypothetical risk or demand a new gate to justify a preference.

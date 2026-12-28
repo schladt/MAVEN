@@ -101,13 +101,11 @@ def _provision(store, vault_id):
 
 def _verify_vault(token, vault_id):
     op, env = secrets._op_cli(token.decode('ascii'))
-    result = subprocess.run([op, 'vault', 'list', '--format', 'json'], env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
-    vaults = json.loads(result.stdout) if not result.returncode else None
-    if (not isinstance(vaults, list) or len(vaults) != 1 or not isinstance(vaults[0], dict)
-            or vaults[0].get('id') != vault_id or not isinstance(vaults[0].get('name'), str)
-            or not vaults[0]['name'].strip() or vaults[0]['name'].strip().casefold() in secrets.FORBIDDEN_1P_SERVICE_VAULTS):
-        raise ValueError('Expected one dedicated automation vault matching the selected ID.')
+    result = subprocess.run([op, 'vault', 'get', vault_id, '--format', 'json'], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=True)
+    vault = json.loads(result.stdout)
+    if not isinstance(vault, dict) or vault.get('id') != vault_id:
+        raise ValueError('1Password did not return the selected vault.')
 
 
 def _install(store, options, *, recheck=None, instance=None, program_pin=None):
@@ -228,7 +226,7 @@ def main(argv=None):
     modes.add_parser('disabled', help='Block new reads, setup and rotation; cached sessions continue')
     modes.add_parser('service', help='Resume the provisioned service vault')
     provision = modes.add_parser('provision', allow_abbrev=False, help='Enter the service token privately on this device')
-    provision.add_argument('--vault-id', required=True, help='Exact ID of the only vault visible to the service account')
+    provision.add_argument('--vault-id', required=True, help='Exact ID of the vault MAVEN should use')
     for action in ('link', 'unlink'):
         cmd = actions.add_parser(action, allow_abbrev=False, help=f'{action.capitalize()} a skill account across projects')
         cmd.add_argument('skill', metavar='SLUG')
@@ -268,7 +266,7 @@ def main(argv=None):
             'already_configured': 'Use list to inspect bindings. To replace one, remove NAME first.',
             'in_use': 'Use a dedicated Password item for each writable connector field.',
             'isolated_credentials': 'Existing isolated credentials prevent a backend switch. No credentials were moved.',
-            'device_policy': 'Check the local OS store and the single dedicated automation vault for this device.',
+            'device_policy': 'Check the local OS credential store and device status.',
             'provider': 'Check the service account can read the exact item and field in the dedicated vault.',
             'provider_timeout': '1Password did not respond. Check connectivity and access before retrying.',
             'not_configured': 'Use list to see bindings on this device.',
@@ -276,7 +274,7 @@ def main(argv=None):
             'token': 'Check the OS store and maven-secrets access show. Use access provision --vault-id ID for private setup.',
             'token_conflict': 'This vault already has a different OS credential. Nothing replaced.',
             'token_readback': 'OS credential write unconfirmed. Check the OS store before retrying.',
-            'vault': 'Check that the service account sees only the selected dedicated automation vault.',
+            'vault': 'Check the selected vault ID and the service account’s access to that vault.',
             'binding_changed': 'Check the program, references and OS credential. No binding was installed.',
             'workspace': 'Check the local MAVEN service. Project commands also require the enrolled workspace and UUID.',
         }.get(str(exc), 'Inspect the binding and any external effects before retrying.')

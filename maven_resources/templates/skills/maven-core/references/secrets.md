@@ -13,9 +13,9 @@ Prefer doing the registration for the user. Run the supported MCP tool or instal
 
 ## Provision the service account
 
-MAVEN uses one 1Password service account restricted to one dedicated automation vault. Never use a desktop session, interactive 1Password sign-in, an inherited token or another vault as a fallback. Provision the same service account locally on each intended machine. Earlier Full or Restricted settings do not enable access.
+MAVEN uses the selected vault by ID. The service account may have access to other vaults; do not require a new account or changes to unrelated permissions. Never use a desktop session, interactive 1Password sign-in, an inherited token or another vault as a fallback. Provision the same service account locally on each intended machine. Earlier Full or Restricted settings do not enable access.
 
-- When explicitly requested, launch `maven-secrets access provision --vault-id VAULT_ID` in a **private, non-recording terminal**. The user enters the token directly at the hidden prompt. Never capture it or put it in chat, arguments, files, logs, model input or memory. The CLI checks that the account sees only that vault and stores the token in the local OS credential store. It does not replace a different token or change independent recovery credentials.
+- When explicitly requested, launch `maven-secrets access provision --vault-id VAULT_ID` in a **private, non-recording terminal**. The user enters the token directly at the hidden prompt. Never capture it or put it in chat, arguments, files, logs, model input or memory. The CLI checks access to the selected vault and stores the token in the local OS credential store. It does not replace a different token or change independent recovery credentials.
 - `maven-secrets access show` or **Nexus → Settings → 1Password access** shows the local selection, not a successful provider login. `access disabled` blocks new reads, setup and rotation without clearing cached sessions or revoking OAuth grants. `access service` resumes a provisioned vault. Never change access implicitly.
 
 ## Link a connector account

@@ -407,14 +407,34 @@ class LocalConsumers(unittest.TestCase):
         self.assertEqual(self.ring[self.slot], b'ops_replacement')
         self.assertEqual(self.store.list(self.project, secrets.KIND_ENTRY), [])
 
-    def test_provider_scope_rejects_builtins_and_multiple_vaults(self):
-        # Exercise the real vault-list parser with no access to an op session.
-        vault = dict(id=self.vault, name='Automation')
-        with patch.object(secrets, '_op_cli', return_value=('/usr/bin/op', {})), patch.object(subprocess, 'run') as command:
-            for rows in ([vault, dict(vault,id='c'*26)], [dict(vault,name='Personal')], [dict(vault,id='c'*26)]):
-                command.return_value = subprocess.CompletedProcess([],0,json.dumps(rows).encode())
-                with self.assertRaisesRegex(ValueError, 'dedicated'):
-                    self.verify_real(b'ops_synthetic', self.vault)
+    def test_provision_selects_by_id_even_when_the_account_can_see_three_vaults(self):
+        visible = [dict(id=c * 26, name='Shared') for c in 'abc']
+        selected = visible[1]['id']
+
+        def provider(argv, **kwargs):
+            if argv[1:3] == ['vault', 'list']:
+                data = visible
+            else:
+                self.assertEqual(argv[1:3], ['vault', 'get'])
+                data = next(v for v in visible if v['id'] == argv[3])
+            return subprocess.CompletedProcess(argv, 0, json.dumps(data).encode())
+
+        self.verify.side_effect = self.verify_real
+        with patch('shutil.which', return_value='/fixture/op'), patch.object(subprocess, 'run', side_effect=provider):
+            self.command(*self.provision[:3], selected)
+        self.assertEqual(self.command('access', 'show'), dict(mode='service', vault_id=selected))
+        self.assertEqual(self.install(code=2)['failure'], 'access')
+        self.driver.assert_not_called()
+
+    def test_wrong_or_inaccessible_vault_preserves_existing_selection_and_token(self):
+        self.verify.side_effect = self.verify_real
+        with patch('shutil.which', return_value='/fixture/op'), patch.object(subprocess, 'run') as command:
+            for reply in (subprocess.CompletedProcess([], 0, json.dumps(dict(id=self.vault)).encode()),
+                          subprocess.CalledProcessError(1, ['op'])):
+                command.side_effect = [reply]
+                self.assertEqual(self.command(*self.provision[:3], 'd'*26, code=2)['failure'], 'vault')
+                self.assertEqual(self.command('access', 'show')['vault_id'], self.vault)
+                self.assertEqual(self.ring, {self.slot: b'ops_synthetic_bootstrap'})
 
     def test_only_provision_prompts_and_remove_preserves_changed_reference(self):
         with patch.object(cli.getpass, 'getpass') as prompt:
