@@ -11,7 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from tests.maven_nexus import activate_nexus
-from tools.maven import portfolio, secret_cli as cli, secret_consumers as consumers, secrets
+from tools.maven import nexus_scope, portfolio, secret_cli as cli, secret_consumers as consumers, secrets, skill_secrets
 from tools.maven.runtime import Runtime
 from tools.maven.store import Store
 
@@ -117,6 +117,78 @@ class LocalConsumers(unittest.TestCase):
             with patch.object(subprocess, 'run') as child, self.assertRaises(ValueError):
                 consumers.run(self.root, nexus, 'read', target=self.project)
             child.assert_not_called()
+
+    def register_program(self, **changes):
+        args = dict(kind='program', program='read', name='second', vault_id=self.vault,
+                    inputs={'key': f'op://{self.vault}/{"c"*26}/password'})
+        return cli.register(self.store, self.project, 'instance', **{**args, **changes})
+
+    def test_agent_registration_uses_existing_program_pin_without_execution_or_policy_change(self):
+        self.install()
+        self.driver.reset_mock()
+        before = secrets._get_local_config(self.store)
+        with patch.object(subprocess, 'run') as child, patch.object(cli.getpass, 'getpass') as prompt:
+            for wrong in (dict(program=str(self.script)), dict(program='missing'), dict(vault_id='c'*26),
+                          dict(inputs={'other':self.ref}), dict(inputs={'key':'raw-value'})):
+                with self.assertRaises(consumers.ConsumerError):
+                    self.register_program(**wrong)
+            self.driver.assert_not_called()
+            self.assertEqual(self.register_program(), {'status':'configured'})
+            child.assert_not_called()
+            prompt.assert_not_called()
+        self.assertEqual(secrets._get_local_config(self.store), before)
+        self.assertEqual(self.command('use', 'second'), {'success': True})
+        self.assertEqual(self.driver.call_args.args[0]['item'], 'c'*26)
+        self.assertNotIn('synthetic-value', json.dumps(self.store.export_records()))
+
+    def test_agent_registration_rejects_drift_and_lost_pin(self):
+        self.install()
+        original = self.script.read_bytes()
+        self.script.write_text('raise SystemExit(0)')
+        self.driver.reset_mock()
+        with self.assertRaisesRegex(consumers.ConsumerError, 'program_changed'):
+            self.register_program()
+        self.driver.assert_not_called()
+        self.script.write_bytes(original)
+
+        def remove(_):
+            cli._remove(self.store, self.project, 'read')
+            return {'value_bytes':b'synthetic-value'}
+
+        self.driver.side_effect = remove
+        with self.assertRaises(consumers.ConsumerError):
+            self.register_program()
+        self.assertIsNone(consumers._grant(self.store, self.project, 'second'))
+
+    def test_agent_service_requires_existing_device_access_and_current_nexus(self):
+        self.enterContext(patch.object(skill_secrets, '_installed', return_value=(self.script, {'key':'read'})))
+        def register(name):
+            return cli.register(self.store, self.project, 'instance', 'service', {'key': self.ref},
+                                skill='sample', profile=name, name=name, vault_id=self.vault)
+        with self.assertRaises(consumers.ConsumerError):
+            register('other')
+        nexus_scope.configure(self.store, self.project)
+        with self.assertRaisesRegex(consumers.ConsumerError, 'device_policy'):
+            register('unconfigured')
+        self.driver.assert_not_called()
+        self.install()
+        self.assertEqual(register('mail'), {'status':'configured'})
+        self.assertRaises(consumers.ConsumerError, consumers.run, self.root, self.project, 'mail')
+        with patch.dict(os.environ, MAVEN_SKILL_SERVICE='1'):
+            skill_secrets.check_binding(self.store, 'sample', 'mail')
+        with patch.object(cli.getpass, 'getpass') as prompt, patch.dict(self.ring, clear=True):
+            with self.assertRaisesRegex(consumers.ConsumerError, 'token'):
+                register('missing')
+            prompt.assert_not_called()
+
+        def deselect(_):
+            (self.root / 'nexus-project').unlink()
+            return {'value_bytes':b'synthetic-value'}
+
+        self.driver.side_effect = deselect
+        with self.assertRaises(consumers.ConsumerError):
+            register('lost')
+        self.assertIsNone(consumers._grant(self.store, self.project, 'lost'))
 
     def test_program_and_workspace_substitution(self):
         self.install()

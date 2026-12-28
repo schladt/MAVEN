@@ -84,7 +84,7 @@ def _permitted(store, refs):
         secrets._require_access(cfg, ref['vault'])
 
 
-def link(store, skill, profile, inputs):
+def link(store, skill, profile, inputs, *, project=None):
     """One local link per connector account, shared by this user's enrolled workspaces."""
     name = _selector(skill, profile)
     module, fields = _installed(skill)
@@ -105,6 +105,13 @@ def link(store, skill, profile, inputs):
     grant = dict(skill=skill, profile=profile, module=module.name, fields=fields, inputs=refs)
     with store.transaction():
         _permitted(store, refs.values())
+        if project is not None:
+            consumers._scope(store, project)
+            prior = consumers._grant(store, 'desktop', name)
+            if prior == grant:
+                return dict(status='linked', skill=skill, profile=profile)
+            if prior is not None:
+                raise SkillError('This desktop account already has a different link.')
         store.db.execute(consumers._SCHEMA)
         store.db.execute('INSERT OR REPLACE INTO maven_secret_consumers VALUES(?,?,?,?)',
                          (store.device_id, 'desktop', name, json.dumps(grant)))

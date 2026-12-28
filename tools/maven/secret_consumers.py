@@ -33,6 +33,9 @@ class ConsumerError(ValueError):
 def _stage(category):
     try:
         yield
+    except ConsumerError:
+        # A narrower stage already reduced this failure to a fixed category.
+        raise
     except subprocess.TimeoutExpired:
         raise ConsumerError(category + '_timeout') from None
     except (OSError, ValueError, TypeError, SyntaxError, KeyError, sqlite3.Error, subprocess.SubprocessError):

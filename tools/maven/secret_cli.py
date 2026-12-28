@@ -56,7 +56,7 @@ def _binding_state(store, options, ids):
                 raise consumers.ConsumerError('reference_conflict')
             revisions[sid] = old['revision']
     if options.skill:
-        with consumers._stage('skill'):
+        with consumers._stage('skill'), skill_secrets._safe('Invalid service skill.'):
             target = skill_secrets.setup_target(store, options)
     else:
         with consumers._stage('program'):
@@ -95,11 +95,17 @@ def _verify_vault(token, vault_id):
         raise ValueError('Expected one dedicated automation vault matching the selected ID.')
 
 
-def _install(store, options, *, validate_input=None, recheck=None):
+def _install(store, options, *, validate_input=None, recheck=None, instance=None, program_pin=None):
     with consumers._stage('inputs'):
         refs = _inputs(options)
     ids = {field: f'{store.device_id}:{options.name}:{field}' for field in refs}
     binding, cfg, revisions = _binding_state(store, options, ids)
+    if instance is not None:
+        if (options.vault_id not in cfg['1password_allowed_vaults'] or not cfg['unattended_enabled']
+                or cfg['os_backend'] != consumers._backend()):
+            raise consumers.ConsumerError('device_policy')
+        if program_pin is not None and binding['sha256'] != program_pin:
+            raise consumers.ConsumerError('program_changed')
     slot = secrets.service_key(cfg, options.vault_id)
     if options.skill and (set(refs) != set(binding['fields']) or
                           any(ref['field'] != 'password' for ref in refs.values()) or
@@ -121,20 +127,25 @@ def _install(store, options, *, validate_input=None, recheck=None):
             value = result['value_bytes'].decode('utf-8')
             if validate_input:
                 validate_input(field, value)
+    if instance is not None:
+        # Provider I/O may outlive a restart. Check before taking the SQLite write lock.
+        with consumers._stage('workspace'):
+            consumers.service.request(store.root, 'system.status', {}, instance=instance)
     with store.transaction():
         if recheck:
             recheck()
         if (_binding_state(store, options, ids) != (binding, cfg, revisions)
                 or target.get(slot) != existing):
             raise consumers.ConsumerError('binding_changed')
-        vaults = cfg['1password_allowed_vaults']
-        if not cfg.get('1password_primary_vault'):
-            if len(vaults) > 1:
-                raise consumers.ConsumerError('device_policy')
-            secrets._set_local_config_key(store, '1password_primary_vault',
-                                          vaults[0] if vaults else options.vault_id, secrets._now_iso())
-        secrets.handle(store, 'secret.config.set', dict(default_mode='1password', os_backend=consumers._backend(),
-            unattended_enabled=True, **{'1password_allowed_vaults': [*vaults, options.vault_id]}))
+        if instance is None:
+            vaults = cfg['1password_allowed_vaults']
+            if not cfg.get('1password_primary_vault'):
+                if len(vaults) > 1:
+                    raise consumers.ConsumerError('device_policy')
+                secrets._set_local_config_key(store, '1password_primary_vault',
+                                              vaults[0] if vaults else options.vault_id, secrets._now_iso())
+            secrets.handle(store, 'secret.config.set', dict(default_mode='1password', os_backend=consumers._backend(),
+                unattended_enabled=True, **{'1password_allowed_vaults': [*vaults, options.vault_id]}))
         entries = {}
         for field, sid in ids.items():
             saved = secrets.handle(store, 'secret.1password.register', dict(project_id=options.project, secret_id=sid,
@@ -151,6 +162,43 @@ def _install(store, options, *, validate_input=None, recheck=None):
         if target.get(slot) != token:
             raise consumers.ConsumerError('token_readback')
     return {'status': 'configured', 'consumers': [options.name]}
+
+
+def register(store, project, instance, kind, inputs, *, skill=None, profile=None, name=None,
+             vault_id=None, program=None):
+    """MCP registration only. Use existing device access and return no caller or provider data."""
+    with consumers._stage('inputs'):
+        if not inputs or len(inputs) > 16 or any(not consumers._NAME.fullmatch(key) for key in inputs):
+            raise ValueError('Invalid input names')
+        pairs = [f'{key}={value}' for key, value in inputs.items()]
+    with consumers._stage('registration'):
+        if kind == 'desktop':
+            with consumers._stage('desktop'), skill_secrets._safe('Invalid managed skill or references.'):
+                skill_secrets.link(store, skill, profile, pairs, project=project)
+            return {'status': 'linked'}
+        options = argparse.Namespace(project=project, name=name, skill=skill, profile=profile,
+                                     program=None, service=kind == 'service', token_source='current',
+                                     vault_id=vault_id, input=pairs)
+        if kind == 'program':
+            with consumers._stage('program'):
+                if not consumers._NAME.fullmatch(program):
+                    raise ValueError('Use an existing local consumer name.')
+                grant = consumers._grant(store, project, program)
+                if (not grant or 'program' not in grant or grant['vault_id'] != vault_id
+                        or grant['inputs'].keys() != inputs.keys()):
+                    raise ValueError('Use the same program, vault and fields.')
+
+                def check_pin():
+                    consumers._check(store, project, program, grant, project)
+
+                check_pin()
+                options.program = grant['program']
+            _install(store, options, instance=instance, program_pin=grant['sha256'], recheck=check_pin)
+        elif kind == 'service':
+            _install(store, options, instance=instance)
+        else:
+            raise consumers.ConsumerError('inputs')
+    return {'status': 'configured'}
 
 
 def _remove(store, project, name):

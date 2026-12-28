@@ -36,7 +36,9 @@ Use `maven --root "$root" status` from the same environment in another terminal.
 - **Harnesses:** use `maven-harness plan --help` to preview workspace-scoped OMP and AGY integration. Stage before activation, retain the rollback bundle and verify a real session in a bound workspace before retiring the old integration.
 - **Upgrade and repair:** install a new environment alongside the old one. Use `maven-daemon update` with the same arguments as install, the new executable and the existing data directory. Verify the same device ID and health. Keep the prior environment for rollback. A Herdr receiver in a managed release prefix follows `current/venv/bin/python`; verify replication once both endpoints are updated. `maven-daemon remove --root "$root"` removes the managed service, not your database or backup. Never delete your data to fix an installation.
 
-The local operator can run `maven --root "$root" call OP` with non-secret JSON arguments on stdin. The service checks the OS user on its private socket. The project MCP exposes a narrower interface.
+Ask your agent to run an operation for you. You do not have to type commands yourself. For example, ask it to register a named skill account with MSS and specify desktop use, scheduled collection, or both. Supply references, never passwords or tokens. Your agent can use `maven_register_secret` or the installed `maven-secrets` CLI. You complete any private sign-in or provider consent.
+
+For direct CLI use, `maven --root "$root" call OP` takes non-secret JSON arguments on stdin. The service checks the OS user on its private socket. The project MCP exposes a narrower interface.
 
 **1Password:** choose Full, Restricted or Disabled in Nexus → Settings or run `"$bin/maven-secrets" access`. This choice applies to all your projects on this machine. Until you choose, MAVEN has no access. See [skill links and background access](maven_resources/templates/skills/maven-core/references/secrets.md). Supply references, never secret values.
 

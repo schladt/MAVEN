@@ -6,6 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import nexus_memory, version_observations
@@ -126,6 +127,34 @@ def server(root, project):
     def maven_secret_consumers(project_id: str | None = None) -> dict[str, Any]:
         """List approved local consumer names. Nexus may select another project UUID."""
         return run_consumer(target=project_id)
+
+    @api.tool()
+    def maven_register_secret(ctx: Context, kind: str, inputs: dict[str, str], skill: str | None = None,
+                              profile: str | None = None, name: str | None = None, vault_id: str | None = None,
+                              program: str | None = None) -> dict[str, Any]:
+        """On explicit user request, register FIELD → op:// references, never values. Desktop: skill, profile.
+        Service: selected Nexus only, skill, profile, name, vault_id. Program: name, vault_id and program
+        (existing pinned consumer name here, not a path). No execution, new device credentials or overrides."""
+        from . import secret_cli, secret_consumers as consumers
+        if not workspace_bound or os.environ.get('MAVEN_ROLE') == 'worker' or os.environ.get('MAVEN_SKILL_SERVICE'):
+            raise ToolError('Register from the enrolled project workspace in the foreground.')
+        if kind == 'service' and not nexus:
+            raise ToolError('Open the selected Nexus workspace to register a service skill.')
+        # The SDK ignores surplus arguments. Never silently ignore a requested target or token override.
+        fields = {'desktop': {'skill', 'profile'}, 'service': {'skill', 'profile', 'name', 'vault_id'},
+                  'program': {'program', 'name', 'vault_id'}}
+        supplied = ctx.request_context.params['arguments']
+        optional = {'skill', 'profile', 'name', 'vault_id', 'program'}
+        # Some clients send null for every unused optional property. Unknown keys still fail.
+        selected = {key for key, value in supplied.items() if key in optional and value is not None}
+        if supplied.keys() - optional - {'kind', 'inputs'} or selected != fields.get(kind):
+            raise ToolError('Use only the documented registration fields for desktop, service or program.')
+        try:
+            with consumers._installation(root_path, instance=instance, device=device_id) as store:
+                return secret_cli.register(store, project, instance, kind, inputs, skill=skill, profile=profile,
+                                           name=name, vault_id=vault_id, program=program)
+        except consumers.ConsumerError as exc:
+            raise ToolError(f'Registration held: {exc}. Check the binding before retrying.') from None
 
     @api.tool()
     def maven_use_secret(consumer: str, project_id: str | None = None) -> dict[str, Any]:

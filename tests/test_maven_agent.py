@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from tests.maven_nexus import activate_nexus
-from tools.maven import agent, continuity, secrets, service
+from tools.maven import agent, continuity, secret_consumers, secrets, service
+from tools.memory.skills import prepare_bundle
 from tools.maven.runtime import Runtime
 from tools.maven.store import Store
 
@@ -202,6 +204,74 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             })
             self.assertTrue(cross.is_error)
 
+    async def test_register_reference_only_from_current_workspace_without_replacing_desktop_links(self):
+        home = self.work_base / 'home'
+        release = home / '.maven/local-releases/sample'
+        source = release / 'skill'
+        source.mkdir(parents=True)
+        files = []
+        for path, body in [('adapter.py', b'pass'), ('mss.json', b'{"module":"adapter.py","fields":{"token":"read"}}')]:
+            (source / path).write_bytes(body)
+            files.append(dict(path=path, size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest()))
+        bundle = prepare_bundle(source, dict(format_version=1, slug='sample', version='1', files=files), release / 'bundle.zip')
+        bundle.pop('output')
+        bundle['load_policy'] = 'on-demand'
+        slot = release / bundle['sha256']
+        slot.mkdir()
+        (slot / 'bundle.json').write_text(json.dumps(bundle))
+        (release / 'bundle.zip').rename(slot / 'bundle.zip')
+        source.rename(slot / 'skill')
+        link = home / '.maven/skills/sample'
+        link.parent.mkdir()
+        link.symlink_to(slot / 'skill')
+        vault = 'a' * 26
+        refs = {'token': f'op://{vault}/Work/password'}
+        args = dict(kind='desktop', skill='sample', profile='work', inputs=refs)
+        tool = 'maven_register_secret'
+        async with self._connect_mcp(self.pid_a, cwd=self.ws_a, extra_env={'HOME': str(home)}) as client:
+            self.assertIn(tool, {t.name for t in (await client.list_tools()).tools})
+            with closing(Store(self.svc_dir)) as store:
+                self.assertTrue((await client.call_tool(tool, args)).is_error)
+                secrets.handle(store, 'secret.access.set', dict(mode='restricted', vaults=[vault]))
+                for override in (dict(inputs={'token': 'raw-value'}), dict(inputs={'token':'op://elsewhere/Work/password'}),
+                                 dict(project_id=self.pid_b), dict(project_id=None), dict(name='wrong-kind'),
+                                 dict(service_account_token='raw-value'),
+                                 dict(token_source='prompt'), dict(command='raw-value'), dict(inputs={}),
+                                 dict(kind='service', name='test', vault_id=vault)):
+                    failure = await client.call_tool(tool, {**args, **override})
+                    self.assertTrue(failure.is_error)
+                    self.assertNotIn('raw-value', repr(failure.content))
+                    self.assertNotIn('op://', repr(failure.content))
+                self.assertIsNone(secret_consumers._grant(store, 'desktop', 'sample:work'))
+                program = dict(kind='program', name='other', program='/untrusted/program.py', vault_id=vault,
+                               inputs=refs, skill=None, profile=None)
+                rejected = await client.call_tool(tool, program)
+                self.assertTrue(rejected.is_error)
+                self.assertIn('Registration held: program', rejected.content[0].text)
+                self.assertNotIn(program['program'], rejected.content[0].text)
+                for payload in (dict(args, name=None, vault_id=None, program=None), args):
+                    self.assertEqual(await self._call(client, tool, payload), {'status': 'linked'})
+                changed = dict(args, inputs={'token': f'op://{vault}/Changed/password'})
+                self.assertTrue((await client.call_tool(tool, changed)).is_error)
+                saved = secret_consumers._grant(store, 'desktop', 'sample:work')
+                self.assertEqual(saved['inputs']['token']['reference'], refs['token'])
+                self.assertNotIn('op://', json.dumps(store.export_records()))
+                binding = store.get(self.pid_a, 'workspace', 'ws-a')
+                store.put(self.pid_a, 'workspace', 'ws-a', dict(binding['data'], detached=True),
+                          expected=binding['revision'], request_id='detach-registration')
+                self.assertTrue((await client.call_tool(tool, dict(args, profile='other'))).is_error)
+                self.assertIsNone(secret_consumers._grant(store, 'desktop', 'sample:other'))
+
+        workspace = self.work_base / 'control'
+        nexus, _ = activate_nexus(self.svc_dir, workspace)
+        async with self._connect_mcp(nexus, cwd=workspace, extra_env={'HOME':str(home)}) as client:
+            # A real service registration must stop before any keychain or provider access.
+            result = await client.call_tool(tool, dict(args, kind='service', program=None, name='collector',
+                                                       vault_id=vault, inputs={'token': f'op://{vault}/{"b"*26}/password'}))
+            self.assertTrue(result.is_error)
+            self.assertIn('Registration held: device_policy', result.content[0].text)
+            self.assertNotIn('op://', result.content[0].text)
+
     async def test_nexus_recall_sessions_survive_symlink_launch_without_sharing_default_history(self) -> None:
         workspace = self.work_base / 'control'
         nexus, _ = activate_nexus(self.svc_dir, workspace)
@@ -292,6 +362,9 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scope_fl['project_id'], self.pid_folderless)
             self.assertFalse(scope_fl['workspace_bound'])
             self.assertTrue((await client_fl.call_tool('maven_secret_consumers', {})).is_error)
+            self.assertTrue((await client_fl.call_tool('maven_register_secret', {
+                'kind': 'desktop', 'skill': 'sample', 'profile': 'work', 'inputs': {'token': 'op://test/item/password'}
+            })).is_error)
 
     def test_cross_project_workspace_and_env_mismatch_refused_at_startup(self) -> None:
         with self.assertRaisesRegex(ValueError, 'Nexus authority'):

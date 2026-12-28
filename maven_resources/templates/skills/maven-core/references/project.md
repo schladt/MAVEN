@@ -10,9 +10,9 @@
 - For workspace work require the matching enrolled directory on this device. If unbound, ambiguous, moved, stale or mismatched, stop project operations. For intentionally folderless memory, require an independently confirmed owner selection of the exact project and matching scoped connection. That does not bind a folder or enable consumers.
 - To change the home project, have the owner open the intended workspace with its own project MCP. [Reconnect](update.md) and check scope again; never reuse the old instance, context, revisions or grants. Do not create a project or change bindings just to answer a prompt.
 
-## Owner help: explicit local changes only
+## Requested local changes
 
-These are **owner operations, not an agent fallback**. Check the intended device and profile with `maven --root ABS status`. `maven --root ABS call OP --instance INSTANCE` takes a JSON object on stdin and acts directly. Never include secret values.
+When asked, run these commands for the user on the intended device. Verify the profile with `maven --root ABS status`. `maven --root ABS call OP --instance INSTANCE` takes a JSON object on stdin and acts directly. Never include secret values. A scoped lookup alone does not authorize changes.
 
 1. **Select or create.** Identify projects by UUID. For a new project, `project.save` takes a fresh `project_id` UUID, `request_id` and `data` with `title`. Creation alone attaches no workspace. For edits include the exact current `expected` revision. Use a fresh request UUID per change.
 2. **Attach.** Check `workspace.list` for the selected `project_id`. On the destination device use `workspace.preview` with `project_id` and `data` containing that `device_id` and a real canonical absolute directory `path`, separate from the private profile. Check project, device, path and physical directory identity. Call `workspace.save` with the same selection and data, returned `preview`, stable workspace `id` and `request_id`; include `expected` for an existing binding.

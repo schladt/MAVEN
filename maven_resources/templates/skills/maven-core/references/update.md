@@ -29,7 +29,7 @@ failures and any pending sessions. A `fast-dev-…` build is dirty until a norma
 
 ## Reconnect without changing a binding
 
-Use the intended enrolled workspace and its own project MCP. Have the owner verify `maven --root ABS status` against the private profile, device and live instance. For a managed service, `maven-daemon status --root ABS --expected-device DEVICE_UUID` checks service and database health. The workspace server command is `maven --root ABS mcp --project PROJECT_UUID` using the matching installed executable; do not run a second server to bypass a failed connection.
+Use the intended enrolled workspace and its own project MCP. Verify `maven --root ABS status` against the private profile, device and live instance. For a managed service, `maven-daemon status --root ABS --expected-device DEVICE_UUID` checks service and database health. The workspace server command is `maven --root ABS mcp --project PROJECT_UUID` using the matching installed executable; do not run a second server to bypass a failed connection.
 
 Wait for the session, its descendants and any shared clients to be idle. Save drafts, resolve pending approvals and confirm the original workspace, profile and saved session ID. Do not clear history.
 
