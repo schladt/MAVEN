@@ -134,7 +134,7 @@ def _check(store, project, name, grant, source):
     _scope(store, project, source)
     if not grant or grant != _grant(store, project, name):
         raise ValueError('No current local approval for this consumer.')
-    secrets._require_access(secrets._get_local_config(store), grant['vault_id'])
+    default = secrets._require_access(secrets._get_local_config(store))
     for entry in grant['inputs'].values():
         record = store.get(project, secrets.KIND_ENTRY, entry['id'])
         if not record or record['revision'] != entry['revision']:
@@ -145,6 +145,7 @@ def _check(store, project, name, grant, source):
                 or data['authorized_consumers'] != [name] or data['requires_approval'] or data['revoked']
                 or data['rotation_required'] or not store.permitted(project, secrets.KIND_ENTRY, entry['id'])):
             raise ValueError('Credential not approved on this device.')
+    return default
 
 
 # Execute the exact pinned bytes, never reopen the script after validating its digest.
@@ -159,7 +160,7 @@ def _execute(store, project, name, source):
         grant = _grant(store, project, name)
         if grant and 'skill' in grant:
             raise ValueError('Use the installed skill, not a generic program.')
-        _check(store, project, name, grant, source)
+        default = _check(store, project, name, grant, source)
     with _stage('program'):
         program, pin = _program(grant['program'])
         if pin != grant['sha256']:
@@ -175,7 +176,8 @@ def _execute(store, project, name, source):
         payload = (json.dumps(program.decode('utf-8')) + '\n' + json.dumps(values) + '\n').encode('ascii')
     # A withdrawal, workspace change or replacement during provider I/O invalidates this run.
     with _stage('reauthorization'), store.transaction():
-        _check(store, project, name, grant, source)
+        if _check(store, project, name, grant, source) != default:
+            raise ValueError('The service account changed while resolving inputs.')
         secrets._audit(store, event_type='consumer.run', project_id=project, secret_id=None,
                        consumer_id=name, status='authorized')
     with _stage('execution'):

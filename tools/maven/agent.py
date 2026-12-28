@@ -133,8 +133,9 @@ def server(root, project):
                               profile: str | None = None, name: str | None = None, vault_id: str | None = None,
                               program: str | None = None) -> dict[str, Any]:
         """On explicit user request, register FIELD → op:// references, never values. Skill: skill, profile.
-        One link for direct and Nexus use. Program: name, vault_id and program
-        (existing pinned consumer name here, not a path). No execution, new device credentials or overrides."""
+        Use exact vault and item IDs accessible to the provisioned service account, not necessarily the default
+        vault. Program: name, vault_id and program (existing pinned consumer here, same vault and fields, not a
+        path). No execution, new device credentials or overrides."""
         from . import secret_cli, secret_consumers as consumers
         if not workspace_bound or os.environ.get('MAVEN_ROLE') == 'worker' or os.environ.get('MAVEN_SKILL_SERVICE'):
             raise ToolError('Register from the enrolled project workspace in the foreground.')

@@ -71,15 +71,15 @@ def _selector(skill, profile):
 
 
 def _permitted(store, refs):
-    vault = secrets._require_access(secrets._get_local_config(store))
+    default = secrets._require_access(secrets._get_local_config(store))
     for ref in refs.values():
-        if ref['vault'] != vault or secrets._parse_1password_ref(ref['reference']) != ref:
-            raise SkillError('MSS link does not match the active service vault. Check the exact vault and item IDs.')
-    return vault
+        if secrets._parse_1password_ref(ref['reference']) != ref:
+            raise SkillError('MSS link does not match its recorded vault, item and field.')
+    return default
 
 
 def linked_inputs(store, skill, profile):
-    """Local picker metadata only. Never substitute names or references from another vault."""
+    """Local picker metadata only. Preserve each explicitly linked vault and item."""
     grant = consumers._grant(store, _LINKS, _selector(skill, profile))
     if not grant:
         return {}
@@ -139,15 +139,15 @@ def link(store, skill, profile, inputs, *, project=None, validate_input=None, re
             refs[field] = ref
     if refs.keys() != fields.keys():
         raise SkillError('Required 1Password fields: ' + ', '.join(sorted(fields)))
-    if len({r['item'] for r in refs.values()}) != len(refs):
+    if len({(r['vault'], r['item']) for r in refs.values()}) != len(refs):
         raise SkillError('Use separate items for each credential.')
     project = project or _direct_project(store)
     grant = dict(skill=skill, profile=profile, module=module.name, fields=fields, inputs=refs)
     if validate_input:
         consumers._scope(store, project)
-        vault = _permitted(store, refs)
+        default = _permitted(store, refs)
         with consumers._stage('token'):
-            token = secrets._service_token(store, vault)
+            token = secrets._service_token(store, default)
         for field, ref in refs.items():
             with consumers._stage('provider'):
                 value = consumers._read_input(ref, token)
@@ -156,8 +156,8 @@ def link(store, skill, profile, inputs, *, project=None, validate_input=None, re
         if recheck:
             recheck()
         consumers._scope(store, project)
-        _permitted(store, refs)
-        if validate_input and secrets._service_token(store, vault) != token:
+        current = _permitted(store, refs)
+        if validate_input and (current != default or secrets._service_token(store, current) != token):
             raise consumers.ConsumerError('binding_changed')
         prior = consumers._grant(store, _LINKS, name)
         if prior and prior != grant:
@@ -196,9 +196,9 @@ def _binding(store, skill, profile, service):
     if not grant:
         secrets._require_access(secrets._get_local_config(store))
         raise SkillError(f'MSS link missing. Run maven-secrets link {skill} {profile} with the documented inputs.')
-    with _safe('MSS link requires exact service vault and item IDs.'):
-        _permitted(store, grant['inputs'])
-    return project, workspace, name, grant
+    with _safe('MSS link requires exact vault and item IDs.'):
+        default = _permitted(store, grant['inputs'])
+    return project, workspace, name, grant, default
 
 
 _DENIED = 'MSS unavailable. Check the workspace, 1Password access and connector account on this machine.'
@@ -221,14 +221,15 @@ def open_skill(skill, profile, module_file):
     with _safe(_DENIED), consumers._installation() as store, store.transaction(write=False):
         if service and Path.cwd() != store.root and Path.cwd().parent != store.root:
             raise SkillError('MSS service scope requires the authorized local collector.')
-        project, workspace, name, grant = _binding(store, skill, profile, service)
+        project, workspace, name, grant, default = _binding(store, skill, profile, service)
         if grant['module'] != module.name or grant['fields'] != fields:
             raise SkillError('MSS input contract changed. Review the installed skill and replace its link.')
-        return _Binding(store.root, store.device_id, project, workspace, name, grant, module)
+        return _Binding(store.root, store.device_id, project, workspace, name, grant, module, default)
 
 
 class _Binding:
-    def __init__(self, root, device, project, workspace, name, grant, module):
+    def __init__(self, root, device, project, workspace, name, grant, module, default):
+        self.default = default
         self.root, self.device, self.project = root, device, project
         self.workspace, self.name, self.grant, self.module = workspace, name, grant, module
 
@@ -239,7 +240,8 @@ class _Binding:
             consumers._scope(store, self.project, service_workspace=self.workspace)
             if consumers._grant(store, _LINKS, self.name) != self.grant:
                 raise SkillError('MSS link changed. Restart the operation with the current profile.')
-            _permitted(store, self.grant['inputs'])
+            if secrets._require_access(secrets._get_local_config(store)) != self.default:
+                raise SkillError('MSS service account changed. Restart the operation.')
 
     def read(self, field):
         with _safe(_DENIED), consumers._installation(self.root, device=self.device) as store:

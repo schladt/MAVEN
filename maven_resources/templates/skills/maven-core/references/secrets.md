@@ -13,16 +13,16 @@ Prefer doing the registration for the user. Run the supported MCP tool or instal
 
 ## Provision the service account
 
-MAVEN uses the selected vault by ID. The service account may have access to other vaults; do not require a new account or changes to unrelated permissions. Never use a desktop session, interactive 1Password sign-in, an inherited token or another vault as a fallback. Provision the same service account locally on each intended machine. Earlier Full or Restricted settings do not enable access.
+Provision one 1Password service account locally on each intended machine. The configured vault is the default for selection, not an allowlist. An explicit reference always targets its own vault, item and field. 1Password decides whether the account can read or edit it. A nondefault vault does not require reprovisioning. On denial, stop. Never try a different vault, an inherited token, a desktop session or interactive sign-in.
 
 - When explicitly requested, launch `maven-secrets access provision --vault-id VAULT_ID` in a **private, non-recording terminal**. The user enters the token directly at the hidden prompt. Never capture it or put it in chat, arguments, files, logs, model input or memory. The CLI checks access to the selected vault and stores the token in the local OS credential store. It does not replace a different token or change independent recovery credentials.
-- `maven-secrets access show` or **Nexus → Settings → 1Password access** shows the local selection, not a successful provider login. `access disabled` blocks new reads, setup and rotation without clearing cached sessions or revoking OAuth grants. `access service` resumes a provisioned vault. Never change access implicitly.
+- `maven-secrets access show` or **Nexus → Settings → 1Password access** shows the local default, not a list of permissions or proof of a successful login. `access disabled` blocks new managed reads, setup and rotation across all vaults without clearing cached sessions or revoking OAuth grants. `access service` resumes the provisioned account. Never change access implicitly.
 
 ## Link a connector account
 
 From an enrolled workspace, use `maven-secrets link SLUG ACCOUNT --input FIELD=op://VAULT_ID/ITEM_ID/password`. Repeat `--input` for each documented field. Use a separate Password item per field. Writable refresh or cache items must not be shared with another profile or program. `maven-secrets unlink SLUG ACCOUNT` removes the local link, not the provider item.
 
-Existing exact links in the active vault are reusable. A separate old collector grant is not a link. Run the installed skill with the paired MAVEN interpreter from an enrolled project. Collection additionally requires the selected Nexus workspace and local source assignment. Verify the connector profile and account; never substitute another account. Provider consent and authorization for each action remain separate.
+Existing exact links remain usable. Fields may refer to different vaults. Linking stores references; it does not prove provider access. Run the installed skill with the paired MAVEN interpreter from an enrolled project. Collection additionally requires the selected Nexus workspace and local source assignment. Verify the connector profile and account; never substitute another account. Provider consent and authorization for each action remain separate.
 
 ## Use a registered program
 
@@ -43,6 +43,6 @@ maven-secrets --project UUID setup NAME --program ABS.py --vault-id VAULT_ID --i
 maven-secrets --project UUID remove NAME
 ```
 
-Set up one consumer at a time with 1–16 `--input` references in the active vault. Reference metadata can replicate, not values or grants. `remove NAME` revokes the local grant and unchanged references, not the provider item or OS bootstrap.
+Set up one consumer at a time with 1–16 `--input` references. Each must match this program’s explicit `--vault-id`, which can differ from the device default. Reusing a program pin through MCP cannot change its authorized vault or fields. Reference metadata can replicate, not values or grants. `remove NAME` revokes the local grant and unchanged references, not the provider item or OS bootstrap.
 
 Use exact vault and item IDs. Each program must be a physical, owner-private, single-link `.py` file (at most 256 KiB). The SHA-256-pinned program runs in isolated Python with the standard library, no arguments, suppressed output and a 60-second timeout. It receives one JSON object on stdin mapping declared input names to secret text. Protect those values and signal success only by exiting zero. Isolation is **not** a sandbox.

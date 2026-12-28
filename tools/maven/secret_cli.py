@@ -26,7 +26,7 @@ def _inputs(options):
         field, _, reference = item.partition('=')
         ref = secrets._parse_1password_ref(reference)
         if not consumers._NAME.fullmatch(field) or field in refs or ref['vault'] != options.vault_id:
-            raise ValueError('Use distinct input names and exact IDs within the selected automation vault.')
+            raise ValueError('Use distinct input names and exact IDs matching the program’s --vault-id.')
         refs[field] = ref
     return refs
 
@@ -38,7 +38,7 @@ def _binding_state(store, options, ids):
         raise consumers.ConsumerError('already_configured')
     cfg = secrets._get_local_config(store)
     with consumers._stage('access'):
-        secrets._require_access(cfg, options.vault_id)
+        secrets._require_access(cfg)
     revisions = {}
     for sid in ids.values():
         old = store.get(options.project, secrets.KIND_ENTRY, sid)
@@ -220,13 +220,13 @@ def main(argv=None):
     parser.add_argument('--root', type=Path, help='Data directory if not using the installed user service')
     parser.add_argument('--project', metavar='UUID', help='Project for a fixed program')
     actions = parser.add_subparsers(dest='action', required=True)
-    access = actions.add_parser('access', help='Manage this device’s single 1Password service vault')
+    access = actions.add_parser('access', help='Manage this device’s 1Password service account and default vault')
     modes = access.add_subparsers(dest='mode', required=True)
     modes.add_parser('show', help='Show local access without opening the key store')
     modes.add_parser('disabled', help='Block new reads, setup and rotation; cached sessions continue')
-    modes.add_parser('service', help='Resume the provisioned service vault')
+    modes.add_parser('service', help='Resume access with the provisioned service account')
     provision = modes.add_parser('provision', allow_abbrev=False, help='Enter the service token privately on this device')
-    provision.add_argument('--vault-id', required=True, help='Exact ID of the vault MAVEN should use')
+    provision.add_argument('--vault-id', required=True, help='Default vault ID; 1Password controls access to each reference')
     for action in ('link', 'unlink'):
         cmd = actions.add_parser(action, allow_abbrev=False, help=f'{action.capitalize()} a skill account across projects')
         cmd.add_argument('skill', metavar='SLUG')
@@ -235,11 +235,11 @@ def main(argv=None):
             cmd.add_argument('--input', action='append', required=True, metavar='FIELD=op://VAULT_ID/ITEM_ID/FIELD')
     actions.add_parser('list', help='List names approved on this device')
     actions.add_parser('use', help='Run the pinned program with its bound inputs').add_argument('name')
-    setup = actions.add_parser('setup', allow_abbrev=False, help='Bind a pinned program to the active service vault',
+    setup = actions.add_parser('setup', allow_abbrev=False, help='Bind a pinned program to an explicit vault',
                                description='Enable unattended access for this program. It is not sandboxed.')
     setup.add_argument('name')
     setup.add_argument('--program', required=True, metavar='ABS.py', help='Absolute, owner-private Python file')
-    setup.add_argument('--vault-id', required=True, help='Exact 26-character automation vault ID')
+    setup.add_argument('--vault-id', required=True, help='Vault ID for this program’s inputs; need not be the default')
     setup.add_argument('--input', action='append', required=True, metavar='FIELD=op://VAULT_ID/ITEM_ID/FIELD',
                        help='Repeat for 1–16 distinct inputs; references only')
     actions.add_parser('remove', help='Remove the binding and revoke unchanged references only').add_argument('name')
@@ -261,13 +261,13 @@ def main(argv=None):
         return 2
     except consumers.ConsumerError as exc:
         next_action = {
-            'access': 'Check maven-secrets access show. Provision one service vault or resume it with access service.',
+            'access': 'Check maven-secrets access show. Provision the service account or resume it with access service.',
             'inputs': 'Use distinct inputs with exact vault and item IDs. See maven-secrets setup --help.',
             'already_configured': 'Use list to inspect bindings. To replace one, remove NAME first.',
             'in_use': 'Use a dedicated Password item for each writable connector field.',
             'isolated_credentials': 'Existing isolated credentials prevent a backend switch. No credentials were moved.',
             'device_policy': 'Check the local OS credential store and device status.',
-            'provider': 'Check the service account can read the exact item and field in the dedicated vault.',
+            'provider': 'Check the service account can read the specified vault, item and field. No binding was installed.',
             'provider_timeout': '1Password did not respond. Check connectivity and access before retrying.',
             'not_configured': 'Use list to see bindings on this device.',
             'private_input': 'Hidden entry cancelled or unavailable. Nothing saved. Run access provision --vault-id ID in a private terminal.',

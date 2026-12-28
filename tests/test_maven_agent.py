@@ -239,9 +239,9 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             self.assertIn(tool, {t.name for t in (await client.list_tools()).tools})
             with closing(Store(self.svc_dir)) as store:
                 self.assertTrue((await client.call_tool(tool, args)).is_error)
-                _service_access(store, vault)
+                _service_access(store, 'c' * 26)
                 for override in (dict(inputs={'token': 'raw-value'}), dict(inputs={'token': f'op://{vault}/Work/password'}),
-                                 dict(inputs={'token': f'op://{"c"*26}/{"b"*26}/password'}), dict(kind='desktop'),
+                                 dict(inputs={'token': f'op://{"c"*25}/{"b"*26}/password'}), dict(kind='desktop'),
                                  dict(project_id=self.pid_b), dict(project_id=None), dict(name='wrong-kind'),
                                  dict(service_account_token='raw-value'),
                                  dict(token_source='prompt'), dict(command='raw-value'), dict(inputs={}),

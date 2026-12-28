@@ -2020,7 +2020,7 @@ function accessCard(ctx, t, m) {
   const card = v_flex().gap(8).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(t.border)
     .child(div().text_size(11.5).font_semibold().text_color(t.accent).child("1Password access"))
     .child(div().text_size(11.5).text_color(t.foreground).child(
-      "MAVEN uses a 1Password service account to access one vault for all your connectors and programs on this machine."));
+      "One service account is used on this machine. 1Password controls access to each vault. Explicit references never fall back to the default."));
   if (!access || !ctx.client.isConnected() || access.session !== ctx.client.sessionId) {
     return card.child(div().text_size(11).text_color(t.dim).child("Current access unavailable. Connect and refresh Settings."));
   }
@@ -2031,12 +2031,12 @@ function accessCard(ctx, t, m) {
   card.child(div().text_size(11.5).text_color(t.foreground).child(`Current access: ${current}`));
   if (!vault_id) {
     return card
-      .child(div().text_size(11.5).text_color(t.muted).child("No vault provisioned. Run this command locally with the exact vault ID:"))
+      .child(div().text_size(11.5).text_color(t.muted).child("No service account provisioned. Run locally with the default vault ID:"))
       .child(div().text_size(11.5).text_color(t.accent).child("maven-secrets access provision --vault-id ID"))
       .child(div().text_size(11).text_color(t.muted).child("Enter the service account token only at the hidden prompt, then refresh Settings."));
   }
   return card
-    .child(div().text_size(11.5).text_color(t.foreground).child(`Vault ID: ${vault_id}`))
+    .child(div().text_size(11.5).text_color(t.foreground).child(`Default vault ID: ${vault_id}`))
     .child(div().text_size(11).text_color(t.muted).child(
       "Disabling blocks new 1Password reads, setup and rotation. Cached sessions and work in progress continue. OAuth grants are not revoked."))
     .child(h_flex().gap(6).items_center()

@@ -1,8 +1,8 @@
 """1Password and native encrypted secret management with OS-backed local storage.
 
 Implements G6, HM-09, HM-10, HM-11, and HM-12:
-- 1Password: one local service account and exact vault ID for managed credentials.
-  Independent recovery supplies its own service account outside the local store.
+- 1Password: one local service account; each reference specifies its exact vault and item.
+  Independent recovery obtains its token from the device wrapper, not the local database.
 - Native encrypted mode: AES-256-GCM authenticated encryption with per-recipient
   X25519 + HKDF-SHA256 key wrapping for authorized portable secrets, strictly
   local-only secrets that never replicate, recipient revocation + restore-attack
@@ -47,7 +47,6 @@ KIND_EFFECT_OP = "effect_operation"
 VALID_MODES = frozenset({"1password", "native"})
 VALID_SCOPES = frozenset({"portable", "local_only"})
 OP_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" if sys.platform == "darwin" else "/usr/bin:/usr/local/bin:/bin"
-FORBIDDEN_1P_SERVICE_VAULTS = frozenset({"personal", "private", "employee", "shared"})
 VALID_OS_BACKENDS = frozenset({
     "isolated_file",
     "macos_keychain",
@@ -782,15 +781,14 @@ def _access_policy(config):
     return {"mode": "unconfigured", "vault_id": None}
 
 
-def _require_access(config, vault=None) -> str:
+def _require_access(config) -> str:
+    """Return the local account's default vault, not a list of permitted targets."""
     access = _access_policy(config)
     if access["mode"] == "disabled":
         command = "service" if access["vault_id"] else "provision --vault-id ID"
         raise AccessError(f"1Password access is disabled. Run maven-secrets access {command}.")
     if access["mode"] == "unconfigured":
         raise AccessError("1Password access is unconfigured. Run maven-secrets access provision --vault-id ID.")
-    if vault is not None and vault != access["vault_id"]:
-        raise AccessError("1Password vault differs from the provisioned vault. Check maven-secrets access show.")
     if config.get("os_store_locked"):
         raise AccessError("1Password service credential is locked. Unlock the local OS credential store.")
     if config.get("unattended_enabled") is not True or config.get("os_backend") != _service_backend():
@@ -799,10 +797,10 @@ def _require_access(config, vault=None) -> str:
 
 
 def service_key(config, vault):
-    """The unsuffixed recovery credential is never a managed service credential."""
-    if vault is None:
-        raise AccessError("Specify the provisioned 1Password vault.")
-    return f"1password:service_account_token:{_require_access(config, vault)}"
+    """The target cannot select another credential. Only provisioning determines the OS slot."""
+    if not isinstance(vault, str) or not _OP_ID.fullmatch(vault):
+        raise AccessError("Specify an exact 1Password vault ID.")
+    return f"1password:service_account_token:{_require_access(config)}"
 
 
 def _service_token(store, vault) -> bytes:
@@ -832,7 +830,7 @@ def _resolve_via_1password(store: Any, entry: dict[str, Any], *, unattended: boo
         "unattended": unattended,
         "service_account_token": service_token,
     })
-    _require_access(_get_local_config(store), vault)
+    _require_access(_get_local_config(store))
     if not isinstance(resp, dict) or not isinstance(resp.get("value_bytes"), bytes):
         raise ValueError("1password_provider_unavailable: invalid provider response")
     provider_ver = resp.get("version")
@@ -1785,7 +1783,7 @@ def _handle_1password_register(store: Any, args: dict[str, Any]) -> dict[str, An
         raise ValueError(f"secret {secret_id!r} already exists in native local-only mode")
 
     with store.transaction():
-        _require_access(_get_local_config(store), parsed["vault"])
+        _require_access(_get_local_config(store))
         existing = store.get(project_id, KIND_ENTRY, secret_id)
         if existing is not None:
             if existing["data"].get("mode") != "1password":

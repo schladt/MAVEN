@@ -82,8 +82,8 @@ class LocalConsumers(unittest.TestCase):
         self.assertEqual(self.command('use', 'read'), {'success': True})
         self.command(*self.provision[:3], 'c'*26)
         self.driver.reset_mock()
-        self.assertEqual(self.command('use', 'read', code=2)['failure'], 'approval')
-        self.driver.assert_not_called()
+        self.assertEqual(self.command('use', 'read'), {'success': True})
+        self.assertEqual(self.driver.call_args.args[0]['reference'], self.ref)
 
     def test_uses_the_installed_service_directory_without_a_project_selector(self):
         output = io.StringIO()
@@ -149,6 +149,42 @@ class LocalConsumers(unittest.TestCase):
         self.assertEqual(self.driver.call_args.args[0]['item'], 'c'*26)
         self.assertNotIn('synthetic-value', json.dumps(self.store.export_records()))
 
+    def test_cli_and_mcp_program_use_nondefault_vault_without_changing_pin_or_slot(self):
+        other = 'd'*26
+        ref = f'op://{other}/{"e"*26}/password'
+        self.ring['1password:service_account_token:' + other] = b'ops_unrelated'
+        self.command('setup', 'read', '--program', str(self.script), '--vault-id', other, '--input', 'key=' + ref)
+        with patch.object(subprocess, 'run') as child:
+            self.assertEqual(self.register_program(vault_id=other, inputs={'key': ref}), {'status': 'configured'})
+            with self.assertRaisesRegex(consumers.ConsumerError, 'program'):
+                self.register_program(name='third', inputs={'key': self.ref})
+            child.assert_not_called()
+        self.assertEqual(self.command('use', 'second'), {'success': True})
+        self.assertEqual(self.driver.call_count, 3)
+        for call in self.driver.call_args_list:
+            self.assertEqual(call.args[0]['reference'], ref)
+            self.assertEqual(call.args[0]['service_account_token'], 'ops_synthetic_bootstrap')
+        self.driver.reset_mock()
+        self.driver.side_effect = ValueError('private diagnostic')
+        with patch.object(subprocess, 'run') as child:
+            failure = self.command('use', 'second', code=2)
+            self.assertEqual(failure['failure'], 'provider')
+            self.assertNotIn('private diagnostic', str(failure))
+            child.assert_not_called()
+        self.assertEqual(self.driver.call_count, 1)
+        self.assertEqual(self.driver.call_args.args[0]['reference'], ref)
+        self.assertEqual(self.command('access', 'show')['vault_id'], self.vault)
+
+    def test_account_change_during_resolution_blocks_program_launch(self):
+        self.install()
+        def switch_account(_):
+            self.command(*self.provision[:3], 'd'*26)
+            return {'value_bytes': b'synthetic-value'}
+        self.driver.side_effect = switch_account
+        with patch.object(subprocess, 'run') as child:
+            self.assertEqual(self.command('use', 'read', code=2)['failure'], 'reauthorization')
+            child.assert_not_called()
+
     def test_agent_registration_rejects_drift_and_lost_pin(self):
         self.install()
         original = self.script.read_bytes()
@@ -190,6 +226,54 @@ class LocalConsumers(unittest.TestCase):
         with self.assertRaisesRegex(skill_secrets.SkillError, 'MSS link missing'):
             skill_secrets.check_binding(self.store, 'sample', 'mail')
         self.driver.assert_not_called()
+
+    def test_mixed_vault_link_read_rotation_denial_and_disable_use_one_account(self):
+        home = self.ws.parent
+        folder = home / '.maven/skills/sample'
+        folder.mkdir(parents=True)
+        module = folder / 'adapter.py'
+        module.touch()
+        self.enterContext(patch.dict(os.environ, HOME=str(home), MAVEN_ROOT=str(self.root)))
+        self.enterContext(patch.object(skill_secrets, '_installed', return_value=(module, {'client':'read', 'key':'rotate'})))
+        target, item = 'c'*26, 'b'*26
+        key_ref = f'op://{target}/{item}/password'
+        self.ring['1password:service_account_token:' + target] = b'ops_unrelated'
+        args = ['link', 'sample', 'work', '--input', 'client=' + self.ref, '--input', 'key=' + key_ref]
+        self.assertEqual(self.command(*args)['status'], 'linked')
+        self.driver.assert_not_called()
+        binding = skill_secrets.open_skill('sample', 'work', module)
+        self.assertEqual(binding.read('client'), 'synthetic-value')
+        self.assertEqual(self.driver.call_args.args[0]['reference'], self.ref)
+        self.assertEqual(binding.read('key'), 'synthetic-value')
+        self.assertEqual(self.driver.call_args.args[0]['reference'], key_ref)
+        self.assertEqual(self.driver.call_args.args[0]['service_account_token'], 'ops_synthetic_bootstrap')
+        doc = dict(id=item, vault=dict(id=target), category='PASSWORD',
+                   fields=[dict(id='password', type='CONCEALED', value='synthetic-value')])
+        with patch('shutil.which', return_value='/fixture/op'), patch.object(subprocess, 'run') as op:
+            op.return_value = subprocess.CompletedProcess([], 0, json.dumps(doc).encode())
+            self.driver.return_value = {'value_bytes': b'updated'}
+            binding.replace('key', 'synthetic-value', 'updated')
+            self.assertEqual(self.driver.call_args.args[0]['reference'], key_ref)
+            self.assertEqual(op.call_count, 2)
+            for call, verb in zip(op.call_args_list, ('get', 'edit')):
+                self.assertEqual(call.args[0][1:6], ['item', verb, item, '--vault', target])
+                self.assertEqual(call.kwargs['env']['OP_SERVICE_ACCOUNT_TOKEN'], 'ops_synthetic_bootstrap')
+                self.assertNotIn('updated', str(call.args))
+            self.assertEqual(json.loads(op.call_args.kwargs['input'])['fields'][0]['value'], 'updated')
+            op.reset_mock()
+            op.side_effect = subprocess.CalledProcessError(1, ['private diagnostic'])
+            with self.assertRaises(skill_secrets.SkillError) as denied:
+                binding.replace('key', 'updated', 'new')
+            self.assertNotIn('private diagnostic', str(denied.exception))
+            self.assertEqual(op.call_count, 1)
+            self.command('access', 'disabled')
+            self.driver.reset_mock()
+            with self.assertRaisesRegex(skill_secrets.SkillError, 'disabled'):
+                binding.read('key')
+            with self.assertRaisesRegex(skill_secrets.SkillError, 'disabled'):
+                binding.replace('key', 'updated', 'new')
+            self.assertEqual(op.call_count, 1)
+            self.driver.assert_not_called()
 
     def test_writable_items_cannot_be_shared_or_used_by_programs_in_either_order(self):
         self.enterContext(patch.object(skill_secrets, '_installed', return_value=(self.script, {'key': 'rotate'})))
@@ -261,7 +345,9 @@ class LocalConsumers(unittest.TestCase):
             self.verify.side_effect = None
             self.command(*self.provision[:3], other)
             self.assertEqual(self.command('access', 'show')['vault_id'], other)
-            self.assertEqual(self.install(code=2)['failure'], 'access')
+            self.assertEqual(self.install()['status'], 'configured')
+            self.assertEqual(self.driver.call_args.args[0]['service_account_token'], 'ops_second')
+            self.assertEqual(self.driver.call_args.args[0]['reference'], self.ref)
             self.assertEqual({c.args[0] for c in get.call_args_list}, {primary + ':' + other})
         self.assertEqual(self.ring, {primary: b'ops_recovery', self.slot: b'ops_synthetic_bootstrap',
                                      primary + ':' + other: b'ops_second'})
@@ -423,8 +509,8 @@ class LocalConsumers(unittest.TestCase):
         with patch('shutil.which', return_value='/fixture/op'), patch.object(subprocess, 'run', side_effect=provider):
             self.command(*self.provision[:3], selected)
         self.assertEqual(self.command('access', 'show'), dict(mode='service', vault_id=selected))
-        self.assertEqual(self.install(code=2)['failure'], 'access')
-        self.driver.assert_not_called()
+        self.assertEqual(self.install()['status'], 'configured')
+        self.assertEqual(self.driver.call_args.args[0]['reference'], self.ref)
 
     def test_wrong_or_inaccessible_vault_preserves_existing_selection_and_token(self):
         self.verify.side_effect = self.verify_real

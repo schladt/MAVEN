@@ -61,8 +61,6 @@ _WITNESS_TYPE = "maven_control_pin"
 _WITNESS_KDF_DOMAIN = b"maven-recovery-v3:control-witness-scrypt:"
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_OP_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,127}$")
-_SHELL_META_RE = re.compile(r"[;&|`$<>\\'\n\r\t\x00]")
 
 _FORBIDDEN_CREDENTIAL_MARKERS = (
     "/.ssh",
@@ -145,27 +143,8 @@ def _atomic_write_private_json(path: Path, data: Any) -> None:
 # ---------------------------------------------------------------------------
 
 def parse_op_ref(reference: Any) -> dict[str, str]:
-    """Validate a strict ``op://<vault>/<item>/<field>`` 1Password CLI reference."""
-    ref = _require_nonempty_str(reference, "1Password reference", max_len=400)
-    if _SHELL_META_RE.search(ref):
-        raise ValueError("1Password reference contains forbidden shell or control characters")
-    if not ref.startswith("op://"):
-        raise ValueError("1Password reference must start with 'op://' (never pass raw secrets)")
-    body = ref[len("op://"):]
-    parts = body.split("/")
-    if len(parts) not in (3, 4):
-        raise ValueError(
-            "1Password reference must have form op://<vault>/<item>/<field> "
-            "or op://<vault>/<item>/<section>/<field>"
-        )
-    for part in parts:
-        if not part or part.startswith("-") or ".." in part or not _OP_SEGMENT_RE.match(part):
-            raise ValueError("invalid 1Password reference segment")
-    vault, item = parts[0], parts[1]
-    if vault.strip().casefold() in secrets.FORBIDDEN_1P_SERVICE_VAULTS:
-        raise ValueError("1Password service-account mode forbids built-in vaults; use a dedicated recovery vault")
-    field = "/".join(parts[2:])
-    return {"reference": ref, "vault": vault, "item": item, "field": field}
+    """Use the same exact ID syntax without depending on the installation being recovered."""
+    return secrets._parse_1password_ref(reference)
 
 
 def _service_token() -> str:
@@ -956,8 +935,8 @@ def dependencies_and_limits() -> dict[str, Any]:
         },
         "dependencies": [
             "Python 3.11+ with cryptography (scrypt + AES-256-GCM + HKDF)",
-            "1Password CLI ('op') and a device wrapper supplying OP_SERVICE_ACCOUNT_TOKEN for the dedicated recovery vault",
-            "Distinct 1Password references (op://<vault>/<item>/<field>) for backup key and control log key",
+            "1Password CLI ('op') and a device wrapper supplying OP_SERVICE_ACCOUNT_TOKEN with access to the recovery items",
+            "Distinct 1Password references (op://VAULT_ID/ITEM_ID/FIELD) using exact vault and item IDs for backup and control keys",
             "Explicit independent storage directory outside profile/repos/exchange (e.g. designated Google Drive for Desktop folder or external volume)",
             "External control witness pin stored outside local profile and OS keychain (preferably on a separate medium or 1Password item)",
         ],
@@ -976,7 +955,7 @@ def dependencies_and_limits() -> dict[str, Any]:
                 "--profile /abs/path/to/profile --control-type erasure "
                 "--target-json '{\"project_id\":\"p\",\"kind\":\"task\",\"record_id\":\"t1\"}' "
                 "--control-log /abs/path/to/independent-drive/controls.jsonl "
-                "--control-key-ref 'op://MAVEN/MAVEN Control Key/password' "
+                "--control-key-ref 'op://VAULT_ID/CONTROL_ITEM_ID/password' "
                 "--witness-path /abs/path/to/separate-medium/control-witness.json"
             ),
             "backup": (
@@ -984,16 +963,16 @@ def dependencies_and_limits() -> dict[str, Any]:
                 "--profile /abs/path/to/profile "
                 "--storage-root /abs/path/to/independent-drive/backups "
                 "--control-log /abs/path/to/independent-drive/controls.jsonl "
-                "--backup-key-ref 'op://MAVEN/MAVEN Backup Key/password' "
-                "--control-key-ref 'op://MAVEN/MAVEN Control Key/password' "
+                "--backup-key-ref 'op://VAULT_ID/BACKUP_ITEM_ID/password' "
+                "--control-key-ref 'op://VAULT_ID/CONTROL_ITEM_ID/password' "
                 "--witness-path /abs/path/to/separate-medium/control-witness.json"
             ),
             "verify": (
                 "python -B -m tools.maven.independent_backup verify "
                 "--backup-dir /abs/path/to/independent-drive/backups/bkp-... "
                 "--control-log /abs/path/to/independent-drive/controls.jsonl "
-                "--backup-key-ref 'op://MAVEN/MAVEN Backup Key/password' "
-                "--control-key-ref 'op://MAVEN/MAVEN Control Key/password' "
+                "--backup-key-ref 'op://VAULT_ID/BACKUP_ITEM_ID/password' "
+                "--control-key-ref 'op://VAULT_ID/CONTROL_ITEM_ID/password' "
                 "--witness-path /abs/path/to/separate-medium/control-witness.json"
             ),
             "restore": (
@@ -1001,16 +980,16 @@ def dependencies_and_limits() -> dict[str, Any]:
                 "--backup-dir /abs/path/to/independent-drive/backups/bkp-... "
                 "--target-profile /abs/path/to/fresh-clean-profile "
                 "--control-log /abs/path/to/independent-drive/controls.jsonl "
-                "--backup-key-ref 'op://MAVEN/MAVEN Backup Key/password' "
-                "--control-key-ref 'op://MAVEN/MAVEN Control Key/password' "
+                "--backup-key-ref 'op://VAULT_ID/BACKUP_ITEM_ID/password' "
+                "--control-key-ref 'op://VAULT_ID/CONTROL_ITEM_ID/password' "
                 "--witness-path /abs/path/to/separate-medium/control-witness.json"
             ),
             "drill": (
                 "python -B -m tools.maven.independent_backup drill "
                 "--backup-dir /abs/path/to/independent-drive/backups/bkp-... "
                 "--control-log /abs/path/to/independent-drive/controls.jsonl "
-                "--backup-key-ref 'op://MAVEN/MAVEN Backup Key/password' "
-                "--control-key-ref 'op://MAVEN/MAVEN Control Key/password' "
+                "--backup-key-ref 'op://VAULT_ID/BACKUP_ITEM_ID/password' "
+                "--control-key-ref 'op://VAULT_ID/CONTROL_ITEM_ID/password' "
                 "--witness-path /abs/path/to/separate-medium/control-witness.json"
             ),
         },

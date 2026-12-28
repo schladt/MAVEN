@@ -355,7 +355,7 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
         self.assertEqual(secrets.handle(peer, "secret.access.set", {"mode": "disabled"}),
                          {"mode": "disabled", "vault_id": None})
 
-    def test_disable_and_resume_preserve_only_local_provisioned_vault(self):
+    def test_disable_and_resume_preserve_local_default_and_token_slot(self):
         peer = self.peer_a
         ring = _provision(peer)
         ring.put(SLOT, b"ops_synthetic")
@@ -366,19 +366,19 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
         self.assertNotIn(VAULT, json.dumps(peer.export_records()))
         with mock.patch.object(ring, "get", wraps=ring.get) as lookup:
             self.assertEqual(secrets.handle(peer, "secret.config.get")["1password_access"], active)
-            for wrong in (None, "", "Private", "a" * 25, "c" * 26):
+            for wrong in (None, "", "Private", "a" * 25, "C" * 26):
                 with self.assertRaisesRegex(secrets.AccessError, "vault"):
                     secrets._service_token(peer, wrong)
             self.assertEqual(secrets.handle(peer, "secret.access.set", {"mode": "disabled", "expected": active}), disabled)
             with closing(Store(peer.root)) as reopened:
                 self.assertEqual(secrets.handle(reopened, "secret.access.get"), disabled)
                 with self.assertRaisesRegex(secrets.AccessError, "disabled"):
-                    secrets._service_token(reopened, VAULT)
+                    secrets._service_token(reopened, "c" * 26)
                 with self.assertRaisesRegex(ValueError, "changed"):
                     secrets.handle(reopened, "secret.access.set", {"mode": "service", "expected": active})
                 self.assertEqual(secrets.handle(reopened, "secret.access.set", {"mode": "service", "expected": disabled}), active)
             lookup.assert_not_called()
-            self.assertEqual(secrets._service_token(peer, VAULT), b"ops_synthetic")
+            self.assertEqual(secrets._service_token(peer, "c" * 26), b"ops_synthetic")
             lookup.assert_called_once_with(SLOT)
 
     def test_service_requires_active_platform_credentials(self):
@@ -559,13 +559,13 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
                 "approval": valid_approval,
             })
 
-    def test_1password_service_account_dedicated_vault_and_local_bootstrap(self) -> None:
+    def test_1password_service_account_explicit_vault_and_local_bootstrap(self) -> None:
         grant = dict(project_id="proj-1", secret_id="unattended-sync", reference=REFERENCE,
                      authorized_consumers=["cron-job"], requires_approval=False)
         with self.assertRaisesRegex(secrets.AccessError, "unconfigured"):
             secrets.handle(self.peer_a, "secret.1password.register", grant)
         ring = _provision(self.peer_a)
-        for invalid in ("Private", "Automation", "A" * 26, "a" * 25, "c" * 26):
+        for invalid in ("Private", "Automation", "A" * 26, "a" * 25):
             with self.assertRaisesRegex(ValueError, "vault"):
                 secrets.handle(self.peer_a, "secret.1password.register",
                                dict(grant, reference=f"op://{invalid}/{ITEM}/password"))
@@ -609,13 +609,22 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
         self.assertEqual(secrets.handle(self.peer_b, "secret.get", request)["reference"], REFERENCE)
         with self.assertRaisesRegex(secrets.AccessError, "unconfigured"):
             secrets.handle(self.peer_b, "secret.resolve", request)
-        _provision(self.peer_b, "c" * 26)
-        with self.assertRaisesRegex(secrets.AccessError, "vault"):
-            secrets.handle(self.peer_b, "secret.resolve", request)
-        _provision(self.peer_b)
+        default = "c" * 26
+        other = _provision(self.peer_b, default)
+        other.put(SLOT, b"ops_unrelated")
         with self.assertRaisesRegex(ValueError, "1password_service_token_missing"):
             secrets.handle(self.peer_b, "secret.resolve", request)
         self.assertEqual(seen_tokens, [tok])
+        other.put(f"1password:service_account_token:{default}", b"ops_second")
+        with mock.patch("shutil.which", return_value="/fixture/op"), mock.patch("subprocess.run") as run:
+            secrets.unregister_1password_driver(self.peer_b.root)
+            run.return_value = mock.Mock(returncode=1, stderr=b"private provider diagnostic")
+            with self.assertRaisesRegex(ValueError, "1password_provider_unavailable") as denied:
+                secrets.handle(self.peer_b, "secret.resolve", request)
+            self.assertNotIn("private provider diagnostic", str(denied.exception))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0], ["/fixture/op", "read", "--no-newline", REFERENCE])
+            self.assertEqual(run.call_args.kwargs["env"]["OP_SERVICE_ACCOUNT_TOKEN"], "ops_second")
 
     def test_misdirected_replicated_references_are_denied_before_credential_lookup(self):
         peer = self.peer_a
@@ -665,17 +674,17 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
         with mock.patch("shutil.which", return_value="/usr/local/bin/op"), mock.patch("subprocess.run") as mrun:
             mrun.return_value = mock.Mock(returncode=0, stdout=b"resolved-cli-val", stderr=b"")
             out = secrets._default_1password_driver({
-                "reference": "op://AutoVault/Item/field",
-                "vault": "AutoVault",
-                "item": "Item",
-                "field": "field",
+                "reference": REFERENCE,
+                "vault": VAULT,
+                "item": ITEM,
+                "field": "password",
                 "access_mode": "service_account_unattended",
                 "required_version": None,
                 "service_account_token": "ops_env_only",
             })
             self.assertEqual(out["value_bytes"], b"resolved-cli-val")
             args, kwargs = mrun.call_args
-            self.assertEqual(args[0], ["/usr/local/bin/op", "read", "--no-newline", "op://AutoVault/Item/field"])
+            self.assertEqual(args[0], ["/usr/local/bin/op", "read", "--no-newline", REFERENCE])
             self.assertNotIn("shell", kwargs)
             self.assertEqual(kwargs["env"]["OP_SERVICE_ACCOUNT_TOKEN"], "ops_env_only")
             self.assertEqual(kwargs["env"]["OP_BIOMETRIC_UNLOCK_ENABLED"], "false")

@@ -83,9 +83,9 @@ class IndependentBackupTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="hm_indep_bkp_")
         self.tmp = Path(self._tmp.name).resolve()
-        self.backup_ref = "op://MAVEN-Recovery/BackupKey/passphrase"
-        self.control_ref = "op://MAVEN-Recovery/ControlKey/passphrase"
-        self.witness_ref = "op://MAVEN-Recovery/ControlWitness/pin_json"
+        self.backup_ref = f"op://{'a'*26}/{'b'*26}/passphrase"
+        self.control_ref = f"op://{'c'*26}/{'d'*26}/passphrase"
+        self.witness_ref = f"op://{'a'*26}/{'e'*26}/pin_json"
         self.backup_secret = "distinct-backup-passphrase-94821"
         self.control_secret = "distinct-control-passphrase-73619"
         self.secret_map: dict[str, str] = {
@@ -261,8 +261,10 @@ class IndependentBackupTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ib.parse_op_ref(bad)
 
-        with self.assertRaisesRegex(ValueError, "built-in vault"):
-            ib.parse_op_ref("op://Personal/Item/field")
+        for bad in (f"op://Vault/{'a'*26}/field", f"op://{'a'*26}/Item/field",
+                    f"op://{'a'*26}/{'b'*26}/../field", f"op://{'a'*26}/{'b'*26}/field;cmd"):
+            with self.assertRaises(ValueError):
+                ib.parse_op_ref(bad)
 
         service = dict(PATH=str(self.tmp), OP_BIOMETRIC_UNLOCK_ENABLED="true", OP_ACCOUNT="other",
                        OP_SESSION="unrelated", OP_CONFIG_DIR="unrelated", OP_CONNECT_TOKEN="unrelated",
@@ -288,7 +290,8 @@ class IndependentBackupTests(unittest.TestCase):
             self.assertEqual(len(self.op_log_file.read_text().splitlines()), 2)
             self.op_lock_flag.unlink()
             with self.assertRaisesRegex(ValueError, "1password_service_read_failed"):
-                ib._resolve_secret("op://MAVEN-Recovery/Missing/field", label="control")
+                ib._resolve_secret(f"op://{'f'*26}/{'g'*26}/field", label="control")
+            self.assertEqual(len(self.op_log_file.read_text().splitlines()), 3)
 
     def test_misdirected_witness_reference_never_echoes_credential_fields(self) -> None:
         self.secret_map[self.witness_ref] = json.dumps({"format_version": self.backup_secret})
