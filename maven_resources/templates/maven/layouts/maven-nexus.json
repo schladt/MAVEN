@@ -175,6 +175,26 @@
                   }
                 },
                 {
+                  "id": "panel",
+                  "type": "column",
+                  "hidden": true,
+                  "size": { "px": 368 },
+                  "min": 280,
+                  "max": 900,
+                  "padding": [1, 0],
+                  "children": [
+                    {
+                      "id": "panel-body",
+                      "type": "stack",
+                      "active": "files",
+                      "children": [
+                        { "id": "files", "type": "block", "content": { "mod": "files", "props": { "bare": true } } },
+                        { "id": "changes", "type": "block", "content": { "mod": "changes", "props": { "bare": true } } }
+                      ]
+                    }
+                  ]
+                },
+                {
                   "id": "nexus-workspace",
                   "type": "block",
                   "size": { "weight": 1 },
@@ -182,18 +202,6 @@
                   "content": {
                     "mod": "maven-nexus",
                     "props": { "part": "workspace" }
-                  }
-                },
-                {
-                  "id": "companion",
-                  "type": "block",
-                  "hidden": true,
-                  "size": { "px": 380 },
-                  "min": 280,
-                  "max": 720,
-                  "content": {
-                    "mod": "maven-companion",
-                    "props": { "bare": true }
                   }
                 }
               ]

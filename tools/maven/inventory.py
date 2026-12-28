@@ -22,6 +22,8 @@ import shutil
 from typing import Any
 from uuid import uuid4
 
+from .portfolio import workspace_bindings
+
 _LOCATION_TYPES = frozenset({
     "local_dir",
     "network_dir",
@@ -1088,10 +1090,23 @@ def _op_policy_set(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _compute_health(store: Any, project_id: str | None = None) -> dict[str, Any]:
-    assets = [r["data"] for r in store.list(project_id=project_id, kind="inventory.asset") if r["data"].get("status") != "removed"]
-    locations = [r["data"] for r in store.list(project_id=project_id, kind="inventory.location") if r["data"].get("status") != "removed"]
-    conflicts = [r["data"] for r in store.list(project_id=project_id, kind="inventory.conflict") if r["data"].get("status") == "unresolved"]
+def _inventory_rows(store, project_id=None, excluded=()):
+    def active(kind):
+        for record in store.iter_list(project_id, kind):
+            data = record["data"]
+            if record["project_id"] in excluded or data.get("status") == "removed":
+                continue
+            if kind == "inventory.asset":
+                # Keep discussion pinned to the displayed bytes, not a later list request.
+                data["revision"] = record["revision"]
+            yield data
+
+    return list(active("inventory.asset")), list(active("inventory.location"))
+
+
+def _compute_health(store, assets, locations, project_id=None, excluded=()):
+    conflicts = [r["data"] for r in store.iter_list(project_id, "inventory.conflict")
+                 if r["project_id"] not in excluded and r["data"].get("status") == "unresolved"]
 
     categories: dict[str, list[dict[str, Any]]] = {
         "unprotected": [],
@@ -1158,6 +1173,7 @@ def _compute_health(store: Any, project_id: str | None = None) -> dict[str, Any]
 
     return {
         "project_id": project_id,
+        "has_inventory": bool(locations or assets),
         "categories": categories,
         "total_issues": sum(len(v) for v in categories.values()),
     }
@@ -1165,17 +1181,17 @@ def _compute_health(store: Any, project_id: str | None = None) -> dict[str, Any]
 
 def _op_health(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     _ensure_schema(store)
-    return _compute_health(store, project_id=args.get("project_id"))
+    project_id = args.get("project_id")
+    return _compute_health(store, *_inventory_rows(store, project_id), project_id)
 
 
 def _op_project_view(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     _ensure_schema(store)
     project_id = _require_nonempty_str(args.get("project_id"), "project_id")
-    locations = [r["data"] for r in store.list(project_id=project_id, kind="inventory.location") if r["data"].get("status") != "removed"]
-    assets = [r["data"] for r in store.list(project_id=project_id, kind="inventory.asset") if r["data"].get("status") != "removed"]
+    assets, locations = _inventory_rows(store, project_id)
     sync_rules = [r["data"] for r in store.list(project_id=project_id, kind="inventory.sync_rule")]
-    health = _compute_health(store, project_id=project_id)
-
+    health = _compute_health(store, assets, locations, project_id)
+    workspaces = workspace_bindings(store, project_id)
     inaccessible_locs = [l["location_id"] for l in locations if l.get("availability") == "inaccessible"]
     excluded_assets = [a["asset_id"] for a in assets if (a.get("policy") or {}).get("excluded") is True]
 
@@ -1190,10 +1206,11 @@ def _op_project_view(store: Any, args: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "project_id": project_id,
-        "folderless": len([l for l in locations if l["location_type"] in ("local_dir", "git_repo")]) == 0,
+        "workspaces": workspaces,
+        "folderless": not workspaces and not any(l["location_type"] in ("local_dir", "git_repo") for l in locations),
         "generated_at": _now_iso(),
         "coverage": {
-            "status": "partial" if inaccessible_locs else "complete",
+            "status": "not_inventoried" if not locations and not assets else "partial" if inaccessible_locs else "complete",
             "inaccessible_locations": inaccessible_locs,
             "excluded_assets_count": len(excluded_assets),
         },
@@ -1212,7 +1229,7 @@ def _op_project_export(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     lines = [
         f"# Project Inventory: {view['project_id']}",
         f"Generated: {view['generated_at']}",
-        f"Coverage: {view['coverage']['status']}",
+        f"Coverage: {view['coverage']['status'].replace('_', ' ')}",
         f"Folderless: {'Yes' if view['folderless'] else 'No'}",
         "",
         f"## Locations ({len(view['locations'])})",
@@ -1245,8 +1262,13 @@ def _op_global_view(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     machine_filter = args.get("machine_id")
     provider_filter = args.get("provider")
 
-    all_locations = [r["data"] for r in store.list(kind="inventory.location") if r["data"].get("status") != "removed"]
-    all_assets = [r["data"] for r in store.list(kind="inventory.asset") if r["data"].get("status") != "removed"]
+    projects, excluded = set(), set()
+    for row in store.iter_list(kind="project"):
+        if args.get("exclude_archived") and row["data"].get("state") == "archived":
+            excluded.add(row["project_id"])
+        else:
+            projects.add(row["project_id"])
+    all_assets, all_locations = _inventory_rows(store, excluded=excluded)
 
     # Deduplicate shared assets across projects (FA-03.5).
     unique_assets: dict[str, dict[str, Any]] = {}
@@ -1264,9 +1286,8 @@ def _op_global_view(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     for a in all_assets:
         aid = a["asset_id"]
         projects_seen.add(a["project_id"])
-        if a.get("additional_projects"):
+        if any(pid not in excluded for pid in a.get("additional_projects", ())):
             shared_asset_ids.add(aid)
-            projects_seen.update(a["additional_projects"])
         if aid in unique_assets:
             shared_asset_ids.add(aid)
             continue
@@ -1298,10 +1319,11 @@ def _op_global_view(store: Any, args: dict[str, Any]) -> dict[str, Any]:
             if ms == {machine_filter} and not a.get("independently_backed_up"):
                 machine_only_assets.append(aid)
 
-    health = _compute_health(store)
+    health = _compute_health(store, all_assets, all_locations, excluded=excluded)
     return {
         "generated_at": _now_iso(),
-        "project_count": len(projects_seen),
+        "project_count": len(projects),
+        "inventoried_project_count": len(projects.intersection(projects_seen)),
         "projects": sorted(projects_seen),
         "unique_asset_count": len(unique_assets),
         "shared_asset_ids": sorted(shared_asset_ids),

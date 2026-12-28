@@ -36,6 +36,7 @@ READ = {'system.status', 'changes.read', 'view.snapshot', 'operation.lookup', 'k
         'calendar_adapter.capabilities', 'calendar_adapter.sources', 'mail_adapter.capabilities', 'mail_adapter.readiness',
         'turn.list', 'turn.lineage', 'turn.workstreams', 'memory.list', 'memory.capabilities',
         'skill.list', 'rule.list', 'vault.source_list', 'vault.gaps', 'vault.search', 'vault.recent', 'collect.status',
+        'collect.sources', 'collect.progress',
         'inbox.list', 'inbox.get', 'inbox.history', 'inbox.preview', 'inbox.reverse_preview', 'inbox.rule_list',
         'planning.today', 'planning.week', 'planning.capacity', 'calendar.list', 'calendar.freshness',
         'calendar.availability', 'calendar.source.list', 'calendar.conflicts', 'calendar.why_busy'} | {
@@ -43,8 +44,10 @@ READ = {'system.status', 'changes.read', 'view.snapshot', 'operation.lookup', 'k
 EDIT = {'project.save', 'task.save', 'knowledge.save', 'container.save', 'focus.save'}
 HOOKS = {'memory.restore', 'memory.recall', 'memory.confirm_delivery', 'memory.status', 'turn.capture', 'turn.compact',
          'discussion.pending', 'discussion.received'}
-UI = (READ - {'peer.herdr.preview'}) | EDIT | {'activity.undo', 'inbox.open', 'inbox.decide', 'inbox.analyze_request',
-                    'ui.state.get', 'ui.state.save', 'ui.context.resolve', 'ui.discuss.preview',
+UI = (READ - {'peer.herdr.preview', 'vault.source_list'}) | EDIT | {'activity.undo', 'inbox.decide',
+                    'collect.sync', 'collect.configure',
+                    'ui.versions',
+                    'ui.state.get', 'ui.state.save', 'ui.context.resolve', 'ui.workspace.resolve', 'ui.discuss.preview',
                     'ui.discuss.request', 'ui.approval.preview', 'ui.templates.info', 'secret.access.set'}
 AGENT_OPS = {'agent.tasks': 'task.list', 'agent.search': 'knowledge.search',
              'agent.task': 'task.save', 'agent.propose': 'knowledge.save'}
@@ -198,6 +201,12 @@ class Runtime:
             self.version = metadata.version('maven-cloud-memory')
         except metadata.PackageNotFoundError:
             self.version = 'source'
+        self.private_version = None
+        if 'vault' in self.extensions:
+            try:
+                self.private_version = metadata.version('maven-nexus')
+            except metadata.PackageNotFoundError:
+                self.private_version = 'source'
         self.stop = Event()
         self.background = {}
         with closing(self.open(root)) as store:
@@ -208,19 +217,21 @@ class Runtime:
 
     def status(self):
         return {'protocol': PROTOCOL, 'instance': self.instance, 'device_id': self.device,
-                'version': self.version, **self._build,
+                'version': self.version, 'private_version': self.private_version, **self._build,
                 'extensions': sorted(self.extensions), 'services': dict(self.background),
                 'coverage': 'local_only_until_peer_receipt'}
 
     def _snapshot(self, store, args):
         p = args.get('project_id')
         result = {'projects': store.list(p, 'project'), 'tasks': _task_summaries(portfolio.task_view(store, p)),
+                  'workspaces': portfolio.workspace_bindings(store, p),
                   'health': self.status(), 'workers': store.list(p, 'assignment')}
         result['health']['conflicts'] = len(store.conflicts(p))
-        for key, op in [('inbox', 'inbox.list'), ('calendar', 'calendar.list'), ('plan', 'planning.today')]:
+        # Inbox is paged directly for the selected account, never aggregated on unrelated repaints.
+        for key, op in [('calendar', 'calendar.list'), ('plan', 'planning.today')]:
             result[key] = []
             handler = self.extensions.get(op.partition('.')[0])
-            if not handler or p is not None or key not in args.get('visible', ('inbox', 'calendar', 'plan')):
+            if not handler or p is not None or key not in args.get('visible', ('calendar', 'plan')):
                 continue
             try:
                 data = handler(store, op, {})
@@ -250,8 +261,10 @@ class Runtime:
             raise ValueError('Refresh Settings before saving 1Password access.')
         if op in ('calendar.ingest', 'vault.connector_invoke', 'vault.write'):
             raise ValueError('Use the registered device collector for ingestion.')
+        if channel == 'ui' and op == 'inbox.list' and (not args.get('source') or 'sources' in args):
+            raise ValueError('Choose one Inbox source.')
         allowed = UI if channel == 'ui' else READ | EDIT | HOOKS | {'workspace.preview', 'activity.undo', 'effect.propose',
-                                                                    'inbox.open', 'inbox.decide', 'inbox.analyze_request'}
+                                                                    'inbox.decide', 'inbox.analyze_request'}
         if not owner and op not in AGENT_OPS and (op not in allowed or (op == 'activity.undo' and 'preview' in args)):
             raise ValueError('Use the local owner CLI for this operation. No change was made.')
         if op == 'system.status':
@@ -275,6 +288,11 @@ class Runtime:
                 activation.guard(store, op, args)
             if op == 'changes.read':
                 return self._changes(store, args)
+            if op in ('ui.versions', 'ui.versions.local'):
+                if args:
+                    raise ValueError('Version discovery uses enrolled devices only.')
+                from .version_fleet import report
+                return report(store, self.status(), local_only=op == 'ui.versions.local')
             # A discussion is scoped by its locally registered recipient, not by
             # the viewer. The global Nexus binding intentionally has no project.
             if op in HOOKS and op not in ('memory.confirm_delivery', 'discussion.received') and not (
@@ -288,10 +306,6 @@ class Runtime:
                     return _agent(store, op, args)
             if prefix in PORTFOLIO or op in ('view.snapshot', 'operation.lookup'):
                 mutate = op.endswith('.save') or op == 'task.move' or (op == 'activity.undo' and 'preview' in args)
-                if op == 'view.snapshot' and not args.get('project_id') and 'inbox' in args.get('visible', ('inbox',)):
-                    prepare = getattr(self.extensions.get('inbox'), 'prepare_snapshot', None)
-                    if prepare:
-                        prepare(store)
                 # Keep the watermark and the projection in the same snapshot, never around network I/O.
                 with store.transaction() if mutate else _snapshot_read(store):
                     if op == 'view.snapshot':

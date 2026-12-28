@@ -123,6 +123,79 @@ class NativeRefresh(unittest.TestCase):
         self.assertEqual(self.keys, [])
         self.assertNotIn('private draft', json.dumps(report))
 
+    def test_suggested_text_is_empty_only_with_cursor_and_muted_paint_or_native_proof(self):
+        row = self.add('omp')
+        t = row['terminal']
+        suggestion = 'tell me what changed'
+        title = ' ' * 12 + '\U0001f5a5\ufe0f OMP: Current project'
+        peer = '⇄ first… second… +10'
+        self.screens[t] = ['', title, BAND, '╰─ ' + suggestion, peer]
+        self.rows[t].update(pid=row['pid'])
+        muted = '\x1b[38;2;141;148;163m'
+        reset = '\x1b[0m'
+        band = BAND.replace('π', muted + '\x1b[48;2;15;18;22mπ' + reset)
+
+        def paint(color=muted, cursor='4;4', text=suggestion):
+            return ('\x1b[H' + '\r\n'.join(['', title, band, '╰─ ' + reset + color + text + reset, peer])
+                    + '\x1b[' + cursor + 'H' + reset).encode()
+
+        def call(method, **args):
+            if method == 'terminal.list':
+                return {'terminals': [self.rows[t]]}
+            return self.rpc(method, **args)
+        call.methods = self.methods | {'terminal.attach'}
+        self.enterContext(patch.object(refresh.team_launch, '_core', return_value=nullcontext(call)))
+        self.enterContext(patch.object(refresh.inventory.subprocess, 'check_output', return_value=b'{"core":{"id":"core"}}'))
+        self.enterContext(patch.object(refresh.inventory, '_terminal_pid', return_value=row['pid']))
+
+        def eligible():
+            observed, = refresh.inventory._terminals({}, {})
+            self.assertNotIn(suggestion, json.dumps(observed))
+            return observed['restart_eligible']
+
+        for frame, expected in ((paint(), True), (paint(cursor='4;5'), False), (paint(cursor='3;4'), False),
+                                (paint(color=''), False), (paint(color='\x1b[38;2;255;255;255m'), False),
+                                (paint(text='different'), False), (paint()[:-5], False)):
+            with self.subTest(frame=frame), patch.object(refresh, '_suggestion',
+                    side_effect=lambda _, lines, tail: refresh._painted_suggestion(frame, lines, tail)):
+                self.assertEqual(eligible(), expected)
+        proof = dict(pid=row['pid'], role='leader', terminal=t, session_id=str(uuid4()), instance=str(uuid4()),
+                     can_exit=True, can_receive=True)
+        with patch.object(refresh.fleet_identity, 'observe', return_value=proof), \
+                patch.object(refresh, '_suggestion', side_effect=AssertionError('must use native buffer')):
+            self.assertTrue(eligible())
+            proof['can_receive'] = False
+            self.assertFalse(eligible())
+        self.assertEqual(self.keys, [])
+
+    def test_suggestion_changed_during_observation_never_receives_input(self):
+        row = self.add('omp')
+        t = row['terminal']
+        self.screens[t][-1] = '╰─ proposed prompt'
+        def changed(*_):
+            self.screens[t][-1] = '╰─ actual draft'
+            return True
+        with patch.object(type(self).rpc, 'methods', self.methods | {'terminal.attach'}), \
+                patch.object(refresh, '_suggestion', side_effect=changed):
+            self.assertFalse(self.run_refresh()['complete'])
+        self.assertEqual(self.keys, [])
+
+    def test_omp_suggestion_before_and_after_reload_keeps_command_confirmation(self):
+        row = self.add('omp')
+        t = row['terminal']
+        self.screens[t][-1] = '╰─ suggested next step'
+        def update(t, key):
+            if key == 'enter':
+                self.screens[t][-1] = '╰─ another suggestion'
+        self.on_key = update
+        with patch.object(type(self).rpc, 'methods', self.methods | {'terminal.attach'}), \
+                patch.object(refresh, '_suggestion', return_value=True) as evidence:
+            report = self.run_refresh(changed_hooks=['omp'])
+        self.assertEqual(self.keys, [(t, '/reload'), (t, 'enter')])
+        self.assertEqual(evidence.call_count, 2)
+        self.assertTrue(report['sessions'][0]['refresh']['acknowledged'])
+        self.assertFalse(report['complete'])
+
     def test_decorated_omp_reload_and_ack(self):
         t = self.add('omp')['terminal']
         def decorate(t, key):

@@ -600,7 +600,10 @@ def handle(store, op, args):
         return workforce._status(store)
     if op == 'machine.list':
         _fields(args)
-        return {'items': [dict(member, local=d == store.device_id, alias=_get(store, 'alias:' + d))
+        from .version_fleet import machine_names
+        names = machine_names(store)
+        return {'items': [dict(member, local=d == store.device_id, alias=_get(store, 'alias:' + d),
+                               machine_name=names.get(d) or _get(store, 'alias:' + d) or 'Device ' + d[:8])
                           for d, member in _members(store).items()]}
     if op == 'machine.rename':
         _fields(args, ('device_id', 'alias'))

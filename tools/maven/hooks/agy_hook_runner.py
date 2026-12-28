@@ -178,10 +178,19 @@ def process_hook_event(
 ) -> dict[str, Any]:
     """Handle one AGY hook payload strictly through the local MAVEN service."""
     event = str(payload.get('hookEventName') or '')
-    if event not in _CONTINUITY_EVENTS:
-        return {}
     if os.environ.get('MAVEN_ROLE') == 'worker':
         return {'decision': 'allow'} if event == 'Stop' else {}
+    if event == 'PostToolUse':
+        call = payload.get('toolCall')
+        if isinstance(call, dict) and call.get('name') in ('read_file', 'view_file'):
+            args = call.get('args')
+            path = (args.get('Path') or args.get('AbsolutePath')) if isinstance(args, dict) else None
+            if isinstance(path, str) and path.endswith('/SKILL.md'):
+                from tools.maven.version_observations import observe_agy
+                observe_agy(runtime_root, payload, project_id)
+        return {}
+    if event not in _CONTINUITY_EVENTS:
+        return {}
     if target_kind == 'project':
         pid = _canonical_uuid(project_id)
         if not pid:
@@ -218,6 +227,9 @@ def process_hook_event(
 
     if event in ('SessionStart', 'PreInvocation'):
         # Observation cannot authorize a launch. An unavailable leader must not interrupt continuity.
+        if event == 'SessionStart' or not payload.get('invocationNum'):
+            from tools.maven.version_observations import observe_agy
+            observe_agy(runtime_root, payload, pid, reset=event == 'SessionStart')
         try:
             from tools.fleet_agy_leader import observe
             observe(runtime_root, payload)
@@ -402,6 +414,8 @@ def process_hook_event(
                             'metadata': {'user_markdown': summary},
                         }
                     })
+            if comp_recoveries:
+                observe_agy(runtime_root, payload, pid, reset=True)
             for comp in comp_recoveries:
                 if comp.get('should_reinject') and comp.get('essential_context'):
                     rec_did = comp.get('recovery_delivery_id')
@@ -524,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     default_out = {'decision': 'allow'} if payload.get('hookEventName') == 'Stop' else {}
-    if payload.get('hookEventName') not in _CONTINUITY_EVENTS:
+    if payload.get('hookEventName') not in (*_CONTINUITY_EVENTS, 'PostToolUse'):
         sys.stdout.write('{}\n')
         return 0
     binding = _resolve_binding(
@@ -539,10 +553,12 @@ def main(argv: list[str] | None = None) -> int:
     root, target_kind, project_id = binding
 
     try:
-        from tools.maven.service import request as service_request
+        def request(op, args):
+            from tools.maven.service import request as service_request
+            return service_request(root, op, args)
 
         result = process_hook_event(
-            lambda op, args: service_request(root, op, args),
+            request,
             payload,
             project_id=project_id,
             runtime_root=root,

@@ -56,6 +56,17 @@ async def _rpc(ws, payload: dict) -> dict:
     return json.loads(await ws.recv())
 
 
+def _detail_modules(directory: Path) -> None:
+    """Run the dashboard's actual detail and version modules with the same disposable UI primitives."""
+    (directory / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    for name in ("details.js", "versions.js"):
+        source = (ui._templates_dir() / "mods/maven-nexus" / name).read_text(encoding="utf-8")
+        (directory / name).write_text(
+            source.replace('from "gpui-kit"', 'from "./shim_kit.mjs"')
+                  .replace('from "gpui-base"', 'from "./shim_base.mjs"')
+                  .replace('from "./views.js"', 'from "./views.mjs"'), encoding="utf-8")
+
+
 class _LiveServiceHarness:
     """Starts actual Runtime + service.serve(ui=True) in an isolated temp root."""
 
@@ -103,7 +114,7 @@ class MavenUITestCase(unittest.TestCase):
             views.replace('from "gpui-kit"', 'from "./elements.mjs"')
                  .replace('from "gpui-base"', 'from "./elements.mjs"'), encoding="utf-8")
         (self.root / "elements.mjs").write_text("""
-export const Input = {};
+export const Input = {}, Scrollbar = {};
 export const labels = [];
 export function div() {
   const el = new Proxy({
@@ -161,7 +172,7 @@ assert.equal(render(), "Running build: unverified");
             with self.assertRaises(ValueError):
                 service.request(self.root, "ui.ticket", {"scope": "admin"})
             with self.assertRaises(ValueError):
-                service.request(self.root, "ui.ticket", {"scope": "ui.companion", "project_id": None})
+                service.request(self.root, "ui.ticket", {"scope": "ui.project", "project_id": None})
             with self.assertRaises(ValueError):
                 service.request(self.root, "ui.ticket", {"scope": "ui.read_write", "project_id": str(uuid4())})
 
@@ -192,7 +203,8 @@ assert.equal(render(), "Running build: unverified");
                 # real inventory.health / inventory.global.view MUST succeed!
                 async with ws_connect(url) as ws:
                     await _auth_client(ws, tkt)
-                    for blocked in ("ui.discuss.receipt", "inventory.list", "inbox.approve", "inbox.execute", "shell.exec"):
+                    for blocked in ("ui.discuss.receipt", "inventory.list", "inbox.open", "inbox.approve", "inbox.execute",
+                                    "vault.source_list", "collect.run", "shell.exec"):
                         res = await _rpc(ws, {"type": "req", "id": f"b-{blocked}", "op": blocked, "args": {}})
                         self.assertFalse(res["ok"], f"{blocked} must be rejected on UI wire")
                         self.assertEqual(res["error"]["code"], "forbidden_op")
@@ -298,7 +310,7 @@ assert.equal(render(), "Running build: unverified");
                 store_check.close()
 
             async def _epoch_flow() -> None:
-                tkt_comp = service.request(self.root, "ui.ticket", {"scope": "ui.companion", "project_id": proj_a})
+                tkt_comp = service.request(self.root, "ui.ticket", {"scope": "ui.project", "project_id": proj_a})
                 tkt_nx = service.request(self.root, "ui.ticket", {})
 
                 async with ws_connect(tkt_comp["url"]) as ws_comp, ws_connect(tkt_nx["url"]) as ws_nx:
@@ -311,7 +323,7 @@ assert.equal(render(), "Running build: unverified");
                     sub_nx = await _rpc(ws_nx, {"type": "subscribe", "id": "sub0", "projections": ["tasks"], "sequence": snap0["result"]["sequence"]})
                     self.assertTrue(sub_nx["ok"])
 
-                    # Epoch 0: companion writes task, Nexus saves draft + discuss handoff
+                    # Epoch 0: project client writes task, Nexus saves draft + discuss handoff
                     cur_list = await _rpc(ws_comp, {"type": "req", "id": "l1", "op": "task.list", "args": {"project_id": proj_a}})
                     rev0 = cur_list["result"]["items"][0]["revision"]
                     ws_req = f"ep-req-{uuid4()}"
@@ -466,8 +478,7 @@ assert.equal(render(), "Running build: unverified");
             asyncio.run(_epoch_flow())
 
     # ------------------------------------------------------------------
-    # 4. Live Daily Work over Runtime.ui_call: Frozen Inbox, Bulk Decide,
-    #    Inbox Preview, Calendar Overlays/Hide Mirrors, Task Due/Blocker/Reopen/Focus
+    # 4. Current source Inbox, local queue, Calendar, task editing and Focus
     # ------------------------------------------------------------------
 
     def test_daily_work_inbox_calendar_tasks_focus_and_disposable_gpui_render(self) -> None:
@@ -484,6 +495,7 @@ assert.equal(render(), "Running build: unverified");
         s0 = Store(self.root)
         try:
             vault_mod.handle(s0, "vault.source_upsert", {"source": "gmail:work@example.org", "enabled": True})
+            vault_mod.handle(s0, "vault.source_upsert", {"source": "gmail:other@example.org", "enabled": False})
             vault_mod.handle(s0, "vault.write", {
                 "source": "gmail:work@example.org",
                 "expected_revision": 0,
@@ -590,128 +602,101 @@ assert.equal(render(), "Running build: unverified");
                 async with ws_connect(tkt["url"]) as ws:
                     await _auth_client(ws, tkt)
 
-                    # 1. Open frozen Inbox with pagination (page 1 & page 2, page_size=2 -> 3 pages total)
-                    opened = await _rpc(ws, {"type": "req", "id": "in1", "op": "inbox.open", "args": {"page": 1, "page_size": 2}})
-                    self.assertTrue(opened["ok"], f"inbox.open failed: {opened}")
-                    review = opened["result"]
-                    self.assertEqual(review["pagination"]["page"], 1)
-                    self.assertEqual(review["pagination"]["total"], 5)
-                    self.assertEqual(review["pagination"]["total_pages"], 3)
-                    self.assertTrue(review["pagination"]["has_more"])
-                    rows_p1 = review["rows"]
-                    self.assertEqual([str(r["number"]) for r in rows_p1], ["1", "2"])
+                    async def call(op, **args):
+                        reply = await _rpc(ws, {"type": "req", "id": str(uuid4()), "op": op, "args": args})
+                        self.assertTrue(reply["ok"], f"{op} failed: {reply}")
+                        return reply["result"]
 
-                    page2 = await _rpc(ws, {"type": "req", "id": "in1b", "op": "inbox.open", "args": {"review_id": review["review_id"], "page": 2, "page_size": 2}})
-                    self.assertTrue(page2["ok"])
-                    rows_p2 = page2["result"]["rows"]
-                    self.assertEqual([str(r["number"]) for r in rows_p2], ["3", "4"])
+                    source = "gmail:work@example.org"
+                    for scope, error in (("ui.project", "scope_violation"), ("ui.read", "read_only_scope")):
+                        opts = {"scope": scope}
+                        if scope == "ui.project":
+                            opts["project_id"] = proj_a
+                        restricted = service.request(self.root, "ui.ticket", opts)
+                        async with ws_connect(restricted["url"]) as client:
+                            await _auth_client(client, restricted)
+                            for op in ("collect.sync", "collect.configure", "inbox.decide"):
+                                denied = await _rpc(client, {"type":"req", "id":str(uuid4()), "op":op,
+                                    "args":{"source":source, "request_id":str(uuid4())}})
+                                self.assertEqual(denied["error"]["code"], error)
+                    aggregate = await _rpc(ws, {"type":"req", "id":"all", "op":"inbox.list", "args":{}})
+                    self.assertFalse(aggregate["ok"])
+                    sources = (await call("collect.sources"))["sources"]
+                    self.assertEqual({s["source"] for s in sources}, {source, "gmail:other@example.org"})
+                    other = next(s for s in sources if s["source"] != source)
+                    self.assertFalse(other["enabled"])
+                    saved = await call("collect.configure", source=other["source"], expected=other["revision"],
+                                       label="Offline account", request_id=str(uuid4()))
+                    self.assertIn("Offline account", [s["label"] for s in saved["sources"]])
+                    self.assertFalse((await _rpc(ws, {"type": "req", "id": "stale-cfg", "op": "collect.configure",
+                        "args": {"source": other["source"], "expected": other["revision"], "enabled": True,
+                                 "request_id": str(uuid4())}}))["ok"])
+                    page = dict(source=source, view="inbox", page=1, page_size=2)
+                    first = await call("inbox.list", **page)
+                    self.assertEqual(first["pagination"]["total"], 5)
+                    self.assertEqual(first["pagination"]["total_pages"], 3)
+                    second = await call("inbox.list", **dict(page, page=2))
+                    self.assertTrue({r["key"] for r in first["rows"]}.isdisjoint(r["key"] for r in second["rows"]))
+                    hits = await call("inbox.list", **page, query="Quarterly security")
+                    self.assertEqual([r["title"] for r in hits["rows"]], ["Quarterly security review"])
+                    self.assertEqual((await call("inbox.list", **dict(page, source=other["source"])))["rows"], [])
 
-                    # 1b. Cross-page multi-select for Discuss using actual inbox_row ID (review_id + "|" + row.key):
-                    # Select row #2 (page 1) and row #4 (page 2) -> structured row MUST be integers 2 and 4 (NOT rank 1, 2!)
-                    rec2_id = f"{review['review_id']}|{rows_p1[1]['key']}"
-                    rec4_id = f"{review['review_id']}|{rows_p2[1]['key']}"
-
-                    # Global Inbox discuss MUST route to Nexus only (target_kind="project" rejected)
-                    bad_target = await _rpc(ws, {
-                        "type": "req", "id": "in-bad-t", "op": "ui.discuss.preview",
-                        "args": {"target_kind": "project", "project_id": "nexus:inbox", "selection_ids": [rec2_id]},
-                    })
+                    def targets(result):
+                        return [{"key": r["key"], "row_revision": r["row_revision"]} for r in result["rows"]]
+                    current = targets(first)
+                    item = await call("inbox.get", source=source, **current[0])
+                    self.assertEqual(item["row"]["key"], current[0]["key"])
+                    ids = [rid for row in first["rows"] for rid in row["discussion_ids"]]
+                    self.assertEqual(len(ids), 2)
+                    bad_target = await _rpc(ws, {"type": "req", "id": "bad", "op": "ui.discuss.preview",
+                        "args": {"target_kind": "project", "project_id": proj_a, "selection_ids": ids}})
                     self.assertFalse(bad_target["ok"])
+                    selection = dict(target_kind="nexus", selection_ids=ids)
+                    dp = await call("ui.discuss.preview", **selection)
+                    self.assertEqual([entry["id"] for entry in dp["selection"]], ids)
+                    self.assertTrue(all(entry["kind"] == "vault_message" and entry["id"] == "inbox:" + entry["revision"]
+                                        for entry in dp["selection"]))
+                    handoff = await call("ui.discuss.request", **selection, request_id=str(uuid4()),
+                                         expected_preview_digest=dp["preview_digest"])
+                    self.assertEqual(handoff["selection_ids"], ids)
+                    captured["discuss_preview"] = {**dp, "inboxSource": source}
 
-                    disc_prev = await _rpc(ws, {
-                        "type": "req", "id": "in-dp1", "op": "ui.discuss.preview",
-                        "args": {"target_kind": "nexus", "selection_ids": [rec2_id, rec4_id], "note": "Review #2 and #4"},
-                    })
-                    self.assertTrue(disc_prev["ok"], f"ui.discuss.preview failed: {disc_prev}")
-                    dp = disc_prev["result"]
-                    self.assertEqual(dp["selection_ids"], [rec2_id, rec4_id])
-                    self.assertEqual([e["row"] for e in dp["selection"]], [2, 4])
-                    self.assertTrue(all(type(e["row"]) is int for e in dp["selection"]))
-                    self.assertTrue(all(set(e.keys()) == {"id", "kind", "project_id", "revision", "row"} for e in dp["selection"]))
-                    self.assertEqual(dp["row_numbers"], [2, 4])
+                    await call("inbox.decide", source=source, targets=current, action="trash",
+                               read_state="read", add_projects=[proj_a], request_id=str(uuid4()))
+                    queued = await call("inbox.list", **page, filter="queued")
+                    self.assertEqual(queued["queued_count"], 2)
+                    self.assertTrue(all(r["queued"] and proj_a in r["project_ids"] for r in queued["rows"]))
+                    self.assertFalse((await _rpc(ws, {"type": "req", "id": "bad-revision", "op": "inbox.decide",
+                        "args": {"source": source, "targets": [targets(queued)[0], current[1]],
+                                 "action": "none", "read_state": None, "request_id": str(uuid4())}}))["ok"])
+                    prev = await call("inbox.preview", source=source, targets=targets(queued))
+                    self.assertEqual(prev["row_count"], 2)
+                    self.assertEqual({effect["row_key"] for effect in prev["effects"]}, {r["key"] for r in current})
+                    captured.update(inbox_list=await call("inbox.list", **page), inbox_preview=prev,
+                                    sources=saved["sources"], source=next(s for s in sources if s["source"] == source))
+                    await call("inbox.decide", source=source, targets=targets(queued), action="none",
+                               read_state=None, request_id=str(uuid4()))
+                    self.assertEqual((await call("inbox.list", **page, filter="queued"))["rows"], [])
 
-                    # Stage read-only discuss handoff & verify frozen selection_json contract in SQLite
-                    disc_req = await _rpc(ws, {
-                        "type": "req", "id": "in-dr1", "op": "ui.discuss.request",
-                        "args": {
-                            "request_id": f"disc-in-{uuid4()}",
-                            "target_kind": "nexus",
-                            "selection_ids": [rec2_id, rec4_id],
-                            "note": "Review #2 and #4",
-                            "expected_preview_digest": dp["preview_digest"],
-                        },
-                    })
-                    self.assertTrue(disc_req["ok"], f"ui.discuss.request failed: {disc_req}")
-                    self.assertEqual(disc_req["result"]["selection_ids"], [rec2_id, rec4_id])
-                    self.assertEqual([e["row"] for e in disc_req["result"]["selection"]], [2, 4])
-                    captured["discuss_preview"] = dp
-
-                    # Verify DB selection_json matches frozen memory-worker contract
+                    # Only changed Vault evidence invalidates the discussed message, not a local mail choice.
                     sdb = Store(self.root)
                     try:
-                        db_row = sdb.db.execute(
-                            "SELECT selection_json FROM ui_discuss_handoffs WHERE handoff_id = ?",
-                            (disc_req["result"]["handoff_id"],),
-                        ).fetchone()
-                        stored_sel = json.loads(db_row["selection_json"])
-                        self.assertEqual(stored_sel, dp["selection"])
-                        self.assertEqual([e["row"] for e in stored_sel], [2, 4])
-                        # Internal receipt still works against structured selection_json
-                        rcpt = ui.handle(sdb, "ui.discuss.receipt", {
-                            "handoff_id": disc_req["result"]["handoff_id"],
-                            "source": "omp",
-                            "loaded_ids": [rec2_id, rec4_id],
-                            "row_numbers": [2, 4],
-                            "status": "loaded",
-                        })
-                        self.assertEqual(rcpt["status"], "loaded")
+                        stored = sdb.db.execute("SELECT selection_json FROM ui_discuss_handoffs WHERE handoff_id=?",
+                                                (handoff["handoff_id"],)).fetchone()
+                        self.assertEqual(json.loads(stored["selection_json"]), dp["selection"])
+                        receipt = ui.handle(sdb, "ui.discuss.receipt", {"handoff_id": handoff["handoff_id"],
+                            "source": "omp", "loaded_ids": ids, "row_numbers": dp["row_numbers"], "status": "loaded"})
+                        self.assertEqual(receipt["status"], "loaded")
+                        msg = item["messages"][0]
+                        vault_mod.handle(sdb, "vault.write", {"source": source, "expected_revision": 1,
+                            "cursor": {"history_id": "101"}, "items": [{"id": msg["id"], "deleted": False,
+                            "received_at": msg["received_at"], "labels": ["INBOX"], "subject": "Updated",
+                            "sender": "edited@example.org", "body": "Changed in Vault"}]})
                     finally:
                         sdb.close()
-
-                    # 2. Bulk decisions by stable numbers: mark-read + trash + associate project
-                    dec1 = await _rpc(ws, {
-                        "type": "req", "id": "in2", "op": "inbox.decide",
-                        "args": {
-                            "review_id": review["review_id"],
-                            "numbers": ["1", "2"],
-                            "read_state": "read",
-                            "action": "trash",
-                            "add_projects": [proj_a],
-                            "request_id": f"dec-{uuid4()}",
-                        },
-                    })
-                    self.assertTrue(dec1["ok"], f"inbox.decide failed: {dec1}")
-
-                    # Stale preview MUST be rejected after row #2 revision changed via inbox.decide!
-                    stale_disc = await _rpc(ws, {
-                        "type": "req", "id": "in-stale", "op": "ui.discuss.request",
-                        "args": {
-                            "request_id": f"disc-stale-{uuid4()}",
-                            "target_kind": "nexus",
-                            "selection_ids": [rec2_id, rec4_id],
-                            "note": "Review #2 and #4",
-                            "expected_preview_digest": dp["preview_digest"],
-                        },
-                    })
-                    self.assertFalse(stale_disc["ok"], "Stale preview digest must be rejected after inbox_row revision changed")
-
-                    # Reload frozen review page 1: row numbers remain stable "1", "2" with project associated
-                    reloaded = await _rpc(ws, {"type": "req", "id": "in3", "op": "inbox.open", "args": {"review_id": review["review_id"], "page": 1, "page_size": 2}})
-                    self.assertTrue(reloaded["ok"])
-                    rrows = reloaded["result"]["rows"]
-                    self.assertEqual([str(r["number"]) for r in rrows], ["1", "2"])
-                    self.assertIn(proj_a, rrows[0]["project_ids"])
-
-                    # 3. Preview planned effects (owner control required externally; no approval or execution!)
-                    prev = await _rpc(ws, {
-                        "type": "req", "id": "in4", "op": "inbox.preview",
-                        "args": {"review_id": review["review_id"], "numbers": ["1", "2"]},
-                    })
-                    self.assertTrue(prev["ok"], f"inbox.preview failed: {prev}")
-                    self.assertGreaterEqual(prev["result"]["effect_count"], 2)
-                    self.assertEqual(len(prev["result"]["preview_digest"]), 64)
-                    captured["inbox_review"] = reloaded["result"]
-                    captured["inbox_preview"] = prev["result"]
+                    stale = await _rpc(ws, {"type": "req", "id": "stale", "op": "ui.discuss.request",
+                        "args": {**selection, "request_id": str(uuid4()), "expected_preview_digest": dp["preview_digest"]}})
+                    self.assertFalse(stale["ok"])
 
                     # 4. Calendar overlays & hide_mirrors toggle via real calendar.list & calendar.source.list
                     srcs = await _rpc(ws, {"type": "req", "id": "cal0", "op": "calendar.source.list", "args": {}})
@@ -815,6 +800,7 @@ assert.equal(render(), "Running build: unverified");
                     self.assertIs(flist2["result"]["items"][0]["data"]["active"], False)
 
                     captured["snapshot"] = (await _rpc(ws, {"type": "req", "id": "sn9", "op": "view.snapshot", "args": {}}))["result"]
+                    self.assertFalse(captured["snapshot"].get("inbox"))
 
             asyncio.run(_daily_flow())
 
@@ -831,9 +817,8 @@ assert.equal(render(), "Running build: unverified");
         env = {**os.environ, "HERDR_APP_HOME": str(iso_home)}
 
         # Verify unmodified mods pass cleanly
-        for mod_name in ("maven-nexus", "maven-companion"):
-            r = subprocess.run([herdr_bin, "check", str(iso_home / "mods" / mod_name)], env=env, capture_output=True, text=True, timeout=15)
-            self.assertEqual(r.returncode, 0, f"{mod_name} check failed: {r.stdout}\n{r.stderr}")
+        r = subprocess.run([herdr_bin, "check", str(iso_home / "mods/maven-nexus")], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, f"Nexus check failed: {r.stdout}\n{r.stderr}")
 
         # Verify materialized spec with real captured daily-work state (zero raw JSON / [object Object])
         nx_dir = iso_home / "mods" / "maven-nexus"
@@ -844,7 +829,7 @@ import {{ View }} from "gpui-kit";
 import {{ v_flex }} from "gpui-base";
 import {{ theme }} from "herdr";
 import MavenNexus from "./orig_main.js";
-import {{ densityMetrics, renderTodayView, renderInboxView, renderCalendarView, renderProjectsView, renderHealthView, renderDiscussBanner }} from "./views.js";
+import {{ densityMetrics, renderTodayView, renderInboxView, renderCalendarView, renderProjectsView, renderHealthView, renderDiscussBanner, renderDetail }} from "./views.js";
 
 const DATA = {json.dumps(captured)};
 
@@ -853,23 +838,33 @@ export default class DailySpecCheck extends View {{
     this.nx = new MavenNexus();
     this.nx.init(p, cx);
     this.nx.snapshot = DATA.snapshot;
-    this.nx.inboxReview = DATA.inbox_review;
-    this.nx.inboxEffectPreview = DATA.inbox_preview;
+    this.nx.client.isConnected = () => true;
+    this.nx.inboxPageSize = 2;
+    Object.assign(this.nx.inbox, DATA.inbox_list, {{ meta: DATA.source, sources: DATA.sources,
+      queuedCount: DATA.inbox_list.queued_count, preview: DATA.inbox_preview,
+      checked: new Map(DATA.inbox_list.rows.map(row => [row.key, row.row_revision])) }});
+    this.nx.detailFolderInput = this.nx.inboxFolderInput;
+    this.nx.sourceSettings(cx);
     this.nx.discussPreview = DATA.discuss_preview;
-    this.nx.selectedInboxNumbers = new Set(["1", "2"]);
     this.nx.calendarSources = DATA.cal_sources;
     this.nx.calendarRows = DATA.cal_rows;
     this.nx.calHideMirrors = false;
     this.nx.focusItems = DATA.focus_items;
-    this.nx.editingTaskId = DATA.snapshot.tasks[0]?.id ?? null;
+    this.nx.toggleEditTask(DATA.snapshot.tasks[0], cx);
   }}
   render() {{
     const t = theme();
     const m = densityMetrics("comfortable");
     return v_flex().size_full()
       .child(renderDiscussBanner(this.nx, t, m))
-      .child(renderTodayView(this.nx, t, m))
       .child(renderInboxView(this.nx, t, m))
+      .child(renderInboxView(Object.assign(Object.create(this.nx), {{ inbox: {{ ...this.nx.inbox, settings:null, choosing:true }} }}), t, m))
+      .child(renderDetail(this.nx, t, m, {{ kind: "task", record: DATA.snapshot.tasks[0], extra: {{}} }}))
+      .child(renderDetail(this.nx, t, m, {{ kind: "inbox", record: DATA.inbox_list.rows[0],
+        extra: {{ inbox: this.nx.inbox }},
+        messages: [{{ subject: "Full letter", body: "Full body beyond the excerpt" }}] }}))
+      .child(renderTodayView(this.nx, t, m))
+      .child(renderInboxView(Object.assign(Object.create(this.nx), {{ inbox: {{ ...this.nx.inbox, settings:null }} }}), t, m))
       .child(renderCalendarView(this.nx, t, m))
       .child(renderProjectsView(this.nx, t, m))
       .child(renderHealthView(this.nx, t, m));
@@ -883,18 +878,33 @@ export default class DailySpecCheck extends View {{
         spec = spec_res.stdout
         for needle in (
             "PINNED FOCUS",
+            "This conversation only",
+            "Full body beyond the excerpt",
             "Unpin",
-            "FROZEN SET",
+            "Change source",
+            "work@example.org",
+            "Last success:",
+            "Assigned:",
+            "Settings & troubleshoot",
+            "Save source",
+            "1Password settings",
+            "Recheck",
+            "other@example.org",
+            "Offline account",
+            "Sync Source",
             "Page 1 of 3",
             "← Previous",
             "Next →",
             "Discuss in Nexus",
-            "rows [#2, #4]",
-            "Mark Read",
-            "Trash",
+            "2 checked on this page",
+            "Queue Read",
+            "Queue Trash",
             "Associate Project",
-            "OWNER CONTROL REQUIRED · PREVIEW ONLY",
-            "Not approved, not executed, and not verified",
+            "Clear queued",
+            "Queued (2)",
+            "Show queued changes",
+            "Only the owner can apply mailbox changes outside Inbox.",
+            "not applied to the mailbox",
             "Mirrors: Shown",
             "Work Calendar",
             "MIRROR",
@@ -1065,7 +1075,6 @@ export default class DailySpecCheck extends View {{
 
             base = ui._templates_dir() / "mods"
             nx_proto = (base / "maven-nexus" / "protocol.js").read_text(encoding="utf-8")
-            cp_proto = (base / "maven-companion" / "protocol.js").read_text(encoding="utf-8")
             (harness_dir / "shim_herdr.mjs").write_text(
                 """
 import { execFile } from "node:child_process";
@@ -1126,13 +1135,12 @@ export const WebSocket = {
 """,
                 encoding="utf-8",
             )
-            for fname, src in (("nx_protocol.mjs", nx_proto), ("cp_protocol.mjs", cp_proto)):
-                patched = (
-                    src.replace('from "herdr"', 'from "./shim_herdr.mjs"')
-                    .replace('from "websocket"', 'from "./shim_ws.mjs"')
-                    .replace('from "crypto"', 'from "node:crypto"')
-                )
-                (harness_dir / fname).write_text(patched, encoding="utf-8")
+            patched = (
+                nx_proto.replace('from "herdr"', 'from "./shim_herdr.mjs"')
+                .replace('from "websocket"', 'from "./shim_ws.mjs"')
+                .replace('from "crypto"', 'from "node:crypto"')
+            )
+            (harness_dir / "nx_protocol.mjs").write_text(patched, encoding="utf-8")
 
             imp_leaked = {"leaked": False}
             imp_ready = threading.Event()
@@ -1170,7 +1178,6 @@ export const WebSocket = {
                     f"""
 import assert from "node:assert/strict";
 import {{ MavenClient }} from "./nx_protocol.mjs";
-import {{ CompanionClient }} from "./cp_protocol.mjs";
 import {{ exec }} from "./shim_herdr.mjs";
 
 const root = {json.dumps(str(self.root))};
@@ -1186,7 +1193,7 @@ assert.equal(snap.owner_proof, false);
 assert.equal(snap.projects.length, 2);
 await nx.close();
 
-const comp = new CompanionClient({{ runtimeRoot: root, helperBin, projectId: projA }});
+const comp = new MavenClient({{ runtimeRoot: root, helperBin, projectId: projA }});
 await comp.connect();
 assert.equal(comp.isConnected(), true);
 const tasksA = await comp.request("task.list", {{ project_id: projA }});
@@ -1195,7 +1202,7 @@ let rejectedCross = false;
 try {{
   await comp.request("task.list", {{ project_id: projB }});
 }} catch (err) {{
-  rejectedCross = String(err.message).toLowerCase().includes("companion");
+  rejectedCross = String(err.message).toLowerCase().includes("project scope");
 }}
 assert.equal(rejectedCross, true);
 await comp.close();
@@ -1221,8 +1228,7 @@ console.log("JS_HANDSHAKE_OK");
                 imp_thread.join(timeout=5.0)
 
 
-            # 4. Headless JS UI-method exercise of maven-nexus/main.js (Next/Previous pagination,
-            #    review_id|row.key cross-page multi-select, Nexus-only Discuss preview/request, focus pin/unpin)
+            # 4. Current conversation actions over the actual disposable UI socket.
             try:
                 import maven_nexus as _nh  # type: ignore[import-not-found]
                 from maven_nexus import vault as _vm
@@ -1243,6 +1249,20 @@ console.log("JS_HANDSHAKE_OK");
                 finally:
                     s_js.close()
                 with _LiveServiceHarness(js_ui_root, extensions=_nh.adapters()):
+                    # Exercise the real foreground process and socket check, stopping before 1Password.
+                    probe = harness_dir / "python"
+                    probe.write_text(f"""#!{sys.executable}
+from pathlib import Path
+import sys
+from tools.maven import secret_consumers
+from maven_nexus import vault
+root, instance, source, revision = sys.argv[-4:]
+with secret_consumers._installation(Path(root), instance=instance) as store:
+    row = store.get(vault.VAULT_PROJECT, 'vault_source', source)
+    assert row['revision'] == revision
+    print('cancelled')
+""", encoding="utf-8")
+                    probe.chmod(0o700)
                     nx_main_src = (base / "maven-nexus" / "main.js").read_text(encoding="utf-8")
                     nx_views_src = (base / "maven-nexus" / "views.js").read_text(encoding="utf-8")
                     (harness_dir / "shim_kit.mjs").write_text(
@@ -1252,9 +1272,9 @@ console.log("JS_HANDSHAKE_OK");
                         """
 export function h_flex() { return {}; }
 export function v_flex() { return {}; }
-export const ScrollHandle = { new: () => ({}) };
+export const ScrollHandle = { new: () => ({scroll_to_item() {}}) }, Scrollbar = {};
 export const Input = { new: () => ({}) };
-export const InputState = { new: (o = {}) => ({ _v: o.value || "", value() { return this._v; }, on() {}, release() {} }) };
+export const InputState = { new: (o = {}) => ({ _v: o.value || "", value() { return this._v; }, set_value(v) { this._v = v; }, on() {}, release() {} }) };
 """,
                         encoding="utf-8",
                     )
@@ -1263,7 +1283,9 @@ export const InputState = { new: (o = {}) => ({ _v: o.value || "", value() { ret
 export { exec, home } from "./shim_herdr.mjs";
 export function checking() { return true; }
 export function agents() { return []; }
-export function spaces() { return []; }
+export function spaces() { return globalThis.testSpaces || []; }
+export function focused() { return globalThis.testFocused || null; }
+export function machines() { return globalThis.testMachines || []; }
 export function layout() { return {}; }
 export function layoutOptions() { return {}; }
 export function props() { return {}; }
@@ -1289,20 +1311,12 @@ export function nextCommand() { return new Promise(() => {}); }
                         .replace('from "./views.js"', 'from "./views.mjs"'),
                         encoding="utf-8",
                     )
-                    (harness_dir / "companion.mjs").write_text(
-                        (base / "maven-companion" / "main.js").read_text(encoding="utf-8")
-                        .replace('from "gpui-kit"', 'from "./shim_kit.mjs"')
-                        .replace('from "gpui-base"', 'from "./shim_base.mjs"')
-                        .replace('from "herdr"', 'from "./shim_herdr_ui.mjs"')
-                        .replace('from "./protocol.js"', 'from "./cp_protocol.mjs"'),
-                        encoding="utf-8",
-                    )
+                    _detail_modules(harness_dir)
                     ui_js_path = harness_dir / "run_ui_methods.mjs"
                     ui_js_path.write_text(
                         f"""
 import assert from "node:assert/strict";
 import MavenNexus from "./main.mjs";
-import Companion from "./companion.mjs";
 import {{ setShared }} from "./shim_herdr_ui.mjs";
 
 const root = {json.dumps(str(js_ui_root))};
@@ -1326,38 +1340,226 @@ view.client.helperBin = helperBin;
 await view.client.connect(["tasks", "inbox"]);
 assert.equal(view.client.isConnected(), true);
 
-// 1. Open frozen inbox page 1 (pageSize=2), select row #2, navigate Next -> page 2, select row #4
+const operations = [];
+const request = view.client.request.bind(view.client);
+view.client.request = (op, args) => {{ operations.push([op, args]); return request(op, args); }};
+setShared("maven.nexus.activity", "inbox");
 view.inboxPageSize = 2;
-view.openFrozenInbox(cx);
+await view.loadInbox();
+assert.deepEqual(operations.map(([op]) => op), ["collect.sources","inbox.list"]);
+view.sourceSettings(cx);
+view.sourceLabelInput.set_value("Updated label");
+view.saveSource(cx);
 await drain();
-assert.equal(view.inboxReview.pagination.page, 1);
-assert.equal(view.inboxReview.pagination.total_pages, 2);
-const r2 = view.inboxReview.rows[1];
-const r2Id = `${{view.inboxReview.review_id}}|${{r2.key}}`;
-view.toggleInboxRow(r2Id, String(r2.number), cx);
-
-view.goInboxPage(2, cx);
+assert.equal(view.inbox.meta.label, "Updated label");
+assert.equal(operations[2][0], "collect.configure");
+assert.ok(!("enabled" in operations[2][1]));
+assert.equal(view.inbox.source, "gmail:js@example.org");
+assert.equal(view.inbox.pagination.total_pages, 2);
+view.inbox.meta.can_connect = true;
+view.sourceSettings(cx);
+view.sourceLabelInput.set_value("Unsent label");
+view.connectGmail(cx);
+view.connectGmail(cx);
 await drain();
-assert.equal(view.inboxReview.pagination.page, 2);
-const r4 = view.inboxReview.rows[1];
-const r4Id = `${{view.inboxReview.review_id}}|${{r4.key}}`;
-view.toggleInboxRow(r4Id, String(r4.number), cx);
-
-// Go Previous -> page 1; multi-select preserved across pages
-view.goInboxPage(1, cx);
+assert.match(view.inbox.notice, /Connection cancelled/);
+assert.equal(operations.filter(([op]) => op === "system.status").length, 1);
+assert.ok(!operations.some(([op]) => op === "collect.sync"));
+assert.equal(view.sourceLabelInput.value(), "Unsent label");
+assert.ok(view.inbox.settings);
+view.sourceSettings(cx);
+view.inbox.notice = "";
+view.toggleInboxRow(null, cx);
+assert.equal(view.inbox.checked.size, 2);
+view.queryInbox(cx, 2);
 await drain();
-assert.equal(view.inboxReview.pagination.page, 1);
-assert.deepEqual([...view.selectedInboxRecordIds], [r2Id, r4Id]);
-
-// 2. Global Inbox Discuss preview -> confirm read-only handoff (actual stored row numbers 2 and 4!)
-view.previewInboxDiscuss(cx);
+assert.equal(view.inbox.checked.size, 0);
+const [open, checked] = view.inbox.rows;
+view.toggleInboxRow(checked, cx);
+operations.length = 0;
+view.openDetail("inbox", open, cx);
 await drain();
-assert.equal(view.discussPreview.target_kind, "nexus");
-assert.deepEqual(view.discussPreview.row_numbers, [2, 4]);
+assert.deepEqual(operations, [["inbox.get", {{source:open.source, key:open.key, row_revision:open.row_revision}}]]);
+assert.equal(view.detail.messages[0].id, open.refs[0].id);
+const openRow = view.detail;
+const folderDraft = view.detailFolderInput;
+folderDraft._v = "Unsent folder choice";
+view.snapshot = {{projects: [{{id: projA}}]}};
+globalThis.testSpaces = [{{id:"space", machine:null}}];
+globalThis.testFocused = {{terminal:"one", space:"space", pane:"p", tab:"1", cwd:"/other"}};
+const track = view.client.request;
+view.client.request = (op, args) => op === "ui.workspace.resolve"
+  ? Promise.resolve({{status:"matched", project_id:projA}}) : track(op,args);
+view._follow(cx);
+await drain();
+assert.equal(view.selectedProjectId, projA);
+assert.equal(view.detail, openRow);
+assert.equal(view.detailFolderInput.value(), "Unsent folder choice");
+globalThis.testFocused = null;
+view.client.request = track;
+view.discussItem(view.detail, cx);
+await drain();
+assert.deepEqual(view.discussPreview?.selection_ids, open.discussion_ids, view.statusNotice);
+operations.length = 0;
+view.inboxAction({{read_state:"read"}}, cx, openRow);
+await drain();
+assert.equal(view.detail, null, view.statusNotice);
+assert.deepEqual(operations[0][1].targets, [{{key:open.key, row_revision:open.row_revision}}]);
+assert.deepEqual([...view.inbox.checked.keys()], [checked.key]);
+assert.equal(view.inbox.rows[0].queued, true);
+view.openDetail("inbox", view.inbox.rows[0], cx);
+await drain();
+view.inboxAction(null, cx, view.detail);
+await drain();
+assert.deepEqual(view.detail.preview.effects.map(e => e.row_key), [open.key]);
+view.closeDetail(cx);
+const calls = operations.length;
+view.inboxAction({{read_state:"unread"}}, cx, openRow);
+await drain();
+assert.equal(operations.length, calls);
+view.discussInbox(cx);
+await drain();
+assert.deepEqual(view.discussPreview.selection_ids, checked.discussion_ids);
 view.confirmDiscuss(cx);
 await drain();
 assert.equal(view.discussHandoff.status, "requested");
-assert.deepEqual(view.discussHandoff.selection.map(s => s.row), [2, 4]);
+assert.deepEqual(view.discussHandoff.selection_ids, checked.discussion_ids);
+assert.ok(!("row_numbers" in operations.at(-1)[1]));
+view.inboxQueryInput.set_value("JS Msg 4");
+view.queryInbox(cx);
+await drain();
+assert.equal(view.inbox.checked.size, 0);
+assert.equal(view.discussPreview, null);
+assert.deepEqual(view.inbox.rows.map(r => r.title), ["JS Msg 4"]);
+view.inboxQueryInput.set_value("");
+view.queryInbox(cx, 1, "queued");
+await drain();
+assert.deepEqual(view.inbox.rows.map(r => r.key), [open.key]);
+view.toggleInboxRow(null, cx);
+view.inboxAction({{action:"none", read_state:null}}, cx);
+await drain();
+assert.equal(view.inbox.rows.length, 0);
+assert.equal(view.inbox.queuedCount, 0);
+assert.ok(!operations.some(([op]) => op === "collect.sync"));
+
+const primary = {{...view.inbox.meta, local:true, enabled:true, supported:true, hold:null}};
+const secondary = {{...primary, source:"slack:other", account:"other", provider:"slack", enabled:false}};
+const catalog = [primary, secondary];
+const stored = {{...open, key:"current"}};
+const pageOf = row => ({{source:row.source, rows:[row], pagination:{{page:1,total_pages:1}}, queued_count:0}});
+let resolveFirst;
+let syncs = 0, progress = 0;
+view.client.request = async (op, args) => {{
+  if (op === "collect.sources") return {{sources:[...catalog]}};
+  if (op === "collect.sync") {{
+    assert.equal(args.source, primary.source);
+    syncs++;
+    return {{source:primary.source, status:"running"}};
+  }}
+  if (op === "collect.progress") {{
+    progress++;
+    return {{source:args.source, status:"partial", reason:"One gap"}};
+  }}
+  if (op === "inbox.list") return pageOf({{...stored, source:args.source}});
+  throw Error("Unexpected operation " + op);
+}};
+await view.loadInbox();
+view.syncSource(cx);
+view.syncSource(cx);
+await drain();
+assert.ok(view.inbox.pollAt);
+assert.equal(syncs, 1);
+view.inbox.notice = "Project linked locally.";
+view.syncSource(cx, true);
+assert.equal(view.inbox.busy, false);
+await drain();
+assert.equal(progress, 1);
+assert.match(view.inbox.syncNotice, /partial.*One gap/i);
+assert.equal(view.inbox.notice, "Project linked locally.");
+assert.equal(view.inbox.rows[0].key, "current");
+const normal = view.client.request;
+view.client.request = async (op,args) => op === "collect.sync"
+  ? {{ source:args.source, status:"already_running" }} : normal(op,args);
+view.syncSource(cx);
+await drain();
+assert.match(view.inbox.syncNotice, /External sync/);
+assert.equal(view.inbox.pollAt, undefined);
+view.syncSource(cx, true);
+await drain();
+assert.equal(progress, 1);
+view.client.request = async (op,args) => op === "collect.sync"
+  ? {{ source:args.source, status:"complete", changes:{{new:3,changed:1,deleted:0,gaps:0}} }} : normal(op,args);
+view.syncSource(cx);
+await drain();
+assert.match(view.inbox.syncNotice, /3 new · 1 changed/);
+
+view.sourceSettings(cx);
+const changed = {{...primary, revision:"updated", label:"Other editor"}};
+let config;
+view.client.request = async (op,args) => {{
+  if (op === "collect.sources") return {{sources:[changed,secondary]}};
+  if (op === "collect.configure") {{
+    config = args;
+    return {{sources:[{{...changed,label:args.label}},secondary]}};
+  }}
+  return normal(op,args);
+}};
+view.refreshSnapshot(cx);
+await drain();
+assert.equal(view.sourceLabelInput.value(), "Other editor");
+view.sourceLabelInput.set_value("Changed locally");
+view.saveSource(cx);
+await drain();
+assert.equal(config.expected, "updated");
+assert.equal(config.label, "Changed locally");
+view.sourceSettings(cx);
+view.sourceLabelInput.set_value("Draft");
+view.client.request = normal;
+view.refreshSnapshot(cx);
+await drain();
+assert.equal(view.sourceLabelInput.value(), "Draft");
+assert.equal(view.inbox.settings.original.revision, "updated");
+view.saveSource(cx);
+await drain();
+assert.match(view.inbox.notice, /Cancel and reopen/);
+view.sourceSettings(cx);
+view.client.request = async (op,args) => {{ if (op === "inbox.list") throw Error("not safe to render"); return normal(op,args); }};
+await view.loadInbox();
+assert.equal(view.inbox.rows[0].key, "current");
+assert.ok(view.inbox.error && !view.inbox.error.includes("not safe"));
+view.client.request = (op,args) => op === "inbox.list" ? new Promise(resolve => {{resolveFirst = resolve;}}) : normal(op,args);
+const delayed = view.loadInbox({{sources:catalog}});
+view.client.request = normal;
+view.chooseSource(secondary, cx);
+await drain();
+view.syncSource(cx);
+await drain();
+assert.equal(syncs, 1);
+assert.equal(view.inbox.rows[0].source, secondary.source);
+const freshPrimary = {{...primary, label:"Latest account label"}};
+catalog[0] = freshPrimary;
+view.chooseSource(primary, cx);
+await drain();
+resolveFirst(pageOf({{...stored, key:"stale"}}));
+await delayed;
+assert.equal(view.inbox.rows[0].key, "current");
+assert.equal(view.inbox.source, primary.source);
+assert.equal(view.inbox.meta.label, "Latest account label");
+view.inbox.meta.local = false;
+view.syncSource(cx);
+await drain();
+assert.equal(syncs, 1);
+view.inbox.meta.local = true;
+view.inbox.meta.hold = "Missing grant";
+view.syncSource(cx);
+await drain();
+assert.equal(syncs, 1);
+view.inbox.rows[0].discussion_ids = Array.from({{length:51}}, (_,i)=>"inbox:"+i);
+view.toggleInboxRow(null, cx);
+view.discussInbox(cx);
+assert.match(view.inbox.notice, /50/);
+view.client.request = request;
+setShared("maven.nexus.activity", "today");
 
 // 3. Focus pin + unpin via focus.save active:false (no deletion)
 view.pinFocusTask({{ project_id: projA, id: taskA, data: {{ title: "JS Task" }} }}, cx);
@@ -1368,34 +1570,23 @@ await drain();
 assert.equal(view.focusItems.length, 1);
 assert.equal(view.focusItems[0].data.active, false);
 
-// The project pane must recover independently after an interrupted socket.
-const companion = new Companion();
-companion.init({{}}, cx);
-setShared("maven.companion.selected_project", projA);
-companion.client.runtimeRoot = root;
-companion.client.helperBin = helperBin;
-companion._tick(cx);
-await drain();
-assert.equal(companion.tasks[0].data.title, "JS Task");
-const prior = companion.client.sessionId;
+// Recover the one workspace after an interrupted socket.
+await view._loadInitial(cx);
+const task = view.snapshot.tasks[0];
+const prior = view.client.sessionId;
 globalThis.visible = false;
-companion._tick(cx);
 view._tick(cx);
-await companion.client.rebind(projA);
-const task = companion.tasks[0];
 await view.client.request("task.save", {{
   project_id: projA, id: taskA, expected: task.revision, request_id: "resume-task",
   data: {{ ...task.data, title: "Updated while hidden" }}
 }});
 setShared("maven.nexus.activity", "projects");
+await view.client.forceReconnect(["tasks"]);
 globalThis.visible = true;
 view._tick(cx);
-companion._tick(cx);
 await drain();
-assert.notEqual(companion.client.sessionId, prior);
-assert.equal(companion.tasks[0].data.title, "Updated while hidden");
+assert.notEqual(view.client.sessionId, prior);
 assert.equal(view.snapshot.tasks[0].data.title, "Updated while hidden");
-await companion.close();
 await view.close();
 console.log("JS_UI_METHODS_OK");
 """,
@@ -1409,7 +1600,7 @@ console.log("JS_UI_METHODS_OK");
 
     # ------------------------------------------------------------------
     # 6. Machines/Transport Health, Inventory, Activity/Undo, Settings,
-    #    Companion Scope Guards & Disposable GPUI Spec Render
+    #    Project Scope Guards & Disposable GPUI Spec Render
     # ------------------------------------------------------------------
 
     def test_machines_transport_inventory_activity_undo_settings_and_gpui_render(self) -> None:
@@ -1443,6 +1634,13 @@ console.log("JS_UI_METHODS_OK");
             s_inv = Store(self.root)
             try:
                 from tools.maven import inventory as inv_mod
+                for key, device, detached in (("local", s_inv.device_id, False), ("other", str(uuid4()), False),
+                                              ("former", s_inv.device_id, True)):
+                    s_inv.put(proj_b, "workspace", key, dict(project_id=proj_b, device_id=device,
+                              path="/sample/" + key, detached=detached), expected=None, request_id="workspace-" + key)
+                for n in range(37):
+                    s_inv.put(proj_b, "knowledge", str(n), dict(title=f"Reference {n}", body="Runbook for Beta",
+                              status="accepted"), expected=None, request_id=f"note-{n}")
                 asset_dir = self.root / "dummy-assets"
                 asset_dir.mkdir(mode=0o700)
                 sample_doc = asset_dir / "architecture.md"
@@ -1469,7 +1667,7 @@ console.log("JS_UI_METHODS_OK");
 
             async def _ops_flow() -> None:
                 tkt_nx = service.request(self.root, "ui.ticket", {})
-                tkt_comp = service.request(self.root, "ui.ticket", {"scope": "ui.companion", "project_id": proj_a})
+                tkt_comp = service.request(self.root, "ui.ticket", {"scope": "ui.project", "project_id": proj_a})
 
                 async with ws_connect(tkt_nx["url"]) as ws_nx, ws_connect(tkt_comp["url"]) as ws_comp:
                     await _auth_client(ws_nx, tkt_nx)
@@ -1514,6 +1712,14 @@ console.log("JS_UI_METHODS_OK");
                     ig = await _rpc(ws_nx, {"type": "req", "id": "i1", "op": "inventory.global.view", "args": {}})
                     self.assertTrue(ig["ok"])
                     self.assertEqual(ig["result"]["unique_asset_count"], 1)
+                    self.assertEqual(ig["result"]["inventoried_project_count"], 1)
+                    self.assertEqual(ig["result"]["project_count"], 2)
+                    empty = await _rpc(ws_nx, {"type": "req", "id": "empty", "op": "inventory.project.view",
+                                               "args": {"project_id": proj_b}})
+                    self.assertFalse(empty["result"]["folderless"])
+                    self.assertEqual(empty["result"]["coverage"]["status"], "not_inventoried")
+                    self.assertEqual(empty["result"]["assets"], [])
+                    self.assertEqual(empty["result"]["locations"], [])
 
                     ip = await _rpc(ws_nx, {"type": "req", "id": "i2", "op": "inventory.project.view", "args": {"project_id": proj_a}})
                     self.assertTrue(ip["ok"])
@@ -1574,13 +1780,16 @@ console.log("JS_UI_METHODS_OK");
                                                "args": dict(restricted, expected=initial["result"], request_id=str(uuid4()))})
                     self.assertEqual(saved["result"], restricted)
 
-                    # 5. Companion Scope Guards on New Ops
+                    # 5. Project scope guards
                     c_know_ok = await _rpc(ws_comp, {"type": "req", "id": "c1", "op": "knowledge.list", "args": {"project_id": proj_a}})
                     self.assertTrue(c_know_ok["ok"])
                     c_inv_ok = await _rpc(ws_comp, {"type": "req", "id": "c2", "op": "inventory.project.view", "args": {"project_id": proj_a}})
                     self.assertTrue(c_inv_ok["ok"])
                     for bad_op, bad_args in (
                         ("knowledge.list", {"project_id": proj_b}),
+                        ("ui.workspace.resolve", {"terminal": "t1", "cwd": "/sample/local", "machine": None}),
+                        ("ui.discuss.preview", {"project_id": proj_a, "target_kind": "nexus", "selection_ids": [task_a]}),
+                        ("changes.read", {"sequence": 0}),
                         ("inventory.project.view", {"project_id": proj_b}),
                         ("inventory.global.view", {}),
                         ("machine.list", {}),
@@ -1590,7 +1799,7 @@ console.log("JS_UI_METHODS_OK");
                         ("secret.access.set", {"mode": "full", "vaults": [], "request_id": str(uuid4())}),
                     ):
                         bad_res = await _rpc(ws_comp, {"type": "req", "id": f"cb-{bad_op}", "op": bad_op, "args": bad_args})
-                        self.assertFalse(bad_res["ok"], f"Companion must not execute {bad_op} with {bad_args}")
+                        self.assertFalse(bad_res["ok"], f"Project ticket must not execute {bad_op} with {bad_args}")
                         self.assertEqual(bad_res["error"]["code"], "scope_violation")
 
                     snap = await _rpc(ws_nx, {"type": "req", "id": "sn", "op": "view.snapshot", "args": {}})
@@ -1604,6 +1813,7 @@ console.log("JS_UI_METHODS_OK");
                         "knowledge_list": kl["result"]["items"],
                         "inventory_global": ig["result"],
                         "inventory_project": ip["result"],
+                        "empty_inventory": empty["result"],
                         "inventory_health": ih["result"],
                         "changes": ch["result"]["items"],
                         "task_history": th["result"]["items"],
@@ -1620,7 +1830,7 @@ console.log("JS_UI_METHODS_OK");
 
             asyncio.run(_ops_flow())
 
-        # Render ALL new views + MavenCompanion through isolated HERDR_APP_HOME herdr-app check --print-spec
+        # Render the workspace through isolated HERDR_APP_HOME herdr-app check --print-spec
         herdr_bin = shutil.which("herdr-app")
         if herdr_bin is None:
             self.skipTest("herdr-app binary not installed")
@@ -1642,7 +1852,9 @@ import {{ theme }} from "herdr";
 import MavenNexus from "./orig_main.js";
 import {{
   densityMetrics,
+  renderProjectPicker,
   renderKnowledgeView,
+  renderInventoryView,
   renderMachinesView,
   renderActivityView,
   renderSettingsView,
@@ -1662,9 +1874,7 @@ export default class OpsSpecCheck extends View {{
     this.nx.machineDiagnose = DATA.machine_diagnose;
     this.nx.machineLocalStatus = DATA.machine_status;
     this.nx.peerStatus = DATA.peer_status;
-    this.nx.knowledgeResults = DATA.knowledge_list;
-    this.nx.inventoryGlobal = DATA.inventory_global;
-    this.nx.inventoryProjectView = DATA.inventory_project;
+    this.nx.projectView = {{ activity: "knowledge", pid: this.nx.selectedProjectId, session: this.nx.client.sessionId, items: DATA.knowledge_list }};
     this.nx.inventoryHealth = DATA.inventory_health;
     this.nx.recentChanges = DATA.changes;
     this.nx.historyTarget = DATA.task_target;
@@ -1681,12 +1891,22 @@ export default class OpsSpecCheck extends View {{
     this.nx.settingsData = DATA.settings_data;
     this.nx.client.isConnected = () => true;
     this.nx._showAccess(DATA.access);
+    this.nx.togglePicker("scope", cx);
   }}
   render() {{
     const t = theme();
     const m = densityMetrics("comfortable");
+    const inventory = inv => {{
+      const model = Object.create(this.nx);
+      model.selectedProjectId = inv.project_id;
+      model.projectView = {{ activity: "inventory", pid: inv.project_id, session: model.client.sessionId,
+                             inventory: inv, global: DATA.inventory_global }};
+      return v_flex().child(renderProjectPicker(model, t, m, "inventory")).child(renderInventoryView(model, t, m));
+    }};
     return v_flex().size_full()
       .child(renderKnowledgeView(this.nx, t, m))
+      .child(inventory(DATA.inventory_project))
+      .child(inventory(DATA.empty_inventory))
       .child(renderMachinesView(this.nx, t, m))
       .child(renderActivityView(this.nx, t, m))
       .child(renderSettingsView(this.nx, t, m, {{ density: "comfortable", nexus_panel: "side", sidebar_button: "rail" }}));
@@ -1700,6 +1920,11 @@ export default class OpsSpecCheck extends View {{
         spec = spec_res.stdout
         for needle in (
             "GLOBAL INVENTORY & PROTECTION",
+            "1 of 2 projects inventoried",
+            "Ops Beta",
+            "All projects",
+            *(f"{w['machine_name']} · {w['path']}" for w in captured["snapshot"]["workspaces"]),
+            "Not inventoried",
             "architecture.md",
             "Runbook Note",
             "ENROLLED MACHINES",
@@ -1723,76 +1948,11 @@ export default class OpsSpecCheck extends View {{
         self.assertNotIn('{"', spec)
         self.assertNotIn('["', spec)
 
-        # Verify MavenCompanion materialized GPUI spec across Tasks, Knowledge, and Inventory sections
-        cp_dir = iso_home / "mods" / "maven-companion"
-        (cp_dir / "main.js").rename(cp_dir / "orig_main.js")
-        (cp_dir / "main.js").write_text(
-            f"""
-import {{ View }} from "gpui-kit";
-import {{ v_flex }} from "gpui-base";
-import MavenCompanion from "./orig_main.js";
+        self.assertNotIn("/sample/former", spec)
+        self.assertNotIn("Inspecting", spec)
+        self.assertNotIn("Folderless", spec)
 
-const DATA = {json.dumps(captured)};
-
-export default class CompanionSpecCheck extends View {{
-  init(p, cx) {{
-    this.c1 = new MavenCompanion();
-    this.c1.init(p, cx);
-    this.c1.explicitPropProjectId = DATA.task_target.project_id;
-    this.c1.client.boundProjectId = DATA.task_target.project_id;
-    this.c1.client.status = "connected";
-    this.c1.projects = DATA.snapshot.projects;
-    this.c1.tasks = DATA.snapshot.tasks;
-    this.c1.knowledge = DATA.knowledge_list;
-    this.c1.inventory = DATA.inventory_project;
-    this.c1._fresh = true;
-    this.c1.section = "tasks";
-
-    this.c2 = new MavenCompanion();
-    this.c2.init(p, cx);
-    this.c2.explicitPropProjectId = DATA.task_target.project_id;
-    this.c2.client.boundProjectId = DATA.task_target.project_id;
-    this.c2.client.status = "connected";
-    this.c2.projects = DATA.snapshot.projects;
-    this.c2.knowledge = DATA.knowledge_list;
-    this.c2._fresh = true;
-    this.c2.section = "knowledge";
-
-    this.c3 = new MavenCompanion();
-    this.c3.init(p, cx);
-    this.c3.explicitPropProjectId = DATA.task_target.project_id;
-    this.c3.client.boundProjectId = DATA.task_target.project_id;
-    this.c3.client.status = "connected";
-    this.c3.projects = DATA.snapshot.projects;
-    this.c3.inventory = DATA.inventory_project;
-    this.c3._fresh = true;
-    this.c3.section = "inventory";
-  }}
-  render() {{
-    return v_flex().size_full()
-      .child(this.c1.render())
-      .child(this.c2.render())
-      .child(this.c3.render());
-  }}
-}}
-""",
-            encoding="utf-8",
-        )
-        cp_spec = subprocess.run([herdr_bin, "check", str(cp_dir), "--print-spec"], env=env, capture_output=True, text=True, timeout=15)
-        self.assertEqual(cp_spec.returncode, 0, f"companion spec check failed:\n{cp_spec.stdout}\n{cp_spec.stderr}")
-        for needle in (
-            "COMPANION · Ops Alpha",
-            "Verify transport health v2",
-            "Runbook Note",
-            "architecture.md",
-            "coverage: complete",
-        ):
-            self.assertIn(needle, cp_spec.stdout)
-        self.assertNotIn("[object Object]", cp_spec.stdout)
-        self.assertNotIn('{"', cp_spec.stdout)
-        self.assertNotIn('["', cp_spec.stdout)
-
-        # Verify headless JS methods for machines, inventory, activity/undo, settings, reconnect, and companion tabs
+        # Verify headless JS methods for machines, inventory, activity/undo, settings and reconnect.
         node_bin = shutil.which("node")
         if node_bin is not None:
             with _LiveServiceHarness(self.root):
@@ -1820,7 +1980,9 @@ export function exec(cmd, args = [], opts = {}) {
 }
 export function checking() { return true; }
 export function agents() { return []; }
-export function spaces() { return []; }
+export function spaces() { return globalThis.testSpaces || []; }
+export function focused() { return globalThis.testFocused || null; }
+export function machines() { return globalThis.testMachines || []; }
 export function layout() { return {}; }
 export function layoutOptions() { return {}; }
 export function props() { return {}; }
@@ -1875,7 +2037,7 @@ export const WebSocket = {
                 (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\n", encoding="utf-8")
                 (js_dir / "shim_base.mjs").write_text(
                     "export function h_flex() { return {}; }\nexport function v_flex() { return {}; }\n"
-                    "export const ScrollHandle = { new: () => ({}) };\nexport const Input = { new: () => ({}) };\n"
+                    "export const ScrollHandle = { new: () => ({scroll_to_item(){}}) }, Scrollbar = {};\nexport const Input = { new: () => ({}) };\n"
                     "export const InputState = { new: (o = {}) => ({ _v: o.value || '', value() { return this._v; }, on() {}, release() {} }) };\n",
                     encoding="utf-8",
                 )
@@ -1889,14 +2051,10 @@ export const WebSocket = {
                         .replace('from "./views.js"', 'from "./views.mjs"')
                     )
                 (js_dir / "nx_protocol.mjs").write_text(_patch((base_mods / "maven-nexus" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
-                (js_dir / "cp_protocol.mjs").write_text(_patch((base_mods / "maven-companion" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
                 (js_dir / "views.mjs").write_text(_patch((base_mods / "maven-nexus" / "views.js").read_text(encoding="utf-8")), encoding="utf-8")
+                _detail_modules(js_dir)
                 (js_dir / "main.mjs").write_text(
                     _patch((base_mods / "maven-nexus" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./nx_protocol.mjs"'),
-                    encoding="utf-8",
-                )
-                (js_dir / "companion.mjs").write_text(
-                    _patch((base_mods / "maven-companion" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./cp_protocol.mjs"'),
                     encoding="utf-8",
                 )
                 runner = js_dir / "run_ops.mjs"
@@ -1904,7 +2062,6 @@ export const WebSocket = {
                     f"""
 import assert from "node:assert/strict";
 import MavenNexus from "./main.mjs";
-import MavenCompanion from "./companion.mjs";
 
 const root = {json.dumps(str(self.root))};
 const helperBin = {json.dumps(str(helper_bin))};
@@ -1935,15 +2092,71 @@ nx.diagnoseMachine(nx.machineList[0].device_id, cx);
 await drain();
 assert.ok(Array.isArray(nx.machineDiagnose.checks));
 
-nx.loadKnowledgeAndInventory(cx);
+const projB = {json.dumps(proj_b)};
+await nx._loadActivityData("inventory");
+assert.equal(nx.projectView.global.unique_asset_count, 1);
+assert.equal(nx.projectView.inventory.assets.length, 1);
+const asset = nx.projectView.inventory.assets[0];
+nx.openDetail("asset", asset, cx);
 await drain();
-assert.equal(nx.inventoryGlobal.unique_asset_count, 1);
-assert.equal(nx.inventoryProjectView.assets.length, 1);
-assert.equal(nx.knowledgeResults.length, 1);
+nx.discussItem(nx.detail, cx, "project");
+await drain();
+assert.equal(nx.discussPreview?.selection[0].id, asset.asset_id, nx.statusNotice);
+assert.equal(nx.discussPreview.selection[0].kind, "inventory.asset");
+nx.openDetail("asset", {{...asset, revision:"earlier-displayed-revision"}}, cx);
+nx.discussItem(nx.detail, cx, "project");
+await drain();
+assert.equal(nx.discussPreview, null);
+assert.match(nx.statusNotice, /Selection changed/);
+nx.closeDetail(cx);
+await nx._loadActivityData("knowledge");
+assert.equal(nx.projectView.items.length, 1);
+nx.setActivity("knowledge", cx);
+nx.selectProject(projB, cx);
+await drain();
+assert.equal(nx.projectView.items.length, 37);
+assert.ok(nx.projectView.items.every(k => k.project_id === projB));
+nx.knowledgeQuery = "Runbook";
+nx.runKnowledgeSearch(cx);
+await drain();
+assert.equal(nx.projectView.items.length, 37);
+nx.toggleNewKnowledge(cx);
+nx.knowledgeDraft.title = "Only for Beta";
+nx.knowledgeDraft.body = "Keep in Beta";
+nx.selectProject(projA, cx);
+nx.saveKnowledgeProposal(cx);
+await drain();
+assert.equal(nx.projectView.items.length, 1);
+assert.equal(nx.notes.get(projB).title, "Only for Beta");
+assert.equal(nx.creatingKnowledge, false);
+const realRequest = nx.client.request.bind(nx.client);
+let finishOld;
+nx.client.request = () => new Promise(resolve => {{ finishOld = resolve; }});
+const delayed = nx._fetchProjectView("knowledge");
+nx.client.request = realRequest;
+nx.selectProject(projB, cx);
+await drain();
+finishOld({{ items: [{{ project_id: projA }}] }});
+await delayed;
+assert.equal(nx.projectView.items.length, 37);
+nx.client.request = async () => {{ throw new Error("unavailable"); }};
+await nx._fetchProjectView("knowledge");
+assert.ok(nx.projectView.error);
+assert.equal(nx.projectView.items, undefined);
+nx.client.request = realRequest;
+nx.selectProject(projA, cx);
+await drain();
 
 nx.loadActivityView(cx);
 await drain();
 assert.ok(nx.recentChanges.length >= 3);
+nx.openDetail("change", {{project_id:projA, kind:"task", id:taskA}}, cx);
+await drain();
+assert.equal(nx.detail.current.id, taskA);
+nx.openDetail("change", {{project_id:projA, kind:"task", id:"missing"}}, cx);
+await drain();
+assert.match(nx.detail.error, /unavailable/);
+nx.closeDetail(cx);
 nx.inspectRecordHistory(projA, "task", taskA, cx);
 await drain();
 assert.equal(nx.recordHistory.length, 2);
@@ -2020,29 +2233,58 @@ await drain();
 assert.equal(nx.client.isConnected(), true);
 assert.notEqual(nx.client.sessionId, prevSess);
 
-// Companion tabs & quick-add task
-const comp = new MavenCompanion();
-comp.init({{}}, cx);
-comp.explicitPropProjectId = projA;
-comp.client.runtimeRoot = root;
-comp.client.helperBin = helperBin;
-await comp.client.rebind(projA);
-await comp.client.connect();
-comp.reload(cx);
+// Same space, misleading folder and title: the focused terminal decides.
+globalThis.testSpaces = [{{id:"s", folder:"/wrong", machine:null}}];
+const focus = (terminal, cwd) => {{
+  globalThis.testFocused = {{terminal, cwd, space:"s", tab:"one", pane:terminal}};
+  nx._follow(cx);
+}};
+const sessionRequest = nx.client.request.bind(nx.client);
+nx.client.request = (op,args) => op === "ui.workspace.resolve"
+  ? Promise.resolve(args.cwd === "/unknown" ? {{status:"ambiguous"}} :
+    {{status:"matched", project_id:args.cwd === "/alpha" ? projA : projB}})
+  : sessionRequest(op,args);
+nx.setActivity("projects", cx);
+focus("t7","/alpha");
 await drain();
-assert.ok(comp.tasks.length >= 1);
-comp.newTaskTitle = "Companion added task";
-comp.quickAddTask(cx);
+assert.equal(nx.selectedProjectId, projA);
+const picked = nx.snapshot.tasks.find(t => t.project_id === projA);
+nx.toggleSelect(picked, 1, cx);
+nx.previewDiscuss("project", projA, cx);
 await drain();
-assert.ok(comp.tasks.some(t => t.data.title === "Companion added task"));
-comp.setSection("knowledge", cx);
+assert.equal(nx.discussPreview.project_id, projA);
+assert.equal(nx.discussPreview.selection[0].revision, picked.revision);
+nx.taskDraft.title = "Remember Alpha";
+nx._persistLocalDraft();
+nx.openDetail("task", picked, cx);
 await drain();
-assert.equal(comp.knowledge.length, 1);
-comp.setSection("inventory", cx);
+nx.toggleEditTask(picked, cx);
+assert.equal(nx.taskDraft.title, "Remember Alpha");
+assert.equal(nx.selectedTasks.size, 1);
+nx.closeDetail(cx);
+nx.toggleScopePin(cx);
+focus("t12","/beta");
 await drain();
-assert.equal(comp.inventory.assets.length, 1);
-
-await comp.close();
+assert.equal(nx.selectedProjectId, projA);
+globalThis.testFocused = null;
+nx.toggleScopePin(cx);
+await drain();
+assert.equal(nx.selectedProjectId, projB);
+assert.equal(nx.discussPreview, null);
+assert.equal(nx.selectedTasks.size, 0);
+assert.equal(nx.knowledgeDraft.title, "Only for Beta");
+assert.equal(nx.taskDraft.title, "");
+nx.taskDraft.title = "Quick task";
+nx.quickAddTask(cx);
+await drain();
+assert.ok(nx.snapshot.tasks.some(t => t.project_id === projB && t.data.title === "Quick task"));
+focus("t7","/alpha");
+await drain();
+assert.equal(nx.taskDraft.title, "Remember Alpha");
+focus("t7","/unknown");
+await drain();
+assert.equal(nx.selectedProjectId, null);
+assert.match(nx.scopeNote, /Ambiguous/);
 await nx.close();
 console.log("JS_OPS_METHODS_OK");
 """,
@@ -2058,7 +2300,7 @@ console.log("JS_OPS_METHODS_OK");
     #    zero extra helper per refresh, and peer.status integrity + route progress
     # ------------------------------------------------------------------
 
-    def test_realistic_scale_cadence_all_10_views_and_peer_transport_progress(self) -> None:
+    def test_realistic_scale_cadence_all_views_and_peer_transport_progress(self) -> None:
         proj_a = str(uuid4())
         task_a = str(uuid4())
 
@@ -2151,7 +2393,9 @@ export function exec(cmd, args = [], opts = {}) {
 }
 export function checking() { return true; }
 export function agents() { return []; }
-export function spaces() { return []; }
+export function spaces() { return globalThis.testSpaces || []; }
+export function focused() { return globalThis.testFocused || null; }
+export function machines() { return globalThis.testMachines || []; }
 export function layout() { return {}; }
 export function layoutOptions() { return {}; }
 export function props() { return {}; }
@@ -2207,7 +2451,7 @@ export const WebSocket = {
                 (js_dir / "shim_base.mjs").write_text(
                     "export function h_flex() { return {}; }\nexport function v_flex() { return {}; }\n"
                     "let _shId = 0;\n"
-                    "export const ScrollHandle = { new: () => ({ _id: ++_shId }) };\n"
+                    "export const ScrollHandle = { new: () => ({ _id: ++_shId, scroll_to_item(){} }) }, Scrollbar = {};\n"
                     "export const Input = { new: () => ({}) };\n"
                     "export const InputState = { new: (o = {}) => ({ _v: o.value || '', value() { return this._v; }, on() {}, release() {} }) };\n",
                     encoding="utf-8",
@@ -2223,6 +2467,7 @@ export const WebSocket = {
                     )
                 (js_dir / "nx_protocol.mjs").write_text(_patch((base_mods / "maven-nexus" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
                 (js_dir / "views.mjs").write_text(_patch((base_mods / "maven-nexus" / "views.js").read_text(encoding="utf-8")), encoding="utf-8")
+                _detail_modules(js_dir)
                 (js_dir / "main.mjs").write_text(
                     _patch((base_mods / "maven-nexus" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./nx_protocol.mjs"'),
                     encoding="utf-8",
@@ -2253,10 +2498,9 @@ nx.init({{}}, cx);
 nx.client.runtimeRoot = root;
 nx.client.helperBin = helperBin;
 
-// Verify 10 distinct persistent ScrollHandles (one per activity)
-assert.equal(ACTIVITIES.length, 10);
+assert.ok(ACTIVITIES.some(a => a.id === "inventory"));
 const initialScrollIds = Object.fromEntries(ACTIVITIES.map(a => [a.id, nx.wsScrolls[a.id]._id]));
-assert.equal(new Set(Object.values(initialScrollIds)).size, 10);
+assert.equal(new Set(Object.values(initialScrollIds)).size, ACTIVITIES.length);
 
 // Connect ONCE (ticketFetchCount === 1)
 await nx.client.connect(["projects", "tasks", "plan", "calendar", "health"]);
@@ -2266,16 +2510,29 @@ await drain();
 assert.equal(nx.client.ticketFetchCount, 1);
 assert.equal(nx.snapshotCount, 1);
 
-// Navigate across ALL 10 views via setActivity + _tick
+// Navigate across all views via setActivity + _tick
 for (const act of ACTIVITIES) {{
+  // Do not discover installed harnesses or touch live sessions in this disposable test.
+  const call = nx.client.request.bind(nx.client);
+  if (act.id === "versions") nx.client.request = (op, args) => op === "ui.versions"
+    ? Promise.resolve({{machines:[{{ machine_name: "Test host" }}]}}) : call(op, args);
   nx.setActivity(act.id, cx);
   nx._tick(cx);
   await drain();
+  if (act.id === "versions") {{
+    assert.equal(nx.versions.report.machines[0].machine_name, "Test host");
+    nx.client.request = (op, args) => op === "ui.versions"
+      ? Promise.resolve({{machines:[{{machine_name:"Changed host"}}]}}) : call(op,args);
+    nx.openDetail("version", nx.versions.report.machines[0], cx);
+    nx.refreshSnapshot(cx);
+    await drain();
+    assert.equal(nx.detail, null);
+    assert.equal(nx.versions.report.machines[0].machine_name, "Changed host");
+    nx.client.request = call;
+  }}
 }}
-// ZERO new helper executions across all 10 view switches!
 assert.equal(nx.client.ticketFetchCount, 1);
-// Only views needing new visible slices triggered snapshot (today + inbox = 2 total, NOT 10!)
-assert.ok(nx.snapshotCount <= 3, `Expected <=3 snapshots across 10 views, got ${{nx.snapshotCount}}`);
+assert.ok(nx.snapshotCount <= 3, `Expected <=3 snapshots across activities, got ${{nx.snapshotCount}}`);
 
 // ScrollHandle identities unchanged across all switches & refreshes (no synthetic scroll jump)
 for (const act of ACTIVITIES) {{
@@ -2287,6 +2544,9 @@ nx.setActivity("projects", cx);
 nx._tick(cx);
 await drain();
 const snapsBeforeBurst = nx.snapshotCount;
+nx.client.onEvent({{type:"event", kind:"changed", projections:["projects"], items:[{{kind:"knowledge"}}]}});
+assert.equal(nx._needsSnapshot, false);
+assert.equal(nx._needsLightReload, true);
 for (let i = 0; i < 6; i++) {{
   nx.client.onEvent({{ type: "event", kind: "changed", projections: ["tasks"], sequence: 100 + i }});
   nx._tick(cx);
@@ -2314,13 +2574,13 @@ await drain();
 assert.equal(nx.undoPreview.preview.length, 64);
 
 await nx.close();
-console.log("CADENCE_AND_10_VIEWS_OK");
+console.log("CADENCE_AND_VIEWS_OK");
 """,
                     encoding="utf-8",
                 )
                 c_res = subprocess.run([node_bin, str(runner)], env=os.environ.copy(), capture_output=True, text=True, timeout=25)
                 self.assertEqual(c_res.returncode, 0, f"Cadence JS test failed:\nstdout={c_res.stdout}\nstderr={c_res.stderr}")
-                self.assertIn("CADENCE_AND_10_VIEWS_OK", c_res.stdout)
+                self.assertIn("CADENCE_AND_VIEWS_OK", c_res.stdout)
 
         # 3. Realistic-scale GPUI render test (3014 tasks, 2564 plan, 50 inbox, 22 calendar + peer.status integrity/route progress)
         herdr_bin = shutil.which("herdr-app")
@@ -2350,7 +2610,9 @@ import {
   renderCalendarView,
   renderProjectsView,
   renderKnowledgeView,
+  renderInventoryView,
   renderWorkforceView,
+  renderDetail,
   renderMachinesView,
   renderActivityView,
   renderHealthView,
@@ -2376,7 +2638,8 @@ export default class ScaleSpecCheck extends View {
     }));
     const inbox = Array.from({ length: 50 }, (_, i) => ({
       key: `msg-${i + 1}`,
-      number: i + 1,
+      source: "slack:fixture",
+      row_revision: `rev-${i + 1}`,
       title: `Inbox Subject ${i + 1}`,
       sender: `sender${i + 1}@example.org`,
     }));
@@ -2391,11 +2654,15 @@ export default class ScaleSpecCheck extends View {
       projects: [{ id: pid, project_id: pid, data: { title: "Production Core", state: "active" } }],
       tasks,
       plan,
-      inbox,
       calendar,
       workers: [],
-      health: { extensions: ["inbox", "calendar", "planning"], version: "0.2.0", services: { ui: "started", exchange: "started" }, conflicts: 0, coverage: "local_only_until_peer_receipt" },
+      health: { extensions: ["inbox", "collect", "calendar", "planning"], version: "0.2.0", services: { ui: "started", exchange: "started" }, conflicts: 0, coverage: "local_only_until_peer_receipt" },
     };
+    Object.assign(this.nx.inbox, {source:"slack:fixture", rows:inbox,
+      meta:{source:"slack:fixture", provider:"slack", account:"fixture", collector:"Example host", enabled:false,
+        local:false, health:"disabled", hold:"Assigned elsewhere", next_action:"Restore the collector", open_gaps:1},
+      error:"Unable to refresh this source.",
+      checked:new Map([[inbox[0].key, inbox[0].row_revision]])});
     this.nx.client.status = "connected";
     this.nx.client.ticketFetchCount = 1;
     this.nx.snapshotCount = 1;
@@ -2470,7 +2737,14 @@ export default class ScaleSpecCheck extends View {
       .child(renderCalendarView(this.nx, t, m))
       .child(renderProjectsView(this.nx, t, m))
       .child(renderKnowledgeView(this.nx, t, m))
-      .child(renderWorkforceView(this.nx, t, m, []))
+      .child(renderInventoryView(this.nx, t, m))
+      .child(renderWorkforceView(this.nx, t, m, [
+        {address:"fake-terminal", app:"omp", status:"blocked", space_name:"Test space", tab_name:"Test tab"},
+      ]))
+      .child(renderDetail(this.nx, t, m, {kind:"location", record:{location_type:"external",
+        path_or_uri:"https://hidden-user@host.example.org/folder?private-query#fragment"}, extra:{}}))
+      .child(renderDetail(this.nx, t, m, {kind:"knowledge", record:{project_id:this.nx.snapshot.projects[0].id,
+        data:{title:"A knowledge record", body:"Untruncated_notes_and_source"}}, extra:{}}))
       .child(renderMachinesView(this.nx, t, m))
       .child(renderActivityView(this.nx, t, m))
       .child(renderHealthView(this.nx, t, m))
@@ -2486,12 +2760,22 @@ export default class ScaleSpecCheck extends View {
         self.assertEqual(spec_res.returncode, 0, f"Scale GPUI spec check failed ({elapsed:.2f}s):\n{spec_res.stdout}\n{spec_res.stderr}")
         spec = spec_res.stdout
         # Bounded pagination: 3014 tasks & 2564 plan blocks render ONLY their current page (NOT row 3014 / block 2564!)
+        self.assertIn("https://host.example.org/folder", spec)
+        self.assertNotIn("hidden-user", spec)
+        self.assertNotIn("private-query", spec)
         self.assertIn("Showing 1–50 of 3014 tasks (Page 1 of 61)", spec)
         self.assertIn("Showing 1–15 of 2564 plan blocks (Page 1 of 171)", spec)
         self.assertNotIn("Realistic Task 3014", spec)
         self.assertNotIn("Plan Block 2564", spec)
+        self.assertIn("Inbox Subject 50", spec)
+        self.assertIn("Restore the collector", spec)
+        self.assertIn("Assigned elsewhere", spec)
+        self.assertIn("Refresh stored data", spec)
+        self.assertNotIn("Queue Trash", spec)
         # Peer integrity & route progress fields wired cleanly
         for needle in (
+            "Test space / Test tab",
+            "Untruncated_notes_and_source",
             "LOCAL REVISION INTEGRITY",
             "INTEGRITY: CHECKING",
             "Checked: 2048 / seq 5000",
@@ -2553,7 +2837,9 @@ export function exec(cmd, args = [], opts = {}) {
 }
 export function checking() { return true; }
 export function agents() { return []; }
-export function spaces() { return []; }
+export function spaces() { return globalThis.testSpaces || []; }
+export function focused() { return globalThis.testFocused || null; }
+export function machines() { return globalThis.testMachines || []; }
 export function layout() { return {}; }
 export function layoutOptions() { return {}; }
 export function props() { return {}; }
@@ -2608,7 +2894,7 @@ export const WebSocket = {
                 (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\n", encoding="utf-8")
                 (js_dir / "shim_base.mjs").write_text(
                     "export function h_flex() { return {}; }\nexport function v_flex() { return {}; }\n"
-                    "export const ScrollHandle = { new: () => ({}) };\nexport const Input = { new: () => ({}) };\n"
+                    "export const ScrollHandle = { new: () => ({scroll_to_item(){}}) }, Scrollbar = {};\nexport const Input = { new: () => ({}) };\n"
                     "export const InputState = { new: (o = {}) => ({ _v: o.value || '', value() { return this._v; }, on() {}, release() {} }) };\n",
                     encoding="utf-8",
                 )
@@ -2629,14 +2915,10 @@ export const WebSocket = {
                     return gpui_timer_guard + patched
 
                 (js_dir / "nx_protocol.mjs").write_text(_patch_mod((base_mods / "maven-nexus" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
-                (js_dir / "cp_protocol.mjs").write_text(_patch_mod((base_mods / "maven-companion" / "protocol.js").read_text(encoding="utf-8")), encoding="utf-8")
                 (js_dir / "views.mjs").write_text(_patch_mod((base_mods / "maven-nexus" / "views.js").read_text(encoding="utf-8")), encoding="utf-8")
+                _detail_modules(js_dir)
                 (js_dir / "main.mjs").write_text(
                     _patch_mod((base_mods / "maven-nexus" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./nx_protocol.mjs"'),
-                    encoding="utf-8",
-                )
-                (js_dir / "companion.mjs").write_text(
-                    _patch_mod((base_mods / "maven-companion" / "main.js").read_text(encoding="utf-8")).replace('from "./protocol.js"', 'from "./cp_protocol.mjs"'),
                     encoding="utf-8",
                 )
                 runner = js_dir / "run_gpui_timer_test.mjs"
@@ -2644,7 +2926,6 @@ export const WebSocket = {
                     f"""
 import assert from "node:assert/strict";
 import MavenNexus from "./main.mjs";
-import MavenCompanion from "./companion.mjs";
 
 const root = {json.dumps(str(self.root))};
 const helperBin = {json.dumps(str(helper_bin))};
@@ -2659,7 +2940,7 @@ const cx = {{
 }};
 const drain = async () => {{ while (pending.length) await pending.shift(); }};
 
-// 1. Both Nexus and Companion connect + subscribe + RPC under throwing setTimeout/clearTimeout stub
+// 1. Both ticket scopes connect under a throwing setTimeout/clearTimeout stub
 const nx = new MavenNexus();
 nx.init({{}}, cx);
 nx.client.runtimeRoot = root;
@@ -2669,12 +2950,12 @@ assert.equal(nx.client.isConnected(), true);
 const snap = await nx.client.request("view.snapshot", {{ visible: [] }});
 assert.equal(snap.projects.length, 1);
 
-const comp = new MavenCompanion();
+const comp = new MavenNexus();
 comp.init({{}}, cx);
-comp.explicitPropProjectId = projA;
 comp.client.runtimeRoot = root;
 comp.client.helperBin = helperBin;
-await comp.client.rebind(projA);
+comp.client.scope = "ui.project";
+comp.client.boundProjectId = projA;
 await comp.client.connect();
 assert.equal(comp.client.isConnected(), true);
 const plist = await comp.client.request("project.list", {{}});

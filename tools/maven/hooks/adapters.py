@@ -291,12 +291,14 @@ def render_omp_extension(
     else:
         bound_pid = _canonical_uuid(project_id) if project_id is not None else None
 
+    from tools.maven.version_observations import software
     template = (hooks_dir() / 'omp_continuity.js').read_text(encoding='utf-8')
     replacements = {
         '__MAVEN_BIN__': json.dumps(exe),
         '__MAVEN_ROOT__': json.dumps(root_str),
         '__MAVEN_PROJECT_ID__': json.dumps(bound_pid),
         '__MAVEN_TARGET_KIND__': json.dumps(target_kind),
+        '__MAVEN_HOOK_SOFTWARE__': json.dumps(software()),
     }
     for placeholder, replacement in replacements.items():
         if template.count(placeholder) != 1:

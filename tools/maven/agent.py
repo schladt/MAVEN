@@ -8,10 +8,13 @@ from uuid import uuid4
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import nexus_memory
+from . import nexus_memory, version_observations
 from .hooks import adapters
 from .portfolio import uid
 from .service import request
+
+
+_SERVING_BUILD = version_observations.software()
 
 
 def _validate_root(root: str | Path) -> Path:
@@ -233,4 +236,5 @@ def server(root, project):
             args['current_utilization_pct'] = current_utilization_pct
         return read_project('memory.recall', project_id, **args)
 
+    version_observations.observe_mcp(root_path, project, instance, _SERVING_BUILD)
     return api

@@ -95,7 +95,7 @@ def _verify_vault(token, vault_id):
         raise ValueError('Expected one dedicated automation vault matching the selected ID.')
 
 
-def _install(store, options):
+def _install(store, options, *, validate_input=None, recheck=None):
     with consumers._stage('inputs'):
         refs = _inputs(options)
     ids = {field: f'{store.device_id}:{options.name}:{field}' for field in refs}
@@ -113,13 +113,17 @@ def _install(store, options):
         _verify_vault(token, options.vault_id)
     # Resolve every reference before writing any registration or OS credential.
     with consumers._stage('provider'):
-        for ref in refs.values():
+        for field, ref in refs.items():
             result = secrets._default_1password_driver(dict(ref, access_mode='service_account_unattended',
                                                             service_account_token=token.decode('ascii')))
             if not 0 < len(result['value_bytes']) <= secrets.MAX_SECRET_BYTES:
                 raise ValueError('Invalid credential size.')
-            result['value_bytes'].decode('utf-8')
+            value = result['value_bytes'].decode('utf-8')
+            if validate_input:
+                validate_input(field, value)
     with store.transaction():
+        if recheck:
+            recheck()
         if (_binding_state(store, options, ids) != (binding, cfg, revisions)
                 or target.get(slot) != existing):
             raise consumers.ConsumerError('binding_changed')

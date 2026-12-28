@@ -74,8 +74,8 @@ export class MavenClient {
   constructor(options = {}) {
     this.runtimeRoot = resolveRuntimeRoot(options.runtimeRoot);
     this.helperBin = options.helperBin || "maven";
-    this.scope = options.scope || "ui.read_write";
     this.boundProjectId = options.projectId ?? null;
+    this.scope = this.boundProjectId !== null ? "ui.project" : options.scope || "ui.read_write";
     this.rpcTimeoutMs = Number.isInteger(options.rpcTimeoutMs) && options.rpcTimeoutMs > 0
       ? options.rpcTimeoutMs
       : DEFAULT_RPC_TIMEOUT_MS;
@@ -146,10 +146,24 @@ export class MavenClient {
     if (ws) ws.close().catch(() => {});
   }
 
+  // Local, foreground-only owner action. Never send vault metadata through the socket.
+  async connectGmail(source, revision) {
+    if (!this.isConnected() || this.scope !== "ui.read_write" || this.boundProjectId ||
+        !this.helperBin.startsWith("/") || !this.helperBin.endsWith("/maven")) return "unavailable";
+    // The WebSocket ticket identifies the UI hub, not the service on the local socket.
+    const session = this.sessionId;
+    const { instance } = await this.request("system.status", {});
+    if (!instance || !this.isConnected() || this.sessionId !== session) return "service";
+    const result = await exec(this.helperBin.slice(0, -5) + "python", [
+      "-IB", "-m", "maven_nexus.gmail_connect", this.runtimeRoot, instance, source, revision,
+    ], { timeout: 300000 });
+    return result.code === 0 ? result.stdout.trim() : "helper";
+  }
+
   async fetchTicket() {
     const args = ["--root", this.runtimeRoot, "ui-ticket"];
-    if (this.scope === "ui.companion" && this.boundProjectId) {
-      args.push("--scope", "ui.companion", "--project", this.boundProjectId);
+    if (this.scope === "ui.project" && this.boundProjectId) {
+      args.push("--scope", "ui.project", "--project", this.boundProjectId);
     } else if (this.scope && this.scope !== "ui.read_write") {
       args.push("--scope", this.scope);
     }
@@ -214,7 +228,8 @@ export class MavenClient {
       if (okMsg.type === "auth.error") {
         throw new Error(`Auth rejected: ${okMsg.code || "error"} (${okMsg.message || ""})`);
       }
-      if (okMsg.type !== "auth.ok" || okMsg.protocol !== PROTOCOL_VERSION || okMsg.owner_proof !== false) {
+      if (okMsg.type !== "auth.ok" || okMsg.protocol !== PROTOCOL_VERSION || okMsg.owner_proof !== false ||
+          okMsg.scope !== this.scope || okMsg.project_id !== this.boundProjectId) {
         throw new Error("Unexpected authentication confirmation");
       }
 

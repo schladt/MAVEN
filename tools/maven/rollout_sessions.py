@@ -88,11 +88,18 @@ def _foreground(row, app):
     return dict(birth=fleet_agy_leader.process_birth(pid), workspace=_workspace(row))
 
 
-def _terminals(processes, workers):
+def _terminals(processes, workers, deadline=None):
     # `hc connect` alone can start a stopped core. Check first, then pin the connection.
-    status = subprocess.check_output(['hc', 'server', 'status', '--json'], timeout=5, stderr=subprocess.DEVNULL)
+    hc = Path.home() / '.local/bin/hc'
+    status = subprocess.check_output([str(hc) if hc.is_file() else 'hc', 'server', 'status', '--json'], timeout=1 if deadline else 5,
+                                     stderr=subprocess.DEVNULL)
     core = json.loads(status)['core']['id']
-    with team_launch._core(core) as call:
+    if deadline:
+        from .peer_hc import channel
+        connection = channel(core, deadline)
+    else:
+        connection = team_launch._core(core)
+    with connection as call:
         for row in call('terminal.list')['terminals']:
             address = row['address']
             if row['state'] != 'live' or not re.fullmatch(r't[0-9a-z]+', address):
@@ -112,6 +119,10 @@ def _terminals(processes, workers):
                 yield dict(terminal=address, created_ms=row['created_ms'], harness=app, pid=None,
                            foreground_pid=foreground, activity=activity or 'unknown', identity='unverified')
                 continue
+            if deadline:
+                # The dashboard doesn't need resume IDs, per-terminal RPCs or refresh proofs.
+                yield dict(terminal=address, harness=app, pid=pid, activity=activity or 'unknown')
+                continue
             session = instance = None
             witness = {}
             try:
@@ -128,9 +139,21 @@ def _terminals(processes, workers):
                     witness = _foreground(row, app)
                 except _OBSERVATION_ERRORS:
                     pass
-            yield dict(terminal=address, created_ms=row['created_ms'], harness=app, pid=pid,
-                       activity=activity or 'unknown', session_id=session, core=core, instance=instance,
-                       turn=row.get('turn'), **witness)
+            session_row = dict(terminal=address, created_ms=row['created_ms'], harness=app, pid=pid,
+                               activity=activity or 'unknown', session_id=session, core=core, instance=instance,
+                               turn=row.get('turn'), **witness)
+            if app == 'omp':
+                # A snapshot, never a reusable grant. Input always rechecks the live frame.
+                session_row['restart_eligible'] = False
+                if witness and activity in ('idle', 'done'):
+                    from .rollout_refresh import _frame
+                    try:
+                        _frame(call, session_row, empty=True)
+                    except _OBSERVATION_ERRORS:
+                        pass
+                    else:
+                        session_row['restart_eligible'] = True
+            yield session_row
 
 
 def _processes():
@@ -226,13 +249,18 @@ def _key(row):
     return tuple(row.get(k) for k in ('harness', 'pid', 'started', 'terminal', 'created_ms', 'session_id'))
 
 
-def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: dict | None = None) -> dict:
+def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: dict | None = None,
+                     summary: bool = False) -> dict:
     """Compare physical launcher paths. A matching path does not prove in-memory refresh."""
     if not root.is_absolute() or not maven_bin.is_absolute() or maven_bin.resolve() != maven_bin:
         raise ValueError('Select an absolute profile root and physical release launcher.')
     if previous is not None and previous['device_id'] != device_id:
         raise ValueError('Previous inventory belongs to another device.')
     issues, rows = [], []
+    deadline = None
+    if summary:
+        from .focused_workspace import _Deadline
+        deadline = _Deadline()
     try:
         processes = _processes()
     except _OBSERVATION_ERRORS:
@@ -243,7 +271,7 @@ def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: d
     for pid, (_, birth, name) in processes.items():
         if name != 'omp':
             continue
-        worker = _omp_worker(pid)
+        worker = 'unknown' if deadline and deadline.is_set() else _omp_worker(pid)
         if worker:
             workers[pid] = worker
             if worker == '__omp_worker_daemon':
@@ -253,7 +281,7 @@ def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: d
                 issues.append(f'Cannot distinguish OMP session from helper PID {pid}; inspect locally.')
                 sessions[pid] = None
     try:
-        rows.extend(_terminals(processes, workers))
+        rows.extend(_terminals(processes, workers, deadline))
     except _OBSERVATION_ERRORS:
         issues.append('Herdr inventory unavailable; check hc server status and inspect local terminals manually.')
     for row in rows:
@@ -264,12 +292,15 @@ def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: d
             sessions[pid] = None if pid in sessions else row
             row['started'] = processes[pid][1]
     for pid, (_, birth, name) in processes.items():
-        if name in _HARNESSES and pid not in sessions and pid not in workers:
-            sessions[pid] = dict(pid=pid, harness=name, activity='unknown', started=birth, mcp=[])
+        if _harness(name) in _HARNESSES and pid not in sessions and pid not in workers:
+            sessions[pid] = dict(pid=pid, harness=_harness(name), activity='unknown', started=birth, mcp=[])
             rows.append(sessions[pid])
     for pid, (_, birth, name) in processes.items():
         if not re.fullmatch(r'maven(?:-mcp)?|[Pp]ython[0-9.]*', name) or pid == os.getpid():
             continue
+        if deadline and deadline.is_set():
+            issues.append('MCP process inventory timed out.')
+            break
         info = _default_inspect_process(pid)
         if not info or info['uid'] != os.getuid():
             issues.append(f'Cannot inspect possible MCP PID {pid}; recheck process inventory.')
@@ -285,6 +316,8 @@ def inspect_sessions(*, device_id: str, maven_bin: Path, root: Path, previous: d
     shared = [sessions[pid] for pid, kind in workers.items()
               if kind == '__omp_worker_daemon' and sessions[pid]['mcp']]
     rows.extend(shared)
+    if summary:
+        return dict(device_id=device_id, sessions=rows, issues=issues)
     if previous is not None:
         live = {_key(row) for row in rows}
         for old in previous['sessions']:

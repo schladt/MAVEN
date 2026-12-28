@@ -63,6 +63,7 @@ def _stage(root, project, destination, executable):
     """Prepare a reviewable new overlay, without changing a running harness or GUI."""
     import shutil
     from .harness_install import _skill_files, render_fleet_extension, skill_bodies
+    from .herdr_install import OVERLAY_FILES
     from .hooks import adapters as hooks
     from .portfolio import uid
     from .ui import _templates_dir
@@ -86,22 +87,35 @@ def _stage(root, project, destination, executable):
     target.mkdir(mode=0o700)
     try:
         herdr = target / 'herdr'
-        shutil.copytree(_templates_dir(), herdr)
+        templates = _templates_dir()
+        # Fast updates can leave empty directories and generated editor files behind.
+        for relative in OVERLAY_FILES:
+            output = herdr / relative
+            output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(templates / relative, output)
         layout = herdr / 'layouts' / 'maven-nexus.json'
         tree = json.loads(layout.read_text(encoding='utf-8'))
 
+        workspace = None
+
         def bind(node):
+            nonlocal workspace
             if isinstance(node, list):
                 for item in node:
                     bind(item)
             if isinstance(node, dict):
-                if node.get('mod') in ('maven-nexus', 'maven-companion'):
-                    node.setdefault('props', {}).update(runtimeRoot=str(root), helperBin=str(helper))
-                    if project is not None and node['mod'] == 'maven-companion':
-                        node['props']['projectId'] = project
+                if node.get('mod') == 'maven-nexus':
+                    props = node.setdefault('props', {})
+                    props.update(runtimeRoot=str(root), helperBin=str(helper))
+                    if project is not None:
+                        props['projectId'] = project
+                    if props.get('part') == 'workspace':
+                        workspace = props
                 for child in node.values():
                     bind(child)
         bind(tree)
+        if workspace is None:
+            raise ValueError('Missing Nexus workspace in the packaged Herdr layout.')
         layout.write_text(json.dumps(tree, indent=2) + '\n', encoding='utf-8')
         bodies = skill_bodies()
         for harness, key, contents in (('omp', 'extension', extension), ('agy', 'hooks', json.dumps(events, indent=2))):
@@ -136,19 +150,19 @@ def main(argv=None):
     call.add_argument('op')
     call.add_argument('--instance', help='Fail if the service restarted')
     ticket = commands.add_parser('ui-ticket', help='Get a short-lived native attach ticket')
-    ticket.add_argument('--scope', choices=('ui.read', 'ui.read_write', 'ui.companion'), default='ui.read_write')
-    ticket.add_argument('--project')
+    ticket.add_argument('--scope', choices=('ui.read', 'ui.read_write', 'ui.project'), default='ui.read_write')
+    ticket.add_argument('--project', help='Project UUID for ui.project')
     commands.add_parser('status', help='Check local runtime identity and capabilities')
-    herdr = commands.add_parser('herdr', help='Manage the native Nexus and project companion overlay')
+    herdr = commands.add_parser('herdr', help='Manage the native Nexus overlay')
     herdr.add_argument('action', choices=('status', 'install', 'upgrade', 'restore', 'uninstall'))
     herdr.add_argument('--home', type=Path, help='Herdr app configuration directory')
-    herdr.add_argument('--project', help='Pin the companion to a project during installation')
+    herdr.add_argument('--project', help='Restrict Nexus to a project UUID. Upgrade keeps an existing pin.')
     herdr.add_argument('--backup-id', help='Specific overlay backup to restore')
     herdr.add_argument('--dry-run', action='store_true')
     herdr.add_argument('--verify', action='store_true', help='Verify installed assets with Herdr')
     stage = commands.add_parser('stage', help='Render isolated Herdr and harness files for review. Never install.')
     binding = stage.add_mutually_exclusive_group(required=True)
-    binding.add_argument('--project', help='Pin both harnesses and companion to a project UUID')
+    binding.add_argument('--project', help='Pin both harnesses and Nexus to a project UUID')
     binding.add_argument('--nexus', action='store_true', help='Prepare global discussion hooks, not a project MCP')
     stage.add_argument('--destination', type=Path, required=True)
     stage.add_argument('--helper', type=Path, default=Path(sys.executable).with_name('maven'))

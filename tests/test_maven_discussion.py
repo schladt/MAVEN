@@ -15,6 +15,7 @@ import unittest
 from uuid import uuid4
 
 from tools.maven import discussion, service, ui
+from tools.maven.peer_revision import digest
 from tools.maven.hooks import adapters
 from tools.maven.runtime import Runtime
 from tools.maven.store import Store
@@ -33,111 +34,30 @@ def _seed_project(store: Store, title: str = 'Synthetic P4a Project') -> str:
     return pid
 
 
-def _seed_frozen_inbox_pair(
-    store: Store,
-    *,
-    review_id: str = 'rev-frozen-1',
-    source: str = 'mail:acct-a',
-) -> tuple[dict, dict, dict, dict]:
-    """Seed synthetic vault_message records, frozen inbox_review, and inbox_row records with stable numbers 42 and 107."""
-    m1 = store.put(
-        'nexus:vault',
-        'vault_message',
-        f'{source}|msg-a',
-        {
-            'source': source,
-            'source_id': source,
-            'id': 'msg-a',
-            'version': 1,
-            'vault_revision': 5,
-            'subject': 'Quarterly review action items',
-            'sender': 'alice@example.invalid',
-            'received_at': '2026-12-22T01:00:00Z',
-            'body': 'Please confirm budget line items before Friday. Token sk-proj-AbCdEf1234567890XyZ987654.',
-            'erased': False,
-        },
-        expected=None,
-        request_id=f'vm-{review_id}-a',
-    )
-    m2 = store.put(
-        'nexus:vault',
-        'vault_message',
-        'mail:acct-b|msg-b',
-        {
-            'source': 'mail:acct-b',
-            'source_id': 'mail:acct-b',
-            'id': 'msg-b',
-            'version': 1,
-            'vault_revision': 6,
-            'subject': 'Vendor contract renewal',
-            'sender': 'bob@example.invalid',
-            'received_at': '2026-12-22T02:00:00Z',
-            'body': 'Contract addendum attached for review.',
-            'erased': False,
-        },
-        expected=None,
-        request_id=f'vm-{review_id}-b',
-    )
-    r1 = store.put(
-        'nexus:inbox',
-        'inbox_row',
-        f'{review_id}:rk-42',
-        {
-            'review_id': review_id,
-            'key': 'rk-42',
-            'rank': 1,
-            'number': '42',
-            'source': source,
-            'source_id': source,
-            '_scope': {
-                'sources': [source],
-                'records': [{'project_id': 'nexus:vault', 'kind': 'vault_message', 'id': f'{source}|msg-a'}],
-            },
-            'title': 'Quarterly review action items',
-            'review_state': 'unreviewed',
-            'refs': [{'source': source, 'id': 'msg-a', 'revision': 1, 'vault_revision': 5}],
-        },
-        expected=None,
-        request_id=f'ir-{review_id}-42',
-    )
-    r2 = store.put(
-        'nexus:inbox',
-        'inbox_row',
-        f'{review_id}:rk-107',
-        {
-            'review_id': review_id,
-            'key': 'rk-107',
-            'rank': 2,
-            'number': '107',
-            'source': 'mail:acct-b',
-            'source_id': 'mail:acct-b',
-            '_scope': {
-                'sources': ['mail:acct-b'],
-                'records': [{'project_id': 'nexus:vault', 'kind': 'vault_message', 'id': 'mail:acct-b|msg-b'}],
-            },
-            'title': 'Vendor contract renewal',
-            'review_state': 'unreviewed',
-            'refs': [{'source': 'mail:acct-b', 'id': 'msg-b', 'revision': 1, 'vault_revision': 6}],
-        },
-        expected=None,
-        request_id=f'ir-{review_id}-107',
-    )
-    store.put(
-        'nexus:inbox',
-        'inbox_review',
-        review_id,
-        {
-            'review_id': review_id,
-            'status': 'open',
-            'vault_revision': 6,
-            'row_keys': ['rk-42', 'rk-107'],
-            'source_id': source,
-            '_scope': {'sources': [source]},
-        },
-        expected=None,
-        request_id=f'irev-{review_id}',
-    )
-    return m1, m2, r1, r2
+def _seed_inbox_pair(store: Store) -> tuple[dict, dict]:
+    source = 'gmail:work@example.invalid'
+    store.put('nexus:vault', 'vault_source', source, {
+        'source': source, 'source_id': source, 'provider': 'gmail', 'enabled': True,
+    }, expected=None, request_id='register')
+    common = {
+        'source': source, 'source_id': source, 'provider': 'gmail', 'version': 1,
+        'thread_id': 'same-thread', 'location': {'bucket': 'inbox'},
+        'sender': 'alice@example.invalid', 'received_at': '2026-12-22T01:00:00Z',
+    }
+    first = store.put('nexus:vault', 'vault_message', f'{source}|msg-a', {
+        **common, 'id': 'msg-a', 'subject': 'Quarterly review action items',
+        'body': 'Please confirm budget line items before Friday. Token sk-proj-AbCdEf1234567890XyZ987654.',
+        'provider_extra': {'header': 'never send raw metadata'},
+    }, expected=None, request_id='vm-a')
+    second = store.put('nexus:vault', 'vault_message', f'{source}|msg-b', {
+        **common, 'id': 'msg-b', 'subject': 'Vendor contract renewal',
+        'body': 'Contract addendum attached for review.',
+    }, expected=None, request_id='vm-b')
+    return first, second
+
+
+def _alias(message: dict) -> str:
+    return 'inbox:' + message['revision']
 
 
 def _create_ui_handoff(
@@ -303,166 +223,154 @@ class TestDiscussionStructuredPinsAndInbox(unittest.TestCase):
         self.assertEqual(reasons['hdl-bare'], 'unpinned_bare_selection_rejected')
         self.assertEqual(reasons['hdl-grant'], 'untrusted_authority_or_disallowed_kind')
 
-    def test_frozen_inbox_row_global_nexus_only_actual_numbers_and_changed_message_refusal(self) -> None:
-        m1, _m2, r1, r2 = _seed_frozen_inbox_pair(self.store)
-
-        # UI rejects inbox_row on a project target:
-        # (a) targeting project_id='nexus:inbox' as target_kind='project' raises ValueError immediately
-        with self.assertRaises(ValueError):
-            ui.handle(self.store, 'ui.discuss.preview', {
-                'target_kind': 'project',
-                'project_id': 'nexus:inbox',
-                'selection_ids': [r1['id']],
-            })
-        # (b) targeting a regular project with an inbox_row ID yields missing_ids and ui.discuss.request refuses to stage
-        bad_prev = ui.handle(self.store, 'ui.discuss.preview', {
-            'target_kind': 'project',
-            'project_id': self.pid,
-            'selection_ids': [r1['id']],
-        })
-        self.assertEqual(bad_prev['loaded_count'], 0)
-        self.assertEqual(bad_prev['missing_ids'], [r1['id']])
-        with self.assertRaises(ValueError):
-            ui.handle(self.store, 'ui.discuss.request', {
-                'request_id': 'req-bad-proj-inbox',
-                'expected_preview_digest': bad_prev['preview_digest'],
-                'target_kind': 'project',
-                'project_id': self.pid,
-                'selection_ids': [r1['id']],
-            })
-
-        # Even if staged directly in DB under a project target, discussion.pending rejects inbox_row for non-Nexus!
-        discussion.handle(self.store, 'discussion.bind', {
-            'target_kind': 'project',
-            'project_id': self.pid,
-            'harness': 'omp',
-            'harness_session_id': 'omp-proj',
-        })
-        ui._ensure_ui_tables(self.store)
-        with self.store.transaction():
-            self.store.db.execute(
-                '''
-                INSERT INTO ui_discuss_handoffs (
-                    handoff_id, request_id, input_digest, target_kind, device_id,
-                    project_id, target_session_id, selection_json, note, preview_digest,
-                    policy_epoch, status, created_at, expires_at, receipt_json
-                ) VALUES ('hdl-proj-inbox', 'r-pi', 'di', 'project', ?, ?, 'omp-proj', ?, '', 'pi', ?, 'requested', '2026-12-22T00:00:00Z', ?, NULL)
-                ''',
-                (
-                    self.store.device_id, self.pid,
-                    json.dumps([{'id': r1['id'], 'kind': 'inbox_row', 'project_id': 'nexus:inbox', 'revision': r1['revision'], 'row': 42}]),
-                    self.store.projection_epoch(), int(time.time()) + 300,
-                ),
-            )
-        p_proj = discussion.handle(self.store, 'discussion.pending', {
-            'project_id': self.pid,
-            'target_kind': 'project',
-            'harness': 'omp',
-            'harness_session_id': 'omp-proj',
-        })
-        self.assertEqual(p_proj['pending_count'], 0)
-        self.assertEqual(p_proj['rejected_handoffs'][0]['reason'], 'inbox_row_requires_global_nexus')
-
-        # Now bind global Nexus explicitly and stage real structured UI handoff for inbox rows #42 and #107!
-        discussion.handle(self.store, 'discussion.bind', {
-            'target_kind': 'nexus',
-            'explicit_global_nexus': True,
-            'harness': 'agy',
-            'harness_session_id': 'agy-nx-1',
-        })
-        h_nx = _create_ui_handoff(
-            self.store,
-            target_kind='nexus',
-            project_id=None,
-            target_session_id='agy-nx-1',
-            selection_ids=[r1['id'], r2['id']],
-            note='Discuss inbox items 42 and 107.',
+    def _stage_messages(self, *messages):
+        target = dict(target_kind='nexus', harness='agy', harness_session_id='agy-nx')
+        discussion.handle(self.store, 'discussion.bind', dict(target, explicit_global_nexus=True))
+        handoff = _create_ui_handoff(
+            self.store, target_kind='nexus', target_session_id='agy-nx',
+            selection_ids=[_alias(message) for message in messages],
         )
+        return target, handoff
 
-        pend_nx = discussion.handle(self.store, 'discussion.pending', {
-            'target_kind': 'nexus',
-            'harness': 'agy',
-            'harness_session_id': 'agy-nx-1',
+    def _confirm(self, prepared):
+        return discussion.handle(self.store, 'discussion.received', {
+            'delivery_id': prepared['delivery_id'], 'handoff_id': prepared['handoff_id'],
+            'harness': 'agy', 'harness_session_id': 'agy-nx',
+            'confirmed': True, 'confirmation_source': 'agy_transcript_verified',
         })
-        self.assertEqual(pend_nx['pending_count'], 1)
-        ho = pend_nx['handoffs'][0]
-        # Actual stable inbox row numbers [42, 107], NOT display ranks [1, 2]!
-        self.assertEqual(ho['row_numbers'], [42, 107])
-        self.assertIn('Row 42 [inbox_row:', ho['rendered_context'])
-        self.assertIn('Row 107 [inbox_row:', ho['rendered_context'])
-        # Fetched bounded sanitized vault_message context (secret redacted!).
-        self.assertIn('Quarterly review action items', ho['rendered_context'])
-        self.assertIn('Contract addendum attached', ho['rendered_context'])
-        self.assertNotIn('sk-proj-AbCdEf1234567890XyZ987654', ho['rendered_context'])
 
-        # CHANGED-MESSAGE REFUSAL (between pending and received):
-        # Mutate vault_message msg-a to version 2 -> BOTH discussion.received AND subsequent discussion.pending MUST refuse!
-        m1_v2 = dict(m1['data'], version=2, body='Altered body after review froze.')
-        m1_v2_rec = self.store.put('nexus:vault', 'vault_message', m1['id'], m1_v2, expected=m1['revision'], request_id='vm-mutate')
+    def test_only_explicit_revisions_and_no_conversation_expansion(self):
+        first, second = _seed_inbox_pair(self.store)
+        target, handoff = self._stage_messages(second, first)
+        self.store.put('nexus:vault', 'vault_message', first['data']['source'] + '|new',
+                       dict(first['data'], id='new', body='New arrival not selected'),
+                       expected=None, request_id='vm-later')
+        self.assertFalse(discussion.handle(self.store, 'discussion.pending',
+                                          dict(target, harness_session_id='other'))['handoffs'])
+        prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
+        expected = [_alias(second), _alias(first)]
+        self.assertEqual(prepared['loaded_ids'], expected)
+        self.assertEqual(prepared['row_numbers'], [1, 2])
+        self.assertEqual(handoff['selection'][0], dict(id=expected[0], kind='vault_message',
+                                                      project_id='nexus:vault', revision=second['revision'], row=1))
+        self.assertNotIn(first['id'], json.dumps(handoff))
+        self.assertIn('Contract addendum attached', prepared['rendered_context'])
+        self.assertIn('Quarterly review action items', prepared['rendered_context'])
+        for text in ('New arrival not selected', 'never send raw metadata', 'sk-proj-AbCdEf1234567890XyZ987654'):
+            self.assertNotIn(text, prepared['rendered_context'])
+        self.assertEqual(self._confirm(prepared)['receipt']['loaded_ids'], expected)
 
+    def test_message_alias_cannot_be_redirected_to_project_or_unscoped_record(self):
+        first, second = _seed_inbox_pair(self.store)
+        alias = _alias(first)
+        for args in (dict(target_kind='project', project_id=self.pid),
+                     dict(target_kind='nexus', project_id=self.pid),
+                     dict(target_kind='nexus', target_device_id='remote')):
+            with self.assertRaises(ValueError):
+                ui.handle(self.store, 'ui.discuss.preview', dict(args, selection_ids=[alias]))
+        other = self.store.put(self.pid, 'vault_message', first['id'], first['data'],
+                               expected=None, request_id='other-project')
+        unsafe = [first['id'], first['revision'], 'inbox:1', _alias(other)]
+        preview = ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': unsafe})
+        self.assertEqual(preview['missing_ids'], unsafe)
+        self.assertFalse(ui.handle(self.store, 'ui.context.resolve', {'selection_ids': [alias]})['loaded'])
+        target, handoff = self._stage_messages(first)
+        pin, = handoff['selection']
+        for change in (dict(id=first['id']), dict(project_id=self.pid), dict(revision=second['revision'])):
+            self.store.db.execute('UPDATE ui_discuss_handoffs SET selection_json=? WHERE handoff_id=?',
+                                  (json.dumps([{**pin, **change}]), handoff['handoff_id']))
+            self.assertFalse(discussion.handle(self.store, 'discussion.pending', target)['handoffs'])
+        # A forged project handoff cannot be pulled through the regular project binding.
+        project = dict(target_kind='project', project_id=self.pid, harness='omp', harness_session_id='other')
+        discussion.handle(self.store, 'discussion.bind', project)
+        self.store.db.execute("""UPDATE ui_discuss_handoffs SET target_kind='project', project_id=?,
+                              target_session_id='other', selection_json=? WHERE handoff_id=?""",
+                              (self.pid, json.dumps([pin]), handoff['handoff_id']))
+        self.assertFalse(discussion.handle(self.store, 'discussion.pending', project)['handoffs'])
+        self.store.put(self.pid, 'task', alias, {'title': 'Alias collision'}, expected=None, request_id='collision')
+        collision = ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [alias]})
+        self.assertEqual(collision['ambiguous_ids'], [alias])
+        self.assertFalse(collision['selection'])
+
+    def test_changed_message_rejects_entire_handoff_even_at_same_version(self):
+        first, second = _seed_inbox_pair(self.store)
+        target, handoff = self._stage_messages(first, second)
+        prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
+        replacement = self.store.put('nexus:vault', 'vault_message', second['id'],
+                                     dict(second['data'], body='Different message content'),
+                                     expected=second['revision'], request_id='changed')
         with self.assertRaises(ValueError):
-            discussion.handle(self.store, 'discussion.received', {
-                'delivery_id': ho['delivery_id'],
-                'handoff_id': ho['handoff_id'],
-                'harness': 'agy',
-                'harness_session_id': 'agy-nx-1',
-                'confirmed': True,
-                'confirmation_source': 'agy_transcript_verified',
-            })
+            self._confirm(prepared)
+        row = self.store.db.execute('SELECT status, receipt_json FROM ui_discuss_handoffs WHERE handoff_id=?',
+                                    (handoff['handoff_id'],)).fetchone()
+        self.assertEqual(tuple(row), ('requested', None))
+        pending = discussion.handle(self.store, 'discussion.pending', target)
+        self.assertFalse(pending['handoffs'])
+        self.assertFalse(pending['rendered_context'])
+        args = dict(selection_ids=[_alias(first), _alias(second)])
+        preview = ui.handle(self.store, 'ui.discuss.preview', args)
+        self.assertEqual(preview['missing_ids'], [_alias(second)])
+        with self.assertRaises(ValueError):
+            ui.handle(self.store, 'ui.discuss.request', dict(args, request_id='stale',
+                                                            expected_preview_digest=handoff['preview_digest']))
+        args['selection_ids'][1] = _alias(replacement)
+        self.assertEqual(ui.handle(self.store, 'ui.discuss.preview', args)['loaded_count'], 2)
 
-        # Confirm ui_discuss_handoffs was NOT marked loaded!
-        ui_row = self.store.db.execute(
-            'SELECT status, receipt_json FROM ui_discuss_handoffs WHERE handoff_id = ?',
-            (h_nx['handoff_id'],),
-        ).fetchone()
-        self.assertEqual(ui_row['status'], 'requested')
-        self.assertIsNone(ui_row['receipt_json'])
+    def test_ineligible_messages_and_model_restrictions_do_not_resolve(self):
+        first, second = _seed_inbox_pair(self.store)
+        aliases = []
+        for index, changes in enumerate((
+            dict(credential_withheld=True), dict(erased=True), dict(unavailable=True), dict(deleted=True),
+            dict(historical=True), dict(location={'bucket': 'filed'}), dict(source_id='gmail:other@example.invalid'),
+            dict(source='gmail:other@example.invalid'), dict(version=True), dict(version=0),
+            dict(_scope={'projects': [self.pid]}),
+        )):
+            mid = f'msg-{index}'
+            msg = self.store.put('nexus:vault', 'vault_message', first['data']['source'] + '|' + mid,
+                                 dict(first['data'], id=mid, **changes), expected=None, request_id=mid)
+            aliases.append(_alias(msg))
+        self.store.restrict('project', self.pid, destinations=['model'])
+        self.store.restrict('record', dict(project_id='nexus:vault', kind='vault_message', id=second['id']),
+                            destinations=['model'])
+        aliases.append(_alias(second))
+        preview = ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [*aliases, _alias(first)]})
+        self.assertEqual(preview['missing_ids'], aliases)
+        self.assertEqual([pin['id'] for pin in preview['selection']], [_alias(first)])
+        self.store.restrict('source', first['data']['source'], destinations=['model'])
+        self.assertFalse(ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [_alias(first)]})['selection'])
 
-        # And a fresh discussion.pending also refuses the handoff with vault_message_version_changed!
-        pend_changed = discussion.handle(self.store, 'discussion.pending', {
-            'target_kind': 'nexus',
-            'harness': 'agy',
-            'harness_session_id': 'agy-nx-1',
-        })
-        self.assertEqual(pend_changed['pending_count'], 0)
-        self.assertEqual(pend_changed['rejected_handoffs'][0]['reason'], 'vault_message_version_changed')
+    def test_source_removed_or_model_withdrawn_before_confirmation(self):
+        first, second = _seed_inbox_pair(self.store)
+        target, _ = self._stage_messages(first, second)
+        prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
+        source = first['data']['source']
+        config = self.store.get('nexus:vault', 'vault_source', source)
+        removed = self.store.put('nexus:vault', 'vault_source', source, dict(config['data'], removed=True),
+                                 expected=config['revision'], request_id='removed')
+        with self.assertRaises(ValueError):
+            self._confirm(prepared)
+        self.assertFalse(discussion.handle(self.store, 'discussion.pending', target)['handoffs'])
+        self.store.put('nexus:vault', 'vault_source', source, dict(config['data'], enabled=False),
+                       expected=removed['revision'], request_id='disabled')
+        prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
+        self.store.restrict('record', dict(project_id='nexus:vault', kind='vault_source', id=source),
+                            destinations=['model'])
+        with self.assertRaises(ValueError):
+            self._confirm(prepared)
+        self.assertFalse(ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [_alias(first)]})['selection'])
 
-        # Model-policy refusal on a referenced vault_message source refuses the entire 2-row handoff atomically!
-        # Restore m1 to version 1 and restrict mail:acct-b (r2's source) from destination='model'.
-        self.store.put('nexus:vault', 'vault_message', m1['id'], dict(m1['data'], version=1), expected=m1_v2_rec['revision'], request_id='vm-reset')
-        self.store.restrict('source', 'mail:acct-b', destinations=['model'])
-        # ui_discuss_handoffs is scrubbed on epoch advance, so stage a fresh structured handoff directly for rows 42 & 107.
-        with self.store.transaction():
-            self.store.db.execute('DELETE FROM ui_discuss_handoffs')
-            self.store.db.execute(
-                '''
-                INSERT INTO ui_discuss_handoffs (
-                    handoff_id, request_id, input_digest, target_kind, device_id,
-                    project_id, target_session_id, selection_json, note, preview_digest,
-                    policy_epoch, status, created_at, expires_at, receipt_json
-                ) VALUES ('hdl-model-deny', 'r-md', 'dmd', 'nexus', ?, NULL, 'agy-nx-1', ?, '', 'pmd', ?, 'requested', '2026-12-22T00:00:00Z', ?, NULL)
-                ''',
-                (
-                    self.store.device_id,
-                    json.dumps([
-                        {'id': r1['id'], 'kind': 'inbox_row', 'project_id': 'nexus:inbox', 'revision': r1['revision'], 'row': 42},
-                        {'id': r2['id'], 'kind': 'inbox_row', 'project_id': 'nexus:inbox', 'revision': r2['revision'], 'row': 107},
-                    ]),
-                    self.store.projection_epoch(),
-                    int(time.time()) + 300,
-                ),
-            )
-        pend_denied = discussion.handle(self.store, 'discussion.pending', {
-            'target_kind': 'nexus',
-            'harness': 'agy',
-            'harness_session_id': 'agy-nx-1',
-        })
-        self.assertEqual(pend_denied['pending_count'], 0)
-        self.assertEqual(pend_denied['rejected_handoffs'][0]['handoff_id'], 'hdl-model-deny')
-        self.assertIn(
-            pend_denied['rejected_handoffs'][0]['reason'],
-            {'withheld_by_model_policy', 'vault_message_withheld_by_model_policy'},
-        )
+    def test_device_revocation_refuses_preview_preparation_and_confirmation(self):
+        first, _ = _seed_inbox_pair(self.store)
+        target, _ = self._stage_messages(first)
+        prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
+        self.store.apply_controls([dict(origin='test', tag=digest(['device', self.store.device_id]),
+                                        deny=['*'], revocation=True)])
+        with self.assertRaises(ValueError):
+            ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [_alias(first)]})
+        with self.assertRaises(ValueError):
+            discussion.handle(self.store, 'discussion.pending', target)
+        with self.assertRaises(ValueError):
+            self._confirm(prepared)
 
 
 class TestIntegratedRuntimeDiscussionP4a(unittest.TestCase):
@@ -504,14 +412,14 @@ class TestIntegratedRuntimeDiscussionP4a(unittest.TestCase):
             'data': {'title': 'Verify P4a project discussion'},
             'request_id': 't-101',
         })
-        # Seed an inventory.asset + frozen global inbox rows #42 & #107 directly in the service's store.
+        # Seed an inventory.asset and two current Inbox messages in the service's store.
         with closing(Store(self.svc_dir)) as s:
             s.put(
                 pid, 'inventory.asset', 'asset-202',
                 {'title': 'Release Checklist Asset', 'asset_type': 'checklist', 'sensitivity': 'internal'},
                 expected=None, request_id='a-202',
             )
-            _m1, _m2, r42, r107 = _seed_frozen_inbox_pair(s)
+            message_ids = [_alias(message) for message in _seed_inbox_pair(s)]
 
         with self.assertRaises(ValueError):
             self.rt.ui_call('discussion.bind', {'target_kind': 'project', 'project_id': pid,
@@ -599,21 +507,21 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
             self.assertEqual(rcpt_p['row_numbers'], [11, 25])
             self.assertEqual(rcpt_p['loaded_ids'], ['task-101', 'asset-202'])
 
-        # 2. Global Nexus discussion of frozen inbox rows #42 & #107 via AGY runner (--nexus) through integrated Runtime!
+        # 2. Global Nexus discussion of both displayed messages via the AGY runner.
         prev_nx = self.rt.ui_call('ui.discuss.preview', {
             'target_kind': 'nexus',
             'target_session_id': 'agy-nx-p4a',
-            'selection_ids': [r42['id'], r107['id']],
-            'note': 'Global Nexus review of #42 and #107.',
+            'selection_ids': message_ids,
+            'note': 'Discuss both messages.',
         })
-        self.assertEqual(prev_nx['row_numbers'], [42, 107])
+        self.assertEqual(prev_nx['row_numbers'], [1, 2])
         req_nx = self.rt.ui_call('ui.discuss.request', {
             'request_id': 'req-agy-nx-p4a',
             'expected_preview_digest': prev_nx['preview_digest'],
             'target_kind': 'nexus',
             'target_session_id': 'agy-nx-p4a',
-            'selection_ids': [r42['id'], r107['id']],
-            'note': 'Global Nexus review of #42 and #107.',
+            'selection_ids': message_ids,
+            'note': 'Discuss both messages.',
         })
         agy_logs = self.profile / '.gemini' / 'antigravity-cli' / 'brain' / 'agy-nx-p4a' / '.system_generated' / 'logs'
         agy_logs.mkdir(parents=True, exist_ok=True)
@@ -634,7 +542,7 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
         start_out = json.loads(p_start.stdout)
         self.assertEqual(len(start_out['injectSteps']), 1)
         sys_msg = start_out['injectSteps'][0]['systemMessage']
-        self.assertIn('rows [42, 107]', sys_msg['metadata']['user_markdown'])
+        self.assertIn('rows [1, 2]', sys_msg['metadata']['user_markdown'])
         self.assertIn('Quarterly review action items', sys_msg['systemMessage'])
         self.assertNotIn('sk-proj-AbCdEf1234567890XyZ987654', sys_msg['systemMessage'])
 
@@ -659,23 +567,24 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
             self.assertEqual(row_nx['status'], 'loaded')
             rcpt_nx = json.loads(row_nx['receipt_json'])
             self.assertEqual(rcpt_nx['count'], 2)
-            self.assertEqual(rcpt_nx['row_numbers'], [42, 107])
+            self.assertEqual(rcpt_nx['row_numbers'], [1, 2])
+            self.assertEqual(rcpt_nx['loaded_ids'], message_ids)
             self.assertIn('agy_transcript_verified', rcpt_nx['source'])
 
-        # 3. Global Nexus frozen inbox row #42 via Node OMP JS (target_kind='nexus')!
+        # 3. Global Nexus discussion of just one message via the Node OMP extension.
         prev_omp_nx = self.rt.ui_call('ui.discuss.preview', {
             'target_kind': 'nexus',
             'target_session_id': 'omp-nx-p4a',
-            'selection_ids': [r42['id']],
-            'note': 'OMP Nexus review of #42.',
+            'selection_ids': message_ids[:1],
+            'note': 'Discuss the first message.',
         })
         req_omp_nx = self.rt.ui_call('ui.discuss.request', {
             'request_id': 'req-omp-nx-p4a',
             'expected_preview_digest': prev_omp_nx['preview_digest'],
             'target_kind': 'nexus',
             'target_session_id': 'omp-nx-p4a',
-            'selection_ids': [r42['id']],
-            'note': 'OMP Nexus review of #42.',
+            'selection_ids': message_ids[:1],
+            'note': 'Discuss the first message.',
         })
         omp_ext_nx = self.profile / 'omp_nx.mjs'
         omp_ext_nx.write_text(
@@ -704,11 +613,11 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
         )
         out_nx = json.loads(subprocess.run(['node', str(driver_nx)], capture_output=True, text=True, env=env, check=True).stdout.strip())
         self.assertTrue(out_nx['hasMessage'])
-        self.assertTrue(any('1 item(s) [rows 42]' in n['msg'] and 'omp_transcript_verified' in n['msg'] for n in out_nx['notices']))
+        self.assertTrue(any('1 item(s) [rows 1]' in n['msg'] and 'omp_transcript_verified' in n['msg'] for n in out_nx['notices']))
         with closing(Store(self.svc_dir)) as s:
             row_omp_nx = s.db.execute('SELECT status, receipt_json FROM ui_discuss_handoffs WHERE handoff_id = ?', (req_omp_nx['handoff_id'],)).fetchone()
             self.assertEqual(row_omp_nx['status'], 'loaded')
-            self.assertEqual(json.loads(row_omp_nx['receipt_json'])['row_numbers'], [42])
+            self.assertEqual(json.loads(row_omp_nx['receipt_json'])['loaded_ids'], message_ids[:1])
 
         # 4. Workspace-scoped AGY runner (--workspace-scoped) delivers project discussion ONLY in bound workspace!
         ws_dir = self.profile / 'bound-disc-ws'

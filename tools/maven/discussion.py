@@ -7,18 +7,10 @@ imports, or exposing `ui.discuss.receipt` over the wire:
 - `discussion.bind` / `discussion.unbind` (owner-only, local SQLite): binds a verified
   project/device/harness session (or explicitly requested global Nexus leader on this device).
 - `discussion.bindings`: inspect local bindings.
-- `discussion.pending` (HOOKS): consumes structured `selection_json` pins
-  (`[{id, kind, project_id, revision, row}, ...]`), uses actual row numbers (never rank),
-  allows `inventory.asset` and (for global Nexus ONLY) frozen `inbox_row` with exact
-  validated `vault_message` ref retrieval via generic `store.get(...)` (zero private
-  imports), enforces `projection_epoch`, `destination='model'` (including mixed `_scope`),
-  and exact revisions/versions on every path, rejects partial/stale/unpinned selections
-  atomically, persists proof markers/digests only, and never issues a receipt on prepare.
-- `discussion.received` (HOOKS): re-verifies native transcript delivery evidence,
-  fresh `projection_epoch`, `destination='model'`, and exact revisions/versions of EVERY
-  selected item and linked `vault_message` before calling internal
-  `ui.handle(store, 'ui.discuss.receipt', ...)` and returning the actual confirmed source,
-  count, and stable row numbers for display.
+- `discussion.pending` (HOOKS): resolve only the explicitly selected revisions.
+  Inbox references are global Nexus only. Row numbers are display labels, not keys.
+- `discussion.received` (HOOKS): recheck the native session, policy and each exact
+  pin before recording a receipt. Neither operation persists message content.
 """
 from __future__ import annotations
 
@@ -37,7 +29,7 @@ SUPPORTED_TARGET_KINDS = frozenset({'project', 'nexus'})
 
 # Explicit allowlists of safe, read-only discussable content kinds.
 # Untrusted authority, secret, grant, approval, effect, job, rule, peer, and recovery
-# kinds are strictly denied. `inbox_row` is permitted for global Nexus ONLY.
+# kinds are strictly denied. Inbox messages use a separate, revision-scoped lookup.
 ALLOWED_PROJECT_DISCUSS_KINDS = frozenset({
     'project',
     'container',
@@ -53,7 +45,7 @@ ALLOWED_PROJECT_DISCUSS_KINDS = frozenset({
     'turn',
     'memory_item',
 })
-ALLOWED_NEXUS_DISCUSS_KINDS = ALLOWED_PROJECT_DISCUSS_KINDS | frozenset({'inbox_row'})
+INBOX_PREFIX = 'inbox:'
 
 DEFAULT_VAULT_PROJECT = 'nexus:vault'
 
@@ -74,7 +66,6 @@ INVALID_CONFIRMATION_SOURCES = frozenset({
 
 MAX_HANDOFFS_PER_PULL = 5
 MAX_ITEMS_PER_HANDOFF = 50
-MAX_VAULT_REFS_PER_ROW = 25
 MAX_ITEM_CHARS = 1500
 MAX_VAULT_MSG_CHARS = 500
 MAX_NOTE_CHARS = 1000
@@ -358,134 +349,79 @@ def _parse_structured_selection(row: Any) -> tuple[list[dict[str, Any]] | None, 
     return parsed, None
 
 
-def _resolve_frozen_inbox_row(
-    store: Any,
-    entry: dict[str, Any],
-    rec: dict[str, Any],
-) -> tuple[str | None, list[dict[str, Any]], str | None]:
-    """Validate a frozen `inbox_row` and fetch bounded sanitized context from exact `vault_message` refs.
+def _inbox_message(store: Any, alias: str) -> dict[str, Any] | None:
+    """Resolve one current Inbox revision, never an arbitrary Vault ID or a conversation."""
+    revision = alias.removeprefix(INBOX_PREFIX)
+    if revision == alias or not re.fullmatch('[0-9a-f]{64}', revision):
+        return None
+    row = store.db.execute(
+        """SELECT id FROM hm_revisions WHERE revision=? AND visible=1
+           AND project_id=? AND kind='vault_message'""",
+        (revision, DEFAULT_VAULT_PROJECT),
+    ).fetchone()
+    if row is None:
+        return None
+    # Store.get requires a single visible head, even when the selected revision
+    # is itself one of several conflicting heads.
+    message = store.get(DEFAULT_VAULT_PROJECT, 'vault_message', row[0])
+    if not message or message['revision'] != revision:
+        return None
+    data = message['data']
+    source, separator, mid = message['id'].partition('|')
+    provider, colon, account = source.partition(':')
+    version = data.get('version')
+    if (not separator or not mid or not provider or not colon or not account or provider == 'whatsapp'
+            or data.get('id') != mid or data.get('source') != source or data.get('source_id') != source
+            or data.get('provider', provider) != provider or type(version) is not int or version < 1
+            or any(data.get(k) for k in ('erased', 'credential_withheld', 'deleted', 'unavailable', 'historical'))):
+        return None
+    bucket = (data.get('location') or {}).get('bucket')
+    if bucket == 'filed' or (provider in ('gmail', 'outlook') and bucket != 'inbox'):
+        return None
+    registration = store.get(DEFAULT_VAULT_PROJECT, 'vault_source', source)
+    if not registration:
+        return None
+    config = registration['data']
+    if (config.get('source') != source or config.get('source_id') != source
+            or config.get('provider', provider) != provider or config.get('removed') or config.get('archived_only')
+            or not _is_model_permitted(store, DEFAULT_VAULT_PROJECT, 'vault_source', source, config)
+            or not _is_model_permitted(store, DEFAULT_VAULT_PROJECT, 'vault_message', message['id'], data)):
+        return None
+    return message
 
-    Uses generic `store.get(...)` only (zero private imports in public code).
-    Verifies row number, frozen parent `inbox_review`, model policy, and exact message
-    version/revision on every referenced `vault_message`.
-    """
-    data = rec.get('data')
-    if not isinstance(data, dict):
-        return None, [], 'malformed_inbox_row'
 
-    # Verify stored stable inbox number matches structured row pin (never rank!).
-    try:
-        stored_num = _parse_positive_row(data.get('number'), 'inbox_row.data.number')
-    except ValueError:
-        return None, [], 'inbox_row_missing_valid_number'
-    if stored_num != entry['row']:
-        return None, [], 'inbox_row_number_mismatch'
+def _message_summary(data: dict[str, Any]) -> str:
+    # Keep raw metadata, attachments and original objects out of model context.
+    fields = [('source', 'source', 320), ('from', 'sender', 120), ('at', 'received_at', 40),
+              ('subject', 'subject', 160), ('excerpt', 'body', MAX_VAULT_MSG_CHARS)]
+    return ' | '.join(f'{label}={_sanitize_text(data[key], limit)}'
+                      for label, key, limit in fields if isinstance(data.get(key), str) and data[key])
 
-    # Verify frozen parent inbox_review exists, is model-permitted, and owns this row key.
-    review_id = data.get('review_id')
-    if not isinstance(review_id, str) or not review_id.strip():
-        return None, [], 'inbox_row_missing_review_id'
-    review_rec = store.get(entry['project_id'], 'inbox_review', review_id.strip())
-    if review_rec is None or not isinstance(review_rec.get('data'), dict):
-        return None, [], 'frozen_inbox_review_missing'
-    if not _is_model_permitted(store, entry['project_id'], 'inbox_review', review_id.strip(), review_rec['data']):
-        return None, [], 'inbox_review_withheld_by_model_policy'
-    row_key = data.get('key')
-    review_keys = review_rec['data'].get('row_keys')
-    if isinstance(review_keys, list) and row_key and row_key not in review_keys:
-        return None, [], 'inbox_row_not_in_frozen_review'
 
-    deps: list[dict[str, Any]] = [
-        {
-            'project_id': entry['project_id'],
-            'kind': 'inbox_review',
-            'id': review_id.strip(),
-            'revision': review_rec['revision'],
-            'version': None,
-        }
-    ]
-
-    refs = data.get('refs')
-    if not isinstance(refs, list) or not refs:
-        return None, [], 'inbox_row_missing_vault_refs'
-    if len(refs) > MAX_VAULT_REFS_PER_ROW:
-        return None, [], 'inbox_row_refs_exceed_limit'
-
-    # Map vault_message project IDs from `_scope.records` if present.
-    scope_vault_projects: dict[str, str] = {}
-    scope_obj = data.get('_scope')
-    if isinstance(scope_obj, dict):
-        for sr in scope_obj.get('records') or []:
-            if isinstance(sr, dict) and sr.get('kind') == 'vault_message' and isinstance(sr.get('id'), str):
-                scope_vault_projects[sr['id']] = str(sr.get('project_id') or DEFAULT_VAULT_PROJECT)
-
-    msg_snippets: list[str] = []
-    for ref in refs:
-        if not isinstance(ref, dict):
-            return None, [], 'malformed_vault_message_ref'
-        src = ref.get('source')
-        mid = ref.get('id')
-        pinned_ver = ref.get('revision') if 'revision' in ref else ref.get('version')
-        if (
-            not isinstance(src, str) or not src.strip()
-            or not isinstance(mid, str) or not mid.strip()
-            or type(pinned_ver) is not int or pinned_ver < 1
-        ):
-            return None, [], 'invalid_vault_message_ref'
-
-        msg_rec_id = f'{src.strip()}|{mid.strip()}'
-        vault_pid = scope_vault_projects.get(msg_rec_id, DEFAULT_VAULT_PROJECT)
-        msg_rec = store.get(vault_pid, 'vault_message', msg_rec_id)
-        if msg_rec is None or not isinstance(msg_rec.get('data'), dict):
-            return None, [], 'missing_vault_message'
-        msg_data = msg_rec['data']
-        if msg_data.get('erased'):
-            return None, [], 'erased_vault_message'
-        if not _is_model_permitted(store, vault_pid, 'vault_message', msg_rec_id, msg_data):
-            return None, [], 'vault_message_withheld_by_model_policy'
-
-        # Exact version check: refuse changed/mutated vault messages!
-        actual_ver = msg_data.get('version')
-        if type(actual_ver) is not int or actual_ver != pinned_ver:
-            return None, [], 'vault_message_version_changed'
-        if 'vault_revision' in ref and ref['vault_revision'] is not None and 'vault_revision' in msg_data:
-            if int(msg_data['vault_revision']) != int(ref['vault_revision']):
-                return None, [], 'vault_message_vault_revision_changed'
-        if isinstance(ref.get('store_revision'), str) and ref['store_revision'] != msg_rec['revision']:
-            return None, [], 'vault_message_store_revision_changed'
-
-        deps.append({
-            'project_id': vault_pid,
-            'kind': 'vault_message',
-            'id': msg_rec_id,
-            'revision': msg_rec['revision'],
-            'version': actual_ver,
-        })
-
-        # Build bounded sanitized message summary (never raw dumps or credentials).
-        subj = _sanitize_text(str(msg_data.get('subject') or ''), 160)
-        sender = _sanitize_text(str(msg_data.get('sender') or msg_data.get('from') or ''), 120)
-        recv_at = _sanitize_text(str(msg_data.get('received_at') or ''), 40)
-        body = _sanitize_text(str(msg_data.get('body') or ''), MAX_VAULT_MSG_CHARS)
-        parts = [f'msg={msg_rec_id} v{actual_ver}']
-        if sender:
-            parts.append(f'from={sender}')
-        if recv_at:
-            parts.append(f'at={recv_at}')
-        if subj:
-            parts.append(f'subject={subj}')
-        if body:
-            parts.append(f'excerpt={body}')
-        msg_snippets.append(' | '.join(parts))
-
-    row_title = _sanitize_text(str(data.get('title') or ''), 200)
-    row_source = _sanitize_text(str(data.get('source') or ''), 80)
-    row_state = _sanitize_text(str(data.get('review_state') or data.get('status') or ''), 40)
-    header = f'inbox_number={stored_num}; source={row_source}; state={row_state}; title={row_title}'
-    full = header + ' || ' + ' ;; '.join(msg_snippets)
-    if len(full) > MAX_ITEM_CHARS:
-        full = full[:MAX_ITEM_CHARS].rstrip() + '...[TRUNCATED]'
-    return full, deps, None
+def _resolve_pin(store: Any, entry: dict[str, Any], target_kind: str, project_id: str | None):
+    """Apply the same selection and disclosure rules to preparation and confirmation."""
+    pid, kind, rid = entry['project_id'], entry['kind'], entry['id']
+    if kind == 'vault_message':
+        if target_kind != 'nexus' or project_id is not None or pid != DEFAULT_VAULT_PROJECT:
+            return None, 'inbox_requires_global_nexus'
+        if rid != INBOX_PREFIX + entry['revision']:
+            return None, 'invalid_inbox_reference'
+        message = _inbox_message(store, rid)
+        if not message or ('version' in entry and entry['version'] != message['data']['version']):
+            return None, 'inbox_message_changed_or_withheld'
+        return message, None
+    if kind not in ALLOWED_PROJECT_DISCUSS_KINDS or rid.startswith(INBOX_PREFIX):
+        return None, 'untrusted_authority_or_disallowed_kind'
+    if target_kind == 'project' and pid != project_id:
+        return None, 'cross_project_record_in_project_handoff'
+    rec = store.get(pid, kind, rid)
+    if rec is None:
+        return None, 'partial_selection_missing_record'
+    if rec['revision'] != entry['revision']:
+        return None, 'stale_record_revision'
+    if not _is_model_permitted(store, pid, kind, rid, rec['data']):
+        return None, 'withheld_by_model_policy'
+    return rec, None
 
 
 def _op_bind(store: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -667,14 +603,7 @@ def _lookup_binding(
 
 
 def _op_pending(store: Any, args: dict[str, Any]) -> dict[str, Any]:
-    """Retrieve non-expired, exact-target, current-epoch pending UI discussion handoffs.
-
-    Consumes structured `selection_json` (`[{id, kind, project_id, revision, row}]`),
-    displays actual row numbers (never rank), rejects partial/stale/unpinned handoffs
-    atomically, allows `inventory.asset` and (global Nexus ONLY) frozen `inbox_row`
-    with exact validated `vault_message` refs, and never issues receipts on prepare.
-    """
-    _sweep_stale_state(store)
+    """Prepare complete, current selections for this recipient without issuing receipts."""
     epoch, policy_digest = _assert_fresh_policy(
         store, args.get('expected_policy_digest'), args.get('expected_projection_epoch')
     )
@@ -768,12 +697,10 @@ def _op_pending(store: Any, args: dict[str, Any]) -> dict[str, Any]:
             (store.device_id, epoch, now_ts, harness_session_id, MAX_HANDOFFS_PER_PULL),
         ).fetchall()
 
-    allowed_kinds = ALLOWED_NEXUS_DISCUSS_KINDS if target_kind == 'nexus' else ALLOWED_PROJECT_DISCUSS_KINDS
     handoff_outputs: list[dict[str, Any]] = []
     rejected_handoffs: list[dict[str, Any]] = []
     rendered_blocks: list[str] = []
     total_rendered_bytes = 0
-    all_deps_for_recheck: list[dict[str, Any]] = []
 
     for row in rows:
         if row['device_id'] != store.device_id:
@@ -793,74 +720,19 @@ def _op_pending(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         loaded_items: list[dict[str, Any]] = []
         loaded_ids: list[str] = []
         row_numbers: list[int] = []
-        verified_deps: list[dict[str, Any]] = []
         reject_reason: str | None = None
-
         for entry in entries:
-            rec_id = entry['id']
-            rec_kind = entry['kind']
-            rec_pid = entry['project_id']
-            pinned_rev = entry['revision']
-            actual_row = entry['row']
-
-            # Enforce kind allowlist (inbox_row allowed for global Nexus ONLY).
-            if rec_kind not in allowed_kinds:
-                reject_reason = (
-                    'inbox_row_requires_global_nexus'
-                    if rec_kind == 'inbox_row'
-                    else 'untrusted_authority_or_disallowed_kind'
-                )
+            rec, reject_reason = _resolve_pin(store, entry, target_kind, project_id)
+            if reject_reason:
                 break
-
-            # Project-scoped discussion may ONLY access records belonging to the bound project.
-            if target_kind == 'project' and rec_pid != project_id:
-                reject_reason = 'cross_project_record_in_project_handoff'
-                break
-
-            # Exact primary-key fetch (zero bare-ID ambiguity).
-            rec = store.get(rec_pid, rec_kind, rec_id)
-            if rec is None:
-                reject_reason = 'partial_selection_missing_record'
-                break
-            if rec['revision'] != pinned_rev:
-                reject_reason = 'stale_record_revision'
-                break
-            if not _is_model_permitted(store, rec_pid, rec_kind, rec_id, rec.get('data')):
-                reject_reason = 'withheld_by_model_policy'
-                break
-
-            item_deps: list[dict[str, Any]] = [
-                {
-                    'project_id': rec_pid,
-                    'kind': rec_kind,
-                    'id': rec_id,
-                    'revision': rec['revision'],
-                    'version': None,
-                    'row': actual_row,
-                }
-            ]
-
-            if rec_kind == 'inbox_row':
-                summary_text, inbox_deps, inbox_err = _resolve_frozen_inbox_row(store, entry, rec)
-                if inbox_err or summary_text is None:
-                    reject_reason = inbox_err or 'invalid_inbox_row'
-                    break
-                item_deps.extend(inbox_deps)
+            if entry['kind'] == 'vault_message':
+                entry['version'] = rec['data']['version']
+                summary_text = _message_summary(rec['data'])
             else:
                 summary_text = _sanitize_record_summary(rec)
-
-            loaded_items.append({
-                'row': actual_row,
-                'project_id': rec_pid,
-                'kind': rec_kind,
-                'id': rec_id,
-                'revision': rec['revision'],
-                'pin_verified': True,
-                'summary': summary_text,
-            })
-            loaded_ids.append(rec_id)
-            row_numbers.append(actual_row)
-            verified_deps.extend(item_deps)
+            loaded_items.append({**entry, 'pin_verified': True, 'summary': summary_text})
+            loaded_ids.append(entry['id'])
+            row_numbers.append(entry['row'])
 
         # Reject partial or stale selections atomically — never deliver an incomplete handoff!
         if reject_reason is not None:
@@ -916,26 +788,9 @@ def _op_pending(store: Any, args: dict[str, Any]) -> dict[str, Any]:
             'read_only': True,
             'receipt_issued': False,  # NEVER issue receipt on preparation!
             'rendered_context': block,
-            '_verified_deps': verified_deps,
+            '_verified_deps': entries,
         })
-        all_deps_for_recheck.extend(verified_deps)
         rendered_blocks.append(block)
-
-    # Fresh policy, epoch & revision recheck AFTER building context, before recording proofs or returning!
-    _assert_fresh_policy(store, policy_digest, epoch)
-    if target_kind == 'project' and project_id is not None and hasattr(store, 'permitted'):
-        if not store.permitted(project_id, 'project', project_id, destination='model'):
-            raise ValueError('Stale policy: project no longer permitted after building discussion context.')
-    for dep in all_deps_for_recheck:
-        live = store.get(dep['project_id'], dep['kind'], dep['id'])
-        if live is None or live['revision'] != dep['revision']:
-            raise ValueError('Stale selection: a referenced record changed while building discussion context.')
-        if dep['kind'] == 'vault_message':
-            ldata = live.get('data') or {}
-            if ldata.get('erased') or ldata.get('version') != dep['version']:
-                raise ValueError('Stale selection: referenced vault_message changed while building context.')
-        if not _is_model_permitted(store, dep['project_id'], dep['kind'], dep['id'], live.get('data')):
-            raise ValueError('Stale policy: referenced record no longer model-permitted after building context.')
 
     # Persist proof markers/digests ONLY (never rendered bodies).
     now_iso = _now_iso()
@@ -987,7 +842,6 @@ def _op_pending(store: Any, args: dict[str, Any]) -> dict[str, Any]:
 
 def _op_received(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     """Verify exact native delivery evidence, revisions/versions, and call internal `ui.discuss.receipt`."""
-    _sweep_stale_state(store)
     delivery_id = _require_nonempty_str(args, 'delivery_id')
     handoff_id = _require_nonempty_str(args, 'handoff_id')
     confirmed = args.get('confirmed')
@@ -1072,7 +926,8 @@ def _op_received(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     loaded_ids = json.loads(row['loaded_ids_json'])
     row_numbers = json.loads(row['row_numbers_json'])
     verified_deps = json.loads(row['item_revisions_json'])
-    if not isinstance(verified_deps, list) or not loaded_ids or len(loaded_ids) != len(row_numbers):
+    if (not isinstance(verified_deps, list) or not loaded_ids or len(verified_deps) != len(loaded_ids)
+            or len(loaded_ids) != len(row_numbers)):
         raise ValueError('Invalid or invalidated delivery proof; receipt refused.')
 
     if 'loaded_ids' in args and list(args['loaded_ids']) != loaded_ids:
@@ -1080,24 +935,12 @@ def _op_received(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     if 'row_numbers' in args and list(args['row_numbers']) != row_numbers:
         raise ValueError('Reported row_numbers do not match prepared delivery proof.')
 
-    # Re-verify EVERY selected record, parent frozen review, and linked vault_message on confirmation!
-    if row['target_kind'] == 'project' and row['project_id']:
-        if hasattr(store, 'permitted') and not store.permitted(row['project_id'], 'project', row['project_id'], destination='model'):
-            raise ValueError('Project is no longer permitted for model disclosure; receipt refused.')
-
-    for dep in verified_deps:
-        dpid, dkind, did = dep['project_id'], dep['kind'], dep['id']
-        live = store.get(dpid, dkind, did)
-        if live is None:
-            raise ValueError(f'Referenced record {dkind}:{did} is missing at confirmation time; receipt refused.')
-        if live['revision'] != dep['revision']:
-            raise ValueError(f'Referenced record {dkind}:{did} revision changed since preparation; receipt refused.')
-        if dkind == 'vault_message':
-            ldata = live.get('data') or {}
-            if ldata.get('erased') or ldata.get('version') != dep['version']:
-                raise ValueError(f'Referenced vault_message {did} changed or was erased; receipt refused.')
-        if not _is_model_permitted(store, dpid, dkind, did, live.get('data')):
-            raise ValueError(f'Referenced record {dkind}:{did} is no longer model-permitted; receipt refused.')
+    for dep, rid, number in zip(verified_deps, loaded_ids, row_numbers):
+        if dep['id'] != rid or dep['row'] != number:
+            raise ValueError('Selection does not match the prepared delivery; receipt refused.')
+        _, error = _resolve_pin(store, dep, row['target_kind'], row['project_id'])
+        if error:
+            raise ValueError(f'Selection changed or withheld ({error}); receipt refused.')
 
     receipt_source = f'{row["harness"]}:{row["harness_session_id"]} ({source})'
 
@@ -1171,4 +1014,10 @@ def handle(store: Any, op: str, args: dict[str, Any] | None = None) -> dict[str,
         payload = args
     else:
         raise ValueError('args must be a dict')
+    if op in ('discussion.pending', 'discussion.received'):
+        _sweep_stale_state(store)
+        # Share one snapshot from scope and revision checks through proof/receipt
+        # persistence. A concurrent edit cannot slip between verification and use.
+        with store.transaction():
+            return _OPS[op](store, payload)
     return _OPS[op](store, payload)

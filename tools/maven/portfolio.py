@@ -122,6 +122,17 @@ def _task(store, project, key, data, old, owner):
             raise ValueError('Complete or explicitly remove unmet prerequisites first.')
 
 
+def workspace_bindings(store, project_id=None):
+    """Display saved bindings without probing the filesystem or granting workspace access."""
+    from .version_fleet import machine_names
+    names = machine_names(store)
+    return [{'project_id': row['project_id'], 'device_id': data['device_id'], 'path': data['path'],
+             'local': data['device_id'] == store.device_id,
+             'machine_name': names.get(data['device_id'], 'Device ' + data['device_id'][:8])}
+            for row in store.iter_list(project_id, 'workspace')
+            if not (data := row['data']).get('detached') and data.get('path') and data.get('device_id')]
+
+
 def _binding(store, project, data):
     if data.get('device_id') != store.device_id:
         raise ValueError('Review this binding on the exact destination device.')
@@ -317,7 +328,8 @@ def handle(store, op, args, *, owner=False):
         limit = args.get('limit', 50)
         if type(limit) is not int or not 1 <= limit <= 250:
             raise ValueError('Choose a search limit from 1 to 250.')
-        return {'items': store.search(required(args.get('query'), 'query'), project_id=p, limit=limit)}
+        kinds = ['knowledge'] if args.get('kind') == 'knowledge' else None
+        return {'items': list(store.iter_search(required(args.get('query'), 'query'), project_id=p, kinds=kinds, limit=limit))}
     if kind in KINDS:
         if action == 'save':
             return _save(store, kind, args, owner)

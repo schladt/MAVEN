@@ -4,6 +4,11 @@
 .*
 !/.gitignore
 
+# Herdr creates these alongside a mod when checking it locally.
+/maven_resources/templates/maven/mods/*/gpui-kit.d.ts
+/maven_resources/templates/maven/mods/*/herdr.d.ts
+/maven_resources/templates/maven/mods/*/jsconfig.json
+
 # Generated Python environments and build output.
 __pycache__/
 *.py[cod]

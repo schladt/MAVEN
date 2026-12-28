@@ -9,9 +9,10 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
-from tools.maven import herdr_install
+from tools.maven import cli, herdr_install
 
 
 class HerdrInstallTestCase(unittest.TestCase):
@@ -65,7 +66,11 @@ class HerdrInstallTestCase(unittest.TestCase):
         self.assertIn("layouts/maven-nexus.json", staged["files"])
         self.assertIn("themes/maven-nexus.json", staged["files"])
         self.assertIn("mods/maven-nexus/main.js", staged["files"])
-        self.assertIn("mods/maven-companion/main.js", staged["files"])
+        self.assertFalse((stage_dir / "herdr/mods/maven-companion").exists())
+        self.assertEqual(staged["mcp_argv"][-2:], ["--project", proj_a])
+        parts = self._parts(Path(staged["herdr_dir"]))
+        self.assertEqual(parts["workspace"]["projectId"], proj_a)
+        self.assertTrue(all(props["projectId"] == proj_a for props in parts.values()))
 
         # 2. Status starts uninstalled
         st0 = herdr_install.status(self.herdr_home)
@@ -97,10 +102,10 @@ class HerdrInstallTestCase(unittest.TestCase):
             self.assertTrue(inst["verify_result"]["herdr_app_checked"])
 
         # Verify private permissions on all managed files (0600) and managed dirs (0700)
-        for rel in ("layouts/maven-nexus.json", "themes/maven-nexus.json", "mods/maven-nexus/main.js", "mods/maven-companion/main.js"):
+        for rel in staged["files"]:
             mode = stat.S_IMODE((self.herdr_home / rel).lstat().st_mode)
             self.assertEqual(mode, 0o600, f"{rel} should have 0600 permissions, got {oct(mode)}")
-        for drel in ("mods/maven-nexus", "mods/maven-companion", ".maven-overlay", ".maven-overlay/backups"):
+        for drel in ("mods/maven-nexus", ".maven-overlay", ".maven-overlay/backups"):
             mode = stat.S_IMODE((self.herdr_home / drel).lstat().st_mode)
             self.assertEqual(mode, 0o700, f"{drel} should have 0700 permissions, got {oct(mode)}")
 
@@ -148,6 +153,96 @@ class HerdrInstallTestCase(unittest.TestCase):
         self.assertFalse((self.herdr_home / "mods" / "maven-nexus").exists())
         self._assert_shipped_and_user_untouched()
 
+    def _parts(self, home):
+        parts = {}
+        def collect(node):
+            if node.get("mod") == "maven-nexus":
+                props = node["props"]
+                parts[props["part"]] = props
+            return node
+        json.loads((home / "layouts/maven-nexus.json").read_bytes(), object_hook=collect)
+        return parts
+
+    def _previous_overlay(self):
+        project = str(uuid4())
+        herdr_install.install_overlay(self.profile_root, self.helper_bin, self.herdr_home)
+        mod = self.herdr_home / "mods/maven-companion"
+        mod.mkdir()
+        layout = self.herdr_home / "layouts/maven-nexus.json"
+        tree = json.loads(layout.read_bytes())
+        tree["children"].append({"content": {"mod": mod.name, "props": {"projectId": project}}})
+        layout.write_text(json.dumps(tree))
+        receipt = self.herdr_home / ".maven-overlay/manifest.json"
+        manifest = json.loads(receipt.read_bytes())
+        manifest["binding"]["project_id"] = project
+        files = manifest["files"]
+        for name in ("main.js", "mod.json", "protocol.js"):
+            (mod / name).write_text("{}")
+            files[f"mods/maven-companion/{name}"] = herdr_install._sha256_file(mod / name)
+        files["layouts/maven-nexus.json"] = herdr_install._sha256_file(layout)
+        manifest["overlay_digest"] = herdr_install._overlay_digest(files)
+        receipt.write_text(json.dumps(manifest))
+        return project, mod
+
+    def test_upgrade_retires_only_receipted_mod_and_restores_pin_in_both_directions(self):
+        project, mod = self._previous_overlay()
+        args = self.profile_root, self.helper_bin, self.herdr_home
+        self.assertEqual(herdr_install.status(self.herdr_home)["state"], "intact")
+        self.assertEqual(herdr_install.upgrade_overlay(*args, dry_run=True)["binding"]["project_id"], project)
+        self.assertTrue(mod.exists())
+        result = herdr_install.upgrade_overlay(*args)
+        self.assertFalse(mod.exists())
+        self.assertEqual(self._parts(self.herdr_home)["workspace"]["projectId"], project)
+        self.assertEqual(herdr_install.upgrade_overlay(*args)["status"], "up_to_date")
+        herdr_install.restore_overlay(self.herdr_home, backup_id=result["backup_id"])
+        self.assertEqual((mod / "main.js").read_text(), "{}")
+        self.assertEqual(herdr_install.status(self.herdr_home)["binding"]["project_id"], project)
+        self.assertEqual(herdr_install.upgrade_overlay(*args)["status"], "upgraded")
+        self.assertFalse(mod.exists())
+        self._assert_shipped_and_user_untouched()
+
+    def test_changed_receipt_cannot_claim_an_extra_file_for_retirement(self):
+        _, mod = self._previous_overlay()
+        extra = mod / "owner.txt"
+        extra.write_text("mine")
+        receipt = self.herdr_home / ".maven-overlay/manifest.json"
+        manifest = json.loads(receipt.read_bytes())
+        manifest["files"]["mods/maven-companion/owner.txt"] = herdr_install._sha256_file(extra)
+        receipt.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "digest"):
+            herdr_install.upgrade_overlay(self.profile_root, self.helper_bin, self.herdr_home)
+        self.assertEqual(extra.read_text(), "mine")
+
+    def test_retired_mod_edits_and_custom_files_are_never_adopted(self):
+        _, mod = self._previous_overlay()
+        args = self.profile_root, self.helper_bin, self.herdr_home
+        extra = mod / "owner.txt"
+        extra.write_text("mine")
+        with self.assertRaisesRegex(ValueError, "drift"):
+            herdr_install.upgrade_overlay(*args)
+        self.assertEqual(extra.read_text(), "mine")
+        extra.unlink()
+        (mod / "main.js").write_text("edited")
+        with self.assertRaisesRegex(ValueError, "drift"):
+            herdr_install.upgrade_overlay(*args)
+        self.assertEqual((mod / "main.js").read_text(), "edited")
+        (mod / "main.js").write_text("{}")
+        result = herdr_install.upgrade_overlay(*args)
+        mod.mkdir()
+        extra.write_text("custom")
+        with self.assertRaisesRegex(ValueError, "Unmanaged"):
+            herdr_install.restore_overlay(self.herdr_home, backup_id=result["backup_id"])
+        herdr_install.uninstall_overlay(self.herdr_home)
+        herdr_install.install_overlay(*args)
+        self.assertEqual(extra.read_text(), "custom")
+
+    def test_ui_ticket_uses_restricted_project_scope(self):
+        project = str(uuid4())
+        with patch.object(cli, "request", return_value={}) as call, patch.object(cli, "emit"):
+            self.assertEqual(cli.main(["--root", str(self.profile_root), "ui-ticket",
+                                       "--scope", "ui.project", "--project", project]), 0)
+        call.assert_called_once_with(self.profile_root, "ui.ticket", {"scope": "ui.project", "project_id": project})
+
     def test_uninstall_restore_roundtrip_and_auto_rollback_on_verify_failure(self) -> None:
         inst = herdr_install.install_overlay(self.profile_root, self.helper_bin, self.herdr_home)
         self.assertEqual(inst["status"], "installed")
@@ -166,6 +261,8 @@ class HerdrInstallTestCase(unittest.TestCase):
         self.assertEqual(herdr_install.status(self.herdr_home)["state"], "intact")
 
         # Simulate a post-install verify failure during upgrade -> automatic rollback preserves prior version!
+        herdr_install.uninstall_overlay(self.herdr_home)
+        project, mod = self._previous_overlay()
         proj_b = str(uuid4())
         marker = self.base / "verify-count"
         bad_checker = self.base / "bin" / "fail-post-herdr-app"
@@ -173,11 +270,6 @@ class HerdrInstallTestCase(unittest.TestCase):
             f"#!/bin/sh\n"
             f"if [ ! -f {str(marker)!r} ]; then\n"
             f"  echo 1 > {str(marker)!r}\n"
-            f"  exit 0\n"
-            f"fi\n"
-            f"n=$(cat {str(marker)!r})\n"
-            f"if [ \"$n\" = \"1\" ]; then\n"
-            f"  echo 2 > {str(marker)!r}\n"
             f"  exit 0\n"
             f"fi\n"
             f"echo 'simulated post-install check failure' >&2\n"
@@ -197,7 +289,8 @@ class HerdrInstallTestCase(unittest.TestCase):
             )
         st_after = herdr_install.status(self.herdr_home)
         self.assertEqual(st_after["state"], "intact")
-        self.assertIsNone(st_after["binding"]["project_id"])
+        self.assertEqual(st_after["binding"]["project_id"], project)
+        self.assertEqual((mod / "main.js").read_text(), "{}")
         self._assert_shipped_and_user_untouched()
 
     def test_security_guards_symlinks_overlap_unmanaged_conflict_and_corrupt_backup(self) -> None:

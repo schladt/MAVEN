@@ -26,7 +26,7 @@ MAX_PENDING_TICKETS = 128
 MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB
 MAX_OUTCOME_CACHE = 512
 
-ALLOWED_SCOPES = frozenset({"ui.read", "ui.read_write", "ui.companion"})
+ALLOWED_SCOPES = frozenset({"ui.read", "ui.read_write", "ui.project"})
 READ_OPS = frozenset({
     "view.snapshot",
     "project.list",
@@ -89,9 +89,10 @@ READ_OPS = frozenset({
     "mail_adapter.readiness",
     "skill.list",
     "rule.list",
-    "vault.source_list",
     "vault.gaps",
     "collect.status",
+    "collect.sources",
+    "collect.progress",
     "recovery.authority.status",
     "recovery.protection.check",
     "recovery.backup.list",
@@ -111,6 +112,8 @@ READ_OPS = frozenset({
     "memory.capabilities",
     "ui.state.get",
     "ui.context.resolve",
+    "ui.workspace.resolve",
+    "ui.versions",
     "ui.discuss.preview",
     "ui.approval.preview",
     "ui.outcome.get",
@@ -125,63 +128,19 @@ WRITE_OPS = frozenset({
     "task.save",
     "knowledge.save",
     "focus.save",
-    "inbox.open",
     "inbox.decide",
-    "inbox.analyze_request",
+    "collect.configure",
+    "collect.sync",
     "ui.state.save",
     "ui.discuss.request",
 })
-COMPANION_FORBIDDEN_WRITE_OPS = frozenset({
-    "secret.access.set",
-    "project.save",
-    "container.save",
-    "inbox.open",
-    "inbox.decide",
-    "inbox.analyze_request",
-})
-COMPANION_FORBIDDEN_READ_OPS = frozenset({
-    "inventory.global.view",
-    "inbox.list",
-    "inbox.get",
-    "inbox.history",
-    "inbox.preview",
-    "inbox.reverse_preview",
-    "inbox.rule_list",
-    "calendar.list",
-    "calendar.freshness",
-    "calendar.availability",
-    "calendar.source.list",
-    "calendar.conflicts",
-    "calendar.why_busy",
-    "planning.today",
-    "planning.week",
-    "planning.capacity",
-    "machine.list",
-    "machine.health",
-    "machine.diagnose",
-    "machine.policy",
-    "machine.rollout.status",
-    "peer.status",
-    "vault.source_list",
-    "vault.gaps",
-    "collect.status",
-    "recovery.authority.status",
-    "recovery.protection.check",
-    "recovery.backup.list",
-    "secret.os_store.status",
-    "secret.config.get",
-    "secret.access.get",
-    "local_binding.capabilities",
-    "local_binding.readiness",
-    "calendar_adapter.capabilities",
-    "calendar_adapter.sources",
-    "mail_adapter.capabilities",
-    "mail_adapter.readiness",
-    "effect.list",
-    "job.list",
-    "job.exceptions",
-})
-COMPANION_PROJECT_SCOPED_OPS = frozenset({
+PROJECT_OPS = frozenset({
+    "project.list",
+    "task.save",
+    "knowledge.save",
+    "focus.save",
+    "ui.discuss.preview",
+    "ui.discuss.request",
     "project.get",
     "project.history",
     "task.list",
@@ -202,8 +161,6 @@ COMPANION_PROJECT_SCOPED_OPS = frozenset({
     "inventory.project.view",
     "inventory.health",
     "inventory.conflict.list",
-    "peer.conflicts",
-    "workforce.list",
     "activity.undo",
 })
 ALLOWED_OPS = READ_OPS | WRITE_OPS
@@ -227,7 +184,13 @@ KIND_TO_PROJECTION = {
     "task": "tasks",
     "assignment": "workers",
     "inbox": "inbox",
-    "inbox_row": "inbox",
+    "inbox_decision": "inbox",
+    "inbox_effect": "inbox",
+    "vault_message": "inbox",
+    "vault_project_link": "inbox",
+    "vault_task_link": "inbox",
+    "vault_source": "inbox",
+    "vault_checkpoint": "inbox",
     "message": "inbox",
     "calendar": "calendar",
     "event": "calendar",
@@ -274,7 +237,6 @@ SAFE_CONTEXT_KINDS = frozenset({
     "knowledge",
     "container",
     "focus",
-    "inbox_row",
     "inventory.asset",
 })
 
@@ -383,7 +345,7 @@ def _templates_dir() -> Path:
 
 
 def _templates_info(kind: str = "all") -> dict[str, Any]:
-    if kind not in {"all", "nexus", "companion", "layout", "theme"}:
+    if kind not in {"all", "nexus", "layout", "theme"}:
         raise ValueError(f"Unsupported template kind: {kind!r}")
     base = _templates_dir()
     info = {
@@ -392,19 +354,15 @@ def _templates_info(kind: str = "all") -> dict[str, Any]:
         "theme": str(base / "themes" / "maven-nexus.json"),
         "mods": {
             "maven-nexus": str(base / "mods" / "maven-nexus"),
-            "maven-companion": str(base / "mods" / "maven-companion"),
         },
         "exists": {
             "layout": (base / "layouts" / "maven-nexus.json").is_file(),
             "theme": (base / "themes" / "maven-nexus.json").is_file(),
             "maven-nexus": (base / "mods" / "maven-nexus" / "main.js").is_file(),
-            "maven-companion": (base / "mods" / "maven-companion" / "main.js").is_file(),
         },
     }
     if kind == "nexus":
         return {"mod": "maven-nexus", "path": info["mods"]["maven-nexus"], "exists": info["exists"]["maven-nexus"]}
-    if kind == "companion":
-        return {"mod": "maven-companion", "path": info["mods"]["maven-companion"], "exists": info["exists"]["maven-companion"]}
     if kind == "layout":
         return {"layout": "maven-nexus", "path": info["layout"], "exists": info["exists"]["layout"]}
     if kind == "theme":
@@ -551,27 +509,13 @@ def _is_record_permitted(store: Any, rec: dict[str, Any]) -> bool:
         return bool(fn(rec["project_id"], rec["kind"], rec["id"]))
 
 
-def _resolve_row_number(rec: dict[str, Any], *, fallback_rank: int, saved_rows: dict[str, int]) -> int:
-    """Return integer row number: stored inbox_row.data.number for inbox_row; preserved integer for tasks/others."""
-    if rec.get("kind") == "inbox_row":
-        raw_num = (rec.get("data") or {}).get("number")
-        if isinstance(raw_num, bool) or raw_num is None:
-            raise ValueError(f"inbox_row {rec.get('id')!r} is missing stored numeric row number")
-        try:
-            num = int(str(raw_num).strip())
-        except ValueError as exc:
-            raise ValueError(f"inbox_row {rec.get('id')!r} has invalid row number: {raw_num!r}") from exc
-        if num < 1:
-            raise ValueError(f"inbox_row {rec.get('id')!r} row number must be >= 1")
-        return num
-    saved = saved_rows.get(rec["id"])
-    if type(saved) is int and saved >= 1:
-        return saved
-    return fallback_rank
+def _resolve_row_number(record_id: str, *, fallback_rank: int, saved_rows: dict[str, int]) -> int:
+    """Number the handoff for display only. Never use a number to load a record."""
+    return saved_rows.get(record_id, fallback_rank)
 
 
 def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model: bool = False) -> dict[str, Any]:
-    from .discussion import _is_model_permitted
+    from .discussion import INBOX_PREFIX, MAX_ITEMS_PER_HANDOFF, _inbox_message, _is_model_permitted
     view_id = str(args.get("view_id") or "nexus").strip()
     if not view_id:
         raise ValueError("view_id must be non-empty")
@@ -607,17 +551,26 @@ def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model:
             if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
         ]
 
-    records = store.list(project_id=project_filter) if project_filter else store.list()
+    if for_model and len(requested_ids) > MAX_ITEMS_PER_HANDOFF:
+        raise ValueError(f"Select at most {MAX_ITEMS_PER_HANDOFF} items per discussion")
+    aliases = {rid for rid in requested_ids if rid.startswith(INBOX_PREFIX)}
+    if aliases and for_model and (project_filter is not None or explicit_ids is None):
+        raise ValueError("Select Inbox messages explicitly for the global Nexus leader")
     by_id: dict[str, list[dict[str, Any]]] = {}
-    wanted = set(requested_ids)
-    for rec in records:
-        kind = rec.get("kind")
-        rec_id = rec.get("id")
-        if kind not in SAFE_CONTEXT_KINDS or rec_id not in wanted:
-            continue
-        if not _is_record_permitted(store, rec):
-            continue
-        by_id.setdefault(rec_id, []).append(rec)
+    if requested_ids:
+        # Only search the safe kinds, even when a bare task ID is mixed with
+        # Inbox references. Do not materialize Vault bodies to resolve IDs.
+        sql = """SELECT body FROM hm_revisions WHERE visible=1
+                 AND kind IN (SELECT value FROM json_each(?))
+                 AND id IN (SELECT value FROM json_each(?))"""
+        values = [json.dumps(list(SAFE_CONTEXT_KINDS)), json.dumps(requested_ids)]
+        if project_filter:
+            sql += " AND project_id=?"
+            values.append(project_filter)
+        for row in store.db.execute(sql + " GROUP BY doc HAVING count(*)=1", values):
+            rec = json.loads(row[0])
+            if _is_record_permitted(store, rec):
+                by_id.setdefault(rec["id"], []).append(rec)
 
     loaded: list[dict[str, Any]] = []
     missing: list[str] = []
@@ -625,20 +578,29 @@ def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model:
     row_numbers: list[int] = []
     for idx, rec_id in enumerate(requested_ids, start=1):
         matches = by_id.get(rec_id)
-        if not matches or (for_model and len(matches) == 1 and not _is_model_permitted(
-            store, matches[0]["project_id"], matches[0]["kind"], rec_id, matches[0]["data"]
-        )):
-            missing.append(rec_id)
-            continue
-        if len(matches) > 1:
-            # Never silently pick the first match when an ID is ambiguous across projects/kinds.
+        if rec_id in aliases:
+            # The namespace is reserved: a same-named task must never replace
+            # an unavailable message, or vice versa.
+            if matches:
+                ambiguous.append(rec_id)
+                continue
+            rec = _inbox_message(store, rec_id) if for_model else None
+        elif matches and len(matches) > 1:
             ambiguous.append(rec_id)
             continue
-        rec = matches[0]
-        row_num = _resolve_row_number(rec, fallback_rank=idx, saved_rows=saved_rows)
+        else:
+            rec = matches[0] if matches else None
+            if rec and for_model and not _is_model_permitted(
+                store, rec["project_id"], rec["kind"], rec_id, rec["data"]
+            ):
+                rec = None
+        if not rec:
+            missing.append(rec_id)
+            continue
+        row_num = _resolve_row_number(rec_id, fallback_rank=idx, saved_rows=saved_rows)
         # Return only safe structured reference metadata — never raw private record payloads.
         loaded.append({
-            "id": rec["id"],
+            "id": rec_id,
             "kind": rec["kind"],
             "project_id": rec["project_id"],
             "revision": rec["revision"],
@@ -671,6 +633,8 @@ def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model:
 
 
 def _build_discuss_preview(store: Any, args: dict[str, Any], epoch: int) -> dict[str, Any]:
+    if store.revoked(store.device_id):
+        raise ValueError("Discussion is unavailable on a revoked device")
     target_kind = args.get("target_kind", "nexus")
     if target_kind not in {"nexus", "project"}:
         raise ValueError("target_kind must be 'nexus' or 'project'")
@@ -680,12 +644,8 @@ def _build_discuss_preview(store: Any, args: dict[str, Any], epoch: int) -> dict
         if not isinstance(project_id, str) or not project_id.strip():
             raise ValueError("project_id is required for target_kind='project'")
         project_id = project_id.strip()
-        if project_id == "nexus:inbox":
-            raise ValueError("Global Inbox discussions must target the verified Nexus leader (target_kind='nexus')")
     elif project_id is not None:
-        if not isinstance(project_id, str) or not project_id.strip():
-            raise ValueError("project_id must be a non-empty string or None")
-        project_id = project_id.strip()
+        raise ValueError("Global Nexus discussions must not supply a project_id")
 
     target_device_id = args.get("target_device_id") or store.device_id
     if not isinstance(target_device_id, str) or not target_device_id.strip():
@@ -712,13 +672,6 @@ def _build_discuss_preview(store: Any, args: dict[str, Any], epoch: int) -> dict
         epoch,
         for_model=True,
     )
-
-    # Global Inbox rows route exclusively to the verified Nexus leader.
-    if target_kind != "nexus" and any(
-        item["kind"] == "inbox_row" or item["project_id"] == "nexus:inbox"
-        for item in ctx["loaded"]
-    ):
-        raise ValueError("Global Inbox discussions must target the verified Nexus leader (target_kind='nexus')")
 
     canonical = {
         "target_kind": target_kind,
@@ -765,6 +718,10 @@ def handle(store: Any, op: str, args: dict[str, Any] | None) -> dict[str, Any]:
 
     if op == "ui.templates.info":
         return _templates_info(args.get("kind", "all"))
+
+    if op == "ui.workspace.resolve":
+        from .focused_workspace import resolve
+        return resolve(store, args)
 
     if op == "ui.approval.preview":
         return _compute_approval_preview(args)
@@ -1147,10 +1104,8 @@ class _UIHub:
             if not isinstance(project_id, str) or not project_id.strip():
                 raise ValueError("project_id must be a non-empty string when provided")
             project_id = project_id.strip()
-        if scope == "ui.companion" and project_id is None:
-            raise ValueError("project_id is required for ui.companion scope")
-        if scope != "ui.companion" and project_id is not None:
-            raise ValueError("project_id binding is only valid for ui.companion scope")
+        if (scope == "ui.project") != (project_id is not None):
+            raise ValueError("Supply a project_id only and always for ui.project scope")
         if not isinstance(ttl, int) or isinstance(ttl, bool) or not (MIN_TICKET_TTL <= ttl <= MAX_TICKET_TTL):
             raise ValueError(f"ttl must be an integer between {MIN_TICKET_TTL} and {MAX_TICKET_TTL}")
 
@@ -1374,7 +1329,7 @@ class _UIHub:
             filter_pid = msg.get("project_id")
             if session.bound_project_id:
                 if filter_pid is not None and filter_pid != session.bound_project_id:
-                    await session.send_json({"type": "res", "id": msg_id, "ok": False, "error": {"code": "scope_violation", "message": "Companion session is bound to another project"}})
+                    await session.send_json({"type": "res", "id": msg_id, "ok": False, "error": {"code": "scope_violation", "message": "Session is bound to another project"}})
                     return
                 filter_pid = session.bound_project_id
 
@@ -1476,19 +1431,19 @@ class _UIHub:
             })
             return
 
-        # Enforce companion project isolation strictly on server side.
-        if session.bound_project_id:
-            if op in COMPANION_FORBIDDEN_WRITE_OPS or op in COMPANION_FORBIDDEN_READ_OPS:
-                await session.send_json({"type": "res", "id": msg_id, "ok": False, "error": {"code": "scope_violation", "message": f"Operation {op!r} is not permitted in companion scope"}})
+        # A project ticket cannot be widened by a client-side picker or a global handoff.
+        if session.bound_project_id and op != "ui.outcome.get":
+            pid = session.bound_project_id
+            if (op not in PROJECT_OPS or args.get("project_id", pid) != pid
+                    or (op in WRITE_OPS and args.get("project_id") != pid)
+                    or (op.startswith("ui.discuss.") and (args.get("target_kind") != "project"
+                                                         or not args.get("selection_ids")))):
+                await session.send_json({"type": "res", "id": msg_id, "ok": False,
+                                         "error": {"code": "scope_violation", "message": "Outside this project scope"}})
                 return
-            if op in {"task.save", "focus.save", "knowledge.save"} and args.get("project_id") != session.bound_project_id:
-                await session.send_json({"type": "res", "id": msg_id, "ok": False, "error": {"code": "scope_violation", "message": "Companion session cannot modify records outside its bound project"}})
-                return
-            if op in COMPANION_PROJECT_SCOPED_OPS:
-                if args.get("project_id") is not None and args.get("project_id") != session.bound_project_id:
-                    await session.send_json({"type": "res", "id": msg_id, "ok": False, "error": {"code": "scope_violation", "message": "Companion session cannot query another project"}})
-                    return
-                args = {**args, "project_id": session.bound_project_id}
+            args = {**args, "project_id": pid}
+            if op.startswith("ui.discuss."):
+                args["view_id"] = f"project:{pid}"
 
         if op == "task.save":
             req_id = args.get("request_id")
@@ -1553,6 +1508,9 @@ class _UIHub:
                         "policy_epoch": current_epoch,
                     },
                 })
+                return
+            if session.bound_project_id:
+                await session.send_json({"type": "res", "id": msg_id, "ok": True, "result": {"found": False}})
                 return
             # Fallback to non-payload receipt lookup (operation.lookup returns status/revision only, no payload).
             try:

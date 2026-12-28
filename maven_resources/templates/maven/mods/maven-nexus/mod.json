@@ -11,11 +11,10 @@
       "words": "nexus workspace today inbox calendar tasks"
     },
     {
-      "title": "MAVEN // NEXUS: Toggle project companion",
-      "command": "layout.toggle",
-      "args": { "id": "companion" },
+      "title": "MAVEN // NEXUS: Choose project",
+      "command": "maven-nexus.choose-project",
       "group": "MAVEN",
-      "words": "project companion tasks knowledge files"
+      "words": "project picker search scope"
     },
     {
       "title": "MAVEN // NEXUS: Refresh snapshot",
@@ -48,10 +47,16 @@
       "words": "projects tasks backlog"
     },
     {
-      "title": "MAVEN // NEXUS: Switch to Knowledge & Inventory",
+      "title": "MAVEN // NEXUS: Switch to Knowledge",
       "command": "maven-nexus.activity-knowledge",
       "group": "MAVEN",
-      "words": "knowledge files inventory assets"
+      "words": "knowledge notes proposals"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Inventory",
+      "command": "maven-nexus.activity-inventory",
+      "group": "MAVEN",
+      "words": "files inventory assets protection"
     },
     {
       "title": "MAVEN // NEXUS: Switch to Machines & Transport",
@@ -64,6 +69,12 @@
       "command": "maven-nexus.activity-activity",
       "group": "MAVEN",
       "words": "activity history changes undo audit"
+    },
+    {
+      "title": "MAVEN // NEXUS: Switch to Versions",
+      "command": "maven-nexus.activity-versions",
+      "group": "MAVEN",
+      "words": "versions updates releases"
     },
     {
       "title": "MAVEN // NEXUS: Switch to Settings",

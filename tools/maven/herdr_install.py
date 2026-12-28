@@ -4,7 +4,6 @@ Manages ONLY MAVEN-owned overlay paths inside a Herdr home directory:
   - layouts/maven-nexus.json
   - themes/maven-nexus.json
   - mods/maven-nexus/**
-  - mods/maven-companion/**
   - .maven-overlay/{manifest.json, backups/<backup_id>/}
 
 Never modifies Herdr shipped layouts/mods or user files (settings.json, keys.json,
@@ -38,11 +37,12 @@ MANAGED_SINGLE_FILES = (
     "layouts/maven-nexus.json",
     "themes/maven-nexus.json",
 )
-MANAGED_MOD_DIRS = (
-    "mods/maven-nexus",
-    "mods/maven-companion",
+MANAGED_MOD_DIRS = ("mods/maven-nexus",)
+OVERLAY_FILES = MANAGED_SINGLE_FILES + tuple(
+    f"mods/maven-nexus/{name}" for name in ("mod.json", "main.js", "protocol.js", "views.js", "details.js", "versions.js")
 )
-MANAGED_TOP_ENTRIES = MANAGED_SINGLE_FILES + MANAGED_MOD_DIRS
+# Older receipts and their backups can own this directory. Its name alone never does.
+_RETIRED_MOD = "mods/maven-companion"
 # Editor/type files automatically rewritten by Herdr App and `herdr-app check`.
 HERDR_GENERATED_MOD_FILES = frozenset({
     "gpui-kit.d.ts",
@@ -103,6 +103,12 @@ def _resolve_herdr_home(herdr_home: Path | str | None) -> Path:
     return raw.resolve() if raw.exists() else raw.parent.resolve() / raw.name
 
 
+def _mod_dirs(files: dict[str, str]) -> tuple[str, ...]:
+    if any(rel.startswith(_RETIRED_MOD + "/") for rel in files):
+        return (*MANAGED_MOD_DIRS, _RETIRED_MOD)
+    return MANAGED_MOD_DIRS
+
+
 def _validate_rel_managed(rel: str) -> str:
     if not isinstance(rel, str) or not rel or "\x00" in rel or rel.startswith("/") or "\\" in rel:
         raise ValueError(f"Invalid managed relative path: {rel!r}")
@@ -111,7 +117,7 @@ def _validate_rel_managed(rel: str) -> str:
         raise ValueError(f"Path traversal rejected in managed path: {rel!r}")
     if rel in MANAGED_SINGLE_FILES:
         return rel
-    for mod_dir in MANAGED_MOD_DIRS:
+    for mod_dir in (*MANAGED_MOD_DIRS, _RETIRED_MOD):
         if rel.startswith(mod_dir + "/"):
             return rel
     raise ValueError(f"Path outside MAVEN-managed Herdr overlay scope: {rel!r}")
@@ -199,7 +205,7 @@ def _harden_tree_permissions(root_dir: Path) -> None:
             os.chmod(fp, _FILE_MODE)
 
 
-def _collect_managed_files(base: Path) -> dict[str, str]:
+def _collect_managed_files(base: Path, manifest: dict[str, Any] | None = None) -> dict[str, str]:
     """Return {rel_posix_path: sha256} for all MAVEN-managed files present under base."""
     found: dict[str, str] = {}
     for rel in MANAGED_SINGLE_FILES:
@@ -208,7 +214,7 @@ def _collect_managed_files(base: Path) -> dict[str, str]:
             if not p.is_file():
                 raise ValueError(f"Managed file path is not a regular file: {p}")
             found[rel] = _sha256_file(p)
-    for mod_rel in MANAGED_MOD_DIRS:
+    for mod_rel in _mod_dirs(manifest["files"] if manifest else {}):
         mod_dir = _assert_no_symlink_chain(base, mod_rel)
         if not mod_dir.exists():
             continue
@@ -218,6 +224,8 @@ def _collect_managed_files(base: Path) -> dict[str, str]:
                 if Path(dirpath) == mod_dir and fname in HERDR_GENERATED_MOD_FILES:
                     continue
                 fp = Path(dirpath) / fname
+                if not fp.is_file():
+                    raise ValueError(f"Managed file path is not a regular file: {fp}")
                 rel = fp.relative_to(base).as_posix()
                 _validate_rel_managed(rel)
                 found[rel] = _sha256_file(fp)
@@ -242,14 +250,11 @@ def _extract_layout_binding(layout_path: Path) -> dict[str, Any]:
             for item in node:
                 walk(item)
         elif isinstance(node, dict):
-            if node.get("mod") in ("maven-nexus", "maven-companion") and isinstance(node.get("props"), dict):
-                p = node["props"]
-                if isinstance(p.get("runtimeRoot"), str) and runtime_root is None:
-                    runtime_root = p["runtimeRoot"]
-                if isinstance(p.get("helperBin"), str) and helper_bin is None:
-                    helper_bin = p["helperBin"]
-                if node.get("mod") == "maven-companion" and isinstance(p.get("projectId"), str):
-                    project_id = p["projectId"]
+            p = node.get("props")
+            if node.get("mod") == "maven-nexus" and isinstance(p, dict) and p.get("part") == "workspace":
+                runtime_root = p.get("runtimeRoot")
+                helper_bin = p.get("helperBin")
+                project_id = p.get("projectId")
             for v in node.values():
                 walk(v)
 
@@ -288,6 +293,8 @@ def _read_manifest(herdr_home: Path) -> dict[str, Any] | None:
         _validate_rel_managed(rel)
         if not isinstance(digest, str) or len(digest) != 64:
             raise ValueError(f"Invalid digest in manifest for {rel!r}")
+    if data.get("overlay_digest") != _overlay_digest(files):
+        raise ValueError(f"Overlay file list differs from its recorded digest at {mp}")
     return data
 
 
@@ -350,10 +357,10 @@ def status(herdr_home: Path | str | None = None) -> dict[str, Any]:
     """Inspect MAVEN Herdr overlay installation state, drift, bindings, and available backups."""
     home = _resolve_herdr_home(herdr_home)
     manifest = _read_manifest(home) if home.exists() else None
-    actual = _collect_managed_files(home) if home.exists() else {}
-    binding = _extract_layout_binding(home / "layouts" / "maven-nexus.json") if home.exists() else {
-        "runtime_root": None, "helper_bin": None, "project_id": None,
-    }
+    actual = _collect_managed_files(home, manifest) if home.exists() else {}
+    # Use the recorded owner and project pin even if the layout was locally edited
+    # or its previous version carried the pin on a different block.
+    binding = manifest["binding"] if manifest else _extract_layout_binding(home / "layouts/maven-nexus.json")
     backups = _list_backups(home) if home.exists() else []
 
     if manifest is None:
@@ -403,34 +410,22 @@ def verify_overlay(
     herdr_bin: Path | str | None = None,
     timeout: int = 20,
 ) -> dict[str, Any]:
-    """Validate MAVEN overlay JSON files and optionally run isolated `herdr-app check` on both mods."""
+    """Validate Nexus assets and run an isolated `herdr-app check` when available."""
     home = _resolve_herdr_home(herdr_home)
     if not home.is_dir():
         raise ValueError(f"Overlay directory does not exist: {home}")
 
     files = _collect_managed_files(home)
-    required = {
-        "layouts/maven-nexus.json",
-        "themes/maven-nexus.json",
-        "mods/maven-nexus/mod.json",
-        "mods/maven-nexus/main.js",
-        "mods/maven-nexus/protocol.js",
-        "mods/maven-nexus/views.js",
-        "mods/maven-companion/mod.json",
-        "mods/maven-companion/main.js",
-        "mods/maven-companion/protocol.js",
-    }
-    missing = sorted(required - set(files))
+    missing = sorted(set(OVERLAY_FILES) - files.keys())
     if missing:
         raise ValueError(f"Overlay missing required files: {', '.join(missing)}")
 
-    # Parse all JSON artifacts to confirm syntactic validity.
-    for rel in (
-        "layouts/maven-nexus.json",
-        "themes/maven-nexus.json",
-        "mods/maven-nexus/mod.json",
-        "mods/maven-companion/mod.json",
-    ):
+    manifest = _read_manifest(home)
+    if manifest and manifest["files"] != files:
+        raise ValueError("Installed overlay differs from the Nexus files; inspect `maven herdr status`.")
+    for rel in OVERLAY_FILES:
+        if not rel.endswith(".json"):
+            continue
         try:
             parsed = json.loads((home / rel).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -500,7 +495,12 @@ def _create_backup(herdr_home: Path, *, reason: str) -> dict[str, Any]:
     _ensure_private_dir(files_dir, chmod_existing=True)
 
     previous_manifest = _read_manifest(herdr_home)
-    existing_files = _collect_managed_files(herdr_home)
+    existing_files = _collect_managed_files(herdr_home, previous_manifest)
+    if previous_manifest and _RETIRED_MOD in _mod_dirs(previous_manifest["files"]):
+        def retired(files):
+            return {rel: sha for rel, sha in files.items() if rel.startswith(_RETIRED_MOD + "/")}
+        if retired(previous_manifest["files"]) != retired(existing_files):
+            raise ValueError(f"Local changes in {_RETIRED_MOD}; preserve them separately before removal.")
     for rel, sha in existing_files.items():
         src = herdr_home / rel
         dst = files_dir / rel
@@ -627,6 +627,9 @@ def _install_or_upgrade(
                 f"Local drift detected in MAVEN Herdr overlay ({', '.join(drift)}); inspect status or pass force=True to back up and overwrite"
             )
 
+        if project is None and cur["installed"]:
+            project = cur["binding"]["project_id"]
+
     tmp_parent, staged = _stage_in_temp(root_path, helper_path, project)
     try:
         staged_herdr = Path(staged["herdr_dir"])
@@ -661,6 +664,8 @@ def _install_or_upgrade(
         backup_id = backup["backup_id"]
         try:
             _apply_staged_files(staged_herdr, home, staged_files)
+            if _RETIRED_MOD in _mod_dirs(backup["files"]):
+                shutil.rmtree(_assert_no_symlink_chain(home, _RETIRED_MOD))
             manifest_payload = {
                 "schema_version": OVERLAY_SCHEMA_VERSION,
                 "installed_at": _utc_now(),
@@ -674,7 +679,7 @@ def _install_or_upgrade(
             post_verify = verify_overlay(home, herdr_bin=herdr_bin) if verify else None
         except BaseException:
             # Automatically restore previous overlay state if installation or verification fails.
-            restore_overlay(home, backup_id=backup_id, dry_run=False)
+            _restore(home, backup_id, dry_run=False, rollback=True)
             raise
 
         return {
@@ -749,7 +754,10 @@ def restore_overlay(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Restore MAVEN Herdr overlay files and manifest from a verified backup snapshot."""
-    home = _resolve_herdr_home(herdr_home)
+    return _restore(_resolve_herdr_home(herdr_home), backup_id, dry_run=dry_run, rollback=False)
+
+
+def _restore(home: Path, backup_id: str | None, *, dry_run: bool, rollback: bool) -> dict[str, Any]:
     backups = _list_backups(home)
     if not backups:
         raise ValueError(f"No MAVEN overlay backups found under {home}")
@@ -785,6 +793,15 @@ def restore_overlay(
             raise ValueError(f"Backup {selected_id!r} failed SHA-256 verification for {rel!r}")
         verified_bytes[rel] = raw
 
+    if not rollback and status(home)["state"] in ("drifted", "unmanaged_conflict"):
+        raise ValueError("Local changes in the overlay; preserve them separately before restoring.")
+    current = _read_manifest(home)
+    current_dirs = _mod_dirs(current["files"] if current else {})
+    restored_dirs = _mod_dirs(backed_files)
+    if _RETIRED_MOD in restored_dirs and _RETIRED_MOD not in current_dirs:
+        if _assert_no_symlink_chain(home, _RETIRED_MOD).exists():
+            raise ValueError(f"Unmanaged {_RETIRED_MOD} preserved; move it aside before restoring.")
+
     if dry_run:
         return {
             "status": "dry_run",
@@ -799,7 +816,7 @@ def restore_overlay(
         target = _assert_no_symlink_chain(home, rel)
         if target.exists():
             target.unlink()
-    for mod_rel in MANAGED_MOD_DIRS:
+    for mod_rel in current_dirs:
         target_dir = _assert_no_symlink_chain(home, mod_rel)
         if target_dir.exists():
             _assert_dir_tree_no_symlinks(target_dir)
@@ -811,7 +828,7 @@ def restore_overlay(
         for parent in reversed(dest.parents):
             if parent == home or home in parent.parents:
                 is_managed_dir = any(
-                    parent == (home / m) or (home / m) in parent.parents for m in MANAGED_MOD_DIRS
+                    parent == (home / m) or (home / m) in parent.parents for m in restored_dirs
                 )
                 _ensure_private_dir(parent, chmod_existing=is_managed_dir)
         _atomic_write_bytes(dest, raw)
@@ -871,7 +888,7 @@ def uninstall_overlay(
         if target.exists():
             target.unlink()
             removed += 1
-    for mod_rel in MANAGED_MOD_DIRS:
+    for mod_rel in _mod_dirs(backup["files"]):
         target_dir = _assert_no_symlink_chain(home, mod_rel)
         if target_dir.exists():
             _assert_dir_tree_no_symlinks(target_dir)

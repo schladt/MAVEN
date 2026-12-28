@@ -34,7 +34,8 @@ include = ["tools", "tools.*", "maven_resources"]
 
 [tool.setuptools.package-data]
 maven_resources = [
-  "templates/maven/*", "templates/maven/**/*",
+  "templates/maven/layouts/maven-nexus.json", "templates/maven/themes/maven-nexus.json",
+  "templates/maven/mods/maven-nexus/mod.json", "templates/maven/mods/maven-nexus/*.js",
   "templates/harness/*.md", "templates/harness/maven-fleet.js",
   "templates/skills/maven-core/SKILL.md", "templates/skills/maven-recall/SKILL.md",
   "templates/skills/maven-approver/SKILL.md", "templates/skills/maven-review/SKILL.md",

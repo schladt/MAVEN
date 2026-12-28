@@ -7,6 +7,7 @@
 // workspace.list bindings without globally pinning a single project UUID.
 // Never caches rendered context bodies across turns; holds proof markers/digests only.
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -14,6 +15,7 @@ const BIN = __MAVEN_BIN__;
 const ROOT = __MAVEN_ROOT__;
 const BOUND_PROJECT_ID = __MAVEN_PROJECT_ID__;
 const TARGET_KIND = __MAVEN_TARGET_KIND__;
+const SOFTWARE = __MAVEN_HOOK_SOFTWARE__;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DELIVERY_MARKER_RE = /delivery_id=([A-Za-z0-9._:-]+)/g;
 
@@ -284,8 +286,71 @@ export default function mavenContinuity(pi) {
     pendingDiscussions.set(sessionId, list);
   }
 
+  // ctx.skills describes native registrations, not instructions read into the conversation.
+  const skillName = /^(?=.{1,80}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
+  const hash = text => createHash('sha256').update(text).digest('hex');
+  let activeSession;
+  let refresh = false;
+  async function observe(ctx, project_id, read, registrations = ctx.skills) {
+    if (ctx.agent?.kind === 'sub' || !path.isAbsolute(BIN)) return;
+    const id = ctx.sessionManager?.getSessionId?.();
+    if (!id) return;
+    const session = hash(id);
+    if (read && session !== activeSession) return;
+    activeSession = session;
+    const skills = [];
+    for (const {name, filePath} of registrations ?? []) {
+      if (!skillName.test(name) || !filePath) continue;
+      if (!read) {
+        skills.push({name, filePath});
+        if (skills.length === 64) break;
+      } else if ([`skill://${name}`, `skill://${name}/`, `skill://${name}/SKILL.md`, filePath].includes(read.input.path) ||
+                 read.input.path.endsWith(`/${name}/SKILL.md`) ||
+                 read.input.path.includes(`/local-releases/${name}/`)) {
+        if (read.content?.length !== 1 || read.content[0].type !== 'text') return;
+        const text = read.content[0].text;
+        if (!text || text.length > 300000) return;
+        const body = text.replace(/^\[Skill file: [^\n]+\]\r?\n/, '');
+        const source = path.isAbsolute(read.input.path) ? read.input.path : filePath;
+        skills.push({name, filePath: source, delivered: [hash(body), hash(body + '\n')]});
+        break;
+      }
+    }
+    if (read && !skills.length) return;
+    // Never send a tool result, prompt, transcript or raw session identifier.
+    const payload = {software: SOFTWARE, project_id, session, skills, reset: !read};
+    await new Promise(resolve => {
+      const python = path.join(path.dirname(BIN), 'python');
+      const child = spawn(python, ['-IB', '-m', 'tools.maven.version_observations', ROOT],
+        {stdio: ['pipe', 'ignore', 'ignore'], timeout: 1500});
+      child.on('error', resolve);
+      child.on('close', resolve);
+      child.stdin.on('error', resolve);
+      child.stdin.end(JSON.stringify(payload));
+    });
+  }
+  for (const event of ['session_switch', 'session_clear', 'session_branch', 'session_tree', 'session_compact']) {
+    pi.on(event, async (_event, ctx) => {
+      if (ctx.agent?.kind === 'sub') return;
+      await observe(ctx, null).catch(() => {});
+      refresh = true;
+    });
+  }
+  pi.on('resources_discover', async (event, ctx) => {
+    if (event.reason !== 'reload' || ctx.agent?.kind === 'sub') return;
+    // Discovery precedes replacement of ctx.skills. Drop earlier proof until the new list is available.
+    await observe(ctx, null, null, []).catch(() => {});
+    refresh = true;
+  });
+  pi.on('tool_result', async (event, ctx) => {
+    if (event.toolName !== 'read' || event.isError || !event.input?.path ||
+        !/^(?:skill:\/\/|.*\/SKILL\.md$)/.test(event.input.path)) return;
+    await observe(ctx, null, event).catch(() => {});
+  });
+
   pi.on('session_start', async (_event, ctx) => {
     const info = await sessionInfo(ctx);
+    await observe(ctx, info?.project_id ?? null).catch(() => {});
     if (!info || !info.project_id) return;
     const st = await runOp('memory.status', {
       project_id: info.project_id,
@@ -307,6 +372,10 @@ export default function mavenContinuity(pi) {
       (role === 'review' ? 'Report findings to the requester; no changes or memory saves unless explicitly requested.'
         : 'Only explicit user delegation grants scoped decisions. Log approvals and stand down on return.'));
     const info = await sessionInfo(ctx);
+    if (refresh && ctx.agent?.kind !== 'sub') {
+      refresh = false;
+      await observe(ctx, info?.project_id ?? null).catch(() => {});
+    }
     if (!info) return blocks.length ? {message: blocks[0]} : undefined;
 
     // Reserve room for the same turn's independently requested discussion before packing history.

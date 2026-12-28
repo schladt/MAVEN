@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import subprocess
 import time
 
 from tools import fleet_agy_leader, fleet_identity, team_exit, team_launch
@@ -31,6 +33,10 @@ def _frame(call, original, *, empty=False):
           'Original foreground, turn or idle state changed; inspect the original terminal.')
     _need(inventory._foreground(row, app) == dict(birth=original['birth'], workspace=original['workspace']),
           'Foreground process generation or workspace changed.')
+    screen = call('terminal.read', terminal=terminal, lines=0)
+    _need(screen.get('how') == 'screen' and screen.get('complete') is True and not screen.get('why'),
+          'Incomplete terminal screen; check the editor manually.')
+    lines = [line.rstrip(' \r') for line in screen['text'].rstrip(' \r\n').split('\n')]
     ready = False
     if app == 'omp':
         proof = fleet_identity.observe(pid)
@@ -51,23 +57,76 @@ def _frame(call, original, *, empty=False):
             proof = None
     _need((proof or {}).get('session_id') == original.get('session_id') and
           (proof or {}).get('instance') == original.get('instance'), 'Session or conversation changed.')
-    screen = call('terminal.read', terminal=terminal, lines=0)
-    _need(screen.get('how') == 'screen' and screen.get('complete') is True and not screen.get('why'),
-          'Incomplete terminal screen; check the editor manually.')
+    if empty and app == 'omp' and not proof and 'terminal.attach' in getattr(call, 'methods', ()):
+        tail = _omp_tail(lines)
+        if tail and tail[-1].startswith('╰─ '):
+            ready = _suggestion(terminal, lines, tail)
+            _need(ready and call('terminal.read', terminal=terminal, lines=0) == screen,
+                  'OMP editor is not confirmed empty and stable; no submission.')
     after = call('terminal.get', terminal=terminal)
     _need(all(row.get(k) == after.get(k) for k in ('address', 'created_ms', 'state', 'screen', 'turn', 'foreground',
                                                    'status', 'status_ms', 'cols', 'rows', 'labels')),
           'Terminal changed during inspection; check it manually.')
-    lines = [line.rstrip(' \r') for line in screen['text'].rstrip(' \r\n').split('\n')]
     if empty:
         _need(_editor(lines, app, row['cols'], '', ready), 'Draft, modal, active job or unsupported editor; no submission.')
     return lines, row['cols']
 
 
+# Herdr's plain read drops both cursor and color. Inspect only the initial paint
+# of a watch-only attachment, without typing, resizing or retaining screen text.
+_CURSOR = re.compile(rb'\x1b\[(\d+);(\d+)H\x1b\[0m')
+_SGR = re.compile(r'\x1b\[[\d;]*m')
+_FG = r'\x1b\[38;(?:2;\d+;\d+;\d+|5;\d+)m'
+
+
+def _painted_suggestion(paint, lines, tail):
+    cursor = _CURSOR.search(paint)
+    if not cursor or cursor[2] != b'4':  # column immediately after "╰─ "
+        return False
+    start = paint.rfind(b'\x1b[H', 0, cursor.start())
+    if start < 0:
+        return False
+    frame = paint[start + 3:cursor.start()].decode('utf-8').split('\r\n')
+    # The observer may omit rows at the top. Match the actual bottom band,
+    # editor and optional peer footer, not a lookalike in earlier output.
+    index = len(frame) - (1 if lines[-1] == tail[-1] else 2)
+    if index < 1 or cursor[1] != str(index + 1).encode():
+        return False
+    plain = [_SGR.sub('', line).rstrip(' ') for line in frame[index-1:]]
+    if plain != lines[-len(plain):]:
+        return False
+    # Compare with OMP's muted π marker in this same theme. Typed input
+    # (including a draft with the cursor moved Home) must not match.
+    muted = re.search(rf'({_FG})(?:\x1b\[48;[0-9;]+m)?π', frame[index-1])
+    return bool(muted and frame[index].endswith('╰─ \x1b[0m' + muted[1] + tail[-1][3:] + '\x1b[0m'))
+
+
+def _suggestion(terminal, lines, tail):
+    with subprocess.Popen(['hc', 'attach', '--observe', terminal], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env={**os.environ, 'PATH': team_launch.worker_path()}) as viewer:
+        try:
+            paint = bytearray()
+            deadline = time.monotonic() + 1
+            while len(paint) < 256 * 1024:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([viewer.stdout], [], [], left)[0]:
+                    return False
+                chunk = os.read(viewer.stdout.fileno(), 65536)
+                if not chunk:
+                    return False
+                paint.extend(chunk)
+                if _CURSOR.search(paint):
+                    return _painted_suggestion(paint, lines, tail)
+            return False
+        finally:
+            viewer.kill()  # Only the temporary read-only viewer, never the terminal.
+
+
 def _omp_tail(lines, command=''):
     """Two possible receipt lines, blank gap, band and prompt; never skip draft lines."""
     end = len(lines)
-    if end and re.fullmatch(r'⇄ [a-zA-Z0-9][a-zA-Z0-9_-]*…', lines[-1]):
+    if end and re.fullmatch(r'⇄ [\w.-]+…(?: [\w.-]+…)*(?: \+\d+)?', lines[-1]):
         end -= 1
     if command:
         # The selected native completion must immediately follow the command.
@@ -80,7 +139,7 @@ def _omp_tail(lines, command=''):
     if end < 3 or not re.fullmatch(r' π > .+ > .+▶.*─+', lines[end-2]):
         return []
     gap = end - 3
-    if re.fullmatch(r' {4,}\U0001f511 WORK: \S.*', lines[gap]):
+    if re.fullmatch(r' {4,}(?:\U0001f511 WORK|\U0001f5a5\ufe0f? OMP): \S.*', lines[gap]):
         gap -= 1
     if gap < 0 or lines[gap]:
         return []
@@ -112,9 +171,9 @@ def _editor(lines, app, cols, command, ready=False):
         return False
     if command:
         return command == '/reload' and tail[-1] == '╰─ /reload'
-    # A first-turn hint looks like right-aligned draft text. Require a second,
-    # native witness that the actual editor buffer is empty for this case.
-    return tail[-1] == '╰─' or bool(ready and re.fullmatch(r'╰─ {4,}⇧⇥ to change thinking effort', tail[-1]))
+    # A native empty-buffer witness or matching ghost paint is required for
+    # any visible placeholder. Never infer emptiness from the words themselves.
+    return tail[-1] == '╰─' or (ready and tail[-1].startswith('╰─ '))
 
 
 def _keys(call, row, keys):
@@ -145,15 +204,17 @@ def _reload(call, row):
     before = _command(call, row, '/reload' if omp else '/skills reload')
 
     def receipt(lines, cols):
-        if not _editor(lines, row['harness'], cols, '', ready=omp and bool(row.get('instance'))):
-            return False
         if omp:
+            # Receipt text is not proof of readiness. _frame below checks the
+            # live editor again, including suggestions drawn after /reload.
             tail = _omp_tail(lines)
             return (len(tail) == 5 and tail[:2] != _omp_tail(before)[-5:-3]
                     and tail[0].startswith((' Applied the held context changes.',
                                             ' Nothing to apply; the model already has the current context.',
                                             ' Reloaded; the model already has the current context.'))
                     and tail[1] == ' Extension hooks and tools are unchanged; restart omp to apply their changes.')
+        if not _editor(lines, 'agy', cols, ''):
+            return False
         answer = '\n'.join(lines[:-4]).rstrip()
         match = re.search(r'(?:^|\n)> /skills reload\n +⎿ +Reloaded [0-9]+ skills:[^\n]*\.(?:\n [^\n]*)*$', answer)
         return match and not '\n'.join(before[:-4]).rstrip().endswith(match[0].strip())

@@ -27,6 +27,7 @@ class InventoryTests(unittest.TestCase):
         # FA-A01: Knowledge-only (folderless) project view & export.
         view0 = inventory.handle(self.store, "inventory.project.view", {"project_id": "proj-ko"})
         self.assertTrue(view0["folderless"])
+        self.assertEqual(view0["coverage"]["status"], "not_inventoried")
         self.assertFalse(view0["credential_values_included"])
         exp0 = inventory.handle(self.store, "inventory.project.export", {"project_id": "proj-ko"})
         json.dumps(exp0)
@@ -57,10 +58,13 @@ class InventoryTests(unittest.TestCase):
         disc1 = inventory.handle(self.store, "inventory.location.discover", {"project_id": "proj-alpha", "location_id": "loc-mac"})
         self.assertEqual(disc1["discovered_count"], 1)
         self.assertEqual(disc1["coverage"], "complete")
+        displayed = inventory.handle(self.store, "inventory.project.view", {"project_id": "proj-alpha"})
+        self.assertEqual(displayed["coverage"]["status"], "complete")
 
         assets = inventory.handle(self.store, "inventory.asset.list", {"project_id": "proj-alpha"})
         self.assertEqual(assets["count"], 1)
         aid = assets["assets"][0]["asset_id"]
+        self.assertEqual(displayed["assets"][0]["revision"], assets["assets"][0]["revision"])
         self.assertEqual(assets["assets"][0]["protection_status"], "local_only")
         self.assertFalse(assets["assets"][0]["independently_backed_up"])
 
@@ -82,7 +86,11 @@ class InventoryTests(unittest.TestCase):
         (ws_dir / "plan.md").write_text("# Plan v2\n", encoding="utf-8")
         disc2 = inventory.handle(self.store, "inventory.location.discover", {"project_id": "proj-alpha", "location_id": "loc-mac"})
         self.assertEqual(disc2["discovered_count"], 1)
-        refreshed = inventory.handle(self.store, "inventory.asset.get", {"project_id": "proj-alpha", "asset_id": aid})["asset"]
+        current = inventory.handle(self.store, "inventory.asset.get", {"project_id": "proj-alpha", "asset_id": aid})
+        self.assertNotEqual(displayed["assets"][0]["revision"], current["revision"])
+        self.assertEqual(inventory.handle(self.store, "inventory.project.view", {"project_id": "proj-alpha"})["assets"][0]["revision"],
+                         current["revision"])
+        refreshed = current["asset"]
         self.assertEqual(refreshed["description"], "Owner curated project plan")
         self.assertEqual(refreshed["owner_annotations"], {"review": "approved"})
 
@@ -101,6 +109,7 @@ class InventoryTests(unittest.TestCase):
         )
         disc_off = inventory.handle(self.store, "inventory.location.discover", {"project_id": "proj-alpha", "location_id": "loc-offline"})
         self.assertEqual(disc_off["coverage"], "partial")
+        self.assertEqual(inventory.handle(self.store, "inventory.project.view", {"project_id": "proj-alpha"})["coverage"]["status"], "partial")
         self.assertEqual(disc_off["inaccessible_locations"], ["loc-offline"])
         self.assertTrue(disc_off["existing_inventory_preserved"])
 
