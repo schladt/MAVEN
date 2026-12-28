@@ -20,6 +20,27 @@ def _make_store(tmp_dir: str, name: str) -> Store:
     return Store(root)
 
 
+VAULT = "a" * 26
+ITEM = "b" * 26
+REFERENCE = f"op://{VAULT}/{ITEM}/password"
+SLOT = f"1password:service_account_token:{VAULT}"
+
+
+def _configure(store, **settings):
+    secrets._ensure_local_schema(store)
+    with store.transaction():
+        for key, value in settings.items():
+            secrets._set_local_config_key(store, key, value, secrets._now_iso())
+
+
+def _provision(store, vault=VAULT):
+    ring = secrets.IsolatedFileOSStore(store.root, store.device_id)
+    secrets.register_os_backend(store.root, ring)
+    _configure(store, default_mode="1password", os_backend=secrets._service_backend(),
+               unattended_enabled=True, **{"1password_access": {"mode": "service", "vault_id": vault}})
+    return ring
+
+
 def _replicate(src: Store, dst: Store) -> None:
     """Replicate ONLY Store-replicated records (never local DB or OS credential store)."""
     dst.restore_records(src.export_records())
@@ -227,12 +248,14 @@ class TestNativeEncryptedSecrets(unittest.TestCase):
             "authorized_consumers": ["nightly-job"],
         })
         # Also register a 1Password ref and local-only secret to prove recovery excludes them
-        secrets.handle(self.peer_a, "secret.1password.register", {
+        _provision(self.peer_b)
+        secrets.handle(self.peer_b, "secret.1password.register", {
             "project_id": "proj-1",
             "secret_id": "op-ref-1",
-            "reference": "op://VaultA/ItemA/password",
+            "reference": REFERENCE,
             "authorized_consumers": ["nightly-job"],
         })
+        _replicate(self.peer_b, self.peer_a)
         secrets.handle(self.peer_a, "secret.native.set", {
             "project_id": "proj-1",
             "secret_id": "local-only-1",
@@ -303,8 +326,6 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.peer_a = _make_store(self._tmp.name, "peer_a")
         self.peer_b = _make_store(self._tmp.name, "peer_b")
-        for peer in (self.peer_a, self.peer_b):
-            secrets.handle(peer, "secret.access.set", {"mode": "full"})
 
     def tearDown(self) -> None:
         for s in (self.peer_a, self.peer_b):
@@ -313,36 +334,83 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
             s.close()
         self._tmp.cleanup()
 
-    def test_access_is_local_persistent_and_restricted_by_exact_id(self):
-        root = Path(self._tmp.name) / "other-user"
-        with closing(Store(root)) as other:
-            self.assertEqual(secrets.handle(other, "secret.access.get")["mode"], "unconfigured")
-            with self.assertRaisesRegex(ValueError, "maven-secrets access"):
-                secrets._require_access(secrets._get_local_config(other), "Private")
-            selected = ["b"*26, "a"*26]
-            secrets.handle(other, "secret.access.set", {"mode": "restricted", "vaults": selected})
-            for vaults in ([], ["Private"], ["A"*26], ["a"*25], ["a"*26, "bad"]):
-                with self.assertRaises(ValueError):
-                    secrets.handle(other, "secret.access.set", {"mode": "restricted", "vaults": vaults})
-            self.assertNotIn(selected[0], json.dumps(other.export_records()))
-        with closing(Store(root)) as other:
-            self.assertEqual(secrets.handle(other, "secret.access.get")["vaults"], sorted(selected))
-            cfg = secrets._get_local_config(other)
-            for bad in ("Private", "a"*25, "c"*26):
-                with self.assertRaises(ValueError):
-                    secrets._require_access(cfg, bad)
-        self.assertEqual(secrets.handle(self.peer_a, "secret.access.get")["mode"], "full")
+    def test_unprovisioned_and_previous_choices_cannot_enable_service(self):
+        peer = self.peer_a
+        empty = {"mode": "unconfigured", "vault_id": None}
+        self.assertEqual(secrets.handle(peer, "secret.access.get"), empty)
+        for mode in ("full", "restricted", "disabled"):
+            _configure(peer, **{"1password_access": {"mode": mode, "vaults": [VAULT]},
+                                "1password_primary_vault": VAULT, "1password_allowed_vaults": [VAULT]})
+            choice = secrets.handle(peer, "secret.access.get")
+            self.assertEqual(choice, {"mode": "disabled", "vault_id": None} if mode == "disabled" else empty)
+            with self.assertRaisesRegex(secrets.AccessError, choice["mode"]):
+                secrets._require_access(secrets._get_local_config(peer))
+            with self.assertRaisesRegex(secrets.AccessError, "unconfigured"):
+                secrets.handle(peer, "secret.access.set", {"mode": "service"})
+        for args in ({"mode": "full"}, {"mode": "restricted", "vaults": [VAULT]},
+                     {"mode": "service", "vault_id": VAULT}, {"mode": "disabled", "vaults": []},
+                     {"mode": "service", "service_account_token": "ops_synthetic"}):
+            with self.assertRaises(ValueError):
+                secrets.handle(peer, "secret.access.set", args)
+        self.assertEqual(secrets.handle(peer, "secret.access.set", {"mode": "disabled"}),
+                         {"mode": "disabled", "vault_id": None})
 
-    def test_no_desktop_fallback_for_background_or_missing_service_token(self):
-        args = dict(reference="op://Private/Work/password", vault="Private", item="Work", unattended=True)
-        with mock.patch.object(secrets, "_desktop_cli") as desktop, mock.patch("subprocess.run") as run:
-            for mode in ("desktop_interactive", "service_account_unattended"):
-                with self.assertRaises(ValueError):
-                    secrets._default_1password_driver(dict(args, access_mode=mode))
-            desktop.assert_not_called()
+    def test_disable_and_resume_preserve_only_local_provisioned_vault(self):
+        peer = self.peer_a
+        ring = _provision(peer)
+        ring.put(SLOT, b"ops_synthetic")
+        active = {"mode": "service", "vault_id": VAULT}
+        disabled = {"mode": "disabled", "vault_id": VAULT}
+        self.assertEqual(secrets.handle(peer, "secret.access.get"), active)
+        self.assertEqual(secrets._require_access(secrets._get_local_config(peer)), VAULT)
+        self.assertNotIn(VAULT, json.dumps(peer.export_records()))
+        with mock.patch.object(ring, "get", wraps=ring.get) as lookup:
+            self.assertEqual(secrets.handle(peer, "secret.config.get")["1password_access"], active)
+            for wrong in (None, "", "Private", "a" * 25, "c" * 26):
+                with self.assertRaisesRegex(secrets.AccessError, "vault"):
+                    secrets._service_token(peer, wrong)
+            self.assertEqual(secrets.handle(peer, "secret.access.set", {"mode": "disabled", "expected": active}), disabled)
+            with closing(Store(peer.root)) as reopened:
+                self.assertEqual(secrets.handle(reopened, "secret.access.get"), disabled)
+                with self.assertRaisesRegex(secrets.AccessError, "disabled"):
+                    secrets._service_token(reopened, VAULT)
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    secrets.handle(reopened, "secret.access.set", {"mode": "service", "expected": active})
+                self.assertEqual(secrets.handle(reopened, "secret.access.set", {"mode": "service", "expected": disabled}), active)
+            lookup.assert_not_called()
+            self.assertEqual(secrets._service_token(peer, VAULT), b"ops_synthetic")
+            lookup.assert_called_once_with(SLOT)
+
+    def test_service_requires_active_platform_credentials(self):
+        peer = self.peer_a
+        ring = _provision(peer)
+        with mock.patch.object(ring, "get") as lookup:
+            for settings in ({"os_store_locked": True}, {"unattended_enabled": False}, {"os_backend": "isolated_file"}):
+                cfg = secrets._get_local_config(peer)
+                _configure(peer, **settings)
+                with self.assertRaises(secrets.AccessError):
+                    secrets._service_token(peer, VAULT)
+                _configure(peer, **{k: cfg[k] for k in settings})
+            lookup.assert_not_called()
+            for value in (None, b"", "ops_not_bytes"):
+                lookup.return_value = value
+                with self.assertRaisesRegex(secrets.AccessError, "1password_service_token_missing"):
+                    secrets._service_token(peer, VAULT)
+
+    def test_no_desktop_fallback_for_foreground_or_background(self):
+        args = dict(reference=REFERENCE, vault=VAULT, item=ITEM)
+        with mock.patch.dict(os.environ, OP_SERVICE_ACCOUNT_TOKEN="ops_ambient"), \
+                mock.patch("shutil.which", return_value="/fixture/op"), mock.patch("subprocess.run") as run:
+            for unattended in (True, False):
+                for mode, token in (("desktop_interactive", None), ("desktop_interactive", "ops_synthetic"),
+                                    ("service_account_unattended", None)):
+                    with self.assertRaises(ValueError):
+                        secrets._default_1password_driver(dict(args, access_mode=mode, unattended=unattended,
+                                                             service_account_token=token))
             run.assert_not_called()
 
     def test_1password_service_only_and_approval_binding(self) -> None:
+        ring = _provision(self.peer_a)
         # Reject shell-injection / malformed references
         for bad_ref in ("http://example.com", "op://Vault/Item;rm -rf /", "op://-flag/Item/field", "op://Vault/..bad/field"):
             with self.assertRaises(ValueError):
@@ -358,26 +426,26 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
             secrets.handle(self.peer_a, "secret.1password.register", {
                 "project_id": "proj-1",
                 "secret_id": "ref-1",
-                "reference": "op://TeamVault/MailAPI/token",
+                "reference": REFERENCE,
                 "value": "should-never-be-stored",
                 "authorized_consumers": ["c1"],
             })
 
         with self.assertRaisesRegex(ValueError, 'service_account_unattended'):
             secrets.handle(self.peer_a, "secret.1password.register", {
-                "project_id": "proj-1", "secret_id": "mail-api", "reference": "op://TeamVault/MailAPI/credential",
+                "project_id": "proj-1", "secret_id": "mail-api", "reference": REFERENCE,
                 "access_mode": "desktop_interactive", "authorized_consumers": ["mail-adapter"]})
         reg = secrets.handle(self.peer_a, "secret.1password.register", {
             "project_id": "proj-1",
             "secret_id": "mail-api",
-            "reference": "op://TeamVault/MailAPI/credential",
+            "reference": REFERENCE,
             "access_mode": "service_account_unattended",
             "required_version": "4",
             "authorized_consumers": ["mail-adapter"],
             "requires_approval": True,
         })
         self.assertEqual(reg["mode"], "1password")
-        self.assertEqual(reg["reference"], "op://TeamVault/MailAPI/credential")
+        self.assertEqual(reg["reference"], REFERENCE)
 
         # Single-source enforcement: cannot overwrite 1Password secret with native secret
         with self.assertRaisesRegex(ValueError, "cannot silently switch"):
@@ -423,7 +491,6 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
             "effect_operation_id": "op-mail-1",
         }
 
-        secrets.handle(self.peer_a, "secret.config.set", {"1password_allowed_vaults": ["TeamVault"]})
         with self.assertRaisesRegex(ValueError, "1password_service_token_missing"):
             secrets.handle(self.peer_a, "secret.resolve", {
                 "project_id": "proj-1",
@@ -433,7 +500,7 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
                 "unattended": True,
             })
 
-        secrets.handle(self.peer_a, "secret.1password.set_service_token", {"value": "ops_test"})
+        ring.put(SLOT, b"ops_test")
         raw, meta = secrets.resolve_secret_bytes(self.peer_a, {
             "project_id": "proj-1",
             "secret_id": "mail-api",
@@ -493,27 +560,18 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
             })
 
     def test_1password_service_account_dedicated_vault_and_local_bootstrap(self) -> None:
-        # Built-in vaults MUST be rejected for service accounts (HM-10)
-        for forbidden_vault in ("Personal", "Private", "Employee", "Shared", "personal", "PRIVATE"):
-            with self.assertRaisesRegex(ValueError, "built-in vault"):
-                secrets.handle(self.peer_a, "secret.1password.register", {
-                    "project_id": "proj-1",
-                    "secret_id": f"sa-{forbidden_vault}",
-                    "reference": f"op://{forbidden_vault}/Item/field",
-                    "access_mode": "service_account_unattended",
-                    "authorized_consumers": ["cron-job"],
-                    "requires_approval": False,
-                })
-
-        # Dedicated vault allowed
-        secrets.handle(self.peer_a, "secret.1password.register", {
-            "project_id": "proj-1",
-            "secret_id": "unattended-sync",
-            "reference": "op://AutomationVault/SyncSvc/key",
-            "access_mode": "service_account_unattended",
-            "authorized_consumers": ["cron-job"],
-            "requires_approval": False,
-        })
+        grant = dict(project_id="proj-1", secret_id="unattended-sync", reference=REFERENCE,
+                     authorized_consumers=["cron-job"], requires_approval=False)
+        with self.assertRaisesRegex(secrets.AccessError, "unconfigured"):
+            secrets.handle(self.peer_a, "secret.1password.register", grant)
+        ring = _provision(self.peer_a)
+        for invalid in ("Private", "Automation", "A" * 26, "a" * 25, "c" * 26):
+            with self.assertRaisesRegex(ValueError, "vault"):
+                secrets.handle(self.peer_a, "secret.1password.register",
+                               dict(grant, reference=f"op://{invalid}/{ITEM}/password"))
+        with self.assertRaisesRegex(ValueError, "item"):
+            secrets.handle(self.peer_a, "secret.1password.register", dict(grant, reference=f"op://{VAULT}/Item/password"))
+        secrets.handle(self.peer_a, "secret.1password.register", grant)
         seen_tokens: list[str | None] = []
 
         def fake_sa_driver(req: dict) -> dict:
@@ -523,22 +581,17 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
         secrets.register_1password_driver(self.peer_a.root, fake_sa_driver)
         secrets.register_1password_driver(self.peer_b.root, fake_sa_driver)
 
-        with self.assertRaisesRegex(ValueError, "1password_vault_not_allowed"):
-            secrets.handle(self.peer_a, "secret.resolve", {
-                "project_id": "proj-1", "secret_id": "unattended-sync", "consumer_id": "cron-job", "unattended": True,
-            })
-        for peer in (self.peer_a, self.peer_b):
-            secrets.handle(peer, "secret.config.set", {"1password_allowed_vaults": ["AutomationVault"]})
-
-        # Missing local service token fails cleanly
-        with self.assertRaisesRegex(ValueError, "1password_service_token_missing"):
-            secrets.handle(self.peer_a, "secret.resolve", {
-                "project_id": "proj-1", "secret_id": "unattended-sync", "consumer_id": "cron-job", "unattended": True,
-            })
+        # Missing managed credentials must never trigger a lookup in the recovery slot.
+        with mock.patch.object(ring, "get", wraps=ring.get) as lookup:
+            with self.assertRaisesRegex(ValueError, "1password_service_token_missing"):
+                secrets.handle(self.peer_a, "secret.resolve", {
+                    "project_id": "proj-1", "secret_id": "unattended-sync", "consumer_id": "cron-job", "unattended": True,
+                })
+            lookup.assert_called_once_with(SLOT)
 
         # Store service token strictly in Peer A's local OS credential store
         tok = "ops_synthetic_service_token_local_only"
-        secrets.handle(self.peer_a, "secret.1password.set_service_token", {"value": tok})
+        ring.put(SLOT, tok.encode())
         res = secrets.handle(self.peer_a, "secret.resolve", {
             "project_id": "proj-1",
             "secret_id": "unattended-sync",
@@ -552,10 +605,39 @@ class TestOnePasswordAndOSStorage(unittest.TestCase):
         # Replicate to Peer B: Peer B receives the reference, NEVER the service token (HM-A11)!
         _replicate(self.peer_a, self.peer_b)
         self.assertNotIn(tok, json.dumps(self.peer_a.export_records()))
+        request = dict(project_id="proj-1", secret_id="unattended-sync", consumer_id="cron-job", unattended=True)
+        self.assertEqual(secrets.handle(self.peer_b, "secret.get", request)["reference"], REFERENCE)
+        with self.assertRaisesRegex(secrets.AccessError, "unconfigured"):
+            secrets.handle(self.peer_b, "secret.resolve", request)
+        _provision(self.peer_b, "c" * 26)
+        with self.assertRaisesRegex(secrets.AccessError, "vault"):
+            secrets.handle(self.peer_b, "secret.resolve", request)
+        _provision(self.peer_b)
         with self.assertRaisesRegex(ValueError, "1password_service_token_missing"):
-            secrets.handle(self.peer_b, "secret.resolve", {
-                "project_id": "proj-1", "secret_id": "unattended-sync", "consumer_id": "cron-job", "unattended": True,
-            })
+            secrets.handle(self.peer_b, "secret.resolve", request)
+        self.assertEqual(seen_tokens, [tok])
+
+    def test_misdirected_replicated_references_are_denied_before_credential_lookup(self):
+        peer = self.peer_a
+        ring = _provision(peer)
+        args = dict(project_id="proj-1", secret_id="sync", consumer_id="cron")
+        secrets.handle(peer, "secret.1password.register", dict(args, reference=REFERENCE,
+                       authorized_consumers=["cron"], requires_approval=False))
+        record = peer.get("proj-1", secrets.KIND_ENTRY, "sync")
+        original = record["data"]
+        with mock.patch.object(ring, "get") as lookup:
+            for number, change in enumerate((
+                dict(reference=f"op://{'c' * 26}/{ITEM}/password"),
+                dict(reference=f"op://{VAULT}/{'d' * 26}/password"),
+                dict(reference=f"op://{VAULT}/Name/password", item="Name"),
+                dict(reference=f"op://{VAULT}/{ITEM}/other"),
+                dict(vault=None), dict(item=None),
+            )):
+                record = peer.put("proj-1", secrets.KIND_ENTRY, "sync", dict(original, **change),
+                                  expected=record["revision"], request_id=f"misdirect-{number}")
+                with self.assertRaises(ValueError):
+                    secrets.resolve_secret_bytes(peer, args)
+            lookup.assert_not_called()
 
     def test_machine_local_credentials_and_os_cli_adapters_mocked(self) -> None:
         # Machine-local OAuth token stays strictly on Peer A (HM-11)

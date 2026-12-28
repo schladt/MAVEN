@@ -34,6 +34,13 @@ def _bind_workspace(rt: Runtime, project_id: str, ws_id: str, ws_dir: Path) -> N
     rt.dispatch('workspace.save', {**args, 'preview': preview}, channel='owner')
 
 
+def _service_access(store, vault):
+    secrets._get_local_config(store)
+    for key, value in {'os_backend': secrets._service_backend(), 'unattended_enabled': True,
+                       'default_mode': '1password', '1password_access': dict(mode='service', vault_id=vault)}.items():
+        secrets._set_local_config_key(store, key, value, secrets._now_iso())
+
+
 class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.svc_dir = Path(tempfile.mkdtemp(prefix='mv-mcp-')).resolve()
@@ -204,7 +211,7 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             })
             self.assertTrue(cross.is_error)
 
-    async def test_register_reference_only_from_current_workspace_without_replacing_desktop_links(self):
+    async def test_register_reference_only_from_current_workspace_without_replacing_skill_links(self):
         home = self.work_base / 'home'
         release = home / '.maven/local-releases/sample'
         source = release / 'skill'
@@ -225,15 +232,16 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
         link.parent.mkdir()
         link.symlink_to(slot / 'skill')
         vault = 'a' * 26
-        refs = {'token': f'op://{vault}/Work/password'}
-        args = dict(kind='desktop', skill='sample', profile='work', inputs=refs)
+        refs = {'token': f'op://{vault}/{"b"*26}/password'}
+        args = dict(kind='skill', skill='sample', profile='work', inputs=refs)
         tool = 'maven_register_secret'
         async with self._connect_mcp(self.pid_a, cwd=self.ws_a, extra_env={'HOME': str(home)}) as client:
             self.assertIn(tool, {t.name for t in (await client.list_tools()).tools})
             with closing(Store(self.svc_dir)) as store:
                 self.assertTrue((await client.call_tool(tool, args)).is_error)
-                secrets.handle(store, 'secret.access.set', dict(mode='restricted', vaults=[vault]))
-                for override in (dict(inputs={'token': 'raw-value'}), dict(inputs={'token':'op://elsewhere/Work/password'}),
+                _service_access(store, vault)
+                for override in (dict(inputs={'token': 'raw-value'}), dict(inputs={'token': f'op://{vault}/Work/password'}),
+                                 dict(inputs={'token': f'op://{"c"*26}/{"b"*26}/password'}), dict(kind='desktop'),
                                  dict(project_id=self.pid_b), dict(project_id=None), dict(name='wrong-kind'),
                                  dict(service_account_token='raw-value'),
                                  dict(token_source='prompt'), dict(command='raw-value'), dict(inputs={}),
@@ -251,7 +259,7 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(program['program'], rejected.content[0].text)
                 for payload in (dict(args, name=None, vault_id=None, program=None), args):
                     self.assertEqual(await self._call(client, tool, payload), {'status': 'linked'})
-                changed = dict(args, inputs={'token': f'op://{vault}/Changed/password'})
+                changed = dict(args, inputs={'token': f'op://{vault}/{"d"*26}/password'})
                 self.assertTrue((await client.call_tool(tool, changed)).is_error)
                 saved = secret_consumers._grant(store, 'desktop', 'sample:work')
                 self.assertEqual(saved['inputs']['token']['reference'], refs['token'])
@@ -265,12 +273,8 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
         workspace = self.work_base / 'control'
         nexus, _ = activate_nexus(self.svc_dir, workspace)
         async with self._connect_mcp(nexus, cwd=workspace, extra_env={'HOME':str(home)}) as client:
-            # A real service registration must stop before any keychain or provider access.
-            result = await client.call_tool(tool, dict(args, kind='service', program=None, name='collector',
-                                                       vault_id=vault, inputs={'token': f'op://{vault}/{"b"*26}/password'}))
-            self.assertTrue(result.is_error)
-            self.assertIn('Registration held: device_policy', result.content[0].text)
-            self.assertNotIn('op://', result.content[0].text)
+            self.assertEqual(await self._call(client, tool, args), {'status': 'linked'})
+            self.assertEqual(await self._call(client, 'maven_secret_consumers'), {'consumers': []})
 
     async def test_nexus_recall_sessions_survive_symlink_launch_without_sharing_default_history(self) -> None:
         workspace = self.work_base / 'control'
@@ -301,8 +305,9 @@ class TestMavenAgentStdioMCP(unittest.IsolatedAsyncioTestCase):
             st.put(self.pid_a, 'knowledge', 'closed', {'title': 'Renewal', 'body': 'withdrawn'},
                    expected=None, request_id='closed')
             st.restrict('project', self.pid_a, destinations=['model'])
+            _service_access(st, 'a'*26)
             secrets.handle(st, 'secret.1password.register', dict(project_id=self.pid_b, secret_id='billing',
-                reference='op://Automation/Billing/password', authorized_consumers=['billing-check']))
+                reference=f'op://{"a"*26}/{"b"*26}/password', authorized_consumers=['billing-check']))
 
         async with self._connect_mcp(nexus, cwd=workspace) as client:
             scope = await self._call(client, 'maven_project_scope')

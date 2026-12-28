@@ -60,16 +60,8 @@ def _installed(skill):
     return root / spec['module'], spec['fields']
 
 
-def _grants(store, project, skill, profile):
-    if not consumers._has_grants_table(store):
-        return []
-    matches = []
-    for name, raw in store.db.execute('SELECT name,grant_json FROM maven_secret_consumers WHERE device=? AND project=?',
-                                      (store.device_id, project)):
-        grant = json.loads(raw)
-        if 'service_workspace' in grant and (grant.get('skill'), grant.get('profile')) == (skill, profile):
-            matches.append((name, grant))
-    return matches
+# Existing device-local profile rows are reference metadata, not an authentication route.
+_LINKS = 'desktop'
 
 
 def _selector(skill, profile):
@@ -79,42 +71,102 @@ def _selector(skill, profile):
 
 
 def _permitted(store, refs):
-    cfg = secrets._get_local_config(store)
-    for ref in refs:
-        secrets._require_access(cfg, ref['vault'])
+    vault = secrets._require_access(secrets._get_local_config(store))
+    for ref in refs.values():
+        if ref['vault'] != vault or secrets._parse_1password_ref(ref['reference']) != ref:
+            raise SkillError('MSS link does not match the active service vault. Check the exact vault and item IDs.')
+    return vault
 
 
-def link(store, skill, profile, inputs, *, project=None):
-    """One local link per connector account, shared by this user's enrolled workspaces."""
+def linked_inputs(store, skill, profile):
+    """Local picker metadata only. Never substitute names or references from another vault."""
+    grant = consumers._grant(store, _LINKS, _selector(skill, profile))
+    if not grant:
+        return {}
+    with _safe('MSS link requires exact vault and item IDs.'):
+        _permitted(store, grant['inputs'])
+    return grant['inputs']
+
+
+def _check_items(store, refs, fields=None, name=None):
+    """Writable Password items belong to one profile, never to another profile or program."""
+    if not consumers._has_grants_table(store):
+        return
+    items = {(ref['vault'], ref['item']): (fields or {}).get(key) == 'rotate' for key, ref in refs.items()}
+    writable = any(items.values())
+    rows = store.db.execute('SELECT project, name, grant_json FROM maven_secret_consumers WHERE device=?',
+                            (store.device_id,))
+    for project, other, raw in rows:
+        if project == _LINKS:
+            if other == name:
+                continue
+            grant = json.loads(raw)
+            for key, ref in grant['inputs'].items():
+                target = (ref['vault'], ref['item'])
+                if target in items and (items[target] or grant['fields'][key] == 'rotate'):
+                    raise consumers.ConsumerError('in_use')
+        elif writable:
+            grant = json.loads(raw)
+            if 'program' not in grant:
+                continue
+            for entry in grant['inputs'].values():
+                row = store.get(project, secrets.KIND_ENTRY, entry['id'])
+                if row and row['revision'] == entry['revision'] and not row['data']['revoked']:
+                    if items.get((row['data']['vault'], row['data']['item'])):
+                        raise consumers.ConsumerError('in_use')
+
+
+def _direct_project(store):
+    project = resolve_workspace_project(Path.cwd(), store.list(kind='workspace'), store.device_id)
+    if not project:
+        raise SkillError('MSS workspace unavailable. Run from the enrolled project on this device.')
+    return project
+
+
+def link(store, skill, profile, inputs, *, project=None, validate_input=None, recheck=None):
+    """Link once for enrolled workspaces and local Nexus collection. Never replace a different link."""
     name = _selector(skill, profile)
-    module, fields = _installed(skill)
-    refs = {}
-    for pair in inputs:
-        field, _, value = pair.partition('=')
-        ref = secrets._parse_1password_ref(value)
-        if field not in fields or field in refs:
-            raise SkillError('Use each documented input exactly once.')
-        if fields[field] == 'rotate' and (ref['field'] != 'password' or not all(
-                re.fullmatch(r'[a-z2-7]{26}', ref[k]) for k in ('vault', 'item'))):
-            raise SkillError('For rotating fields use op://VAULT_ID/ITEM_ID/password with a dedicated Password item.')
-        refs[field] = ref
+    with _safe('Check the installed skill and use exact vault and item IDs in each op:// reference.'):
+        module, fields = _installed(skill)
+        refs = {}
+        for pair in inputs:
+            field, _, value = pair.partition('=')
+            ref = secrets._parse_1password_ref(value)
+            if field not in fields or field in refs:
+                raise SkillError('Use each documented input exactly once.')
+            if fields[field] == 'rotate' and ref['field'] != 'password':
+                raise SkillError('For rotating fields use op://VAULT_ID/ITEM_ID/password with a dedicated Password item.')
+            refs[field] = ref
     if refs.keys() != fields.keys():
         raise SkillError('Required 1Password fields: ' + ', '.join(sorted(fields)))
-    if len({(r['vault'], r['item']) for r in refs.values()}) != len(refs):
-        raise SkillError('Keep rotating credentials in separate items.')
+    if len({r['item'] for r in refs.values()}) != len(refs):
+        raise SkillError('Use separate items for each credential.')
+    project = project or _direct_project(store)
     grant = dict(skill=skill, profile=profile, module=module.name, fields=fields, inputs=refs)
+    if validate_input:
+        consumers._scope(store, project)
+        vault = _permitted(store, refs)
+        with consumers._stage('token'):
+            token = secrets._service_token(store, vault)
+        for field, ref in refs.items():
+            with consumers._stage('provider'):
+                value = consumers._read_input(ref, token)
+            validate_input(field, value)
     with store.transaction():
-        _permitted(store, refs.values())
-        if project is not None:
-            consumers._scope(store, project)
-            prior = consumers._grant(store, 'desktop', name)
-            if prior == grant:
-                return dict(status='linked', skill=skill, profile=profile)
-            if prior is not None:
-                raise SkillError('This desktop account already has a different link.')
-        store.db.execute(consumers._SCHEMA)
-        store.db.execute('INSERT OR REPLACE INTO maven_secret_consumers VALUES(?,?,?,?)',
-                         (store.device_id, 'desktop', name, json.dumps(grant)))
+        if recheck:
+            recheck()
+        consumers._scope(store, project)
+        _permitted(store, refs)
+        if validate_input and secrets._service_token(store, vault) != token:
+            raise consumers.ConsumerError('binding_changed')
+        prior = consumers._grant(store, _LINKS, name)
+        if prior and prior != grant:
+            raise SkillError('This account already has a different link. Review it before unlinking.')
+        _check_items(store, refs, fields, name)
+        if not prior:
+            store.db.execute(consumers._SCHEMA)
+            store.db.execute('INSERT INTO maven_secret_consumers VALUES(?,?,?,?)',
+                             (store.device_id, _LINKS, name, json.dumps(grant)))
     return dict(status='linked', skill=skill, profile=profile)
 
 
@@ -122,47 +174,31 @@ def unlink(store, skill, profile):
     name = _selector(skill, profile)
     if consumers._has_grants_table(store):
         with store.transaction():
+            consumers._scope(store, _direct_project(store))
             store.db.execute('DELETE FROM maven_secret_consumers WHERE device=? AND project=? AND name=?',
-                             (store.device_id, 'desktop', name))
+                             (store.device_id, _LINKS, name))
     return dict(status='unlinked', skill=skill, profile=profile)
-
-
-def setup_target(store, options):
-    _selector(options.skill, options.profile)
-    if _grants(store, options.project, options.skill, options.profile):
-        raise ValueError('Duplicate service grant')
-    module, fields = _installed(options.skill)
-    workspace = str(Path.cwd())
-    consumers._scope(store, options.project, service_workspace=workspace)
-    return dict(skill=options.skill, profile=options.profile, module=module.name, fields=fields,
-                service_workspace=workspace)
 
 
 def _binding(store, skill, profile, service):
     name = _selector(skill, profile)
-    if not service:
-        project = resolve_workspace_project(Path.cwd(), store.list(kind='workspace'), store.device_id)
-        if not project:
-            raise SkillError('MSS workspace unavailable. Run from the enrolled project on this device.')
+    workspace = None
+    if service:
+        with _safe('MSS service workspace missing. Select Nexus on this device.'):
+            project = read_private(store.root / 'nexus-project')['project_id']
+            workspace, = (row['data']['path'] for row in store.list(project, 'workspace')
+                          if row['data']['device_id'] == store.device_id and not row['data']['detached'])
+            consumers._scope(store, project, service_workspace=workspace)
+    else:
+        project = _direct_project(store)
         consumers._scope(store, project)
-        grant = consumers._grant(store, 'desktop', name)
-        if not grant:
-            secrets._require_access(secrets._get_local_config(store))
-            raise SkillError(f'MSS link missing. Run maven-secrets link {skill} {profile} with the documented inputs.')
-        _permitted(store, grant['inputs'].values())
-        return project, name, grant
-
-    with _safe('MSS service workspace missing. Select Nexus on this device before setting up --service.'):
-        from .portfolio import uid
-        project = uid(read_private(store.root / 'nexus-project')['project_id'])
-    matches = _grants(store, project, skill, profile)
-    if len(matches) != 1:
+    grant = consumers._grant(store, _LINKS, name)
+    if not grant:
         secrets._require_access(secrets._get_local_config(store))
-        raise SkillError(f'MSS binding missing or ambiguous. Owner: run maven-secrets --project {project} '
-                         f'setup NAME --skill {skill} --profile {profile} --service with the documented vault and inputs.')
-    name, grant = matches[0]
-    consumers._check(store, project, name, grant, project, service_workspace=grant['service_workspace'])
-    return project, name, grant
+        raise SkillError(f'MSS link missing. Run maven-secrets link {skill} {profile} with the documented inputs.')
+    with _safe('MSS link requires exact service vault and item IDs.'):
+        _permitted(store, grant['inputs'])
+    return project, workspace, name, grant
 
 
 _DENIED = 'MSS unavailable. Check the workspace, 1Password access and connector account on this machine.'
@@ -185,46 +221,32 @@ def open_skill(skill, profile, module_file):
     with _safe(_DENIED), consumers._installation() as store, store.transaction(write=False):
         if service and Path.cwd() != store.root and Path.cwd().parent != store.root:
             raise SkillError('MSS service scope requires the authorized local collector.')
-        project, name, grant = _binding(store, skill, profile, service)
+        project, workspace, name, grant = _binding(store, skill, profile, service)
         if grant['module'] != module.name or grant['fields'] != fields:
-            raise SkillError('MSS input contract changed. Owner: review the installed skill and replace its grant.')
-        return _Binding(store.root, store.device_id, project, name, grant, module)
+            raise SkillError('MSS input contract changed. Review the installed skill and replace its link.')
+        return _Binding(store.root, store.device_id, project, workspace, name, grant, module)
 
 
 class _Binding:
-    def __init__(self, root, device, project, name, grant, module):
-        self.root, self.device, self.project, self.name, self.grant, self.module = root, device, project, name, grant, module
-        self.service = 'service_workspace' in grant
+    def __init__(self, root, device, project, workspace, name, grant, module):
+        self.root, self.device, self.project = root, device, project
+        self.workspace, self.name, self.grant, self.module = workspace, name, grant, module
 
     def _check(self, store):
         with _safe(_DENIED), store.transaction(write=False):
             if (Path.home() / '.maven/skills' / self.grant['skill']).resolve(strict=True) != self.module.parent:
                 raise ValueError('Skill replaced')
-            if self.service:
-                consumers._check(store, self.project, self.name, self.grant, self.project,
-                                 service_workspace=self.grant['service_workspace'])
-            else:
-                consumers._scope(store, self.project)
-                if consumers._grant(store, 'desktop', self.name) != self.grant:
-                    raise SkillError('MSS link changed. Restart the operation with the current profile.')
-                _permitted(store, self.grant['inputs'].values())
+            consumers._scope(store, self.project, service_workspace=self.workspace)
+            if consumers._grant(store, _LINKS, self.name) != self.grant:
+                raise SkillError('MSS link changed. Restart the operation with the current profile.')
+            _permitted(store, self.grant['inputs'])
 
     def read(self, field):
         with _safe(_DENIED), consumers._installation(self.root, device=self.device) as store:
             self._check(store)
-            entry = self.grant['inputs'][field]
-            if self.service:
-                with _safe('MSS credential unavailable. Check this device’s service token and bound item.'):
-                    raw, meta = secrets.resolve_secret_bytes(store, dict(project_id=self.project, secret_id=entry['id'],
-                        consumer_id=self.name, purpose='managed_skill', unattended=True))
-                    if meta['mode'] != '1password':
-                        raise ValueError('Invalid credential')
-            else:
-                with _safe('1Password unavailable. Enable desktop CLI integration, authorize this terminal and check the linked field.'):
-                    raw = secrets._default_1password_driver(dict(entry, access_mode='desktop_interactive'))['value_bytes']
-            if not raw or len(raw) > secrets.MAX_SECRET_BYTES:
-                raise SkillError('MSS credential empty or too large. Check the linked field.')
-            value = raw.decode('utf-8')
+            ref = self.grant['inputs'][field]
+            with _safe('MSS credential unavailable. Check this device’s service token and bound item.'):
+                value = consumers._read_input(ref, secrets._service_token(store, ref['vault']))
             self._check(store)
             return value
 
@@ -234,15 +256,11 @@ class _Binding:
             self._check(store)
             if self.grant['fields'][field] != 'rotate' or not 0 < len(value.encode()) <= secrets.MAX_SECRET_BYTES:
                 raise SkillError('MSS input is not authorized for rotation or exceeds the storage limit.')
-            entry = self.grant['inputs'][field]
-            ref = store.get(self.project, secrets.KIND_ENTRY, entry['id'])['data'] if self.service else entry
+            ref = self.grant['inputs'][field]
             vault, item = ref['vault'], ref['item']
             with _safe('MSS rotation unavailable. Check the dedicated Password item and edit permission.'):
-                if self.service:
-                    token = secrets._get_os_store(store).get(secrets.service_key(secrets._get_local_config(store), vault))
-                    op, env = secrets._op_cli(token.decode('ascii') if token else '')
-                else:
-                    op, env = secrets._desktop_cli()
+                _check_items(store, {field: ref}, self.grant['fields'], self.name)
+                op, env = secrets._op_cli(secrets._service_token(store, vault).decode('ascii'))
                 opts = dict(env=env, timeout=20, stderr=subprocess.DEVNULL, check=True)
                 result = subprocess.run([op, 'item', 'get', item, '--vault', vault, '--format=json'],
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **opts)

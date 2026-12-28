@@ -22,8 +22,7 @@ LIMIT = 8 * 1024 * 1024
 
 def private_fields(op, args):
     """Only the local operator process handles these inputs."""
-    if op in ('secret.native.set', 'secret.native.rotate', 'secret.1password.set_service_token',
-              'secret.os_store.put_local'):
+    if op in ('secret.native.set', 'secret.native.rotate', 'secret.os_store.put_local'):
         return ('value',)
     if op in ('secret.native.export_recovery', 'secret.native.verify_recovery'):
         return ('recovery_passphrase',)

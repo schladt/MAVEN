@@ -364,7 +364,6 @@ export default class MavenNexus extends View {
       this.knowledgeBodyInput,
       this.outcomeLookupInput,
       this.runtimeRootInput,
-      this.access?.input,
     ]) {
       if (inp) {
         try { inp.release(); } catch {}
@@ -1326,9 +1325,9 @@ export default class MavenNexus extends View {
       } catch (err) {
         // Only the source service's corrective diagnoses, never raw transport or provider errors.
         const reason = err?.message || "";
-        box.notice = args.enabled === true && /^(Service grant missing or ambiguous|Check 1Password access|Account mismatch|Collector not ready|Not configured here)\. /.test(reason)
+        box.notice = args.enabled === true && /^(Account not linked|Check 1Password access|Account mismatch|Collector not ready|Not configured here)\. /.test(reason)
           ? reason : args.enabled === true
-            ? "Enable not confirmed. Check the assigned machine’s account binding, service grant and 1Password access. Recheck before retrying."
+            ? "Enable not confirmed. Check this account’s connector link and 1Password access on the assigned machine. Recheck before retrying."
             : "Save not confirmed. Recheck the label and source settings before retrying.";
       } finally {
         box.busy = false;
@@ -1342,7 +1341,7 @@ export default class MavenNexus extends View {
     if (this.fixedProject || this.currentActivity() !== "inbox" || !meta?.can_connect ||
         box.busy || box.loading || box.error || box.choosing || !this.client.isConnected()) return;
     box.busy = true;
-    box.notice = "Connecting with this Mac’s 1Password account…";
+    box.notice = "Connecting with this Mac’s 1Password service account…";
     cx.notify();
     cx.spawn(async inner => {
       let status;
@@ -1356,7 +1355,7 @@ export default class MavenNexus extends View {
       }
       if (this.inbox !== box) return;
       const messages = {
-        linked: "1Password linked. Sync Source checks Google and updates Inbox.",
+        linked: "Gmail linked for direct use and collection. Sync Source checks Google and updates Inbox.",
         cancelled: "Connection cancelled. Nothing changed.",
         ambiguous: "Two Password items have the same name. Give the Google item a unique title in 1Password.",
         in_use: "That refresh item is already linked. Choose this account’s dedicated refresh item.",
@@ -1859,47 +1858,40 @@ export default class MavenNexus extends View {
 
   // --- Settings workflows ---
 
-  _showAccess(policy, notice = "") {
-    this.access?.input.release();
-    this.access = {
-      session: this.client.sessionId, policy, mode: policy.mode, notice,
-      input: InputState.new({ value: policy.vaults.join(", ") }),
-    };
-  }
-
-  saveAccess(cx) {
-    const access = this.access;
-    if (!this.client.isConnected() || access?.session !== this.client.sessionId ||
-        access.saving || access.mode === "unconfigured") return;
-    const mode = access.mode;
-    const vaults = mode === "restricted" ? [...new Set(access.input.value().split(/[,\s]+/).filter(Boolean))] : [];
-    if (mode === "restricted" && (!vaults.length || vaults.some(id => !/^[a-z2-7]{26}$/.test(id)))) {
-      access.notice = "Enter at least one 26-character vault ID using only a–z and 2–7.";
-      cx.notify();
-      return;
-    }
-    access.saving = true;
-    access.notice = "Saving…";
+  toggleAccess(access, cx) {
+    if (!this.client.isConnected() || this.client.scope !== "ui.read_write" ||
+        access !== this.access || access?.session !== this.client.sessionId ||
+        access.saving || !access.policy?.vault_id) return;
+    const { session, policy: expected } = access;
+    const mode = expected.mode === "service" ? "disabled" : "service";
+    // Invalidate reads and clicks from the previous rendering before dispatch.
+    const pending = this.access = { session, policy: expected, saving: true };
+    const current = () => pending === this.access && session === this.client.sessionId;
     cx.notify();
     cx.spawn(async innerCx => {
       try {
-        if (access.session !== this.client.sessionId) return;
+        if (!current()) return;
         const policy = await this.client.request("secret.access.set", {
-          mode, vaults, expected: access.policy, request_id: makeRequestId("access"),
+          mode, expected, request_id: makeRequestId("access"),
         });
-        if (access === this.access) this._showAccess(policy, "Saved on this device.");
+        if (current()) this.access = { session, policy, notice: "Saved on this device." };
       } catch (err) {
-        access.notice = err?.message?.startsWith("1Password access changed")
-          ? "Access changed elsewhere. Nothing saved. Refresh Settings to see the new choice."
-          : "Could not confirm the change. Refresh to check current access.";
+        if (current()) this.access = {
+          session,
+          notice: err?.message?.startsWith("1Password access changed")
+            ? "Access changed elsewhere. Nothing saved. Refresh Settings to see current access."
+            : "Could not confirm the change. Refresh Settings to check current access.",
+        };
       } finally {
-        access.saving = false;
         innerCx.notify();
       }
     });
   }
 
-  async _fetchSettingsData(refreshAccess = false) {
+  async _fetchSettingsData() {
+    if (this.fixedProject) return;
+    const session = this.client.sessionId;
+    const previous = this.access;
     const data = {};
     try {
       const sk = await this.client.request("skill.list", {});
@@ -1918,26 +1910,14 @@ export default class MavenNexus extends View {
     try { data.localBindingReadiness = await this.client.request("local_binding.readiness", {}); } catch {}
     try { data.mailAdapterReadiness = await this.client.request("mail_adapter.readiness", {}); } catch {}
     try { data.templatesInfo = await this.client.request("ui.templates.info", { kind: "all" }); } catch {}
-    const previous = this.access;
-    const session = this.client.sessionId;
-    // A clean view follows CLI changes. Only explicit Refresh discards a draft.
-    const sameSession = previous && previous.session === session;
-    const mode = previous?.mode;
-    const text = previous?.input.value();
-    const clean = sameSession && mode === previous.policy.mode && text === previous.policy.vaults.join(", ");
-    if (!sameSession || (!previous.saving && (refreshAccess || clean))) {
-      let policy;
-      try { policy = await this.client.request("secret.access.get", {}); } catch {}
-      if (session === this.client.sessionId && previous === this.access &&
-          (!sameSession || (!previous.saving && previous.mode === mode && previous.input.value() === text))) {
-        if (policy) this._showAccess(policy);
-        else {
-          previous?.input.release();
-          this.access = null;
-        }
-      }
-    }
+    if (session !== this.client.sessionId) return;
     this.settingsData = data;
+    if (previous !== this.access || (previous?.session === session && previous.saving)) return;
+    let policy;
+    try { policy = await this.client.request("secret.access.get", {}); } catch {}
+    if (session === this.client.sessionId && previous === this.access && data === this.settingsData) {
+      this.access = policy ? { session, policy } : null;
+    }
   }
 
   loadSettingsView(cx) {
@@ -1946,7 +1926,7 @@ export default class MavenNexus extends View {
     cx.notify();
     cx.spawn(async (innerCx) => {
       try {
-        await this._fetchSettingsData(true);
+        await this._fetchSettingsData();
       } finally {
         this.busyAction = null;
       }

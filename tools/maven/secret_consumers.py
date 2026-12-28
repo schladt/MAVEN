@@ -22,7 +22,6 @@ _SCHEMA = '''CREATE TABLE IF NOT EXISTS maven_secret_consumers(
     device TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL, grant_json TEXT NOT NULL,
     PRIMARY KEY(device, project, name))'''
 _NAME = re.compile(r'[a-zA-Z][a-zA-Z0-9_.-]{0,47}')
-_TOKEN = '1password:service_account_token'
 
 
 class ConsumerError(ValueError):
@@ -41,14 +40,6 @@ def _stage(category):
     except (OSError, ValueError, TypeError, SyntaxError, KeyError, sqlite3.Error, subprocess.SubprocessError):
         # Provider errors, bad UTF-8, parser diagnostics and child exceptions can contain private data.
         raise ConsumerError(category) from None
-
-
-def _backend():
-    if sys.platform == 'darwin':
-        return 'macos_keychain'
-    if sys.platform.startswith('linux'):
-        return 'linux_secret_service'
-    raise ValueError('Use an enrolled Mac or Linux workstation.')
 
 
 def _installation_root():
@@ -105,6 +96,14 @@ def _scope(store, project, source=None, *, service_workspace=None):
         raise ValueError('Run from the exact enrolled project workspace on this device.')
 
 
+def _read_input(ref, token):
+    raw = secrets._default_1password_driver(dict(ref, access_mode='service_account_unattended',
+                                                 service_account_token=token.decode('ascii')))['value_bytes']
+    if not 0 < len(raw) <= secrets.MAX_SECRET_BYTES:
+        raise ValueError('Invalid credential size.')
+    return raw.decode('utf-8')
+
+
 def _program(filename):
     path = Path(filename)
     if not path.is_absolute() or path.suffix != '.py' or path.resolve(strict=True) != path:
@@ -131,15 +130,11 @@ def _grant(store, project, name):
     return json.loads(row[0]) if row else None
 
 
-def _check(store, project, name, grant, source, *, service_workspace=None):
-    _scope(store, project, source, service_workspace=service_workspace)
+def _check(store, project, name, grant, source):
+    _scope(store, project, source)
     if not grant or grant != _grant(store, project, name):
         raise ValueError('No current local approval for this consumer.')
-    cfg = secrets._get_local_config(store)
-    secrets._require_access(cfg, grant['vault_id'])
-    if (cfg['os_backend'] != _backend() or cfg['os_store_locked'] or not cfg['unattended_enabled']
-            or grant['vault_id'] not in cfg['1password_allowed_vaults']):
-        raise ValueError('The local service-account binding is missing or changed.')
+    secrets._require_access(secrets._get_local_config(store), grant['vault_id'])
     for entry in grant['inputs'].values():
         record = store.get(project, secrets.KIND_ENTRY, entry['id'])
         if not record or record['revision'] != entry['revision']:
@@ -205,7 +200,8 @@ def run(root, project, name=None, *, instance=None, device=None, target=None):
             if name is None:
                 if not _has_grants_table(store):
                     return {'consumers': []}
-                rows = store.db.execute('SELECT name FROM maven_secret_consumers WHERE device=? AND project=? ORDER BY name',
+                rows = store.db.execute("""SELECT name FROM maven_secret_consumers WHERE device=? AND project=?
+                                           AND json_type(grant_json, '$.program')='text' ORDER BY name""",
                                         (store.device_id, project))
                 return {'consumers': [row[0] for row in rows]}
         return _execute(store, project, name, source)

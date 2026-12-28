@@ -292,7 +292,7 @@ class LocalWork(unittest.TestCase):
         from tools.maven.service import _dispatch
         for op, field in [('recovery.restore', 'key'), ('secret.native.set', 'value_b64'),
                           ('secret.1password.register', 'service_account_token'),
-                          ('secret.1password.set_service_token', 'value')]:
+                          ('secret.access.set', 'value')]:
             args = {field: 'synthetic'}
             with self.assertRaisesRegex(ValueError, 'Omit secret'):
                 _dispatch(self.runtime, dict(protocol=1, op=op, args=args))

@@ -439,7 +439,7 @@ function inboxHeader(ctx, t, m) {
       .when(Boolean(s), row => row
         .when(Boolean(s.can_connect), r => r.child(pillButton(t, "source-connect", "Connect with 1Password",
           (_e, cx) => ctx.connectGmail(cx), { primary: true, disabled: active || Boolean(box.choosing || box.error),
-            hint: "Link this Gmail account for scheduled sync on this Mac. No messages are fetched now." })))
+            hint: "Link this Gmail account once for direct use and collection on this Mac. No messages are fetched now." })))
         .child(pillButton(t, "source-sync", box.pollAt || box.polling ? "Syncing…" : "Sync Source", (_e, cx) => ctx.syncSource(cx), {
           primary: true, disabled: active || Boolean(box.pollAt || box.polling || box.error || !s.supported || !s.local || !s.enabled || s.hold || box.settings || box.choosing),
         }))
@@ -2007,30 +2007,29 @@ function accessCard(ctx, t, m) {
   const access = ctx.access;
   const card = v_flex().gap(8).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(t.border)
     .child(div().text_size(11.5).font_semibold().text_color(t.accent).child("1Password access"))
-    .child(div().text_size(11.5).text_color(t.foreground).child("Which vaults can MAVEN use across your projects on this machine?"));
+    .child(div().text_size(11.5).text_color(t.foreground).child(
+      "MAVEN uses a 1Password service account to access one vault for all your connectors and programs on this machine."));
   if (!access || !ctx.client.isConnected() || access.session !== ctx.client.sessionId) {
     return card.child(div().text_size(11).text_color(t.dim).child("Current access unavailable. Connect and refresh Settings."));
   }
-  const labels = { full: "Full", restricted: "Restricted", disabled: "Disabled" };
-  const current = labels[access.policy.mode] || "Not configured · no access";
+  if (!access.policy) return card.child(div().text_size(11.5).text_color(t.blocked).child(access.notice));
+  const { mode, vault_id } = access.policy;
+  const enabled = mode === "service";
+  const current = enabled ? "Service account" : mode === "disabled" ? "Disabled" : "Not configured";
+  card.child(div().text_size(11.5).text_color(t.foreground).child(`Current access: ${current}`));
+  if (!vault_id) {
+    return card
+      .child(div().text_size(11.5).text_color(t.muted).child("No vault provisioned. Run this command locally with the exact vault ID:"))
+      .child(div().text_size(11.5).text_color(t.accent).child("maven-secrets access provision --vault-id ID"))
+      .child(div().text_size(11).text_color(t.muted).child("Enter the service account token only at the hidden prompt, then refresh Settings."));
+  }
   return card
-    .child(div().text_size(11.5).text_color(t.foreground).child(`Current access: ${current}`))
-    .child(div().text_size(11).text_color(t.muted).child("Full includes all vaults your desktop account can access. Restricted allows only listed vaults."))
-    .child(div().text_size(11).text_color(t.muted).child("Background work requires a service account. Disabled blocks new 1Password reads, setup and rotation for both."))
-    .child(div().text_size(11).text_color(t.muted).child("Cached sessions and work in progress continue. OAuth grants are not revoked."))
-    .child(h_flex().gap(6).items_center().children(Object.keys(labels).map(mode =>
-      pillButton(t, `set-access-${mode}`, labels[mode], (_e, cx) => {
-        access.mode = mode;
-        access.notice = "";
-        cx.notify();
-      }, { primary: access.mode === mode, disabled: access.saving }))))
-    .when(access.mode === "restricted" && !access.saving, el => el
-      .child(div().text_size(11).text_color(t.muted).child("Vault IDs only, separated by commas or spaces. Never enter secrets."))
-      .child(Input.new(access.input).h(28).w_full().px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(11.5).text_color(t.foreground)))
+    .child(div().text_size(11.5).text_color(t.foreground).child(`Vault ID: ${vault_id}`))
+    .child(div().text_size(11).text_color(t.muted).child(
+      "Disabling blocks new 1Password reads, setup and rotation. Cached sessions and work in progress continue. OAuth grants are not revoked."))
     .child(h_flex().gap(6).items_center()
-      .child(pillButton(t, "set-access-save", "Save access", (_e, cx) => ctx.saveAccess(cx), {
-        primary: true, disabled: access.saving || access.mode === "unconfigured",
-      }))
+      .child(pillButton(t, "set-access", access.saving ? "Saving…" : enabled ? "Disable access" : "Resume access",
+        (_e, cx) => ctx.toggleAccess(access, cx), { primary: !enabled, disabled: access.saving || ctx.client.scope !== "ui.read_write" }))
       .when(Boolean(access.notice), el => el.child(div().text_size(11).text_color(t.foreground).child(access.notice))));
 }
 

@@ -4,7 +4,7 @@ Keep MAVEN data in an owner-only directory outside repositories and synced folde
 
 A project MCP is narrower than the local operator CLI. Bind it to the exact workspace and UUID. A device-local Nexus selection enables broader access only while that workspace is valid. A project name, message or imported property is not authority. Worker briefs must not contain credentials or private files unrelated to the assignment.
 
-Use [MAVEN Secret Store](../maven_resources/templates/skills/maven-core/references/secrets.md) for named skill and program grants. Each OS user chooses 1Password access on each machine. Full permits all accessible desktop vaults, Restricted only listed IDs, and Disabled or no choice blocks both desktop and background access. Background work always needs a separate service account restricted to its dedicated automation vault. The OS holds its bootstrap token, not copies of provider credentials. Do not put values in chat, arguments, receipts, logs or project records. Changing access cannot recall copies someone already made.
+[MAVEN Secret Store](../maven_resources/templates/skills/maven-core/references/secrets.md) uses one 1Password service account limited to one dedicated vault. Provision it separately in each machine’s OS credential store. Direct connectors and assigned Nexus collectors use the same device-local profile links; neither uses a desktop session. A profile link is not permission to collect, send or change anything. Program bindings stay project-specific. Disabling access blocks new reads, setup and rotation, not cached credentials. Keep recovery credentials independent. Never put values in chat, arguments, receipts, logs or project records.
 
 ## Recovery
 

@@ -46,7 +46,11 @@ class LocalConsumers(unittest.TestCase):
         self.verify = self.enterContext(patch.object(cli, '_verify_vault'))
         self.driver = self.enterContext(patch.object(secrets, '_default_1password_driver', return_value={'value_bytes':b'synthetic-value'}))
         self.vault = 'a' * 26
-        secrets.handle(self.store, 'secret.access.set', dict(mode='restricted', vaults=[self.vault]))
+        self.slot = '1password:service_account_token:' + self.vault
+        self.provision = ['access', 'provision', '--vault-id', self.vault]
+        self.command(*self.provision)
+        self.verify.reset_mock()
+        self.request.reset_mock()
         self.script = base / 'check.py'
         self.script.write_text('import json,os,sys\nvals=json.load(sys.stdin)\nprint(vals)\nprint(vals,file=sys.stderr)\n'
                                'sys.exit(0 if vals=={"key":"synthetic-value"} and not any(k.startswith("OP_") for k in os.environ) else 1)')
@@ -58,24 +62,28 @@ class LocalConsumers(unittest.TestCase):
     def command(self, *args, code=0):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors), patch('sys.stdin', io.StringIO()):
-            actual = cli.main(['--root', str(self.root), '--project', self.project, *args])
+            scope = [] if args[0] in ('access', 'link', 'unlink') else ['--project', self.project]
+            actual = cli.main(['--root', str(self.root), *scope, *args])
         self.assertEqual(errors.getvalue(), '')
         self.assertEqual(actual, code, output.getvalue())
         return json.loads(output.getvalue())
 
     def install(self, *, code=0):
-        return self.command(*self.setup, '--token-source', 'prompt', code=code)
+        return self.command(*self.setup, code=code)
 
     def test_policy_changes_cover_existing_programs_and_new_setup(self):
         self.install()
         self.driver.reset_mock()
-        for mode in [('disabled',), ('restricted', '--vault', 'b'*26)]:
-            self.command('access', *mode)
-            self.assertEqual(self.command('use', 'read', code=2)['failure'], 'approval')
-            self.assertEqual(self.command(*self.setup[:1], 'other', *self.setup[2:], code=2)['failure'], 'access')
-            self.driver.assert_not_called()
-        self.command('access', 'full')
+        self.command('access', 'disabled')
+        self.assertEqual(self.command('use', 'read', code=2)['failure'], 'approval')
+        self.assertEqual(self.command(*self.setup[:1], 'other', *self.setup[2:], code=2)['failure'], 'access')
+        self.driver.assert_not_called()
+        self.command('access', 'service')
         self.assertEqual(self.command('use', 'read'), {'success': True})
+        self.command(*self.provision[:3], 'c'*26)
+        self.driver.reset_mock()
+        self.assertEqual(self.command('use', 'read', code=2)['failure'], 'approval')
+        self.driver.assert_not_called()
 
     def test_uses_the_installed_service_directory_without_a_project_selector(self):
         output = io.StringIO()
@@ -83,11 +91,11 @@ class LocalConsumers(unittest.TestCase):
                 consumers.daemon, '_inspect_unit', return_value=dict(exists=True, managed=True, root=str(self.root))
         ), redirect_stdout(output):
             self.assertEqual(cli.main(['access', 'show']), 0)
-        self.assertEqual(json.loads(output.getvalue()), {'mode': 'restricted', 'vaults': [self.vault]})
+        self.assertEqual(json.loads(output.getvalue()), {'mode': 'service', 'vault_id': self.vault})
 
     def test_local_registration_roundtrip_and_no_agent_secret_output(self):
         self.assertEqual(self.install(), {'status': 'configured', 'consumers': ['read']})
-        self.assertEqual(self.ring[consumers._TOKEN], b'ops_synthetic_bootstrap')
+        self.assertEqual(self.ring[self.slot], b'ops_synthetic_bootstrap')
         self.assertEqual(self.command('list'), {'consumers': ['read']})
         self.assertEqual(self.command('use', 'read'), {'success': True})
         self.assertEqual(self.driver.call_args.args[0]['service_account_token'], 'ops_synthetic_bootstrap')
@@ -160,35 +168,63 @@ class LocalConsumers(unittest.TestCase):
             self.register_program()
         self.assertIsNone(consumers._grant(self.store, self.project, 'second'))
 
-    def test_agent_service_requires_existing_device_access_and_current_nexus(self):
+    def test_one_local_link_for_enrolled_workspace_and_selected_nexus_only(self):
         self.enterContext(patch.object(skill_secrets, '_installed', return_value=(self.script, {'key':'read'})))
-        def register(name):
-            return cli.register(self.store, self.project, 'instance', 'service', {'key': self.ref},
-                                skill='sample', profile=name, name=name, vault_id=self.vault)
-        with self.assertRaises(consumers.ConsumerError):
-            register('other')
-        nexus_scope.configure(self.store, self.project)
-        with self.assertRaisesRegex(consumers.ConsumerError, 'device_policy'):
-            register('unconfigured')
+        result = cli.register(self.store, self.project, 'instance', 'skill', {'key': self.ref},
+                              skill='sample', profile='mail')
+        self.assertEqual(result, {'status': 'linked'})
         self.driver.assert_not_called()
-        self.install()
-        self.assertEqual(register('mail'), {'status':'configured'})
-        self.assertRaises(consumers.ConsumerError, consumers.run, self.root, self.project, 'mail')
-        with patch.dict(os.environ, MAVEN_SKILL_SERVICE='1'):
+        skill_secrets.check_binding(self.store, 'sample', 'mail', service=False)
+        with self.assertRaisesRegex(skill_secrets.SkillError, 'workspace'):
             skill_secrets.check_binding(self.store, 'sample', 'mail')
-        with patch.object(cli.getpass, 'getpass') as prompt, patch.dict(self.ring, clear=True):
-            with self.assertRaisesRegex(consumers.ConsumerError, 'token'):
-                register('missing')
-            prompt.assert_not_called()
+        nexus_scope.configure(self.store, self.project)
+        skill_secrets.check_binding(self.store, 'sample', 'mail')
+        self.assertEqual(self.command('list'), {'consumers': []})
+        self.assertRaises(consumers.ConsumerError, consumers.run, self.root, self.project, 'mail')
+        self.command('access', 'disabled')
+        for service in (True, False):
+            with self.assertRaisesRegex(skill_secrets.SkillError, 'disabled'):
+                skill_secrets.check_binding(self.store, 'sample', 'mail', service=service)
+        self.command('access', 'service')
+        self.command('unlink', 'sample', 'mail')
+        with self.assertRaisesRegex(skill_secrets.SkillError, 'MSS link missing'):
+            skill_secrets.check_binding(self.store, 'sample', 'mail')
+        self.driver.assert_not_called()
 
-        def deselect(_):
-            (self.root / 'nexus-project').unlink()
-            return {'value_bytes':b'synthetic-value'}
+    def test_writable_items_cannot_be_shared_or_used_by_programs_in_either_order(self):
+        self.enterContext(patch.object(skill_secrets, '_installed', return_value=(self.script, {'key': 'rotate'})))
+        def link(profile):
+            return skill_secrets.link(self.store, 'sample', profile, ['key=' + self.ref])
+        link('first')
+        failure = self.command('link', 'sample', 'second', '--input', 'key=' + self.ref, code=2)
+        self.assertEqual(failure['failure'], 'in_use')
+        self.assertIn('dedicated Password item', failure['next_action'])
+        with self.assertRaisesRegex(consumers.ConsumerError, '^in_use$'):
+            cli.register(self.store, self.project, 'instance', 'skill', {'key': self.ref},
+                         skill='sample', profile='second')
+        self.assertEqual(self.install(code=2)['failure'], 'in_use')
+        self.assertEqual(self.command('list'), {'consumers': []})
+        self.command('unlink', 'sample', 'first')
+        self.install()
+        with self.assertRaisesRegex(consumers.ConsumerError, 'in_use'):
+            link('second')
+        self.assertEqual(skill_secrets.linked_inputs(self.store, 'sample', 'second'), {})
 
-        self.driver.side_effect = deselect
-        with self.assertRaises(consumers.ConsumerError):
-            register('lost')
-        self.assertIsNone(consumers._grant(self.store, self.project, 'lost'))
+    def test_picker_rechecks_source_and_access_after_validation(self):
+        self.enterContext(patch.object(skill_secrets, '_installed', return_value=(self.script, {'key': 'read'})))
+        calls = []
+        def recheck():
+            self.assertTrue(self.store.db.in_transaction)
+            raise ValueError('source changed')
+        with self.assertRaisesRegex(ValueError, 'source changed'):
+            skill_secrets.link(self.store, 'sample', 'work', ['key=' + self.ref], project=self.project,
+                               validate_input=lambda k, v: calls.append((k, v)), recheck=recheck)
+        self.assertEqual(calls, [('key', 'synthetic-value')])
+        self.assertEqual(skill_secrets.linked_inputs(self.store, 'sample', 'work'), {})
+        with self.assertRaisesRegex(secrets.AccessError, 'disabled'):
+            skill_secrets.link(self.store, 'sample', 'work', ['key=' + self.ref], project=self.project,
+                               validate_input=lambda *_: self.command('access', 'disabled'))
+        self.assertEqual(skill_secrets.linked_inputs(self.store, 'sample', 'work'), {})
 
     def test_program_and_workspace_substitution(self):
         self.install()
@@ -202,20 +238,87 @@ class LocalConsumers(unittest.TestCase):
 
     def test_roll_back_missing_reference_and_refuse_overwrite(self):
         self.driver.side_effect = [{'value_bytes': b'synthetic-value'}, ValueError('private diagnostic')]
-        result = self.command(*self.setup, '--token-source', 'prompt', '--input', f'second={self.ref}', code=2)
+        result = self.command(*self.setup, '--input', f'second={self.ref}', code=2)
         self.assertEqual(result['failure'], 'provider')
         self.assertNotIn('private diagnostic', str(result))
-        self.assertFalse(self.ring)
+        self.assertEqual(self.ring, {self.slot: b'ops_synthetic_bootstrap'})
         self.assertEqual(self.store.list(self.project, secrets.KIND_ENTRY), [])
         self.assertEqual(self.command('list'), {'consumers': []})
-        self.ring[consumers._TOKEN] = b'ops_existing'
-        self.assertEqual(self.install(code=2)['failure'], 'token')
-        self.assertEqual(self.ring[consumers._TOKEN], b'ops_existing')
+        self.ring[self.slot] = b'ops_existing'
+        self.assertEqual(self.command(*self.provision, code=2)['failure'], 'token_conflict')
+        self.assertEqual(self.ring[self.slot], b'ops_existing')
+
+    def test_provision_validates_before_switch_and_never_uses_recovery_or_inactive_slot(self):
+        primary = '1password:service_account_token'
+        other = 'd'*26
+        self.ring[primary] = b'ops_recovery'
+        with patch.object(self.ring, 'get', wraps=self.ring.get) as get, \
+                patch.object(cli.getpass, 'getpass', return_value='ops_second'):
+            self.verify.side_effect = ValueError('private')
+            self.assertEqual(self.command(*self.provision[:3], other, code=2)['failure'], 'vault')
+            self.assertEqual(self.command('access', 'show')['vault_id'], self.vault)
+            get.assert_not_called()
+            self.verify.side_effect = None
+            self.command(*self.provision[:3], other)
+            self.assertEqual(self.command('access', 'show')['vault_id'], other)
+            self.assertEqual(self.install(code=2)['failure'], 'access')
+            self.assertEqual({c.args[0] for c in get.call_args_list}, {primary + ':' + other})
+        self.assertEqual(self.ring, {primary: b'ops_recovery', self.slot: b'ops_synthetic_bootstrap',
+                                     primary + ':' + other: b'ops_second'})
+        self.assertNotIn('ops_second', str(self.request.call_args_list))
+        self.assertNotIn('ops_second', json.dumps(self.store.export_records()))
+
+    def test_provision_from_full_reuses_exact_links_without_opening_recovery_slot(self):
+        primary = '1password:service_account_token'
+        recovery = 'e'*26
+        self.ring.clear()
+        self.ring[primary] = b'ops_recovery'
+        with patch.object(secrets, '_service_backend', return_value='macos_keychain'), \
+                patch.object(self.ring, 'get', wraps=self.ring.get) as get:
+            cfg = {'os_backend': 'macos_keychain', '1password_allowed_vaults': [recovery],
+                   '1password_primary_vault': recovery, 'unattended_enabled': True,
+                   '1password_access': {'mode': 'full', 'vaults': []}}
+            with self.store.transaction():
+                for key, value in cfg.items():
+                    secrets._set_local_config_key(self.store, key, value, secrets._now_iso())
+                self.store.db.execute(consumers._SCHEMA)
+                for profile, item in [('work', 'b'*26), ('other', 'c'*26)]:
+                    grant = dict(skill='sample', profile=profile, module='adapter.py', fields={'key': 'rotate'},
+                                 inputs={'key': secrets._parse_1password_ref(f'op://{self.vault}/{item}/password')})
+                    self.store.db.execute('INSERT INTO maven_secret_consumers VALUES(?,?,?,?)',
+                                          (self.store.device_id, 'desktop', 'sample:' + profile, json.dumps(grant)))
+            nexus_scope.configure(self.store, self.project)
+            self.assertEqual(self.command('access', 'show')['mode'], 'unconfigured')
+            with self.assertRaisesRegex(skill_secrets.SkillError, 'unconfigured'):
+                skill_secrets.check_binding(self.store, 'sample', 'work')
+            self.command('access', 'service', code=2)
+            get.assert_not_called()
+            self.assertEqual(self.command(*self.provision), dict(mode='service', vault_id=self.vault))
+            for profile, item in [('work', 'b'*26), ('other', 'c'*26)]:
+                for service in (False, True):
+                    skill_secrets.check_binding(self.store, 'sample', profile, service=service)
+                self.assertEqual(skill_secrets.linked_inputs(self.store, 'sample', profile)['key']['item'], item)
+            self.assertEqual(self.command('list'), {'consumers': []})
+            self.assertEqual({c.args[0] for c in get.call_args_list}, {self.slot})
+            self.assertEqual(self.ring, {primary: b'ops_recovery', self.slot: b'ops_synthetic_bootstrap'})
+            self.driver.assert_not_called()
+
+    def test_no_tty_or_keyring_failure_does_not_activate_another_vault(self):
+        provision = [*self.provision[:3], 'd'*26]
+        with patch.object(cli.getpass, 'getpass', side_effect=cli.getpass.GetPassWarning('cannot hide')):
+            self.command(*provision, code=2)
+        self.verify.assert_not_called()
+        with patch.object(self.ring, 'put', return_value=None):
+            self.assertEqual(self.command(*provision, code=2)['failure'], 'token_readback')
+        self.assertEqual(self.command('access', 'show')['vault_id'], self.vault)
+        with patch.dict(self.ring, clear=True), patch.object(cli.getpass, 'getpass') as prompt:
+            self.assertEqual(self.install(code=2)['failure'], 'token')
+            prompt.assert_not_called()
+        self.driver.assert_not_called()
 
     def test_device_vault_and_invalid_input_refusals(self):
         for args in (['--input', f'key={self.ref}'], ['--input', 'other=plaintext'],
-                     ['--input', f'other=op://{self.vault}/not-an-id/password'],
-                     ['--token-source', self.old], ['--token-source', 'ops_not_a_source']):
+                     ['--input', f'other=op://{self.vault}/not-an-id/password']):
             with self.subTest(args=args):
                 result = self.command(*self.setup, *args, code=2)
                 self.assertEqual(result['failure'], 'inputs')
@@ -228,7 +331,8 @@ class LocalConsumers(unittest.TestCase):
         self.driver.assert_not_called()
 
     def test_extra_arguments_are_rejected_without_echo(self):
-        for args in (['setup', 'missing.json'], [*self.setup, '--token', 'ops_forbidden']):
+        for args in (['setup', 'missing.json'], [*self.setup, '--token', 'ops_forbidden'],
+                     [*self.setup, '--token-source', 'prompt'], ['access', 'full'], ['access', 'restricted']):
             errors = io.StringIO()
             with redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
                 cli.main(['--root', str(self.root), '--project', self.project, *args])
@@ -270,7 +374,7 @@ class LocalConsumers(unittest.TestCase):
         sid = consumers._grant(self.store, self.project, 'read')['inputs']['key']['id']
         self.assertEqual(self.command('remove', 'read'), {'status': 'removed'})
         self.assertTrue(self.store.get(self.project, secrets.KIND_ENTRY, sid)['data']['revoked'])
-        self.assertEqual(self.ring[consumers._TOKEN], b'ops_synthetic_bootstrap')
+        self.assertEqual(self.ring[self.slot], b'ops_synthetic_bootstrap')
         newer = {}
 
         def revoke(_):
@@ -292,15 +396,15 @@ class LocalConsumers(unittest.TestCase):
 
         self.driver.side_effect = replace
         self.assertEqual(self.install(code=2)['failure'], 'binding_changed')
-        self.assertFalse(self.ring)
+        self.assertEqual(self.ring, {self.slot: b'ops_synthetic_bootstrap'})
 
         def rotate(_):
-            self.ring[consumers._TOKEN] = b'ops_replacement'
+            self.ring[self.slot] = b'ops_replacement'
             return {'value_bytes': b'synthetic-value'}
 
         self.driver.side_effect = rotate
         self.assertEqual(self.install(code=2)['failure'], 'binding_changed')
-        self.assertEqual(self.ring[consumers._TOKEN], b'ops_replacement')
+        self.assertEqual(self.ring[self.slot], b'ops_replacement')
         self.assertEqual(self.store.list(self.project, secrets.KIND_ENTRY), [])
 
     def test_provider_scope_rejects_builtins_and_multiple_vaults(self):
@@ -312,11 +416,11 @@ class LocalConsumers(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'dedicated'):
                     self.verify_real(b'ops_synthetic', self.vault)
 
-    def test_prompt_only_reads_hidden_token_and_remove_preserves_changed_reference(self):
-        with patch.object(cli.getpass, 'getpass', return_value='ops_hidden'):
-            result = self.command(*self.setup, '--token-source', 'prompt', '--input', f'other={self.ref}')
+    def test_only_provision_prompts_and_remove_preserves_changed_reference(self):
+        with patch.object(cli.getpass, 'getpass') as prompt:
+            result = self.command(*self.setup, '--input', f'other={self.ref}')
+            prompt.assert_not_called()
         self.assertEqual(result, {'status': 'configured', 'consumers': ['read']})
-        self.assertEqual(self.ring[consumers._TOKEN], b'ops_hidden')
         self.assertEqual(self.command(*self.setup, code=2)['failure'], 'already_configured')
         inputs = consumers._grant(self.store, self.project, 'read')['inputs']
         other = inputs['other']['id']
@@ -325,5 +429,4 @@ class LocalConsumers(unittest.TestCase):
         self.assertEqual(self.store.get(self.project, secrets.KIND_ENTRY, other)['revision'], newer['revision'])
         self.assertTrue(self.store.get(self.project, secrets.KIND_ENTRY, inputs['key']['id'])['data']['revoked'])
         self.assertEqual(self.command('list'), {'consumers': []})
-        self.assertEqual(self.ring[consumers._TOKEN], b'ops_hidden')
-        self.assertNotIn('ops_hidden', str(self.request.call_args_list))
+        self.assertEqual(self.ring[self.slot], b'ops_synthetic_bootstrap')

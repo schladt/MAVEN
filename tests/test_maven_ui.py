@@ -18,7 +18,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve as ws_serve
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from tools.maven import service, ui
+from tools.maven import secrets, service, ui
 from tools.maven.runtime import Runtime
 from tools.maven.store import Store
 
@@ -1550,7 +1550,7 @@ view.syncSource(cx);
 await drain();
 assert.equal(syncs, 1);
 view.inbox.meta.local = true;
-view.inbox.meta.hold = "Missing grant";
+view.inbox.meta.hold = "Missing connector link";
 view.syncSource(cx);
 await drain();
 assert.equal(syncs, 1);
@@ -1773,12 +1773,43 @@ console.log("JS_UI_METHODS_OK");
                     })
                     self.assertFalse(pref_bad["ok"])
 
+                    async def set_access(**args):
+                        return await _rpc(ws_nx, {"type": "req", "id": str(uuid4()), "op": "secret.access.set",
+                                                  "args": dict(args, request_id=str(uuid4()))})
+
                     initial = await _rpc(ws_nx, {"type": "req", "id": "s8", "op": "secret.access.get", "args": {}})
-                    self.assertEqual(initial["result"], {"mode": "unconfigured", "vaults": []})
-                    restricted = {"mode": "restricted", "vaults": ["a" * 26]}
-                    saved = await _rpc(ws_nx, {"type": "req", "id": "s9", "op": "secret.access.set",
-                                               "args": dict(restricted, expected=initial["result"], request_id=str(uuid4()))})
-                    self.assertEqual(saved["result"], restricted)
+                    unset = {"mode": "unconfigured", "vault_id": None}
+                    self.assertEqual(initial["result"], unset)
+                    self.assertFalse((await set_access(mode="service", expected=unset))["ok"])
+                    paused = (await set_access(mode="disabled", expected=unset))["result"]
+                    self.assertEqual(paused, {"mode": "disabled", "vault_id": None})
+                    self.assertFalse((await set_access(mode="service", expected=paused))["ok"])
+
+                    # Simulate local CLI provisioning; the UI can only pause or resume the same vault.
+                    active = dict(mode="service", vault_id="a" * 26)
+                    store = Store(self.root)
+                    try:
+                        secrets.handle(store, "secret.config.set", dict(default_mode="1password",
+                                       os_backend=secrets._service_backend(), unattended_enabled=True))
+                        secrets._set_local_config_key(store, "1password_access", active, secrets._now_iso())
+                    finally:
+                        store.close()
+                    self.assertFalse((await set_access(mode="disabled"))["ok"])
+                    for extra in ({"vault_id": "b" * 26}, {"vaults": []}, {"token": "fixture"}):
+                        self.assertFalse((await set_access(mode="disabled", expected=active, **extra))["ok"])
+                    other = dict(active, vault_id="b" * 26)
+                    self.assertFalse((await set_access(mode="disabled", expected=other))["ok"])
+                    disabled = (await set_access(mode="disabled", expected=active))["result"]
+                    self.assertEqual(disabled, dict(active, mode="disabled"))
+                    self.assertFalse((await set_access(mode="service", expected=disabled, vault_id=other["vault_id"]))["ok"])
+                    self.assertEqual((await set_access(mode="service", expected=disabled))["result"], active)
+
+                    read = service.request(self.root, "ui.ticket", {"scope": "ui.read"})
+                    async with ws_connect(read["url"]) as ws_read:
+                        await _auth_client(ws_read, read)
+                        denied = await _rpc(ws_read, {"type": "req", "id": "readonly", "op": "secret.access.set",
+                                                      "args": dict(mode="disabled", expected=active, request_id=str(uuid4()))})
+                        self.assertEqual(denied["error"]["code"], "read_only_scope")
 
                     # 5. Project scope guards
                     c_know_ok = await _rpc(ws_comp, {"type": "req", "id": "c1", "op": "knowledge.list", "args": {"project_id": proj_a}})
@@ -1796,7 +1827,7 @@ console.log("JS_UI_METHODS_OK");
                         ("peer.status", {}),
                         ("secret.os_store.status", {}),
                         ("secret.access.get", {}),
-                        ("secret.access.set", {"mode": "full", "vaults": [], "request_id": str(uuid4())}),
+                        ("secret.access.set", {"mode": "disabled", "expected": active, "request_id": str(uuid4())}),
                     ):
                         bad_res = await _rpc(ws_comp, {"type": "req", "id": f"cb-{bad_op}", "op": bad_op, "args": bad_args})
                         self.assertFalse(bad_res["ok"], f"Project ticket must not execute {bad_op} with {bad_args}")
@@ -1818,7 +1849,7 @@ console.log("JS_UI_METHODS_OK");
                         "changes": ch["result"]["items"],
                         "task_history": th["result"]["items"],
                         "task_target": {"project_id": proj_a, "kind": "task", "id": task_a},
-                        "access": saved["result"],
+                        "policies": [unset, paused, active, disabled],
                         "settings_data": {
                             "skills": sk["result"].get("items", []),
                             "rules": rl["result"].get("items", []),
@@ -1890,7 +1921,6 @@ export default class OpsSpecCheck extends View {{
     }};
     this.nx.settingsData = DATA.settings_data;
     this.nx.client.isConnected = () => true;
-    this.nx._showAccess(DATA.access);
     this.nx.togglePicker("scope", cx);
   }}
   render() {{
@@ -1909,7 +1939,11 @@ export default class OpsSpecCheck extends View {{
       .child(inventory(DATA.empty_inventory))
       .child(renderMachinesView(this.nx, t, m))
       .child(renderActivityView(this.nx, t, m))
-      .child(renderSettingsView(this.nx, t, m, {{ density: "comfortable", nexus_panel: "side", sidebar_button: "rail" }}));
+      .children(DATA.policies.map(policy => {{
+        const model = Object.create(this.nx);
+        model.access = {{ session: model.client.sessionId, policy }};
+        return renderSettingsView(model, t, m, {{ density: "comfortable", nexus_panel: "side", sidebar_button: "rail" }});
+      }}));
   }}
 }}
 """,
@@ -1936,10 +1970,14 @@ export default class OpsSpecCheck extends View {{
             "RECENT STORE ACTIVITY",
             "RUNTIME CONNECTION",
             "1Password access",
-            "Current access: Restricted",
+            "Current access: Not configured",
+            "maven-secrets access provision --vault-id ID",
+            "Current access: Service account",
+            "Current access: Disabled",
+            "Vault ID: " + "a" * 26,
             "Cached sessions and work in progress continue.",
-            "Vault IDs only",
-            "Save access",
+            "Disable access",
+            "Resume access",
             "WORKSPACE PREFERENCES (LOCAL UI STATE)",
             "SECURITY, RECOVERY & CATALOG (READ-ONLY)",
         ):
@@ -1948,6 +1986,8 @@ export default class OpsSpecCheck extends View {{
         self.assertNotIn('{"', spec)
         self.assertNotIn('["', spec)
 
+        self.assertEqual(spec.count("Resume access"), 1)
+        self.assertEqual(spec.count("Disable access"), 1)
         self.assertNotIn("/sample/former", spec)
         self.assertNotIn("Inspecting", spec)
         self.assertNotIn("Folderless", spec)
@@ -2167,55 +2207,49 @@ assert.ok(nx.undoPreview.restore.includes("state"));
 nx.loadSettingsView(cx);
 await drain();
 assert.equal(nx.settingsData.templatesInfo.exists.layout, true);
-assert.equal(nx.access.mode, "restricted");
-assert.equal(nx.access.input.value(), "a".repeat(26));
+const service = {{ mode: "service", vault_id: "a".repeat(26) }};
+const disabled = {{ ...service, mode: "disabled" }};
+assert.deepEqual(nx.access.policy, service);
 const request = nx.client.request.bind(nx.client);
 const writes = [];
-nx.client.request = (op, args) => {{
-  if (op === "secret.access.set") writes.push(args);
-  return request(op, args);
-}};
-for (const invalid of ["", ", ", "A".repeat(26), "a".repeat(25), "0".repeat(26)]) {{
-  nx.access.input._v = invalid;
-  nx.saveAccess(cx);
-  await drain();
-  assert.match(nx.access.notice, /26-character/);
-}}
-assert.equal(writes.length, 0);
-nx.access.input._v = ["b".repeat(26), "c".repeat(26)].join(", ") + " " + "d".repeat(26);
-await nx._fetchSettingsData();
-nx.saveAccess(cx);
+let finishGet;
+const getStarted = new Promise(start => {{
+  nx.client.request = (op, args) => {{
+    if (op === "secret.access.get") return new Promise(resolve => {{ finishGet = resolve; start(); }});
+    if (op === "secret.access.set") writes.push(args);
+    return request(op, args);
+  }};
+}});
+const beforeDisable = nx.access;
+const lateRefresh = nx._fetchSettingsData();
+await getStarted;
+nx.toggleAccess(beforeDisable, cx);
+nx.toggleAccess(beforeDisable, cx);
 await drain();
-assert.deepEqual(nx.access.policy.vaults, ["b", "c", "d"].map(c => c.repeat(26)));
-for (const mode of ["full", "disabled"]) {{
-  nx.access.mode = mode;
-  nx.saveAccess(cx);
-  await drain();
-  assert.deepEqual(await request("secret.access.get", {{}}), {{ mode, vaults: [] }});
-}}
-assert.equal(new Set(writes.map(w => w.request_id)).size, 3);
-const full = {{ mode: "full", vaults: [] }};
-const disabled = {{ mode: "disabled", vaults: [] }};
-await request("secret.access.set", {{ ...full, expected: disabled, request_id: "external-full" }});
-await nx._loadActivityData("settings");
-assert.deepEqual(nx.access.policy, full);
-nx.access.mode = "restricted";
-nx.access.input._v = "e".repeat(26);
-await request("secret.access.set", {{ ...disabled, expected: full, request_id: "external-disabled" }});
-await nx._loadActivityData("settings");
-assert.equal(nx.access.input.value(), "e".repeat(26));
-nx.saveAccess(cx);
+finishGet(service);
+await lateRefresh;
+assert.deepEqual(nx.access.policy, disabled);
+nx.toggleAccess(beforeDisable, cx); // A delayed Disable click must never resume access.
+await drain();
+assert.equal(writes.length, 1);
+nx.toggleAccess(nx.access, cx);
+await drain();
+assert.deepEqual(nx.access.policy, service);
+assert.deepEqual(writes.map(w => w.expected), [service, disabled]);
+assert.equal(new Set(writes.map(w => w.request_id)).size, 2);
+nx.client.request = request;
+
+// A newer CLI choice wins; stale Settings cannot overwrite it or imply success.
+await request("secret.access.set", {{ mode:"disabled", expected:service, request_id:"external-disabled" }});
+nx.toggleAccess(nx.access, cx);
 await drain();
 assert.match(nx.access.notice, /changed elsewhere.*Refresh/);
 assert.deepEqual(await request("secret.access.get", {{}}), disabled);
-nx.loadSettingsView(cx);
-await drain();
+await nx._loadActivityData("settings");
 assert.deepEqual(nx.access.policy, disabled);
 nx.client.request = async () => {{ throw new Error("untrusted detail"); }};
-nx.access.mode = "full";
-nx.saveAccess(cx);
+nx.toggleAccess(nx.access, cx);
 await drain();
-assert.equal(nx.access.policy.mode, "disabled");
 assert.match(nx.access.notice, /Refresh/);
 assert.ok(!nx.access.notice.includes("untrusted detail"));
 nx.client.request = request;
@@ -2227,11 +2261,30 @@ nx.pingRuntime(cx);
 await drain();
 assert.match(String(nx.statusNotice), /ping OK/i);
 
+// A late result from an old session cannot become a policy for the new one.
+await nx._fetchSettingsData();
 const prevSess = nx.client.sessionId;
+const staleAccess = nx.access;
+let finishSave;
+nx.client.request = () => new Promise(resolve => {{ finishSave = resolve; }});
+nx.toggleAccess(staleAccess, cx);
+const oldSave = pending.shift();
+await Promise.resolve();
+nx.client.request = request;
 nx.reconnectNow(cx);
 await drain();
 assert.equal(nx.client.isConnected(), true);
 assert.notEqual(nx.client.sessionId, prevSess);
+const afterReconnect = nx.access;
+finishSave(service);
+await oldSave;
+assert.equal(nx.access, afterReconnect);
+nx.toggleAccess(staleAccess, cx);
+await drain();
+assert.deepEqual(await request("secret.access.get", {{}}), disabled);
+await nx._fetchSettingsData();
+assert.equal(nx.access.session, nx.client.sessionId);
+assert.deepEqual(nx.access.policy, disabled);
 
 // Same space, misleading folder and title: the focused terminal decides.
 globalThis.testSpaces = [{{id:"s", folder:"/wrong", machine:null}}];
