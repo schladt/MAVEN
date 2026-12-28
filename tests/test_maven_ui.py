@@ -623,6 +623,9 @@ assert.equal(render(), "Running build: unverified");
                     self.assertFalse(aggregate["ok"])
                     sources = (await call("collect.sources"))["sources"]
                     self.assertEqual({s["source"] for s in sources}, {source, "gmail:other@example.org"})
+                    for row in sources:
+                        self.assertEqual(row["coverage"], {"unavailable": 0, "indexing": 0, "other": 0})
+                        self.assertEqual(row["open_gaps"], 0)
                     other = next(s for s in sources if s["source"] != source)
                     self.assertFalse(other["enabled"])
                     saved = await call("collect.configure", source=other["source"], expected=other["revision"],
@@ -918,6 +921,44 @@ export default class DailySpecCheck extends View {{
         self.assertNotIn("[object Object]", spec)
         self.assertNotIn('{"', spec)
         self.assertNotIn('["', spec)
+
+        # Render source states independently of the real fixture's local collector hold.
+        (nx_dir / "main.js").write_text("""
+import { View } from "gpui-kit";
+import { v_flex } from "gpui-base";
+import { theme } from "herdr";
+import MavenNexus from "./orig_main.js";
+import { densityMetrics, renderInboxView } from "./views.js";
+export default class CoverageCheck extends View {
+  init(p, cx) {
+    this.nx = new MavenNexus();
+    this.nx.init(p, cx);
+    this.nx.snapshot = {health:{extensions:["inbox","collect"]}};
+    this.nx.client.isConnected = () => true;
+  }
+  render() {
+    const show = (health, other = 0, open = false) => {
+      const meta = {source:"gmail:fixture", account:"fixture", provider:"gmail", local:true, enabled:true,
+        supported:true, health, last_sync_at:"2026-01-02", open_gaps:5 + other,
+        coverage:{unavailable:3, indexing:2, other, details:"private-gap-id"}};
+      this.nx.inbox.meta = meta;
+      this.nx.inbox.coverageOpen = open;
+      return renderInboxView(this.nx, theme(), densityMetrics("comfortable"));
+    };
+    return v_flex().child(show("healthy", 0, true)).child(show("healthy", 4))
+      .children(["partial","failed","stale","delayed","offline","auth_required"].map(h => show(h)));
+  }
+}
+""", encoding="utf-8")
+        rendered = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env,
+                                  capture_output=True, text=True, timeout=15, check=True).stdout
+        self.assertIn("Coverage (5)", rendered)
+        self.assertIn("Coverage (9)", rendered)
+        self.assertEqual(rendered.count("Unavailable message history: 3. This does not prove deletion."), 1)
+        self.assertEqual(rendered.count("Indexing gaps: 2."), 1)
+        self.assertEqual(rendered.count("Other gaps needing attention: 4"), 1)
+        self.assertEqual(rendered.count("Showing stored data; sync may be incomplete."), 6)
+        self.assertNotIn("private-gap-id", rendered)
 
     # ------------------------------------------------------------------
     # 5. _resolve_context safety: ambiguous IDs, unsafe kinds, no raw payloads,
@@ -1346,6 +1387,12 @@ view.client.request = (op, args) => {{ operations.push([op, args]); return reque
 setShared("maven.nexus.activity", "inbox");
 view.inboxPageSize = 2;
 await view.loadInbox();
+view.toggleCoverage(cx);
+await drain();
+assert.equal(view.inbox.coverageOpen, true);
+view.toggleCoverage(cx);
+await drain();
+assert.equal(view.inbox.coverageOpen, false);
 assert.deepEqual(operations.map(([op]) => op), ["collect.sources","inbox.list"]);
 view.sourceSettings(cx);
 view.sourceLabelInput.set_value("Updated label");
@@ -1492,6 +1539,18 @@ view.client.request = async (op,args) => op === "collect.sync"
 view.syncSource(cx);
 await drain();
 assert.match(view.inbox.syncNotice, /3 new · 1 changed/);
+assert.doesNotMatch(view.inbox.syncNotice, /gaps/);
+view.client.request = async (op,args) => op === "collect.sync"
+  ? {{ source:args.source, status:"complete", changes:{{new:0,changed:0,deleted:0,gaps:2}} }} : normal(op,args);
+view.syncSource(cx);
+await drain();
+assert.equal(view.inbox.syncNotice, "Sync complete. No message changes. Coverage gaps this sync: 2.");
+view.client.request = async (op,args) => op === "collect.sync"
+  ? {{ source:args.source, status:"failed", reason:"Sign-in required", changes:{{new:0,changed:0,deleted:0,gaps:1}} }} : normal(op,args);
+view.syncSource(cx);
+await drain();
+assert.match(view.inbox.syncNotice, /Sync failed.*Sign-in required/);
+assert.doesNotMatch(view.inbox.syncNotice, /No message changes/);
 
 view.sourceSettings(cx);
 const changed = {{...primary, revision:"updated", label:"Other editor"}};
@@ -1532,6 +1591,9 @@ const delayed = view.loadInbox({{sources:catalog}});
 view.client.request = normal;
 view.chooseSource(secondary, cx);
 await drain();
+assert.equal(view.inbox.coverageOpen, false);
+view.toggleCoverage(cx);
+assert.equal(view.inbox.coverageOpen, true);
 view.syncSource(cx);
 await drain();
 assert.equal(syncs, 1);
@@ -1542,6 +1604,7 @@ view.chooseSource(primary, cx);
 await drain();
 resolveFirst(pageOf({{...stored, key:"stale"}}));
 await delayed;
+assert.equal(view.inbox.coverageOpen, false);
 assert.equal(view.inbox.rows[0].key, "current");
 assert.equal(view.inbox.source, primary.source);
 assert.equal(view.inbox.meta.label, "Latest account label");
@@ -2713,7 +2776,8 @@ export default class ScaleSpecCheck extends View {
     };
     Object.assign(this.nx.inbox, {source:"slack:fixture", rows:inbox,
       meta:{source:"slack:fixture", provider:"slack", account:"fixture", collector:"Example host", enabled:false,
-        local:false, health:"disabled", hold:"Assigned elsewhere", next_action:"Restore the collector", open_gaps:1},
+        local:false, health:"disabled", hold:"Assigned elsewhere", next_action:"Restore the collector", open_gaps:1,
+        coverage:{unavailable:1, indexing:0, other:0}},
       error:"Unable to refresh this source.",
       checked:new Map([[inbox[0].key, inbox[0].row_revision]])});
     this.nx.client.status = "connected";

@@ -465,14 +465,26 @@ function inboxHeader(ctx, t, m) {
     box.loading ? "Loading sources…" : box.error ? "Check the source list and connection." : "No sources configured. Register a Vault source to begin."));
   const reason = s.hold || (!s.enabled ? "Source disabled." : !s.local ? `Sync on ${s.collector || "the assigned machine"}.` : "");
   const warning = [reason, s.next_action, s.sync?.reason, s.sync?.next_action].filter(Boolean);
-  if (warning.length || s.open_gaps || ["failed", "partial", "stale", "skipped"].includes(sourceState(s))) {
+  if (warning.length || ["failed", "partial", "stale", "skipped", "delayed", "offline", "auth_required"].includes(sourceState(s))) {
     panel.child(div().text_size(11.5).text_color(t.blocked)
-      .child(`Showing stored data; coverage may be incomplete. ${[...new Set(warning)].join(" ")}`));
+      .child(`Showing stored data; sync may be incomplete. ${[...new Set(warning)].join(" ")}`.trimEnd()));
+  }
+  const { unavailable, indexing, other } = s.coverage;
+  panel.child(h_flex().gap(6).items_center().flex_wrap()
+    .child(pillButton(t, "source-coverage", `Coverage (${s.open_gaps}) ${box.coverageOpen ? "▴" : "▾"}`,
+      (_e, cx) => ctx.toggleCoverage(cx), { hint: "Unresolved gaps in stored data for this source" }))
+    .when(other > 0, row => row.child(div().text_size(11.5).text_color(t.blocked)
+      .child(`Other gaps needing attention: ${other}`))));
+  if (box.coverageOpen) {
+    panel.child(v_flex().gap(3).text_size(11.5).text_color(t.muted)
+      .child(`Unavailable message history: ${unavailable}. This does not prove deletion.`)
+      .child(`Indexing gaps: ${indexing}. Affected messages may not appear in search.`)
+      .when(!other, el => el.child("Other gaps: 0.")));
   }
   if (box.settings) {
     const draft = box.settings;
     panel.child(div().text_size(m.text).text_color(t.muted)
-      .child(`${s.source} · Last attempt: ${formatTimestamp(s.last_attempt_at)} · Open gaps: ${s.open_gaps ?? "unknown"}`))
+      .child(`${s.source} · Last attempt: ${formatTimestamp(s.last_attempt_at)}`))
       .child(div().text_size(11.5).text_color(t.muted)
         .child("Change the label or enable collection for this account. No sign-in or sync occurs on save."))
       .child(Input.new(ctx.sourceLabelInput).h(30).px(8).rounded(5).bg(t.background).text_size(m.text).text_color(t.foreground))

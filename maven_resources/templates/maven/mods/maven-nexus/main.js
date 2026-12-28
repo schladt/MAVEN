@@ -57,7 +57,7 @@ function visibleForActivity(activity) {
 }
 
 function newInbox(sources = [], meta = null) {
-  return { sources, meta, source: meta?.source, page: 1, query: "", filter: "all",
+  return { sources, meta, source: meta?.source, coverageOpen: false, page: 1, query: "", filter: "all",
     rows: [], checked: new Map(), loading: false, busy: false };
 }
 
@@ -1246,6 +1246,11 @@ export default class MavenNexus extends View {
     }
   }
 
+  toggleCoverage(cx) {
+    this.inbox.coverageOpen = !this.inbox.coverageOpen;
+    cx.notify();
+  }
+
   chooseSource(meta, cx) {
     if (!this.inbox.sources.includes(meta)) return;
     this.closeDetail(cx);
@@ -1409,11 +1414,12 @@ export default class MavenNexus extends View {
           return;
         }
         const counts = report.changes;
-        const changes = counts && (counts.new || counts.changed || counts.deleted || counts.gaps)
-          ? `${counts.new} new · ${counts.changed} changed · ${counts.deleted} deleted · ${counts.gaps} gaps`
-          : counts ? "No changes" : "";
+        const changes = counts && (counts.new || counts.changed || counts.deleted)
+          ? `${counts.new} new · ${counts.changed} changed · ${counts.deleted} deleted`
+          : counts && report.status === "complete" ? "No message changes." : "";
+        const gaps = counts?.gaps ? `Coverage gaps this sync: ${counts.gaps}.` : "";
         box.syncNotice = [report.status === "idle" ? "Sync outcome unknown." : `Sync ${report.status}.`,
-          changes, report.reason, report.next_action].filter(Boolean).join(" ");
+          changes, gaps, report.reason, report.next_action].filter(Boolean).join(" ");
         if (box.busy || box.loading) this._needsLightReload = true;
         else await this.loadInbox();
       } catch {
