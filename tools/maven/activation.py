@@ -190,6 +190,12 @@ def guard(store, op, args):
     try:
         with store.transaction(write=False):
             candidate, state, _ = _load(store)
+            if op == 'collect.run' and state['stage'] in ('provider', 'active'):
+                # Read the selection and its current local bindings in one snapshot.
+                if state['stage'] == 'active':
+                    _require(hasattr(store, 'provider_pin'), 'Restore the source binding verifier before collection.')
+                _check_selection(store, state['providers'], args)
+                return
     except (KeyError, TypeError, sqlite3.Error):
         raise ValueError('Unreadable activation state. Keep the candidate stopped.') from None
     if op in ('activation.preview', 'activation.advance'):
@@ -218,9 +224,6 @@ def guard(store, op, args):
         # This is a local CAS on the exact conflict heads, not a route.
         _require('peer_id' not in args and isinstance(args.get('heads'), list) and len(args['heads']) >= 2,
                  'Supply the reviewed conflict heads.')
-        return
-    if op == 'collect.run' and stage in ('provider', 'active'):
-        _check_selection(store, _providers(state), args)
         return
     if stage == 'active' and op not in ('peer.admit', 'calendar_adapter.collect', 'vault.connector_invoke'):
         # Runtime still applies channel restrictions, grants and effect approvals.
@@ -276,6 +279,27 @@ def _review(store, args):
 def _save(store, state):
     store.db.execute(_SCHEMA)
     store.db.execute('INSERT OR REPLACE INTO hm_activation VALUES(1,?,?)', (canonical(state), digest(state)))
+
+
+def set_provider(store, kind, source, *, enabled):
+    """Change one active collector in the local operator's provider setup transaction."""
+    _require(store.db.in_transaction, 'Change collectors inside the provider setup transaction.')
+    _require(type(enabled) is bool, 'Choose whether to enable or disable collection.')
+    _single({kind: [source]})
+    _, state, _ = _load(store)
+    _require(state['stage'] == 'active', 'Complete initial activation before changing collectors.')
+    pins = state['providers'][kind]
+    if enabled:
+        pin = _binding(store, kind, source)
+        _require(pin is not None, 'Restore the source binding verifier before enabling collection.')
+        if pins.get(source) != pin:
+            pins[source] = pin
+            _save(store, state)
+        return pin
+    if source in pins:
+        del pins[source]
+        _save(store, state)
+    return None
 
 
 def handle(store, op, args):

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from tests.maven_keys import MemoryKeys
 from tools.maven import activation, peer_identity, peer_stream, recovery, sync
 from tools.maven.peer_revision import digest
+from tools.maven.runtime import Runtime
 from tools.maven.store import Store
 
 
@@ -277,6 +278,111 @@ class ActivationTest(unittest.TestCase):
         self.deny(a, 'calendar_adapter.collect', source_ids=['unapproved'])
         self.deny(a, 'vault.connector_invoke')
         self.deny(self.open('primary'), 'collect.run', calendars=['same'])
+
+    def test_active_collector_changes_are_local_atomic_and_independent_of_peer_progress(self):
+        self.pair()
+        a, b = self.a, self.b
+        exchange(a, b)
+        advance(a, 'active')
+        before = call(a, 'activation.status')
+        a.put('p', 'task', 'later', {'title': 'Pending'}, expected=None, request_id='pending')
+        a.provider_pin = lambda store, selection: digest([store.device_id, selection])
+        with patch.object(peer_stream, 'status', side_effect=AssertionError('unexpected heartbeat')):
+            with self.assertRaisesRegex(ValueError, 'rollback'), a.transaction():
+                activation.set_provider(a, 'sources', 'mail', enabled=True)
+                raise ValueError('rollback')
+            self.assertEqual(call(a, 'activation.status'), before)
+            with a.transaction():
+                pin = activation.set_provider(a, 'sources', 'mail', enabled=True)
+                self.assertEqual(pin, digest([a.device_id, {'sources': ['mail']}]))
+                writes = a.db.total_changes
+                self.assertEqual(activation.set_provider(a, 'sources', 'mail', enabled=True), pin)
+                self.assertIsNone(activation.set_provider(a, 'calendars', 'mail', enabled=False))
+                self.assertEqual(a.db.total_changes, writes)
+        after = call(self.open('primary'), 'activation.status')
+        self.assertEqual(after, dict(before, receipt=after['receipt'], providers={'sources': {'mail': pin}, 'calendars': {}}))
+        self.assertNotEqual(before['receipt'], after['receipt'])
+        self.assertFalse(activation.held(a, 'jobs'))
+        self.assertEqual(call(b, 'activation.status')['providers']['sources'], {})
+
+    def test_manual_and_background_runs_recheck_each_active_pin(self):
+        self.pair()
+        a = self.a
+        versions = {('sources', 'same'): 1, ('sources', 'other'): 1, ('calendars', 'same'): 1}
+
+        def pin(store, selection):
+            (kind, (source,)), = selection.items()
+            return digest([store.device_id, kind, source, versions[kind, source]])
+
+        runs = []
+
+        def collect(store, op, args):
+            runs.append(args)
+
+        a.provider_pin = collect.provider_pin = pin
+        runtime = Runtime(a.root, {'collect': collect}, store_factory=lambda root: Store(root, key_store=self.keys))
+        exchange(a, self.b)
+        advance(a, 'active')
+        with a.transaction():
+            for kind, source in versions:
+                activation.set_provider(a, kind, source, enabled=True)
+        all_selected = {'sources': ['same', 'other'], 'calendars': ['same']}
+        remaining = {'sources': ['other'], 'calendars': ['same']}
+
+        def allowed(selection):
+            activation.guard(a, 'collect.run', selection)
+            runtime.dispatch('collect.run', selection, channel='owner')
+
+        def denied():
+            self.deny(a, 'collect.run', **all_selected)
+            with self.assertRaises(ValueError):
+                runtime.dispatch('collect.run', all_selected, channel='owner')
+            allowed(remaining)
+
+        allowed(all_selected)
+        versions['sources', 'same'] += 1
+        denied()
+        with a.transaction():
+            refreshed = activation.set_provider(a, 'sources', 'same', enabled=True)
+            self.assertEqual(refreshed, pin(a, {'sources': ['same']}))
+        allowed(all_selected)
+        del versions['sources', 'same']
+        with a.transaction():
+            self.assertIsNone(activation.set_provider(a, 'sources', 'same', enabled=False))
+            writes = a.db.total_changes
+            self.assertIsNone(activation.set_provider(a, 'sources', 'same', enabled=False))
+            self.assertEqual(a.db.total_changes, writes)
+        versions['sources', 'same'] = 2
+        denied()
+        self.assertEqual(runs, [all_selected, remaining, all_selected, remaining])
+
+    def test_collector_setup_cannot_bypass_activation_or_select_unverified_targets(self):
+        self.pair()
+        a = self.a
+        with a.transaction(), self.assertRaisesRegex(ValueError, 'initial activation'):
+            activation.set_provider(a, 'sources', 'mail', enabled=False)
+        exchange(a, self.b)
+        advance(a, 'active')
+        before = call(a, 'activation.status')
+        with self.assertRaisesRegex(ValueError, 'transaction'):
+            activation.set_provider(a, 'sources', 'mail', enabled=False)
+        with a.transaction():
+            with self.assertRaisesRegex(ValueError, 'verifier'):
+                activation.set_provider(a, 'sources', 'mail', enabled=True)
+            a.provider_pin = lambda store, selection: 'a' * 64
+            for kind, source, enabled in [('sources', '*', True), ('both', 'mail', False),
+                                          ('sources', ' mail', True), ('sources', 'mail', 'false')]:
+                with self.subTest(kind=kind, source=source), self.assertRaises(ValueError):
+                    activation.set_provider(a, kind, source, enabled=enabled)
+            with self.assertRaises(ValueError):
+                activation.handle(a, 'activation.set_provider', dict(kind='sources', source='mail', enabled=True))
+            a.provider_pin = lambda store, selection: 'invalid'
+            with self.assertRaises(ValueError):
+                activation.set_provider(a, 'sources', 'mail', enabled=True)
+        self.assertEqual(call(a, 'activation.status'), before)
+        peer_identity.revoke(a, self.b.device_id)
+        with a.transaction(), self.assertRaises(ValueError):
+            activation.set_provider(a, 'sources', 'mail', enabled=False)
 
     def test_active_requires_direct_agreement_and_surviving_authority(self):
         self.pair()
