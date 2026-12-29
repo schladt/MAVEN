@@ -58,6 +58,29 @@ class StoreTest(unittest.TestCase):
         with closing(Store(self.root)) as reader:
             self.assertEqual(reader.search('pending'), [pending])
 
+    def test_sidecar_unlinked_during_open_is_rechecked_before_connecting(self):
+        from types import SimpleNamespace
+        real = Path.lstat
+        journal = self.root / 'maven.sqlite3-journal'
+
+        def racing_stat(path):
+            if path == journal and not seen:
+                seen.append(path)
+                return SimpleNamespace(st_nlink=0)
+            return real(path)
+
+        with patch.object(Path, 'lstat', racing_stat):
+            seen = []
+            with closing(Store(self.root)) as reader:
+                self.assertEqual(reader.device_id, self.s.device_id)
+            seen = []
+            journal.symlink_to(self.root / 'maven.sqlite3')
+            try:
+                with self.assertRaisesRegex(ValueError, 'Unsafe profile'):
+                    Store(self.root)
+            finally:
+                journal.unlink()
+
     def test_peer_exit_preserves_running_service_wal_and_new_writes(self):
         saved = self.save('before peer', 'before')
         wal = self.root / 'maven.sqlite3-wal'

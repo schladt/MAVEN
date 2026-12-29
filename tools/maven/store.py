@@ -81,6 +81,10 @@ def _database(root):
         item = path.with_name(path.name + suffix)
         try:
             st = item.lstat()
+            # SQLite can unlink a sidecar during lstat on macOS. Validate the
+            # current entry, not the now-unlinked inode.
+            if suffix and st.st_nlink == 0:
+                st = item.lstat()
         except FileNotFoundError:
             continue
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o077:

@@ -1,4 +1,6 @@
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
+import io
 import json
 from pathlib import Path
 import socket
@@ -9,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from tools.maven import cli, service
 from tools.maven.runtime import Runtime
 from tools.maven.service import encode, listener, receive, request, serve
 from tools.maven.store import Store
@@ -366,6 +369,70 @@ class LocalWork(unittest.TestCase):
             with self.subTest(op=op), self.assertRaisesRegex(ValueError, 'hold'):
                 reopened.dispatch(op, {}, channel='owner')
         self.assertEqual(self.q('project.get', id=self.pid)['record']['data']['title'], 'Orchid')
+
+    def test_collection_waits_through_multiple_waves_and_recovery_only(self):
+        selection = {'sources': [f'slack:{i}' for i in range(9)], 'calendars': ['one', 'two', 'three']}
+        report = {'items': [{'source': s, 'status': 'complete'} for s in selection['sources']],
+                  'calendars': [{'source': c, 'status': 'complete'} for c in selection['calendars']]}
+        instance = self.runtime.instance
+        # Hold the real reply across three ordinary RPC deadlines without a long sleep.
+        with patch.object(service, '_RPC_TIMEOUT', .05), listener(self.root) as server, ThreadPoolExecutor(2) as pool:
+            waiting = pool.submit(cli._call, self.root, 'collect.run', selection, instance)
+            with server.accept()[0] as client:
+                self.assertEqual(receive(client), dict(op='collect.run', protocol=1, args=selection, instance=instance))
+                for op in ('system.status', 'collect.status', 'collect.progress'):
+                    ordinary = pool.submit(request, self.root, op, {})
+                    with server.accept()[0] as other:
+                        self.assertEqual(receive(other)['op'], op)
+                        with self.assertRaises(TimeoutError):
+                            ordinary.result(timeout=2)
+                        self.assertTrue(ordinary.done())
+                    self.assertFalse(waiting.done())
+                client.sendall(encode(dict(protocol=1, instance=instance, result=report)))
+            self.assertEqual(waiting.result(timeout=2), report)
+
+    def test_collection_disconnect_after_submission_is_unknown_and_not_replayed(self):
+        selection = {'sources': ['slack:work']}
+        instance = self.runtime.instance
+
+        def command():
+            output = io.StringIO()
+            with patch.object(cli, '_body', return_value=selection), redirect_stdout(output):
+                code = cli.main(['--root', str(self.root), 'call', 'collect.run', '--instance', instance])
+            return code, json.loads(output.getvalue())
+
+        self.assertEqual(command()[1]['status'], 'unavailable')
+        with ThreadPoolExecutor(1) as pool, listener(self.root) as server:
+            with patch.object(service, 'receive', side_effect=KeyboardInterrupt):
+                interrupted = pool.submit(command)
+                with server.accept()[0] as client:
+                    self.assertEqual(receive(client)['op'], 'collect.run')
+                self.assertEqual(interrupted.result(timeout=2)[1]['status'], 'outcome_unknown')
+            for reply in (b'', encode({'protocol': 1, 'instance': instance, 'result': {}})[:-1],
+                          encode({'protocol': 1, 'instance': 'another', 'result': {}}),
+                          encode({'protocol': 1, 'instance': instance})):
+                with self.subTest(size=len(reply)):
+                    outcome = pool.submit(command)
+                    with server.accept()[0] as client:
+                        self.assertEqual(receive(client)['args'], selection)
+                        client.sendall(reply)
+                    code, result = outcome.result(timeout=2)
+                    self.assertEqual((code, result['status']), (2, 'outcome_unknown'))
+                    self.assertIn('collect.status', result['next_action'])
+                    self.assertNotIn('slack:work', result['next_action'])
+            outcome = pool.submit(command)
+            with server.accept()[0] as client:
+                self.assertEqual(receive(client)['op'], 'collect.run')
+                client.sendall(encode(dict(protocol=1, instance=instance, error='Account disabled.')))
+            self.assertEqual(outcome.result(timeout=2), (2, {'status': 'unavailable', 'next_action': 'Account disabled.'}))
+            limited = pool.submit(request, self.root, 'collect.run', selection, timeout=.05)
+            with server.accept()[0] as client:
+                self.assertEqual(receive(client)['op'], 'collect.run')
+                with self.assertRaises(service.CollectionOutcomeUnknown):
+                    limited.result(timeout=2)
+            server.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                server.accept()
 
     def test_service_singleton_negotiation_and_lost_ack(self):
         started = threading.Event()

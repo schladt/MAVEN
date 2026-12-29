@@ -13,7 +13,7 @@ import sys
 import warnings
 
 from .runtime import Runtime, adapters
-from .service import LIMIT, private_fields, request, serve
+from .service import CollectionOutcomeUnknown, LIMIT, private_fields, request, serve
 from .store import Store
 
 
@@ -213,6 +213,9 @@ def main(argv=None):
             emit(request(root, 'ui.ticket', {'scope': options.scope, 'project_id': options.project}))
         else:
             emit(request(root, 'system.status', {}))
+    except CollectionOutcomeUnknown as exc:
+        emit({'status': 'outcome_unknown', 'next_action': str(exc)})
+        return 2
     except (OSError, sqlite3.Error, ImportError, ValueError) as exc:
         message = str(exc) if isinstance(exc, ValueError) else (
             'Check the local service, dependencies, permissions and profile path. Inspect the original receipt before retrying.')

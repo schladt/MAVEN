@@ -18,6 +18,16 @@ import threading
 from .runtime import PROTOCOL
 
 LIMIT = 8 * 1024 * 1024
+_RPC_TIMEOUT = 35
+_DEFAULT = object()
+
+
+class CollectionOutcomeUnknown(ConnectionError):
+    """The collector may still be running after the client lost its reply."""
+
+    def __init__(self):
+        super().__init__('collect.run outcome unknown. Collection may still be running. '
+                         'Check collect.status with the same selection on this machine before retrying.')
 
 
 def private_fields(op, args):
@@ -115,20 +125,33 @@ def _wire_args(op, args):
         raise ValueError('Omit secret values and keys. Use the local CLI for private input.')
 
 
-def request(root, op, args, *, instance=None, timeout=35):
+def request(root, op, args, *, instance=None, timeout=_DEFAULT):
     _wire_args(op, args)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
+        sock.settimeout(_RPC_TIMEOUT if timeout is _DEFAULT else timeout)
         address = _path(root)
         if not stat.S_ISSOCK(os.lstat(address).st_mode):
             raise ValueError('Start the local MAVEN service for this profile.')
         sock.connect(address)
         if not _same_user(sock):
             raise ValueError('Unexpected runtime account. Check the profile.')
-        sock.sendall(encode(dict(protocol=PROTOCOL, instance=instance, op=op, args=args)))
-        reply = receive(sock)
-        if reply.get('protocol') != PROTOCOL or (instance and instance != reply.get('instance')):
-            raise ValueError('Runtime changed. Inspect the original operation before reconnecting.')
+        packet = encode(dict(protocol=PROTOCOL, instance=instance, op=op, args=args))
+        try:
+            sock.sendall(packet)
+            del packet
+            # Collector waves and sleep recovery share one response. A client
+            # deadline cannot cancel the submitted work or make replay safe.
+            if op == 'collect.run' and timeout is _DEFAULT:
+                sock.settimeout(None)
+            reply = receive(sock)
+            if reply.get('protocol') != PROTOCOL or (instance and instance != reply.get('instance')):
+                raise ValueError('Runtime changed. Inspect the original operation before reconnecting.')
+            if 'error' not in reply and 'result' not in reply:
+                raise ValueError('Incomplete local response. Inspect the operation before retrying.')
+        except (OSError, ValueError, KeyboardInterrupt):
+            if op == 'collect.run':
+                raise CollectionOutcomeUnknown() from None
+            raise
         if 'error' in reply:
             raise ValueError(reply['error'])
         return reply['result']
