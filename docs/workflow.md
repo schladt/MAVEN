@@ -6,11 +6,11 @@ For ordinary work, follow **Every turn** in the [installed MAVEN skill](../maven
 
 Append a standalone token to the request, even after a line break. **AGY requires this suffix**; OMP also accepts it at the start. These instructions limit what the assistant changes, not what it can read.
 
-- `Compare the branches /chat-only` lets the assistant inspect Git history and files, then answer only in chat.
+- `Compare the branches /chat-only` lets the assistant inspect Git history and files, then answer only in chat. `Ask the Nexus leader for its view /chat-only` also lets it message that agent for read-only advice. It can answer other agents' requests for advice too. The same no-persistent-change limit applies to everyone consulted, and implementation is never handed off.
 - `Plan the cache migration /plan-only` returns the plan in chat and creates one new Markdown file in the workspace, for example `cache-migration-plan.md`. The assistant chooses a project-specific name, never overwrites an existing file and reports the path or any creation failure. It does not execute the plan.
 - `/chat-only` wins if both appear. A quoted example or a token in the middle is not a control. The next ordinary request runs normally.
 
-Both modes allow read-only tools, including shell commands, Herdr, MCP, scoped MAVEN lookups and web search. Apart from the one new plan file, the assistant makes no changes: no edits, mutating commands, commits, pushes, memory writes or proposals, outbound messages, delegation, approvals, deployments or settings changes. Neither mode adds a MAVEN footer. These are instructions, not a sandbox or a change to the harness's normal history or continuity behavior.
+Both modes allow read-only tools, including shell commands, Herdr, MCP, scoped MAVEN lookups and web search. Apart from the one new plan file, the assistant makes no persistent changes: no edits, mutating commands, commits, pushes, memory writes or proposals, delegation, approvals, deployments, settings changes or other external side effects. It sends no messages except `/chat-only` consultation. Neither mode adds a MAVEN footer. These are instructions, not a sandbox or a change to the harness's normal history or continuity behavior.
 
 `/review` uses [maven-review](../maven_resources/templates/skills/maven-review/SKILL.md). Request a diff or code review for security, performance and unnecessary complexity. Findings go to the requester; fixes require an explicit request.
 

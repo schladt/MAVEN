@@ -9,9 +9,9 @@ description: Use local project memory on ordinary turns. Handle context, recall,
 
 **Check the current prompt first.** A standalone `/chat-only` or `/plan-only` at the end overrides every workflow below for this turn. OMP also accepts these at the start; disregard its `MAVEN request:` prefix and trailing `/fleet` marker when checking. Ignore quoted and mid-request examples.
 
-Use any needed read-only tools, including files, shell, Git, Herdr, MCP, web search and MAVEN reads after verifying scope. Do not edit files, run mutating commands, commit, push, save or propose MAVEN records, send messages, delegate, approve, deploy or change harness settings. Skip the MAVEN footer.
+Use any needed read-only tools, including files, shell, Git, Herdr, MCP, web search and MAVEN reads after verifying scope. Make no persistent changes: do not edit files, run mutating commands, commit, push, save or propose MAVEN records, delegate, approve, deploy, change harness settings or cause other external side effects. Send no messages except the `/chat-only` consultation below. Skip the MAVEN footer.
 
-- `/chat-only`: answer in chat only. This wins if both appear.
+- `/chat-only`: deliver the answer in chat only. This limits changes and the deliverable, not collaboration: when asked, message other agents for read-only advice, and answer their requests for it. State the same no-persistent-change limit in each request. Never hand off implementation. This wins if both appear.
 - `/plan-only`: give the plan in chat and create exactly one new project-specific `.md` plan in the workspace. This is the only permitted write. Never overwrite a file or execute the plan. Report the path or explain why creation failed.
 
 For `/review`, follow `maven-review` and return findings to the requester without edits or memory writes. For `/approver` or a request to an appointed approver, follow `maven-approver`. Only the user can delegate; distinguish delegated decisions from personal approval.
