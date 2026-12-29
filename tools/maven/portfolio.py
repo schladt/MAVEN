@@ -237,6 +237,18 @@ def _move(store, args):
     return dest
 
 
+def _with_times(store, rows):
+    """One projection query for the visible revisions. Never mutate stored history."""
+    if not rows:
+        return rows
+    by_revision = {r['revision']: r for r in rows}
+    for stamp in store.db.execute('''SELECT * FROM hm_revision_time
+            WHERE revision IN (SELECT value FROM json_each(?))''', (json.dumps(list(by_revision)),)):
+        row = by_revision[stamp['revision']]
+        row.update(created_at=stamp['created_at'], updated_at=stamp['updated_at'], recorded_at=stamp['recorded_at'])
+    return rows
+
+
 def task_view(store, project=None):
     rows = store.list(kind='task')
     index = {(r['project_id'], r['id']): r['data'] for r in rows}
@@ -265,6 +277,7 @@ def task_view(store, project=None):
         counts = children[address]
         row['unlocks'] = dependents[address]
         row['progress'] = {'completed': counts['completed'], 'total': counts.total(), 'dropped': counts['cancelled']}
+    _with_times(store, visible)
     return sorted(visible, key=lambda r: (r['state'] in CLOSED, r['data'].get('priority', 3),
                                           r['data'].get('rank', 0), r['data'].get('due') or '~', r['id']))
 
@@ -336,7 +349,10 @@ def handle(store, op, args, *, owner=False):
         if action == 'list':
             return {'items': store.list(p, kind)}
         if action == 'get':
-            return {'record': store.get(p or INBOX, kind, args['id'])}
+            record = store.get(p or INBOX, kind, args['id'])
+            if record and kind == 'task':
+                _with_times(store, [record])
+            return {'record': record}
         if action == 'history':
-            return {'items': store.history(p or INBOX, kind, args['id'])}
+            return {'items': _with_times(store, store.history(p or INBOX, kind, args['id']))}
     raise ValueError('Select a supported portfolio operation and check its authority.')

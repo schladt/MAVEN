@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from functools import cache
 import json
 import os
@@ -32,6 +33,10 @@ CREATE INDEX IF NOT EXISTS hm_blocked ON hm_wait(child);
 CREATE TABLE IF NOT EXISTS hm_requests(intent TEXT PRIMARY KEY,revision TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hm_log(sequence INTEGER PRIMARY KEY AUTOINCREMENT,doc TEXT);
 CREATE INDEX IF NOT EXISTS hm_logged ON hm_log(doc);
+CREATE TABLE IF NOT EXISTS hm_change_time(sequence INTEGER PRIMARY KEY REFERENCES hm_log(sequence) ON DELETE CASCADE,
+ recorded_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS hm_revision_time(revision TEXT PRIMARY KEY REFERENCES hm_revisions(revision) ON DELETE CASCADE,
+ created_at TEXT, updated_at TEXT, recorded_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hm_streams(peer TEXT NOT NULL,stream TEXT NOT NULL,generation INTEGER NOT NULL DEFAULT 1,
  sent INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(peer,stream));
 CREATE VIRTUAL TABLE IF NOT EXISTS hm_search USING fts5(contents,tokenize='unicode61 remove_diacritics 2');
@@ -183,16 +188,19 @@ class Store(peer_policy.Policy, peer_bytes.Bindings):
             low = self.db.execute('SELECT min(sequence) FROM hm_log').fetchone()[0] or 1
             if sequence > high or sequence < low - 1:
                 return dict(sequence=high, items=[], reset=True, more=False)
-            rows = self.db.execute('''SELECT l.sequence,r.project_id,r.kind,r.id FROM hm_log l
+            rows = self.db.execute('''SELECT l.sequence,r.project_id,r.kind,r.id,t.recorded_at FROM hm_log l
+                LEFT JOIN hm_change_time t ON t.sequence=l.sequence
                 LEFT JOIN hm_revisions r ON r.seq=(SELECT max(seq) FROM hm_revisions WHERE doc=l.doc AND ready=1)
                 WHERE l.sequence>? ORDER BY l.sequence LIMIT ?''', (sequence, limit)).fetchall()
             if any(r['id'] is None for r in rows):
                 return dict(sequence=high, items=[], reset=True, more=False)
             pos = rows[-1]['sequence'] if rows else high
-            return dict(sequence=pos, items=[{k: r[k] for k in rev.KEYS} for r in rows], reset=False, more=pos < high)
+            return dict(sequence=pos, items=[dict(r) for r in rows], reset=False, more=pos < high)
 
     def _notify(self, doc):
         n = self.db.execute('INSERT INTO hm_log(doc) VALUES(?)', (doc,)).lastrowid
+        if doc:
+            self.db.execute('INSERT INTO hm_change_time VALUES(?,?)', (n, datetime.now(timezone.utc).isoformat()))
         if n % 1024 == 0:
             self.db.execute('DELETE FROM hm_log WHERE sequence<=?', (n - 10000,))
 
@@ -201,6 +209,7 @@ class Store(peer_policy.Policy, peer_bytes.Bindings):
         self.db.execute('DELETE FROM hm_search WHERE rowid IN (SELECT seq FROM hm_revisions WHERE doc=?)', (doc,))
         self.db.execute('DELETE FROM hm_wait WHERE child IN (SELECT revision FROM hm_revisions WHERE doc=?)', (doc,))
         self.db.execute('DELETE FROM hm_revisions WHERE doc=?', (doc,))
+        self.db.execute('DELETE FROM hm_change_time WHERE sequence IN (SELECT sequence FROM hm_log WHERE doc=?)', (doc,))
         self.db.execute('UPDATE hm_log SET doc=NULL WHERE doc=?', (doc,))
         self._notify(None)
 
@@ -280,11 +289,11 @@ class Store(peer_policy.Policy, peer_bytes.Bindings):
                 raise ValueError('Stale revision; reload all current heads')
             if self.db.execute('SELECT 1 FROM hm_revisions WHERE doc=? AND ready=0', (doc,)).fetchone():
                 raise ValueError('Record awaits missing ancestry; reconcile first')
-            self._insert(item, doc)
+            self._insert(item, doc, authored=True)
             self._advance([item])
         return rev.public(item)
 
-    def _insert(self, item, doc, signature=None):
+    def _insert(self, item, doc, signature=None, *, authored=False):
         self._label(doc, peer_policy.labels(*(item[k] for k in rev.KEYS), item['data']))
         if item['kind'] == 'effect_grant':
             creator = item['data'].get('created_by_device') or item['origin']
@@ -300,6 +309,34 @@ class Store(peer_policy.Policy, peer_bytes.Bindings):
                                                            item['origin'], item['request_id'], rev.canonical(item), signature))
         except sqlite3.IntegrityError as exc:
             raise ValueError('Duplicate revision or author intent has different content') from exc
+        if item['kind'] in ('task', 'project', 'knowledge', 'workspace', 'focus', 'container'):
+            # Arrival is local evidence, not a field of the signed edit. A restore
+            # (even of our own edits) and a deterministic merge are not authorship.
+            now = datetime.now(timezone.utc).isoformat()
+            data = item['data']
+            created = data.get('created_at')
+            updated = data.get('updated_at')
+            parents = item['parents']
+            imported = any(k in data for k in ('_legacy', 'legacy_provenance', 'legacy_history'))
+            if authored and (parents or not imported):
+                updated = now if parents or not updated else updated
+            if parents:
+                stamps = self.db.execute('''SELECT DISTINCT created_at FROM hm_revision_time
+                    WHERE revision IN (SELECT value FROM json_each(?))''', (json.dumps(parents),)).fetchall()
+                if len(stamps) == 1 and stamps[0][0]:
+                    created = stamps[0][0]
+            elif authored and item['kind'] == 'task' and isinstance(data.get('origin'), dict):
+                origin = data['origin']
+                prior = self.db.execute('''SELECT t.created_at FROM hm_revision_time t
+                    JOIN hm_revisions r USING(revision) WHERE r.revision=? AND r.project_id=?
+                    AND r.id=? AND r.kind='task' ''',
+                    (str(origin.get('revision')), str(origin.get('project_id')), item['id'])).fetchone()
+                created = prior[0] if prior else created
+            elif authored and not imported and not created:
+                created = now
+            self.db.execute('INSERT INTO hm_revision_time VALUES(?,?,?,?)', (
+                item['revision'], created if isinstance(created, str) else None,
+                updated if isinstance(updated, str) else None, now))
 
     def _accept(self, item, signature=None):
         """Only called after transport or independent recovery authentication, within a transaction."""

@@ -1331,10 +1331,11 @@ export function agents() { return []; }
 export function spaces() { return globalThis.testSpaces || []; }
 export function focused() { return globalThis.testFocused || null; }
 export function machines() { return globalThis.testMachines || []; }
-export function layout() { return {}; }
+export function panes() { return globalThis.testPanes || []; }
+export function layout() { return globalThis.testLayout || {}; }
 export function layoutOptions() { return {}; }
-export function props() { return {}; }
-export function run() {}
+export function props() { return globalThis.testProps || {}; }
+export function run(op,args) { globalThis.testCommands?.push([op,args]); }
 export function theme() { return {}; }
 export function window() { return { visible: globalThis.visible !== false }; }
 const _shared = new Map();
@@ -2030,7 +2031,7 @@ export default class OpsSpecCheck extends View {{
       .children(DATA.policies.map(policy => {{
         const model = Object.create(this.nx);
         model.access = {{ session: model.client.sessionId, policy }};
-        return renderSettingsView(model, t, m, {{ density: "comfortable", nexus_panel: "side", sidebar_button: "rail" }});
+        return renderSettingsView(model, t, m, {{ density: "comfortable", sidebar_button: "rail" }});
       }}));
   }}
 }}
@@ -2055,6 +2056,8 @@ export default class OpsSpecCheck extends View {{
             "UNDO PREVIEW ONLY",
             "maven --root <data-directory> call activity.undo",
             "REVISION HISTORY",
+            "Authored ",
+            "Recorded here ",
             "RECENT STORE ACTIVITY",
             "RUNTIME CONNECTION",
             "1Password access",
@@ -2112,10 +2115,11 @@ export function agents() { return []; }
 export function spaces() { return globalThis.testSpaces || []; }
 export function focused() { return globalThis.testFocused || null; }
 export function machines() { return globalThis.testMachines || []; }
-export function layout() { return {}; }
+export function panes() { return globalThis.testPanes || []; }
+export function layout() { return globalThis.testLayout || {}; }
 export function layoutOptions() { return {}; }
-export function props() { return {}; }
-export function run() {}
+export function props() { return globalThis.testProps || {}; }
+export function run(op,args) { globalThis.testCommands?.push([op,args]); }
 export function theme() { return {}; }
 export function window() { return { visible: true }; }
 const _shared = new Map();
@@ -2423,6 +2427,100 @@ assert.ok(nx.snapshot.tasks.some(t => t.project_id === projB && t.data.title ===
 focus("t7","/alpha");
 await drain();
 assert.equal(nx.taskDraft.title, "Remember Alpha");
+const {{ routeIssue, taskDates, textSize, formatTimestamp, summarizeTransportProgress }} = await import("./views.mjs");
+const herdr = await import("./shim_herdr.mjs");
+const peer = {{device_id:"device",route:{{transport:"herdr", route:"studio", enabled:true, failures:2}}}};
+nx.routeMachines = [{{name:"other",layout:"unavailable"}}];
+assert.equal(routeIssue(nx, peer).label, "studio · Sync failed");
+nx.routeMachines = [{{name:"studio",layout:"unavailable"}}];
+assert.equal(routeIssue(nx, peer).label, "studio offline");
+assert.match(routeIssue(nx, peer).remedy, /Reconnect/);
+const disabledPeer = {{...peer,route:{{...peer.route,enabled:false}}}};
+assert.equal(summarizeTransportProgress({{peers:[disabledPeer]}}).failedRoutes, 0);
+disabledPeer.route.error = "Review trust";
+const summary = summarizeTransportProgress({{peers:[disabledPeer]}});
+assert.equal(summary.failedRoutes, 1);
+assert.deepEqual(routeIssue(nx,summary.firstIssue),{{label:"studio · Route unavailable",remedy:"Review trust"}});
+assert.equal(formatTimestamp("no timestamp"), "Unknown");
+assert.match(formatTimestamp("2026-01-01T12:00:00Z"), /UTC[+-]\\d\\d:\\d\\d$/);
+assert.match(taskDates({{recorded_at:"2026-01-01T12:00:00Z"}}), /Created Unknown · Updated Unknown · Recorded here/);
+nx.changeTextScale(140, cx);
+assert.equal(textSize(10), 14);
+assert.equal(herdr.shared("maven.nexus.textScale"), 140);
+nx.changeTextScale(100, cx);
+assert.equal(textSize(10), 10);
+
+// Matching titles and mod panes in other spaces are not the destination.
+globalThis.testSpaces = [{{id:"s",active:true,tabs:[{{id:"one",active:true}},{{id:"named",name:"Nexus"}}]}}];
+globalThis.testPanes = [{{tab:"one",pane:"t7",terminal:"t7"}},{{tab:"other",pane:"p2",mod:"maven-nexus"}}];
+globalThis.testCommands = [];
+nx.toggleScopePin(cx);
+nx.openTab(cx);
+assert.deepEqual(testCommands.pop(), ["tab.new",{{space:"s",name:"Nexus",mod:"maven-nexus",props:{{part:"tab"}}}}]);
+testSpaces[0].tabs.push({{id:"actual",name:"Renamed"}});
+testPanes.push({{tab:"actual",pane:"pn",mod:"maven-nexus"}},{{tab:"actual",pane:"pt",terminal:"t14"}});
+nx.openTab(cx);
+assert.deepEqual(testCommands.splice(0), [["tab.select",{{id:"actual"}}],["pane.focus",{{pane:"pn"}}]]);
+globalThis.testProps = {{part:"tab",projectId:projB,helperBin:"not-a-launcher"}};
+globalThis.testLayout = {{id:"nexus-workspace",hidden:true}};
+const tab = new MavenNexus();
+tab.init({{}}, cx);
+const render = nx.renderWorkspace;
+nx.renderWorkspace = function(t, handle, inTab) {{ return [this.client, this.taskDraft, this.scopePinned, inTab]; }};
+assert.deepEqual(tab.render(), [nx.client, nx.taskDraft, true, true]);
+nx.renderWorkspace = render;
+testSpaces[0].tabs[0].active = false;
+testSpaces[0].tabs.at(-1).active = true;
+globalThis.testProps = {{part:"workspace"}};
+nx._dirty = false;
+await nx._loadInitial(cx, {{mode:"activity"}});
+assert.ok(testCommands.some(([cmd]) => cmd === "maven-nexus.repaint"));
+testCommands.length = 0;
+await tab.close();
+assert.equal(nx.client.isConnected(), true);
+nx.dock(cx);
+const expectedReturn = [["tab.select",{{id:"one"}}],["pane.focus",{{pane:"t7"}}],["layout.show",{{id:"nexus-workspace"}}]];
+assert.deepEqual(testCommands.splice(0), expectedReturn);
+nx.dock(cx); // selecting the existing mod tab directly did not run openTab again
+assert.deepEqual(testCommands.splice(0), expectedReturn);
+nx.openTab(cx);
+testSpaces[0].tabs.shift();
+nx.dock(cx);
+assert.equal(testCommands.length, 2);
+assert.match(nx.statusNotice, /Original tab unavailable/);
+globalThis.testLayout = globalThis.testProps = undefined;
+nx.toggleScopePin(cx);
+await drain();
+
+const row = nx.snapshot.tasks.find(r => r.id === picked.id && r.project_id === projA);
+nx.setActivity("projects", cx);
+nx.tasksPage = 3;
+nx.projectTaskFilter = "active";
+nx.projectTaskQuery = "keep this";
+const originalScroll = nx.wsScrolls.projects;
+nx.openDetail("task", row, cx);
+const itemScroll = nx.detailScroll;
+nx.inspectRecordHistory(projA, "task", row.id, cx);
+await drain();
+nx.openDetail("revision", nx.recordHistory[0], cx, {{target:nx.historyTarget}});
+nx.back(cx);
+assert.equal(nx.historyTarget.id, row.id);
+nx.back(cx);
+await drain();
+assert.equal(nx.detail.record.id, row.id);
+assert.equal(nx.detail.error, undefined);
+assert.equal(nx.detailScroll, itemScroll);
+nx.back(cx);
+assert.equal(nx.detail, null);
+assert.equal(nx.currentActivity(), "projects");
+assert.deepEqual([nx.tasksPage,nx.projectTaskFilter,nx.projectTaskQuery,nx.wsScrolls.projects], [3,"active","keep this",originalScroll]);
+nx.openDetail("task", row, cx);
+nx.inspectRecordHistory(projA, "task", row.id, cx);
+await drain();
+nx.snapshot.tasks = nx.snapshot.tasks.map(t => t === row ? {{...t,revision:"different"}} : t);
+nx.back(cx);
+assert.equal(nx.detail, null);
+assert.match(nx.statusNotice, /changed/);
 focus("t7","/unknown");
 await drain();
 assert.equal(nx.selectedProjectId, null);
@@ -2538,10 +2636,11 @@ export function agents() { return []; }
 export function spaces() { return globalThis.testSpaces || []; }
 export function focused() { return globalThis.testFocused || null; }
 export function machines() { return globalThis.testMachines || []; }
-export function layout() { return {}; }
+export function panes() { return globalThis.testPanes || []; }
+export function layout() { return globalThis.testLayout || {}; }
 export function layoutOptions() { return {}; }
-export function props() { return {}; }
-export function run() {}
+export function props() { return globalThis.testProps || {}; }
+export function run(op,args) { globalThis.testCommands?.push([op,args]); }
 export function theme() { return {}; }
 export function window() { return { visible: true }; }
 const _shared = new Map();
@@ -2893,7 +2992,7 @@ export default class ScaleSpecCheck extends View {
       .child(renderMachinesView(this.nx, t, m))
       .child(renderActivityView(this.nx, t, m))
       .child(renderHealthView(this.nx, t, m))
-      .child(renderSettingsView(this.nx, t, m, { density: "comfortable", nexus_panel: "side", sidebar_button: "rail" }));
+      .child(renderSettingsView(this.nx, t, m, { density: "comfortable", sidebar_button: "rail" }));
   }
 }
 """,
@@ -2932,8 +3031,11 @@ export default class ScaleSpecCheck extends View {
             "herdr · receiver",
             "wake: herdr-signed-opaque-v1",
             "Progress [████████░░] 80% · sent 80 · remaining 20 · complete: no",
-            "FAILURES (2)",
-            "Route error: Check Herdr connection, reviewed pair and network authority",
+            "laptop-c · Sync failed",
+            "Check Herdr connection, reviewed pair and network authority",
+            "Nexus text size",
+            "Reset (100%)",
+            "Created Unknown · Updated Unknown",
             "Integrity: checking (2048 checked)",
         ):
             self.assertIn(needle, spec)
@@ -2989,10 +3091,11 @@ export function agents() { return []; }
 export function spaces() { return globalThis.testSpaces || []; }
 export function focused() { return globalThis.testFocused || null; }
 export function machines() { return globalThis.testMachines || []; }
-export function layout() { return {}; }
+export function panes() { return globalThis.testPanes || []; }
+export function layout() { return globalThis.testLayout || {}; }
 export function layoutOptions() { return {}; }
-export function props() { return {}; }
-export function run() {}
+export function props() { return globalThis.testProps || {}; }
+export function run(op,args) { globalThis.testCommands?.push([op,args]); }
 export function theme() { return {}; }
 export function window() { return { visible: globalThis.visible !== false }; }
 const _shared = new Map();

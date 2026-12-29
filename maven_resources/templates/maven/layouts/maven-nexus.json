@@ -40,26 +40,6 @@
         { "value": "spacious", "label": "Spacious" }
       ]
     },
-    "nexus_panel": {
-      "kind": "choice",
-      "label": "Nexus workspace panel",
-      "description": "Drag the divider between the terminal and Nexus to set the width. Herdr remembers your adjustment.",
-      "default": "side",
-      "choices": [
-        { "value": "side", "label": "Adjustable" },
-        { "value": "wide", "label": "Wide Nexus (fixed)" },
-        { "value": "hidden", "label": "Terminal only" }
-      ],
-      "set": {
-        "wide": {
-          "main": { "size": { "weight": 1 } },
-          "nexus-workspace": { "size": { "weight": 2 } }
-        },
-        "hidden": {
-          "nexus-workspace": { "hidden": true }
-        }
-      }
-    },
     "sidebar_button": {
       "kind": "choice",
       "label": "Sidebar button",

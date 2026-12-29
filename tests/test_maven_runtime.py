@@ -164,6 +164,37 @@ class LocalWork(unittest.TestCase):
                          ['open', 'in_progress', 'blocked', 'cancelled', 'open', 'completed', 'open'])
         self.assertEqual(self.q('changes.read', sequence=0)['items'][-1]['id'], 'schedule')
 
+    def test_task_times_survive_replay_move_and_undo_with_untimed_history(self):
+        args = dict(id='dated', request_id='created', data={'title': 'Initial'})
+        first = self.q('task.save', **args)
+        second = self.save('dated', first['revision'], title='Changed')
+        self.assertTrue(self.q('task.save', **args)['replayed'])
+        history = self.q('task.history', id='dated')['items']
+        created = history[0]['created_at']
+        self.assertTrue(created)
+        self.assertEqual(created, history[0]['updated_at'])
+        self.assertEqual(created, history[1]['created_at'])
+        self.assertEqual(self.q('task.list')['items'][0]['updated_at'], history[1]['updated_at'])
+        self.assertEqual(self.q('view.snapshot')['tasks'][0]['created_at'], created)
+        undo = dict(project_id=self.pid, kind='task', id='dated', before=first['revision'], after=second)
+        preview = self.q('activity.undo', **undo)
+        self.assertEqual(preview['restore'], ['title'])
+        self.runtime.dispatch('activity.undo', dict(undo, preview=preview['preview'], request_id='undo'), channel='owner')
+        current = self.q('task.get', id='dated')['record']
+        self.assertEqual(current['created_at'], created)
+        self.assertEqual(current['data']['title'], 'Initial')
+        target = str(uuid4())
+        self.runtime.dispatch('project.save', dict(id=target, project_id=target, request_id='destination',
+                                                  data={'title': 'Destination'}))
+        self.runtime.dispatch('task.move', dict(project_id=self.pid, id='dated', destination=target,
+                              expected=current['revision'], request_id='move'), channel='owner')
+        self.assertEqual(self.q('task.get', project_id=target, id='dated')['record']['created_at'], created)
+        with closing(Store(self.root)) as store:
+            store.db.execute('DELETE FROM hm_revision_time')
+            store.db.execute('DELETE FROM hm_change_time')
+        self.assertNotIn('updated_at', self.q('task.history', id='dated')['items'][0])
+        self.assertIsNone(self.q('changes.read', sequence=0)['items'][0]['recorded_at'])
+
     def test_landing_view_excludes_import_history_without_losing_it_on_edit(self):
         history = [{'body': 'imported evidence' * 100}]
         rev = self.save('legacy', title='Check correspondence', legacy_history=history)

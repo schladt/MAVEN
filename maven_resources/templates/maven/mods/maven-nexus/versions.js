@@ -1,7 +1,7 @@
 // Read-only observations. An installed file, shared host or matching path is not a loaded client.
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { pillButton, projectName, statusBadge } from "./views.js";
+import { pillButton, projectName, statusBadge, textSize } from "./views.js";
 
 export async function loadVersions(ctx, force = false) {
   if (ctx.fixedProject || !ctx.client.isConnected()) return;
@@ -25,7 +25,7 @@ export function refreshVersions(ctx, cx) {
     const loading = loadVersions(ctx, true);
     inner.notify();
     await loading;
-    inner.notify();
+    ctx.notifyViewport(inner);
   });
 }
 
@@ -36,7 +36,7 @@ function badge(t, state) {
   return statusBadge(t, style, String(state || "unverified").replace(/_/g, " "));
 }
 function line(t, text, color = t.muted) {
-  return div().text_size(11.5).text_color(color).child(text);
+  return div().text_size(textSize(11.5)).text_color(color).child(text);
 }
 function panel(t, m) {
   return v_flex().min_w(0).p(m.pad).gap(7).rounded(8).bg(t.surface).border_1().border_color(t.border);
@@ -86,7 +86,7 @@ function installed(host, projectRow) {
 function skillLine(t, skill, observed) {
   return v_flex().gap(2).py(4)
     .child(h_flex().items_center().gap(6)
-      .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(skill.name))
+      .child(div().flex_1().min_w(0).text_size(textSize(12)).text_color(t.foreground).child(skill.name))
       .child(badge(t, observed?.status ?? skill.status)))
     .child(line(t, `Installed: ${version(skill)}${observed ? `   ·   Session: ${version(observed)}` : ""}`));
 }
@@ -142,7 +142,7 @@ function details(ctx, t, m, detail) {
 
 function renderHost(ctx, t, m, host, checked) {
   let box = panel(t, m).child(h_flex().items_center().gap(6)
-    .child(div().flex_1().min_w(0).text_size(m.head).font_semibold().text_color(t.foreground).child(host.name))
+    .child(div().flex_1().min_w(0).text_size(textSize(m.head)).font_semibold().text_color(t.foreground).child(host.name))
     .child(badge(t, host.state === "online" ? runtime(host) : host.state)));
   if (host.state !== "online") {
     const reason = host.state === "offline" ? "Reconnect the machine in Herdr, then refresh." :
@@ -188,7 +188,7 @@ function renderHost(ctx, t, m, host, checked) {
       .cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) =>
         ctx.openDetail("version", { host, section, item, checked }, cx, { title, render: details }))
       .child(h_flex().items_center().gap(5)
-        .child(div().flex_1().min_w(0).truncate().text_size(m.text).font_medium().text_color(t.foreground).child(title))
+        .child(div().flex_1().min_w(0).truncate().text_size(textSize(m.text)).font_medium().text_color(t.foreground).child(title))
         .child(badge(t, statusOf(item))))
       .child(line(t, secondary));
   }));
@@ -198,7 +198,7 @@ export function renderVersionsView(ctx, t, m) {
   const view = ctx.versions;
   const box = v_flex().gap(m.gap + 4).w_full()
     .child(h_flex().items_center().justify_between()
-      .child(div().text_size(m.head).font_semibold().text_color(t.foreground).child("Versions"))
+      .child(div().text_size(textSize(m.head)).font_semibold().text_color(t.foreground).child("Versions"))
       .child(pillButton(t, "ver-refresh", "Refresh", (_e, cx) => refreshVersions(ctx, cx), {
         disabled: !ctx.client.isConnected() || Boolean(view?.pending && view.session === ctx.client.sessionId),
       })))

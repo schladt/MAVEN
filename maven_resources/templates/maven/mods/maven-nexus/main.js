@@ -12,6 +12,7 @@ import {
   layout,
   layoutOptions,
   nextCommand,
+  panes,
   props,
   run,
   setShared,
@@ -44,6 +45,9 @@ import {
   renderWorkforceView,
   statusBadge,
   summarizeTransportProgress,
+  routeIssue,
+  setTextScale,
+  textSize,
 } from "./views.js";
 
 const DRAFT_STORAGE_KEY = "maven.nexus.drafts.v1";
@@ -70,8 +74,18 @@ function findNode(node, id) {
   return null;
 }
 
+// Herdr keeps a hidden layout copy alive. Only that copy owns the socket and
+// private state. A native tab is another viewport, never another login.
+let workspace;
+
+function tabPane(space, selectedOnly = false) {
+  if (!space) return null;
+  const tabs = space.tabs.filter(t => !selectedOnly || t.active);
+  return panes().find(p => p.mod === "maven-nexus" && tabs.some(t => t.id === p.tab));
+}
+
 function canShowWorkspace() {
-  return layoutOptions().nexus_panel !== "hidden" && findNode(layout(), "nexus-workspace")?.hidden;
+  return findNode(layout(), "nexus-workspace")?.hidden && !tabPane(spaces().find(s => s.active), true);
 }
 
 function loadDraftBackup() {
@@ -142,12 +156,30 @@ function computeLocalUndoDiff(target, beforeRev, afterRev, currentRev) {
 
 export default class MavenNexus extends View {
   init(_props, cx) {
-    const opts = props() ?? {};
-    this.part = opts.part || "workspace";
+    const supplied = props() ?? {};
+    const binding = findNode(layout(), "nexus-workspace")?.content?.props;
+    this.part = supplied.part || "workspace";
+    // Pane props can travel with a remote space. Never start a client from them.
+    if (!checking() && this.part === "workspace" &&
+        (workspace || !binding || supplied.part !== "workspace" || !binding.helperBin ||
+         supplied.helperBin !== binding.helperBin || supplied.runtimeRoot !== binding.runtimeRoot ||
+         supplied.projectId !== binding.projectId)) this.part = "tab";
     this.handle = cx.focus_handle();
+    if (this.part === "tab") {
+      // Restored panes may appear before the hidden layout block has initialized.
+      if (!checking()) {
+        if (!workspace && findNode(layout(), "nexus-workspace")?.hidden)
+          run("layout.show", { id: "nexus-workspace" });
+        this._commands(cx);
+      }
+      return;
+    }
+    const opts = binding ?? supplied;
+    this.backStack = [];
+    this.returns = new Map();
     this.scroll = ScrollHandle.new();
     this.wsScroll = ScrollHandle.new();
-    this.detailScroll = ScrollHandle.new();
+    this.detailScroll = null;
     this.detail = null;
     this.inbox = newInbox();
     this.wsScrolls = Object.fromEntries(ACTIVITIES.map(a => [a.id, ScrollHandle.new()]));
@@ -180,6 +212,11 @@ export default class MavenNexus extends View {
       ? ACTIVITIES.filter(a => ["projects", "knowledge", "inventory", "activity", "today"].includes(a.id))
       : ACTIVITIES;
     this.showArchived = shared("maven.nexus.show_archived") === true;
+    if (this.part !== "workspace") {
+      if (!checking() && this.part === "nav") this._commands(cx);
+      return;
+    }
+    workspace = this;
     this.archivedIds = new Set();
     this.selectedTasks = new Map();
     this.pinnedTasks = new Map();
@@ -260,7 +297,11 @@ export default class MavenNexus extends View {
     const saved = loadDraftBackup();
     this.drafts = new Map(Object.entries(saved.tasks || {}));
     if (saved.taskDraft?.project_id) this.drafts.set(saved.taskDraft.project_id, saved.taskDraft);
-    this.notes = new Map();
+    this.notes = new Map(Object.entries(saved.notes || {}));
+    if (this.notes.has(this.selectedProjectId)) {
+      this.creatingKnowledge = true;
+      this.knowledgeDraft = this.notes.get(this.selectedProjectId);
+    }
     this.taskDraft = this.drafts.get(this.selectedProjectId) || this._newDraft();
     this.creatingTask = Boolean(this.taskDraft.creating);
     this.editingTaskId = this.taskDraft.editing ? this.taskDraft.id : null;
@@ -272,7 +313,7 @@ export default class MavenNexus extends View {
       onState: () => {
         if (!this.client.isConnected()) {
           this._fresh = false;
-          this.detail = null;
+          this.clearNavigation();
           this.machineList = [];
           this.inbox = newInbox();
           this.inboxTargetProjectId = null;
@@ -283,7 +324,8 @@ export default class MavenNexus extends View {
       },
       onEvent: (ev) => {
         if (ev.kind === "gap") {
-          this.detail = this.discussPreview = this.discussHandoff = null;
+          this.clearNavigation();
+          this.discussPreview = this.discussHandoff = null;
           this.inbox = newInbox();
           this.inboxTargetProjectId = null;
           this.discussEpoch++;
@@ -317,37 +359,78 @@ export default class MavenNexus extends View {
 
     if (checking()) return;
 
-    // Listen to palette / key commands for this mod.
-    cx.spawn(async (innerCx) => {
+    this._commands(cx);
+    this._startSession(cx);
+    cx.timer.every(500, inner => this._tick(inner));
+    if (tabPane(spaces().find(s => s.active), true)) run("maven-nexus.repaint");
+  }
+
+  notifyViewport(cx) {
+    cx.notify();
+    // Host callbacks invalidate only their own copy. Wake the visible mod tab
+    // for a completion owned by the hidden layout, without another timer.
+    if (this.tabSpace && props()?.part !== "tab" && tabPane(spaces().find(s => s.active), true))
+      run("maven-nexus.repaint");
+  }
+
+  _commands(cx) {
+    cx.spawn(async inner => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "focus") {
-          this.handle.focus();
-        } else if (cmd === "refresh") {
-          this.refreshSnapshot(innerCx);
-        } else if (cmd === "reconnect") {
-          this.reconnectNow(innerCx);
-        } else if (cmd === "choose-project" && this.part === "workspace" && !this.fixedProject) {
-          if (canShowWorkspace()) run("layout.show", { id: "nexus-workspace" });
-          this.togglePicker("scope", innerCx);
-        } else if (cmd.startsWith("activity-")) {
-          const next = cmd.slice("activity-".length);
-          if (this.activities.some(a => a.id === next)) {
-            this.setActivity(next, innerCx);
-          }
+        if (cmd === "focus") { this.handle.focus(); continue; }
+        if (this.part === "nav") {
+          if (canShowWorkspace() && cmd.startsWith("activity-")) this.setActivity(cmd.slice(9), inner);
+          continue;
         }
-        innerCx.notify();
+        const model = workspace;
+        if (!model) continue;
+        if (cmd === "dock" && this.part === "tab") model.dock(inner);
+        else if (cmd === "refresh") model.refreshSnapshot(inner);
+        else if (cmd === "reconnect") model.reconnectNow(inner);
+        else if (cmd === "choose-project" && !model.fixedProject) model.togglePicker("scope", inner);
+        else if (cmd.startsWith("activity-")) model.setActivity(cmd.slice(9), inner);
+        // A repaint command must terminate here, not forward to another copy.
+        inner.notify();
       }
     });
+  }
 
-    // Only the workspace instance owns the live WebSocket session (avoid duplicate connections).
-    if (this.part === "workspace") {
-      this._startSession(cx);
-      cx.timer.every(500, (innerCx) => this._tick(innerCx));
+  openTab(cx) {
+    const space = spaces().find(s => s.active);
+    const from = focused();
+    if (!space || !from?.tab || from.space !== space.id) {
+      this.statusNotice = "Select a terminal tab first.";
+      cx.notify();
+      return;
     }
+    const existing = tabPane(space);
+    if (existing?.tab === from.tab) return;
+    this.returns.set(space.id, { tab: from.tab, pane: from.pane, terminal: from.terminal });
+    if (existing) {
+      run("tab.select", { id: existing.tab });
+      run("pane.focus", { pane: existing.pane });
+    } else run("tab.new", { name: "Nexus", space: space.id, mod: "maven-nexus", props: { part: "tab" } });
+  }
+
+  dock(cx) {
+    const space = spaces().find(s => s.active);
+    const prior = this.returns.get(space?.id);
+    if (!prior || !space.tabs.some(t => t.id === prior.tab)) {
+      this.statusNotice = "Original tab unavailable. Select a terminal tab and click Nexus to dock.";
+      cx.notify();
+      return;
+    }
+    const exact = panes().find(p => p.tab === prior.tab && p.pane === prior.pane && p.terminal === prior.terminal);
+    this.tabSpace = null;
+    run("tab.select", { id: prior.tab });
+    if (exact) run("pane.focus", { pane: exact.pane });
+    run("layout.show", { id: "nexus-workspace" });
   }
 
   async close() {
+    if (this.part !== "workspace") return;
+    this.flushDrafts();
+    if (workspace === this) workspace = null;
     for (const inp of [
       this.projectFilterInput,
       this.detailFolderInput,
@@ -385,19 +468,19 @@ export default class MavenNexus extends View {
     this.taskTitleInput.on("change", (_e, innerCx) => {
       this.taskDraft.title = this.taskTitleInput.value();
       this._persistLocalDraft();
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
     this.taskDueInput = InputState.new({ value: String(this.taskDraft.due || "") });
     this.taskDueInput.on("change", (_e, innerCx) => {
       this.taskDraft.due = this.taskDueInput.value();
       this._persistLocalDraft();
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
     this.taskBlockerInput = InputState.new({ value: String(this.taskDraft.blocker_note || "") });
     this.taskBlockerInput.on("change", (_e, innerCx) => {
       this.taskDraft.blocker_note = this.taskBlockerInput.value();
       this._persistLocalDraft();
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -411,29 +494,29 @@ export default class MavenNexus extends View {
     this.projectTitleInput = InputState.new({ value: String(this.projectDraft.title || "") });
     this.projectTitleInput.on("change", (_e, innerCx) => {
       this.projectDraft.title = this.projectTitleInput.value();
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
     this.projectTaskQueryInput = InputState.new({ value: String(this.projectTaskQuery || "") });
     this.projectTaskQueryInput.on("change", (_e, innerCx) => {
       this.projectTaskQuery = this.projectTaskQueryInput.value();
       this.tasksPage = 1;
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
     this.knowledgeQueryInput = InputState.new({ value: String(this.knowledgeQuery || "") });
     this.knowledgeQueryInput.on("change", (_e, innerCx) => {
       this.knowledgeQuery = this.knowledgeQueryInput.value();
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
     this._bindNoteInputs();
     this.outcomeLookupInput = InputState.new({ value: String(this.outcomeLookupQuery || "") });
     this.outcomeLookupInput.on("change", (_e, innerCx) => {
       this.outcomeLookupQuery = this.outcomeLookupInput.value();
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
     this.runtimeRootInput = InputState.new({ value: String(this.runtimeRootDraft || "") });
     this.runtimeRootInput.on("change", (_e, innerCx) => {
       this.runtimeRootDraft = this.runtimeRootInput.value();
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -445,7 +528,15 @@ export default class MavenNexus extends View {
     const draft = this.taskDraft;
     if (!draft.project_id) return;
     this.drafts.set(draft.project_id, draft);
-    saveDraftBackup({ tasks: Object.fromEntries(this.drafts) });
+    this.draftsDirty = true;
+  }
+
+  // Herdr scopes localStorage by mod + props. Only the layout owner's timer
+  // and close callback write the backup, even when input came from a tab.
+  flushDrafts() {
+    if (!this.draftsDirty) return;
+    saveDraftBackup({ tasks: Object.fromEntries(this.drafts), notes: Object.fromEntries(this.notes) });
+    this.draftsDirty = false;
   }
 
   _bindNoteInputs() {
@@ -453,7 +544,7 @@ export default class MavenNexus extends View {
     for (const [field, key] of [["title", "knowledgeTitleInput"], ["body", "knowledgeBodyInput"]]) {
       this[key]?.release();
       const input = this[key] = InputState.new({ value: draft[field] });
-      input.on("change", (_e, cx) => { draft[field] = input.value(); cx.notify(); });
+      input.on("change", (_e, cx) => { draft[field] = input.value(); this.draftsDirty = true; cx.notify(); });
     }
   }
 
@@ -462,9 +553,12 @@ export default class MavenNexus extends View {
     return this.activities.some(a => a.id === val) ? val : this.fixedProject ? "projects" : "today";
   }
 
-  setActivity(activityId, cx) {
+  setActivity(activityId, cx, nested = false) {
+    if (this.part !== "workspace" && workspace) return workspace.setActivity(activityId, cx);
     if (!this.activities.some(a => a.id === activityId)) return;
-    if (this.detail && this.detail.activity !== activityId) this.closeDetail(cx);
+    if (nested) this.remember();
+    else if (this.backStack.length) this.clearNavigation();
+    if (this.detail) this.closeDetail(cx, nested);
     if (activityId !== "inbox" && this.discussPreview?.inboxSource) this.clearDiscuss(cx);
     setShared("maven.nexus.activity", activityId);
     if (canShowWorkspace()) run("layout.show", { id: "nexus-workspace" });
@@ -477,7 +571,7 @@ export default class MavenNexus extends View {
             project_id: this.selectedProjectId,
           });
         } catch {}
-        innerCx.notify();
+        this.notifyViewport(innerCx);
       });
     }
     cx.notify();
@@ -497,7 +591,7 @@ export default class MavenNexus extends View {
         await this._loadInitial(innerCx);
       }
       this.busyAction = null;
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -515,7 +609,7 @@ export default class MavenNexus extends View {
         this._subscribed = activity;
         await this._loadInitial(innerCx);
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -638,14 +732,23 @@ export default class MavenNexus extends View {
       this._refreshInFlight = false;
       this.busyAction = null;
     }
-    cx.notify();
+    this.notifyViewport(cx);
   }
 
   _tick(cx) {
     this.client.expirePending();
+    this.flushDrafts();
+    if (this.tabSpace) {
+      const active = spaces().find(s => s.active);
+      if (active?.id === this.tabSpace && !tabPane(active)) {
+        this.returns.delete(active.id);
+        this.tabSpace = null;
+        run("layout.show", { id: "nexus-workspace" });
+      }
+    }
     if (this._dirty) {
       this._dirty = false;
-      cx.notify();
+      this.notifyViewport(cx);
     }
     if (window()?.visible === false) {
       this.pausedForHidden = true;
@@ -687,7 +790,7 @@ export default class MavenNexus extends View {
         } catch (err) {
           this._subscribed = null;
           this.statusNotice = `Subscription error: ${String(err?.message ?? err)}`;
-          innerCx.notify();
+          this.notifyViewport(innerCx);
         }
       });
       return;
@@ -732,7 +835,7 @@ export default class MavenNexus extends View {
     if (activity === "versions") return refreshVersions(this, cx);
     if (activity === "inbox") {
       this.inbox.notice = this.inbox.syncNotice = null;
-      cx.spawn(async inner => { await this.loadInbox(); inner.notify(); });
+      cx.spawn(async inner => { await this.loadInbox(); this.notifyViewport(inner); });
       return;
     }
     if (activity === "inventory" || activity === "workforce") this.machineList = [];
@@ -777,6 +880,7 @@ export default class MavenNexus extends View {
   }
 
   toggleArchived(cx) {
+    this.clearNavigation();
     if (this.detail) this.closeDetail(cx);
     this.showArchived = !this.showArchived;
     setShared("maven.nexus.show_archived", this.showArchived);
@@ -806,6 +910,7 @@ export default class MavenNexus extends View {
   _switchProject(pid, note) {
     this.scopeNote = note;
     if (pid === this.selectedProjectId) return;
+    if (this.backStack.some(entry => entry.scoped)) this.clearNavigation();
     this.selectedProjectId = pid;
     this.projectView = null;
     if (this.detail?.project !== undefined) this.detail = null;
@@ -864,6 +969,8 @@ export default class MavenNexus extends View {
     if (f?.terminal) {
       const space = spaces().find(s => s.id === f.space);
       const machine = space?.machine ?? null;
+      if (space?.tabs && this.returns.get(space.id)?.pane !== f.pane && !tabPane(space, true))
+        this.returns.set(space.id, { tab: f.tab, pane: f.pane, terminal: f.terminal });
       const terminal = f.shown || f.terminal;
       const spaceKey = JSON.stringify([this.client.instanceId, machine, f.space]);
       const online = Boolean(space) && (!machine || machines().some(m => m.name === machine && m.layout === "ready"));
@@ -895,13 +1002,100 @@ export default class MavenNexus extends View {
       } else {
         const remembered = this.spaceChoices.get(context.spaceKey);
         const useChoice = status === "unbound" && this._visible(remembered);
-        const labels = { archived: "Archived project hidden", unbound: "No matching project",
+        const labels = { archived: "Archived project hidden", unbound: "Terminal not bound · showing all projects",
           unavailable: "Workspace unavailable", detached: "Workspace detached", ambiguous: "Ambiguous workspace" };
         this._switchProject(useChoice ? remembered : null, useChoice ? "Space selection" : labels[status] || "Select a project");
       }
       this._reloadProject(inner);
-      inner.notify();
+      this.notifyViewport(inner);
     });
+  }
+
+  changeTextScale(value, cx) {
+    setTextScale(value);
+    setShared("maven.nexus.textScale", value);
+    cx.notify();
+  }
+
+  clearNavigation() {
+    for (let i = this.backStack.length - 1; i >= 0; i--) {
+      const entry = this.backStack[i];
+      entry.detailScroll?.release?.();
+      if (entry.activityScroll !== this.wsScrolls.activity) {
+        this.wsScrolls.activity.release?.();
+        this.wsScrolls.activity = entry.activityScroll;
+      }
+    }
+    this.detailScroll?.release?.();
+    this.detailScroll = this.detail = null;
+    this.backStack.length = 0;
+    this.historyTarget = this.undoPreview = null;
+    this.recordHistory = [];
+  }
+
+  remember() {
+    const activity = this.currentActivity();
+    // Related records can form cycles. Bound retained histories and native scroll handles.
+    if (this.backStack.length === 24) {
+      const dropped = this.backStack.shift();
+      dropped.detailScroll?.release?.();
+      if (dropped.activityScroll !== this.backStack[0].activityScroll) dropped.activityScroll.release?.();
+    }
+    this.backStack.push({
+      activity, detail: this.detail, detailScroll: this.detailScroll,
+      history: this.historyTarget, revisions: this.recordHistory, preview: this.undoPreview,
+      activityScroll: this.wsScrolls.activity, page: this.actPage,
+      session: this.client.sessionId, project: this.selectedProjectId,
+      scoped: ["projects", "knowledge", "inventory"].includes(activity) || this.detail?.project !== undefined,
+      inbox: activity === "inbox" ? this.inbox : null,
+    });
+  }
+
+  back(cx) {
+    const entry = this.backStack.pop();
+    this.closeDetail(cx, true);
+    if (!entry || entry.session !== this.client.sessionId || (entry.scoped && entry.project !== this.selectedProjectId)
+        || (entry.inbox && entry.inbox !== this.inbox)) {
+      this.clearNavigation();
+      return;
+    }
+    setShared("maven.nexus.activity", entry.activity);
+    if (this.wsScrolls.activity !== entry.activityScroll) this.wsScrolls.activity.release?.();
+    this.wsScrolls.activity = entry.activityScroll;
+    this.actPage = entry.page;
+    this.historyTarget = entry.history;
+    this.recordHistory = entry.revisions;
+    this.undoPreview = entry.preview;
+    this.detailScroll = entry.detailScroll;
+    const detail = entry.detail;
+    if (!detail) return;
+    const r = detail.record;
+    const rows = detail.kind === "task" ? this.snapshot?.tasks : detail.kind === "project" ? this.snapshot?.projects :
+      detail.kind === "knowledge" ? this.projectView?.items : null;
+    if ((rows && !rows.some(item => item.id === r.id && item.project_id === r.project_id && item.revision === r.revision))
+        || (detail.kind === "inbox" && !this.inbox.rows.some(item => item.key === r.key && item.row_revision === r.row_revision))) {
+      this.detailScroll?.release?.();
+      this.detailScroll = null;
+      this.statusNotice = "The item changed or is unavailable. Refresh the list before opening it again.";
+      return;
+    }
+    this.detail = detail;
+    if (["task", "project", "knowledge"].includes(detail.kind)) {
+      detail.pending = true;
+      cx.spawn(async inner => {
+        if (!isCurrent(this, detail)) return;
+        try {
+          const { record } = await this.client.request(`${detail.kind}.get`, { project_id: r.project_id, id: r.id });
+          if (!isCurrent(this, detail)) return;
+          if (record?.revision !== r.revision || record.id !== r.id || record.project_id !== r.project_id)
+            detail.error = "The item changed. Return to the list and refresh.";
+        } catch {
+          detail.error = "Item unavailable. Return to the list and refresh.";
+        }
+        detail.pending = false;
+        inner.notify();
+      });
+    }
   }
 
   openDetail(kind, record, cx, extra = {}) {
@@ -913,6 +1107,9 @@ export default class MavenNexus extends View {
           !this.inbox.rows.includes(record) || !record.row_revision) return;
       extra = { inbox: this.inbox };
     }
+    this.viewportFocus?.focus();
+    this.remember();
+    this.detailScroll = ScrollHandle.new();
     const scoped = kind === "project" || ["projects", "knowledge", "inventory"].includes(activity);
     const detail = this.detail = {
       kind, record, extra, session: this.client.sessionId, activity,
@@ -938,8 +1135,10 @@ export default class MavenNexus extends View {
     });
   }
 
-  closeDetail(cx) {
-    this.detail = null;
+  closeDetail(cx, nested = false) {
+    if (!nested) this.clearNavigation();
+    else if (this.detailScroll !== this.backStack.at(-1)?.detailScroll) this.detailScroll?.release?.();
+    this.detail = this.detailScroll = null;
     this.picker = null;
     this.clearDiscuss(cx);
   }
@@ -978,7 +1177,7 @@ export default class MavenNexus extends View {
     this.projectTaskQueryInput.on("change", (_e, innerCx) => {
       this.projectTaskQuery = this.projectTaskQueryInput.value();
       this.tasksPage = 1;
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
     cx.notify();
   }
@@ -993,7 +1192,7 @@ export default class MavenNexus extends View {
       this.projectTitleInput = InputState.new({ value: "" });
       this.projectTitleInput.on("change", (_e, innerCx) => {
         this.projectDraft.title = this.projectTitleInput.value();
-        innerCx.notify();
+        this.notifyViewport(innerCx);
       });
     }
     cx.notify();
@@ -1023,7 +1222,7 @@ export default class MavenNexus extends View {
       } finally {
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1057,7 +1256,7 @@ export default class MavenNexus extends View {
     this.editingTaskId = null;
     this.creatingTask = false;
     this.drafts.delete(this.taskDraft.project_id);
-    saveDraftBackup({ tasks: Object.fromEntries(this.drafts) });
+    this.draftsDirty = true;
     this.taskDraft = this._newDraft();
     this._bindTaskInputs();
     cx.notify();
@@ -1118,7 +1317,7 @@ export default class MavenNexus extends View {
         this.savingTask = false;
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1145,7 +1344,7 @@ export default class MavenNexus extends View {
       } catch (err) {
         this.statusNotice = `Focus pin rejected: ${String(err?.message ?? err)}`;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1167,7 +1366,7 @@ export default class MavenNexus extends View {
       } catch (err) {
         this.statusNotice = `Focus unpin rejected: ${String(err?.message ?? err)}`;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1434,7 +1633,7 @@ export default class MavenNexus extends View {
         box.error = "Last available Vault data shown.";
       } finally {
         box.polling = false;
-        inner.notify();
+        this.notifyViewport(inner);
       }
     });
   }
@@ -1540,7 +1739,7 @@ export default class MavenNexus extends View {
       } finally {
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1607,7 +1806,7 @@ export default class MavenNexus extends View {
     if (!this.client.isConnected()) return;
     cx.spawn(async innerCx => {
       await this._fetchProjectView(activity);
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
     cx.notify();
   }
@@ -1623,7 +1822,7 @@ export default class MavenNexus extends View {
     this.knowledgeQueryInput = InputState.new({ value: "" });
     this.knowledgeQueryInput.on("change", (_e, innerCx) => {
       this.knowledgeQuery = this.knowledgeQueryInput.value();
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
     this.runKnowledgeSearch(cx);
   }
@@ -1635,6 +1834,7 @@ export default class MavenNexus extends View {
       this.notes.set(this.selectedProjectId, this.knowledgeDraft);
       this._bindNoteInputs();
     } else this.notes.delete(this.selectedProjectId);
+    this.draftsDirty = true;
     cx.notify();
   }
 
@@ -1659,6 +1859,7 @@ export default class MavenNexus extends View {
         });
         if (this.notes.get(draft.project_id) === draft && draft.title.trim() === title && draft.body.trim() === body) {
           this.notes.delete(draft.project_id);
+          this.draftsDirty = true;
           if (this.knowledgeDraft === draft) this.creatingKnowledge = false;
         }
         this.statusNotice = `Saved proposed knowledge: ${title}`;
@@ -1671,7 +1872,7 @@ export default class MavenNexus extends View {
         this.savingKnowledge = false;
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1722,7 +1923,7 @@ export default class MavenNexus extends View {
       } finally {
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1741,7 +1942,7 @@ export default class MavenNexus extends View {
       } finally {
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1760,7 +1961,7 @@ export default class MavenNexus extends View {
       } finally {
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1797,36 +1998,42 @@ export default class MavenNexus extends View {
       } finally {
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
   inspectRecordHistory(projectId, kind, id, cx) {
     if (!this.client.isConnected() || !kind || !id) return;
     const op = `${kind}.history`;
-    if (this.detail) this.closeDetail(cx);
-    const target = this.historyTarget = { project_id: projectId, kind, id };
+    this.viewportFocus?.focus();
+    this.remember();
+    if (this.detail) this.closeDetail(cx, true);
+    this.wsScrolls.activity = ScrollHandle.new();
+    const target = this.historyTarget = { project_id: projectId, kind, id, loading: true };
     this.recordHistory = [];
     this.undoPreview = null;
     setShared("maven.nexus.activity", "activity");
+    const session = this.client.sessionId;
     this.busyAction = `Loading ${kind} history…`;
     cx.notify();
     cx.spawn(async (innerCx) => {
       try {
         const res = await this.client.request(op, { project_id: projectId, id });
-        if (this.historyTarget === target) this.recordHistory = res.items;
+        if (this.historyTarget === target && this.client.sessionId === session) this.recordHistory = res.items;
       } catch {
-        if (this.historyTarget === target) this.statusNotice = "History unavailable. Open History again to retry.";
+        target.error = "History unavailable. Open History again to retry.";
       } finally {
+        target.loading = false;
         if (this.historyTarget === target || !this.historyTarget) this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
   previewUndo(target, beforeRev, afterRev, cx) {
     if (!this.client.isConnected() || !target || !beforeRev || !afterRev) return;
-    if (this.detail) this.closeDetail(cx);
+    this.remember();
+    if (this.detail) this.closeDetail(cx, true);
     const history = this.historyTarget;
     const session = this.client.sessionId;
     const current = () => this.client.sessionId === session && this.historyTarget === history &&
@@ -1852,7 +2059,7 @@ export default class MavenNexus extends View {
       } finally {
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1865,7 +2072,7 @@ export default class MavenNexus extends View {
       } catch (err) {
         this.outcomeLookupResult = { status: "error", message: String(err?.message ?? err) };
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1896,7 +2103,7 @@ export default class MavenNexus extends View {
             : "Could not confirm the change. Refresh Settings to check current access.",
         };
       } finally {
-        innerCx.notify();
+        this.notifyViewport(innerCx);
       }
     });
   }
@@ -1943,7 +2150,7 @@ export default class MavenNexus extends View {
       } finally {
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1956,7 +2163,7 @@ export default class MavenNexus extends View {
       } catch (err) {
         this.statusNotice = `Ping failed: ${String(err?.message ?? err)}`;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -1998,7 +2205,7 @@ export default class MavenNexus extends View {
         } catch (err) {
           this.statusNotice = `Preference save failed: ${String(err?.message ?? err)}`;
         }
-        innerCx.notify();
+        this.notifyViewport(innerCx);
       });
     }
     cx.notify();
@@ -2053,7 +2260,7 @@ export default class MavenNexus extends View {
         if (this.detail?.record === rec) this.closeDetail(innerCx);
         if (this.drafts.get(payload.project_id) === draft) {
           this.drafts.delete(payload.project_id);
-          saveDraftBackup({ tasks: Object.fromEntries(this.drafts) });
+          this.draftsDirty = true;
         }
         if (this.taskDraft === draft) {
           this.editingTaskId = null;
@@ -2069,7 +2276,7 @@ export default class MavenNexus extends View {
         this.savingTask = false;
         this.busyAction = null;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -2089,7 +2296,7 @@ export default class MavenNexus extends View {
       } catch (err) {
         this.statusNotice = `Outcome lookup failed: ${String(err?.message ?? err)}`;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -2156,7 +2363,7 @@ export default class MavenNexus extends View {
       } catch (err) {
         if (this.discussPreview === p) this.statusNotice = `Discuss handoff rejected: ${String(err?.message ?? err)}`;
       }
-      innerCx.notify();
+      this.notifyViewport(innerCx);
     });
   }
 
@@ -2187,7 +2394,7 @@ export default class MavenNexus extends View {
       .justify_between()
       .when(mac && !narrow, el => el.pl(74))
       .when(!narrow, el => el.child(
-        div().text_size(12).font_semibold().text_color(t.accent).truncate().child("MAVEN // NEXUS")
+        div().text_size(textSize(12)).font_semibold().text_color(t.accent).truncate().child("MAVEN // NEXUS")
       ))
       .child(pillButton(t, "nx-sidebar-toggle", narrow ? "»" : "«", () => this.toggleSidebar(), {
         hint: narrow ? "Expand sidebar" : "Collapse sidebar",
@@ -2216,11 +2423,7 @@ export default class MavenNexus extends View {
 
     return v_flex().id("nx-nav").size_full().min_h(0).px(narrow ? 4 : 8).py(6).gap(6)
       .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
-      .when(canShowWorkspace(), el => el.child(
-        pillButton(t, "nx-show-workspace", narrow ? "»" : "Show Nexus",
-          () => run("layout.show", { id: "nexus-workspace" }), { hint: "Show Nexus workspace" })
-      ))
-      .when(!narrow, el => el.child(div().px(6).text_size(10.5).font_semibold().text_color(t.dim).child("NEXUS")))
+      .when(!narrow, el => el.child(div().px(6).text_size(textSize(10.5)).font_semibold().text_color(t.dim).child("NEXUS")))
       .children(mainActs.map(act => {
         const isAct = active === act.id;
         return h_flex().id(`nav-${act.id}`).h(28).px(narrow ? 0 : 8).gap(8).items_center()
@@ -2230,12 +2433,11 @@ export default class MavenNexus extends View {
           .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
           .tooltip(act.label)
           .on_click((_e, cx) => this.setActivity(act.id, cx))
-          .child(div().text_size(12).child(act.glyph))
-          .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(12.5).child(act.label)));
+          .child(div().text_size(textSize(12)).child(act.glyph))
+          .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(textSize(12.5)).child(act.label)));
       }))
       .when(!narrow, el => el.child(
-        h_flex().id("nav-sys-toggle").h(24).px(6).mt(4).items_center().justify_between()
-          .text_size(10.5).font_semibold().text_color(t.dim).cursor_pointer()
+        h_flex().id("nav-sys-toggle").h(24).px(6).mt(4).items_center().justify_between().text_size(textSize(10.5)).font_semibold().text_color(t.dim).cursor_pointer()
           .on_click((_e, cx) => { this.systemCollapsed = !this.systemCollapsed; cx.notify(); })
           .child("SYSTEM & OPS")
           .child(this.systemCollapsed ? "+" : "−")
@@ -2249,10 +2451,10 @@ export default class MavenNexus extends View {
           .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
           .tooltip(act.label)
           .on_click((_e, cx) => this.setActivity(act.id, cx))
-          .child(div().text_size(12).child(act.glyph))
-          .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(12).child(act.label)));
+          .child(div().text_size(textSize(12)).child(act.glyph))
+          .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(textSize(12)).child(act.label)));
       })))
-      .when(!narrow, el => el.child(div().mt(6).px(6).text_size(10.5).font_semibold().text_color(t.dim).child("SPACES")))
+      .when(!narrow, el => el.child(div().mt(6).px(6).text_size(textSize(10.5)).font_semibold().text_color(t.dim).child("SPACES")))
       .children(Array.from(byMachine, ([machine, group]) => {
         const label = machine || (window()?.platform === "macos" ? "This Mac" : "This computer");
         const foldKey = `maven.nexus.spaces.collapsed:${machine || ""}`;
@@ -2264,12 +2466,12 @@ export default class MavenNexus extends View {
               .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
               .tooltip(`${collapsed ? "Expand" : "Collapse"} ${label} (${group.length})`)
               .on_click(() => setShared(foldKey, !collapsed))
-              .child(div().text_size(11).child(collapsed ? "▸" : "▾"))
-              .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(11.5)
+              .child(div().text_size(textSize(11)).child(collapsed ? "▸" : "▾"))
+              .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(textSize(11.5))
                 .child(narrow ? label.slice(0, 3) : label))
-              .when(!narrow, el => el.child(div().text_size(10.5).text_color(t.dim).child(String(group.length)))))
+              .when(!narrow, el => el.child(div().text_size(textSize(10.5)).text_color(t.dim).child(String(group.length)))))
             .when(!narrow, el => el.child(
-              div().id(`nx-new-space-${machine || ""}`).px(6).rounded(4).text_size(14).text_color(t.muted)
+              div().id(`nx-new-space-${machine || ""}`).px(6).rounded(4).text_size(textSize(14)).text_color(t.muted)
                 .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
                 .tooltip(`New space on ${label}`).on_click(() => run("space.new", { machine: machine || "" })).child("+"))))
           .children(collapsed ? [] : group.map(sp =>
@@ -2280,16 +2482,16 @@ export default class MavenNexus extends View {
               .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
               .tooltip(`${sp.name} (${label})`)
               .on_click(() => run("space.select", { id: sp.id }))
-              .child(div().text_size(11).text_color(sp.active ? t.accent : t.dim).child(machine ? "◇" : "●"))
-              .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(12).child(sp.name)))
+              .child(div().text_size(textSize(11)).text_color(sp.active ? t.accent : t.dim).child(machine ? "◇" : "●"))
+              .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(textSize(12)).child(sp.name)))
           ));
       }))
       .when(!narrow, el => el.child(div().h(1).my(4).bg(t.border)))
       .when(!narrow, el => el.child(
         h_flex().px(6).items_center().justify_between()
-          .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(`AGENTS (${filteredAgents.length})`))
+          .child(div().text_size(textSize(10.5)).font_semibold().text_color(t.dim).child(`AGENTS (${filteredAgents.length})`))
           .child(h_flex().gap(3).children(["all", "local", "remote"].map(f =>
-            div().id(`mf-${f}`).px(4).rounded(4).text_size(10)
+            div().id(`mf-${f}`).px(4).rounded(4).text_size(textSize(10))
               .when(this.machineFilter === f, el => el.bg(t.selected))
               .text_color(this.machineFilter === f ? t.accent : t.dim)
               .cursor_pointer().on_click((_e, cx) => { this.machineFilter = f; cx.notify(); }).child(f)
@@ -2299,22 +2501,21 @@ export default class MavenNexus extends View {
         h_flex().id(`nx-ag-${a.address}`).h(24).px(8).gap(6).items_center().rounded(5)
           .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
           .on_click(() => run("agent.focus", { terminal: a.address }))
-          .child(div().text_size(10).text_color(t[a.status] ?? t.dim).child("●"))
-          .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(`${a.space_name}: ${a.tab_name}`))
-          .child(div().text_size(10).text_color(t.dim).child(a.status))
+          .child(div().text_size(textSize(10)).text_color(t[a.status] ?? t.dim).child("●"))
+          .child(div().flex_1().min_w(0).truncate().text_size(textSize(11.5)).child(`${a.space_name}: ${a.tab_name}`))
+          .child(div().text_size(textSize(10)).text_color(t.dim).child(a.status))
       )));
   }
 
   renderFooter(t, narrow) {
     return h_flex().size_full().px(narrow ? 4 : 10).items_center().justify_between()
       .border_t(1).border_color(t.border)
-      .when(!narrow, el => el.child(div().text_size(11).text_color(t.dim).child("Local Runtime")))
-      .child(h_flex().gap(6)
-        .child(pillButton(t, "nx-foot-panel", narrow ? "◫" : "Nexus", () => run("layout.toggle", { id: "nexus-workspace" }), { hint: "Toggle Nexus panel" }))
-        .when(!narrow, el => el.child(pillButton(t, "nx-foot-pal", "⌘", () => run("app.palette"), { hint: "Open command palette" }))));
+      .when(!narrow, el => el.child(div().text_size(textSize(11)).text_color(t.dim).child("Local Runtime")))
+      .child(pillButton(t, "nx-foot-pal", "⌘", () => run("app.palette"), { hint: "Open command palette" }));
   }
 
-  renderWorkspace(t) {
+  renderWorkspace(t, handle = this.handle, inTab = false) {
+    this.viewportFocus = handle;
     const lOpts = layoutOptions() || {};
     const density = lOpts.density || "comfortable";
     const m = densityMetrics(density);
@@ -2324,14 +2525,17 @@ export default class MavenNexus extends View {
     const inFlight = this.client.inFlight();
     const progressText = this.busyAction || (inFlight > 0 ? `${inFlight} request(s) in flight…` : null);
     const tProg = summarizeTransportProgress(this.peerStatus);
+    const affected = !this.fixedProject && tProg?.firstIssue;
+    this.routeMachines = affected ? machines() : [];
+    const issue = affected && routeIssue(this, affected);
     const transportPill = !tProg
       ? null
       : tProg.integrityState === "failed"
         ? { status: "failed", label: "INTEGRITY FAILED" }
         : tProg.integrityState === "checking"
           ? { status: "connecting", label: `INTEGRITY ${tProg.integrityChecked}${tProg.integrityThrough ? `/${tProg.integrityThrough}` : ""}` }
-          : tProg.failedRoutes > 0
-            ? { status: "held", label: `ROUTE ERR (${tProg.failedRoutes})` }
+          : issue
+            ? { status: "held", label: issue.label + (tProg.failedRoutes > 1 ? ` +${tProg.failedRoutes - 1}` : ""), peer: affected }
             : tProg.remaining > 0
               ? { status: "connecting", label: `SYNC ${tProg.pct}% (${tProg.remaining} left)` }
               : null;
@@ -2357,7 +2561,7 @@ export default class MavenNexus extends View {
       default: body = renderTodayView(this, t, m); break;
     }
 
-    return v_flex().id("nx-workspace").track_focus(this.handle)
+    return v_flex().id("nx-workspace").track_focus(handle)
       .on_size_change(({ width, height }, cx) => {
         const compact = width < 560;
         if (this.compactHeader !== compact || this.panelHeight !== height) {
@@ -2369,26 +2573,29 @@ export default class MavenNexus extends View {
       .on_key_down((e, cx) => {
         if (e.key === "r" && e.modifiers?.control) { this.refreshSnapshot(cx); cx.stop_propagation(); }
         if (e.key === "escape" && this.picker) { this.togglePicker(this.picker, cx); cx.stop_propagation(); }
-        else if (e.key === "escape" && detail) { this.closeDetail(cx); cx.stop_propagation(); }
+        else if (e.key === "escape" && (detail || this.backStack.length)) { this.back(cx); cx.stop_propagation(); }
       })
       .size_full().min_h(0).bg(t.background).text_color(t.foreground)
-      .child(h_flex().h(40).flex_none().px(m.pad).gap(8).items_center().justify_between()
+      .child(h_flex().min_h(40).py(5).flex_wrap().flex_none().px(m.pad).gap(6).items_center().justify_between()
         .bg(t.chrome).border_b(1).border_color(t.border)
-        .child(h_flex().flex_1().min_w(0).overflow_hidden().gap(8).items_center()
-          .child(div().flex_none().text_size(12.5).font_semibold().text_color(t.accent).child(this.compactHeader ? "NEXUS" : "MAVEN // NEXUS"))
+        .child(h_flex().flex_wrap().max_w_full().min_w(0).gap(6).items_center()
+          .child(div().flex_none().text_size(textSize(12.5)).font_semibold().text_color(t.accent).child(this.compactHeader ? "NEXUS" : "MAVEN // NEXUS"))
           .child(this.client.isConnected() && (!this._fresh || this._subscribed !== activity)
             ? statusBadge(t, "partial", "REFRESHING")
             : statusBadge(t, this.client.status))
           .when(Boolean(transportPill), el => el.child(
-            statusBadge(t, transportPill.status, transportPill.label)
+            transportPill.peer ? pillButton(t, "nx-route", transportPill.label, (_e, cx) => {
+              if (this.peerStatus?.peers.includes(transportPill.peer)) this.openDetail("peer", transportPill.peer, cx);
+            }, { hint: issue.remedy, disabled: !this.client.isConnected() }).text_color(t.blocked)
+              : statusBadge(t, transportPill.status, transportPill.label)
           ))
           .when(Boolean(progressText), el => el.child(
-            div().px(7).py(2).rounded(5).bg(t.raised).text_size(11).text_color(t.working).child(`◐ ${progressText}`)
+            div().px(7).py(2).rounded(5).bg(t.raised).text_size(textSize(11)).text_color(t.working).child(`◐ ${progressText}`)
           ))
           .when(!this.client.isConnected() && retryInSec > 0, el => el.child(
-            div().text_size(11).text_color(t.dim).child(`Retry in ${retryInSec}s`)
+            div().text_size(textSize(11)).text_color(t.dim).child(`Retry in ${retryInSec}s`)
           )))
-        .child(h_flex().flex_none().gap(6).items_center()
+        .child(h_flex().max_w_full().flex_wrap().gap(6).items_center()
           .when(!this.fixedProject && (this.archivedIds.size > 0 || this.showArchived), el => el.child(
             pillButton(t, "nx-show-archived", this.showArchived ? "Hide archived" : "Show archived",
               (_e, cx) => this.toggleArchived(cx), { primary: this.showArchived, disabled: !this.snapshot })
@@ -2399,17 +2606,20 @@ export default class MavenNexus extends View {
           .when(this.client.isConnected() || !this.compactHeader, el => el.child(
             pillButton(t, "nx-refresh", this.compactHeader ? "↻" : "Refresh", (_e, cx) => this.refreshSnapshot(cx), { hint: "Refresh Nexus" })
           ))
-          .child(pillButton(t, "nx-focus-term", this.compactHeader ? "←" : "Focus terminal", () => run("pane.go", { direction: "left" }), { hint: "Return focus to native terminal pane" }))
-          .child(pillButton(t, "nx-hide-workspace", "Hide", () => run("layout.hide", { id: "nexus-workspace" }), { hint: "Hide Nexus · reopen from the sidebar" }))))
+          .when(!inTab, el => el.child(pillButton(t, "nx-focus-term", this.compactHeader ? "←" : "Focus terminal",
+            () => run("pane.go", { direction: "left" }), { hint: "Return focus to native terminal pane" })))
+          .child(pillButton(t, "nx-placement", inTab ? "Dock" : "Open in tab",
+            (_e, cx) => inTab ? this.dock(cx) : this.openTab(cx)))))
       .child(renderProjectPicker(this, t, m, activity))
       .when(Boolean(this.statusNotice), el => el.child(
         h_flex().px(m.pad).py(5).bg(t.raised).border_b(1).border_color(t.border).justify_between().items_center()
-          .child(div().text_size(11.5).text_color(t.foreground).child(this.statusNotice))
+          .child(div().text_size(textSize(11.5)).text_color(t.foreground).child(this.statusNotice))
           .child(pillButton(t, "nx-notice-dismiss", "×", (_e, cx) => { this.statusNotice = null; cx.notify(); }))
       ))
-      .when(Boolean(detail), el => el.child(h_flex().flex_none().px(m.pad).py(4).gap(7).items_center()
-        .child(pillButton(t, "detail-close", "← Back", (_e, cx) => this.closeDetail(cx)))
-        .child(div().text_size(12).text_color(t.muted).truncate().child(detail.extra.title || "Item details"))))
+      .when(Boolean(detail || this.backStack.length), el => el.child(h_flex().flex_none().px(m.pad).py(4).gap(7).items_center()
+        .child(pillButton(t, "detail-close", "← Back", (_e, cx) => this.back(cx)))
+        .child(div().text_size(textSize(12)).text_color(t.muted).truncate().child(detail ? detail.extra.title || "Item details" :
+          this.historyTarget ? "Revision history" : "Return to previous view"))))
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id(detail ? "nx-detail" : "nx-ws-scroll").absolute().inset_0().p(m.pad).gap(m.gap + 2)
           .overflow_y_scroll().track_scroll(detail ? this.detailScroll : this.wsScrolls[activity] || this.wsScroll)
@@ -2422,6 +2632,14 @@ export default class MavenNexus extends View {
   render() {
     const t = theme();
     const root = layout();
+    setTextScale(shared("maven.nexus.textScale"));
+    if (this.part === "tab") {
+      const side = findNode(root, "nexus-workspace");
+      if (!side || !workspace) return div().child("Open the MAVEN Nexus layout to use this tab.");
+      workspace.tabSpace = spaces().find(s => s.active)?.id;
+      if (!side.hidden) run("layout.hide", { id: "nexus-workspace" });
+      return workspace.renderWorkspace(t, this.handle, true);
+    }
     const sidebar = findNode(root, "sidebar");
     const narrow = (sidebar?.size?.px ?? 268) < 140;
     if (this.part === "top") return this.renderTop(t, narrow);

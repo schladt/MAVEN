@@ -13,6 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from tools.maven import cli, herdr_install
+from tests.herdr_panels import desktop
 
 
 class HerdrInstallTestCase(unittest.TestCase):
@@ -36,7 +37,8 @@ class HerdrInstallTestCase(unittest.TestCase):
         self.shipped_layout = self.herdr_home / "layouts" / "main.json"
         self.shipped_layout.write_text('{"id": "root", "title": "Herdr"}\n', encoding="utf-8")
         self.shipped_mod = self.herdr_home / "mods" / "sheet-tabs" / "main.js"
-        self.shipped_mod.write_text("// shipped Herdr mod\n", encoding="utf-8")
+        desktop(self.herdr_home)
+        self.originals = {p: p.read_bytes() for p in (self.herdr_home / "mods").glob("*/*.js")}
 
         self.helper_bin = self.base / "bin" / "maven"
         self.helper_bin.parent.mkdir(mode=0o700)
@@ -52,7 +54,71 @@ class HerdrInstallTestCase(unittest.TestCase):
     def _assert_shipped_and_user_untouched(self) -> None:
         self.assertEqual(self.user_settings.read_text(encoding="utf-8"), '{"zoom": 1, "font_ligatures": false}\n')
         self.assertEqual(self.shipped_layout.read_text(encoding="utf-8"), '{"id": "root", "title": "Herdr"}\n')
-        self.assertEqual(self.shipped_mod.read_text(encoding="utf-8"), "// shipped Herdr mod\n")
+        for path, original in self.originals.items():
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_native_anchor_drift_stops_before_replacing_anything(self):
+        args = self.profile_root, self.helper_bin, self.herdr_home
+        herdr_install.install_overlay(*args)
+        before = herdr_install.status(self.herdr_home)
+        for path in (self.shipped_mod, self.herdr_home / 'mods/files/main.js'):
+            path.write_text('// incompatible release')
+            with self.assertRaisesRegex(ValueError, 'Unsupported Herdr'):
+                herdr_install.upgrade_overlay(*args)
+            self.assertEqual(herdr_install.status(self.herdr_home), before)
+            path.write_bytes(self.originals[path])
+        (self.herdr_home / 'mods/maven-tabs/custom.js').write_text('owned')
+        with self.assertRaisesRegex(ValueError, 'drift'):
+            herdr_install.upgrade_overlay(*args)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required for click simulation')
+    def test_command_click_targets_only_the_rendered_local_context(self):
+        import subprocess
+        herdr_install.install_overlay(self.profile_root, self.helper_bin, self.herdr_home)
+        files = (self.herdr_home / 'mods/maven-files/main.js').read_text()
+        script = files[files.index('const under = '):].replace('export default class', 'class')
+        subprocess.run(['node', '--input-type=module', '-e', '''
+import assert from 'node:assert/strict';
+class View {}
+const div = () => ({id() {return this}, when() {return this}, on_click(fn) {return fn}});
+const calls = [];
+let code = 0;
+const exec = async (...args) => { calls.push(args); return {code}; };
+const window = () => ({platform: 'macos'});
+let checking = () => false;
+''' + script + '''
+let pending;
+const f = new Fixture(), cx = {stop_propagation(){}, notify(){}, spawn(fn){pending = fn(cx)}};
+f.context = {cwd: '/dir with spaces/$()'};
+f.entry = {dir: false};
+const click = f.render();
+const cmd = {modifiers:{platform:true}};
+click(cmd,cx);
+f.entry = {dir: true};
+f.render()(cmd,cx);
+f.context = {cwd:'/dir with spaces/$()',on:'remote'};
+click(cmd,cx);
+f.render()(cmd,cx);
+assert.deepEqual(calls, [
+  ['/usr/bin/open',['-t','--','/dir with spaces/$()/x']],
+  ['/usr/bin/open',['-a','Finder','--','/dir with spaces/$()/x']]]);
+f.toggle = path => calls.push(path);
+assert.match(f.context.openError, /own machine/);
+f.render()({},cx);
+assert.equal(calls.at(-1),'x');
+f.context = {cwd:'/local'};
+code = 1;
+f.render()(cmd,cx);
+await pending;
+assert.match(f.context.openError, /Could not open/);
+code = 0;
+f.render()(cmd,cx);
+await pending;
+assert.equal(f.context.openError,null);
+checking = () => true;
+f.render()(cmd,cx);
+assert.equal(calls.length,5);
+'''], check=True, timeout=5)
 
     def test_stage_install_verify_permissions_and_drift_protection(self) -> None:
         # 1. Stage via cli._stage directly into a fresh destination outside profile_root
@@ -94,6 +160,12 @@ class HerdrInstallTestCase(unittest.TestCase):
             herdr_bin=herdr_bin,
         )
         self.assertEqual(inst["status"], "installed")
+        layout = json.loads((self.herdr_home / 'layouts/maven-nexus.json').read_bytes())
+        def mods(node):
+            yield node.get('content', {}).get('mod')
+            for child in node.get('children', []):
+                yield from mods(child)
+        self.assertTrue({'maven-tabs', 'maven-files', 'changes'} <= set(mods(layout)))
         self.assertEqual(inst["binding"]["runtime_root"], str(self.profile_root))
         self.assertEqual(inst["binding"]["helper_bin"], str(self.helper_bin))
         self.assertIsNotNone(inst["backup_id"])
@@ -268,10 +340,8 @@ class HerdrInstallTestCase(unittest.TestCase):
         bad_checker = self.base / "bin" / "fail-post-herdr-app"
         bad_checker.write_text(
             f"#!/bin/sh\n"
-            f"if [ ! -f {str(marker)!r} ]; then\n"
-            f"  echo 1 > {str(marker)!r}\n"
-            f"  exit 0\n"
-            f"fi\n"
+            f"case \"$2\" in */maven-nexus) ;; *) exit 0;; esac\n"
+            f"if [ ! -f {str(marker)!r} ]; then echo 1 > {str(marker)!r}; exit 0; fi\n"
             f"echo 'simulated post-install check failure' >&2\n"
             f"exit 1\n",
             encoding="utf-8",
@@ -319,6 +389,7 @@ class HerdrInstallTestCase(unittest.TestCase):
         self.assertEqual(herdr_install.status(conflict_home)["state"], "unmanaged_conflict")
         with self.assertRaises(ValueError):
             herdr_install.install_overlay(self.profile_root, self.helper_bin, conflict_home)
+        desktop(conflict_home)
         forced = herdr_install.install_overlay(self.profile_root, self.helper_bin, conflict_home, force=True)
         self.assertEqual(forced["status"], "installed")
 

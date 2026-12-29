@@ -5,8 +5,7 @@
   "palette": [
     {
       "title": "MAVEN // NEXUS: Toggle workspace panel",
-      "command": "layout.toggle",
-      "args": { "id": "nexus-workspace" },
+      "command": "maven-tabs.toggle-nexus",
       "group": "MAVEN",
       "words": "nexus workspace today inbox calendar tasks"
     },

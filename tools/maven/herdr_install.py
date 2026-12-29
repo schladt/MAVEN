@@ -4,6 +4,7 @@ Manages ONLY MAVEN-owned overlay paths inside a Herdr home directory:
   - layouts/maven-nexus.json
   - themes/maven-nexus.json
   - mods/maven-nexus/**
+  - mods/maven-tabs/** and mods/maven-files/** (derived locally)
   - .maven-overlay/{manifest.json, backups/<backup_id>/}
 
 Never modifies Herdr shipped layouts/mods or user files (settings.json, keys.json,
@@ -37,7 +38,7 @@ MANAGED_SINGLE_FILES = (
     "layouts/maven-nexus.json",
     "themes/maven-nexus.json",
 )
-MANAGED_MOD_DIRS = ("mods/maven-nexus",)
+MANAGED_MOD_DIRS = ("mods/maven-nexus", "mods/maven-tabs", "mods/maven-files")
 OVERLAY_FILES = MANAGED_SINGLE_FILES + tuple(
     f"mods/maven-nexus/{name}" for name in ("mod.json", "main.js", "protocol.js", "views.js", "details.js", "versions.js")
 )
@@ -325,14 +326,117 @@ def _list_backups(herdr_home: Path) -> list[dict[str, Any]]:
     return out
 
 
+# Herdr exposes no extension point for its tab strip or Files rows. Adapt the
+# installed sources in staging only. No shipped mod is distributed or edited.
+_TAB_TOGGLE = """
+function nexusTab() {
+  const selected = spaces().find(s => s.active)?.tabs.find(t => t.active);
+  return selected && panes().some(p => p.tab === selected.id && p.mod === "maven-nexus");
+}
+
+function toggleNexus() {
+  if (nexusTab()) run("maven-nexus.dock");
+  else run("layout.toggle", { id: "nexus-workspace" });
+}
+"""
+
+_TAB_BUTTON = """
+        .child(h_flex().id("panel-nexus").h(28).px(9).flex_none().items_center().rounded(7)
+          .accessibility_label("Nexus").tooltip("Toggle Nexus").text_size(12.5)
+          .when(nexusTab() || !findNode(root, "nexus-workspace")?.hidden, el => el.bg(t.selected))
+          .text_color(t.foreground).hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
+          .on_click(toggleNexus).child(panelLabels ? "Nexus" : "N"))
+"""
+
+_FILE_CLICK = """
+        .on_click((event, cx) => {
+          if (checking() || !this.current(context)) return;
+          context.openError = null;
+          context.opening = null;
+          if (!event.modifiers?.platform || window()?.platform !== "macos")
+            return entry.dir ? this.toggle(path, cx) : this.show(path, cx);
+          cx.stop_propagation();
+          if (context.on || !context.cwd?.startsWith("/")) {
+            context.openError = "Open this path on its own machine.";
+            cx.notify();
+            return;
+          }
+          const target = under(context.cwd, path);
+          const opening = context.opening = { target };
+          cx.notify();
+          cx.spawn(async inner => {
+            if (!this.current(context) || context.opening !== opening) return;
+            const args = entry.dir ? ["-a", "Finder"] : ["-t"];
+            const ok = await exec("/usr/bin/open", [...args, "--", target]).then(r => r.code === 0, () => false);
+            if (!ok && this.current(context) && context.opening === opening) {
+              context.openError = "Could not open this item. Check its location and permissions.";
+              inner.notify();
+            }
+          });
+        })
+"""
+
+
+def _desktop_panels(home: Path, staged: Path) -> None:
+    def source(name):
+        path = _assert_no_symlink_chain(home, "mods/" + name)
+        if not path.is_file():
+            raise ValueError(f"Missing Herdr mod {name}. Open Herdr once to provision its shipped mods, then retry.")
+        return path.read_text(encoding="utf-8")
+
+    def replace(text, anchor, value):
+        if text.count(anchor) != 1:
+            raise ValueError(f"Unsupported Herdr mod near {anchor[:50]!r}. Check Herdr and MAVEN versions; no files replaced.")
+        return text.replace(anchor, value)
+
+    tabs = source("sheet-tabs/main.js")
+    tabs = replace(tabs, 'const panelWidths = ', 'const panelWidths = 64 + ')
+    tabs = replace(tabs, 'const iconWidths = ', 'const iconWidths = 32 + ')
+    tabs = replace(tabs, 'const tabWidth = tabRoom - ', 'const tabWidth = tabRoom - (panelIcons ? 0 : 32) - ')
+    anchor = '.when(panelIcons && enabled.includes("changes"),'
+    tabs = replace(tabs, anchor, _TAB_BUTTON + '        ' + anchor)
+    tabs = replace(tabs, 'this.scroll = ScrollHandle.new();', '''this.scroll = ScrollHandle.new();
+    if (!checking()) cx.spawn(async () => {
+      for (;;) if (await nextCommand() === "toggle-nexus") toggleNexus();
+    });''')
+    tabs = 'import { nextCommand } from "herdr";\n' + tabs + _TAB_TOGGLE
+    sidebar = source("sheet-tabs/sidebar.js")
+    files = 'import { checking } from "herdr";\n' + source("files/main.js")
+    anchor = 'const path = prefix ?'
+    files = replace(files, anchor, 'const context = this.context;\n      ' + anchor)
+    files = replace(files, '.on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))', _FILE_CLICK)
+    anchor = '.when(!this.file, el => el.child(v_flex().id("files-tree")'
+    files = replace(files, anchor, '''.when(Boolean(this.context?.openError), el => el.child(
+        div().px(10).py(4).text_size(12).text_color(t.blocked).child(this.context.openError)))
+      ''' + anchor)
+    for name, script in (("maven-tabs", tabs), ("maven-files", files)):
+        directory = staged / "mods" / name
+        directory.mkdir()
+        (directory / "main.js").write_text(script, encoding="utf-8")
+        _atomic_write_json(directory / "mod.json", {"place": "none"})
+    (staged / "mods/maven-tabs/sidebar.js").write_text(sidebar, encoding="utf-8")
+    layout = staged / "layouts/maven-nexus.json"
+    tree = json.loads(layout.read_bytes())
+
+    def bind(node):
+        if node["id"] in ("tabs", "files"):
+            node["content"]["mod"] = "maven-" + node["id"]
+        for child in node.get("children", ()):
+            bind(child)
+
+    bind(tree)
+    _atomic_write_json(layout, tree)
+
+
 def stage_overlay(
     root: Path | str,
     destination: Path | str,
     helper: Path | str,
     *,
     project: str | None = None,
+    herdr_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Stage a complete reviewable overlay via tools.maven.cli._stage with private permissions."""
+    """Derive desktop controls only for a known target, not a portable wheel stage."""
     from .cli import _stage
 
     root_path = Path(root).expanduser().absolute()
@@ -341,6 +445,8 @@ def stage_overlay(
 
     staged = _stage(root_path, project, dest_path, helper_path)
     herdr_dir = Path(staged["directory"]) / "herdr"
+    if herdr_home is not None:
+        _desktop_panels(herdr_home, herdr_dir)
     _harden_tree_permissions(herdr_dir)
     files = _collect_managed_files(herdr_dir)
     binding = _extract_layout_binding(herdr_dir / "layouts" / "maven-nexus.json")
@@ -416,14 +522,16 @@ def verify_overlay(
         raise ValueError(f"Overlay directory does not exist: {home}")
 
     files = _collect_managed_files(home)
-    missing = sorted(set(OVERLAY_FILES) - files.keys())
+    required = {*OVERLAY_FILES, "mods/maven-tabs/sidebar.js"}
+    required.update(f"{directory}/{name}" for directory in MANAGED_MOD_DIRS for name in ("main.js", "mod.json"))
+    missing = sorted(required - files.keys())
     if missing:
         raise ValueError(f"Overlay missing required files: {', '.join(missing)}")
 
     manifest = _read_manifest(home)
     if manifest and manifest["files"] != files:
         raise ValueError("Installed overlay differs from the Nexus files; inspect `maven herdr status`.")
-    for rel in OVERLAY_FILES:
+    for rel in required:
         if not rel.endswith(".json"):
             continue
         try:
@@ -569,7 +677,7 @@ def _apply_staged_files(staged_herdr: Path, herdr_home: Path, staged_files: dict
             raise
 
 
-def _stage_in_temp(root: Path, helper: Path, project: str | None) -> tuple[Path, dict[str, Any]]:
+def _stage_in_temp(root: Path, helper: Path, project: str | None, home: Path) -> tuple[Path, dict[str, Any]]:
     """Run cli._stage in a private temporary directory guaranteed outside root."""
     root_resolved = root.resolve(strict=True)
     tmp_parent = Path(tempfile.mkdtemp(prefix="maven-herdr-stage-"))
@@ -578,7 +686,7 @@ def _stage_in_temp(root: Path, helper: Path, project: str | None) -> tuple[Path,
         if tmp_parent.resolve().is_relative_to(root_resolved):
             raise ValueError("Temporary staging directory overlaps profile root")
         stage_dest = tmp_parent / "overlay"
-        staged = stage_overlay(root_resolved, stage_dest, helper, project=project)
+        staged = stage_overlay(root_resolved, stage_dest, helper, project=project, herdr_home=home)
         return tmp_parent, staged
     except BaseException:
         shutil.rmtree(tmp_parent, ignore_errors=True)
@@ -630,7 +738,7 @@ def _install_or_upgrade(
         if project is None and cur["installed"]:
             project = cur["binding"]["project_id"]
 
-    tmp_parent, staged = _stage_in_temp(root_path, helper_path, project)
+    tmp_parent, staged = _stage_in_temp(root_path, helper_path, project, home)
     try:
         staged_herdr = Path(staged["herdr_dir"])
         staged_files = staged["files"]

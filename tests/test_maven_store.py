@@ -136,7 +136,9 @@ db.close()
             self.assertEqual(reader.search('second'), [])
             self.assertEqual(self.save('second', 'r2', first['revision']), reader.get('p', 'task', 't'))
             first_page = reader.changes_since(0, limit=1)
-            self.assertEqual(first_page['items'], [{'project_id': 'p', 'kind': 'task', 'id': 't'}])
+            item, = first_page['items']
+            self.assertEqual((item['project_id'], item['kind'], item['id'], item['sequence']), ('p', 'task', 't', 1))
+            self.assertTrue(item['recorded_at'])
             self.assertTrue(first_page['more'])
             self.assertEqual(reader.changes_since(first_page['sequence'])['sequence'], 2)
 
@@ -187,6 +189,24 @@ db.close()
             self.assertEqual(clean.changes_since(0)['items'], [])
             with self.assertRaises(ValueError):
                 clean.put('p', 'task', 't', first['data'], expected=None, request_id='new')
+
+    def test_arrival_is_not_authorship_and_erasure_removes_times(self):
+        from tools.maven import portfolio
+        self.s.put('p', 'task', 't', {'title': 'original', 'state': 'open'}, expected=None, request_id='a')
+        self.s.put('p', 'task', 'import', {'title': 'source', 'state': 'open', 'created_at': '2025-01-01T01:00:00Z'},
+                   expected=None, request_id='b')
+        exported = self.s.export_records()
+        with closing(Store(self.base / 'other')) as other:
+            other.restore_records(exported)
+            self.assertEqual(other.export_records(), exported)
+            rows = {row['id']: row for row in portfolio.task_view(other)}
+            self.assertTrue(rows['t']['recorded_at'])
+            self.assertIsNone(rows['t']['created_at'])
+            self.assertIsNone(rows['t']['updated_at'])
+            self.assertEqual(rows['import']['created_at'], '2025-01-01T01:00:00Z')
+            other.erase('p', 'task', 't')
+            self.assertFalse(other.db.execute('SELECT 1 FROM hm_revision_time WHERE revision=?',
+                                              (rows['t']['revision'],)).fetchone())
 
     def test_mixed_contributors_intersect_destination_and_device_permissions(self):
         self.s.put('p', 'mail', 'm', {'source_id': 'restricted', 'text': 'original'}, expected=None, request_id='p')
