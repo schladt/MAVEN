@@ -52,6 +52,21 @@ class PlacementTests(TestCase):
             raise CoreError('timeout')
         return result
 
+    def test_project_session_gets_one_unfocused_tab_and_reuses_its_pane(self):
+        self.doc['focus'] = 'leader-pane'
+        before = deepcopy(self.doc['spaces'][0]['tabs'][0])
+        layout.place_session(self.rpc, self.cwd, 't5', 'Inbox Reviewer')
+        layout.place_session(self.rpc, self.cwd, 't5', 'Inbox Reviewer')
+        self.assertEqual((self.writes, self.doc['focus']), (1, 'leader-pane'))
+        original, tab = self.doc['spaces'][0]['tabs']
+        self.assertEqual((original, tab['name']), (before, 'Inbox Reviewer'))
+        pane, = tab['root']['children']
+        layout.place_session(self.rpc, self.cwd, 't6', 'Inbox Reviewer', 't5')
+        moved, = self.doc['spaces'][0]['tabs'][1]['root']['children']
+        self.assertEqual((moved['id'], moved['content']), (pane['id'], {'terminal': 't6'}))
+        with self.assertRaises(layout.PlacementError):
+            layout.place_session(self.rpc, '/unopened', 't7', 'Inbox Reviewer')
+
     @patch.object(layout, '_rename_app', return_value=False)
     def test_fleet_four_workers_share_grid_by_seat_across_conflict_and_lost_reply(self, _rename):
         os.environ['HC_TERMINAL_ID'] = 't1'

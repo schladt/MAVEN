@@ -73,6 +73,7 @@ READ_OPS = frozenset({
     "inbox.preview",
     "inbox.reverse_preview",
     "inbox.rule_list",
+    "reviewer.status",
     "planning.today",
     "planning.week",
     "planning.capacity",
@@ -129,6 +130,7 @@ WRITE_OPS = frozenset({
     "knowledge.save",
     "focus.save",
     "inbox.decide",
+    "reviewer.add",
     "collect.configure",
     "collect.sync",
     "ui.state.save",
@@ -515,7 +517,7 @@ def _resolve_row_number(record_id: str, *, fallback_rank: int, saved_rows: dict[
 
 
 def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model: bool = False) -> dict[str, Any]:
-    from .discussion import INBOX_PREFIX, MAX_ITEMS_PER_HANDOFF, _inbox_message, _is_model_permitted
+    from .discussion import MAX_ITEMS_PER_HANDOFF, _is_model_permitted
     view_id = str(args.get("view_id") or "nexus").strip()
     if not view_id:
         raise ValueError("view_id must be non-empty")
@@ -553,13 +555,9 @@ def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model:
 
     if for_model and len(requested_ids) > MAX_ITEMS_PER_HANDOFF:
         raise ValueError(f"Select at most {MAX_ITEMS_PER_HANDOFF} items per discussion")
-    aliases = {rid for rid in requested_ids if rid.startswith(INBOX_PREFIX)}
-    if aliases and for_model and (project_filter is not None or explicit_ids is None):
-        raise ValueError("Select Inbox messages explicitly for the global Nexus leader")
     by_id: dict[str, list[dict[str, Any]]] = {}
     if requested_ids:
-        # Only search the safe kinds, even when a bare task ID is mixed with
-        # Inbox references. Do not materialize Vault bodies to resolve IDs.
+        # Only search the safe kinds. Do not materialize Vault bodies to resolve IDs.
         sql = """SELECT body FROM hm_revisions WHERE visible=1
                  AND kind IN (SELECT value FROM json_each(?))
                  AND id IN (SELECT value FROM json_each(?))"""
@@ -578,22 +576,14 @@ def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model:
     row_numbers: list[int] = []
     for idx, rec_id in enumerate(requested_ids, start=1):
         matches = by_id.get(rec_id)
-        if rec_id in aliases:
-            # The namespace is reserved: a same-named task must never replace
-            # an unavailable message, or vice versa.
-            if matches:
-                ambiguous.append(rec_id)
-                continue
-            rec = _inbox_message(store, rec_id) if for_model else None
-        elif matches and len(matches) > 1:
+        if matches and len(matches) > 1:
             ambiguous.append(rec_id)
             continue
-        else:
-            rec = matches[0] if matches else None
-            if rec and for_model and not _is_model_permitted(
-                store, rec["project_id"], rec["kind"], rec_id, rec["data"]
-            ):
-                rec = None
+        rec = matches[0] if matches else None
+        if rec and for_model and not _is_model_permitted(
+            store, rec["project_id"], rec["kind"], rec_id, rec["data"]
+        ):
+            rec = None
         if not rec:
             missing.append(rec_id)
             continue

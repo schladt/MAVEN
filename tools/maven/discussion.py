@@ -8,7 +8,7 @@ imports, or exposing `ui.discuss.receipt` over the wire:
   project/device/harness session (or explicitly requested global Nexus leader on this device).
 - `discussion.bindings`: inspect local bindings.
 - `discussion.pending` (HOOKS): resolve only the explicitly selected revisions.
-  Inbox references are global Nexus only. Row numbers are display labels, not keys.
+  Row numbers are display labels, not keys. Inbox selections go to the Inbox Reviewer.
 - `discussion.received` (HOOKS): recheck the native session, policy and each exact
   pin before recording a receipt. Neither operation persists message content.
 """
@@ -28,8 +28,8 @@ SUPPORTED_HARNESSES = frozenset({'omp', 'agy'})
 SUPPORTED_TARGET_KINDS = frozenset({'project', 'nexus'})
 
 # Explicit allowlists of safe, read-only discussable content kinds.
-# Untrusted authority, secret, grant, approval, effect, job, rule, peer, and recovery
-# kinds are strictly denied. Inbox messages use a separate, revision-scoped lookup.
+# Untrusted authority, secret, grant, approval, effect, job, rule, peer, recovery
+# and communication kinds are strictly denied.
 ALLOWED_PROJECT_DISCUSS_KINDS = frozenset({
     'project',
     'container',
@@ -45,9 +45,6 @@ ALLOWED_PROJECT_DISCUSS_KINDS = frozenset({
     'turn',
     'memory_item',
 })
-INBOX_PREFIX = 'inbox:'
-
-DEFAULT_VAULT_PROJECT = 'nexus:vault'
 
 INVALID_CONFIRMATION_SOURCES = frozenset({
     '',
@@ -67,7 +64,6 @@ INVALID_CONFIRMATION_SOURCES = frozenset({
 MAX_HANDOFFS_PER_PULL = 5
 MAX_ITEMS_PER_HANDOFF = 50
 MAX_ITEM_CHARS = 1500
-MAX_VAULT_MSG_CHARS = 500
 MAX_NOTE_CHARS = 1000
 MAX_RENDERED_BYTES = 32 * 1024
 
@@ -349,68 +345,10 @@ def _parse_structured_selection(row: Any) -> tuple[list[dict[str, Any]] | None, 
     return parsed, None
 
 
-def _inbox_message(store: Any, alias: str) -> dict[str, Any] | None:
-    """Resolve one current Inbox revision, never an arbitrary Vault ID or a conversation."""
-    revision = alias.removeprefix(INBOX_PREFIX)
-    if revision == alias or not re.fullmatch('[0-9a-f]{64}', revision):
-        return None
-    row = store.db.execute(
-        """SELECT id FROM hm_revisions WHERE revision=? AND visible=1
-           AND project_id=? AND kind='vault_message'""",
-        (revision, DEFAULT_VAULT_PROJECT),
-    ).fetchone()
-    if row is None:
-        return None
-    # Store.get requires a single visible head, even when the selected revision
-    # is itself one of several conflicting heads.
-    message = store.get(DEFAULT_VAULT_PROJECT, 'vault_message', row[0])
-    if not message or message['revision'] != revision:
-        return None
-    data = message['data']
-    source, separator, mid = message['id'].partition('|')
-    provider, colon, account = source.partition(':')
-    version = data.get('version')
-    if (not separator or not mid or not provider or not colon or not account or provider == 'whatsapp'
-            or data.get('id') != mid or data.get('source') != source or data.get('source_id') != source
-            or data.get('provider', provider) != provider or type(version) is not int or version < 1
-            or any(data.get(k) for k in ('erased', 'credential_withheld', 'deleted', 'unavailable', 'historical'))):
-        return None
-    bucket = (data.get('location') or {}).get('bucket')
-    if bucket == 'filed' or (provider in ('gmail', 'outlook') and bucket != 'inbox'):
-        return None
-    registration = store.get(DEFAULT_VAULT_PROJECT, 'vault_source', source)
-    if not registration:
-        return None
-    config = registration['data']
-    if (config.get('source') != source or config.get('source_id') != source
-            or config.get('provider', provider) != provider or config.get('removed') or config.get('archived_only')
-            or not _is_model_permitted(store, DEFAULT_VAULT_PROJECT, 'vault_source', source, config)
-            or not _is_model_permitted(store, DEFAULT_VAULT_PROJECT, 'vault_message', message['id'], data)):
-        return None
-    return message
-
-
-def _message_summary(data: dict[str, Any]) -> str:
-    # Keep raw metadata, attachments and original objects out of model context.
-    fields = [('source', 'source', 320), ('from', 'sender', 120), ('at', 'received_at', 40),
-              ('subject', 'subject', 160), ('excerpt', 'body', MAX_VAULT_MSG_CHARS)]
-    return ' | '.join(f'{label}={_sanitize_text(data[key], limit)}'
-                      for label, key, limit in fields if isinstance(data.get(key), str) and data[key])
-
-
 def _resolve_pin(store: Any, entry: dict[str, Any], target_kind: str, project_id: str | None):
     """Apply the same selection and disclosure rules to preparation and confirmation."""
     pid, kind, rid = entry['project_id'], entry['kind'], entry['id']
-    if kind == 'vault_message':
-        if target_kind != 'nexus' or project_id is not None or pid != DEFAULT_VAULT_PROJECT:
-            return None, 'inbox_requires_global_nexus'
-        if rid != INBOX_PREFIX + entry['revision']:
-            return None, 'invalid_inbox_reference'
-        message = _inbox_message(store, rid)
-        if not message or ('version' in entry and entry['version'] != message['data']['version']):
-            return None, 'inbox_message_changed_or_withheld'
-        return message, None
-    if kind not in ALLOWED_PROJECT_DISCUSS_KINDS or rid.startswith(INBOX_PREFIX):
+    if kind not in ALLOWED_PROJECT_DISCUSS_KINDS:
         return None, 'untrusted_authority_or_disallowed_kind'
     if target_kind == 'project' and pid != project_id:
         return None, 'cross_project_record_in_project_handoff'
@@ -725,12 +663,7 @@ def _op_pending(store: Any, args: dict[str, Any]) -> dict[str, Any]:
             rec, reject_reason = _resolve_pin(store, entry, target_kind, project_id)
             if reject_reason:
                 break
-            if entry['kind'] == 'vault_message':
-                entry['version'] = rec['data']['version']
-                summary_text = _message_summary(rec['data'])
-            else:
-                summary_text = _sanitize_record_summary(rec)
-            loaded_items.append({**entry, 'pin_verified': True, 'summary': summary_text})
+            loaded_items.append({**entry, 'pin_verified': True, 'summary': _sanitize_record_summary(rec)})
             loaded_ids.append(entry['id'])
             row_numbers.append(entry['row'])
 

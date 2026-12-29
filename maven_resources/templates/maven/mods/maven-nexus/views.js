@@ -509,7 +509,7 @@ function inboxHeader(ctx, t, m) {
       .child(pillButton(t, "source-choose", box.choosing ? "Close sources" : "Change source", (_e, cx) => {
         box.choosing = !box.choosing;
         if (box.choosing) ctx.sourceScroll.scroll_to_item(0);
-        ctx.clearDiscuss(cx);
+        cx.notify();
       }, { disabled: offline || !box.sources.length || Boolean(box.settings) }))
       .when(Boolean(s), row => row
         .when(Boolean(s.can_connect), r => r.child(pillButton(t, "source-connect", "Connect with 1Password",
@@ -619,10 +619,12 @@ function inboxActions(ctx, t, m, rows, detail = null) {
     .child(div().text_size(textSize(11.5)).font_medium().text_color(t.accent)
       .child(detail ? "This conversation only" : `${rows.length} checked on this page`))
     .child(h_flex().gap(6).flex_wrap()
-      .child(pillButton(t, "mail-discuss", "Discuss in Nexus", (_e, cx) => ctx.discussInbox(cx, detail),
-        { disabled: disabled || rows.some(row => !row.discussion_ids?.length) }))
+      .when(hasCapability(ctx.snapshot, "reviewer"), el => el.child(pillButton(t, detail ? "reviewer-add-one" : "reviewer-add",
+        detail ? "Add to Inbox Reviewer" : `Add to Inbox Reviewer (${rows.length})`, (_e, cx) => ctx.addToReviewer(cx, detail), {
+          primary: true, disabled: disabled || rows.length > 100 || ctx.client.scope !== "ui.read_write",
+          hint: rows.length > 100 ? "Add up to 100 conversations at once." : "Queue exactly these conversations for the local Inbox Reviewer." })))
       .when(projectRows(ctx, ctx.snapshot?.projects).length > 0, el => el.child(inboxAssociation(ctx, t, disabled, detail))))
-    .child(div().text_size(textSize(11)).text_color(t.muted).child("Project links take effect locally now. Discussion is read-only."));
+    .child(div().text_size(textSize(11)).text_color(t.muted).child("Project links take effect locally now. Adding to the reviewer changes nothing."));
   if (detail && (detail.notice || box.error)) panel.child(div().text_size(textSize(m.text)).text_color(t.blocked).child(detail.notice || box.error));
   if (!mailbox) return panel;
   const input = detail ? ctx.detailFolderInput : ctx.inboxFolderInput;
@@ -660,6 +662,17 @@ function inboxActions(ctx, t, m, rows, detail = null) {
     })));
 }
 
+function reviewerStatus(ctx, t) {
+  const r = ctx.reviewer;
+  const counts = [r.waiting && `${r.waiting} waiting${r.partial ? `, ${r.partial} partly read` : ""}`, `${r.read} read`,
+    r.changed && `${r.changed} changed, add again`, r.restricted && `${r.restricted} restricted`].filter(Boolean);
+  return h_flex().gap(6).items_center().flex_wrap()
+    .child(pillButton(t, "reviewer-open", `Inbox Reviewer · ${counts.join(" · ")}`, (_e, cx) => ctx.openReviewer(cx),
+      { disabled: !r.terminal, hint: "Go to the reviewer" }))
+    .when(Boolean(r.detail), el => el.child(div().text_size(textSize(11.5)).text_color(
+      ["starting", "busy", "notified"].includes(r.status) ? t.muted : t.blocked).child(r.detail)));
+}
+
 export function renderInboxView(ctx, t, m) {
   const box = ctx.inbox;
   const panel = v_flex().w_full().gap(m.gap);
@@ -667,6 +680,7 @@ export function renderInboxView(ctx, t, m) {
     return panel.child(capabilityBanner(t, m, "Inbox unavailable", "Open the global Nexus view with Inbox and collection enabled."));
   }
   panel.child(inboxHeader(ctx, t, m));
+  if (ctx.reviewer && ctx.reviewer.status !== "none") panel.child(reviewerStatus(ctx, t));
   if (!box.meta || box.choosing || box.settings) return panel;
   const disabled = !ctx.client.isConnected() || box.busy || box.loading;
   const selected = box.rows.filter(r => box.checked.get(r.key) === r.row_revision);
@@ -693,7 +707,7 @@ export function renderInboxView(ctx, t, m) {
         (_e, cx) => ctx.toggleInboxRow(null, cx), disabled || box.error))
       .child(div().text_size(textSize(11.5)).text_color(t.muted).child("Select page"))
       .when(selected.length > 0, row => row.child(pillButton(t, "inbox-clear", "Clear selection",
-        (_e, cx) => { box.checked.clear(); box.preview = null; ctx.clearDiscuss(cx); }, { disabled })))))
+        (_e, cx) => { box.checked.clear(); box.preview = null; cx.notify(); }, { disabled })))))
     .when(selected.length > 0, el => el.child(inboxActions(ctx, t, m, selected)))
     .when(box.loading, el => el.child(div().text_size(textSize(11.5)).text_color(t.muted).child("Reading Vault…")))
     .when(!box.loading && !box.error && !box.rows.length, el => el.child(div().text_size(textSize(m.text)).text_color(t.muted)
@@ -2263,8 +2277,7 @@ export function renderDiscussBanner(ctx, t, m) {
       preview.loaded_count === 0
     )
   );
-  const rowsText = preview?.inboxSource ? `${preview.inboxSource} · ${preview.selection_ids.length} message(s)` :
-    Array.isArray(preview?.row_numbers) && preview.row_numbers.length
+  const rowsText = Array.isArray(preview?.row_numbers) && preview.row_numbers.length
     ? `rows [${preview.row_numbers.map(n => `#${n}`).join(", ")}]`
     : "no resolved rows";
   return v_flex().p(m.pad).gap(6).rounded(8).bg(t.surface).border_1().border_color(hasPartial ? t.blocked : t.accent)

@@ -60,6 +60,8 @@ function visibleForActivity(activity) {
   return [];
 }
 
+const REVIEWER_MAX = 100;
+
 function newInbox(sources = [], meta = null) {
   return { sources, meta, source: meta?.source, coverageOpen: false, page: 1, query: "", filter: "all",
     rows: [], checked: new Map(), loading: false, busy: false };
@@ -289,6 +291,8 @@ export default class MavenNexus extends View {
     this.statusNotice = null;
     this.discussPreview = null;
     this.discussHandoff = null;
+    this.reviewer = null;
+    this.reviewerPollAt = 0;
     this.pausedForHidden = false;
     this._fresh = false;
     this.reconnectDelayMs = 1500;
@@ -559,7 +563,6 @@ export default class MavenNexus extends View {
     if (nested) this.remember();
     else if (this.backStack.length) this.clearNavigation();
     if (this.detail) this.closeDetail(cx, nested);
-    if (activityId !== "inbox" && this.discussPreview?.inboxSource) this.clearDiscuss(cx);
     setShared("maven.nexus.activity", activityId);
     if (canShowWorkspace()) run("layout.show", { id: "nexus-workspace" });
     if (this.part === "workspace" && !this.fixedProject && this.client.isConnected()) {
@@ -773,7 +776,6 @@ export default class MavenNexus extends View {
     if (this._subscribed !== activity) {
       if (this.detail && this.detail.activity !== activity) this.closeDetail(cx);
       if (activity !== "inbox" && this.picker === "inbox") this.picker = null;
-      if (activity !== "inbox" && this.discussPreview?.inboxSource) this.clearDiscuss(cx);
       this._subscribed = activity;
       this._needsLightReload = false;
       const neededVisible = visibleForActivity(activity);
@@ -797,6 +799,7 @@ export default class MavenNexus extends View {
     }
 
     const now = Date.now();
+    if (activity === "inbox" && !this.fixedProject && this.reviewerPollAt <= now) this.pollReviewer(cx);
     if (activity === "inbox" && this.inbox.pollAt && this.inbox.pollAt <= now &&
         !this.inbox.polling && !this.inbox.busy && !this.inbox.loading) {
       this.syncSource(cx, true);
@@ -1153,9 +1156,7 @@ export default class MavenNexus extends View {
 
   discussItem(detail, cx, target = "nexus") {
     if (!isCurrent(this, detail) || detail.pending || detail.error) return;
-    if (detail.kind === "inbox") {
-      this.discussInbox(cx, detail);
-    } else if (detail.kind === "asset") {
+    if (detail.kind === "asset") {
       const asset = detail.record;
       if (!asset.revision || (this.fixedProject && target !== "project")) return;
       this._preview({ target_kind: target, project_id: target === "project" ? asset.project_id : null,
@@ -1385,8 +1386,6 @@ export default class MavenNexus extends View {
       if (!box.source) box.source = (sources.find(s => s.enabled) || sources[0])?.source;
       const meta = box.meta = sources.find(s => s.source === box.source);
       if (!meta) {
-        this.discussEpoch++;
-        this.discussPreview = this.discussHandoff = null;
         box.settings = box.pollAt = null;
         box.rows = [];
         box.checked.clear();
@@ -1423,11 +1422,7 @@ export default class MavenNexus extends View {
         if (changed) detail.error = "Conversation changed. Go back and open it again.";
         const count = box.checked.size;
         for (const [key, revision] of box.checked) if (revisions.get(key) !== revision) box.checked.delete(key);
-        if (changed || count !== box.checked.size) {
-          box.preview = null;
-          this.discussEpoch++;
-          this.discussPreview = this.discussHandoff = null;
-        }
+        if (changed || count !== box.checked.size) box.preview = null;
       }
       box.queuedCount = result.queued_count;
       box.folders = result.folders || [];
@@ -1470,7 +1465,6 @@ export default class MavenNexus extends View {
     if (box.busy || !box.meta) return;
     box.checked.clear();
     box.preview = box.notice = null;
-    this.clearDiscuss(cx);
     this.wsScrolls.inbox.scroll_to_item(0);
     cx.spawn(async inner => {
       if (box !== this.inbox) return;
@@ -1488,7 +1482,6 @@ export default class MavenNexus extends View {
       this.sourceLabelInput?.release();
       this.sourceLabelInput = InputState.new({ value: box.meta.label || "", placeholder: "Source label" });
       box.settings = { enabled: box.meta.enabled, original: box.meta };
-      this.clearDiscuss(cx);
       box.choosing = false;
     }
     cx.notify();
@@ -1647,20 +1640,60 @@ export default class MavenNexus extends View {
     } else if (box.checked.size === box.rows.length) box.checked.clear();
     else for (const item of box.rows) box.checked.set(item.key, item.row_revision);
     box.preview = null;
-    this.clearDiscuss(cx);
+    cx.notify();
   }
 
-  discussInbox(cx, detail = null) {
-    const rows = inboxTargets(this, detail);
-    if (!rows.length || rows.some(row => !row.discussion_ids?.length)) return;
-    const ids = [...new Set(rows.flatMap(row => row.discussion_ids))];
-    if (ids.length > 50) {
-      (detail || this.inbox).notice = `${ids.length} messages selected. Discuss up to 50 at once.`;
-      cx.notify();
-      return;
-    }
-    const messages = ids.map(id => ({ id, kind: "vault_message", project_id: "nexus:vault", revision: id.slice(6) }));
-    this._preview({ target_kind: "nexus", selection_ids: ids }, cx, messages, this.inbox);
+  // The service starts, resumes and notifies the reviewer. Adding never moves focus.
+  addToReviewer(cx, detail = null) {
+    const box = this.inbox;
+    const targets = inboxTargets(this, detail).map(({ key, row_revision }) => ({ key, row_revision }));
+    if (!targets.length || targets.length > REVIEWER_MAX) return;
+    const display = detail || box;
+    display.notice = box.notice = null;
+    box.busy = true;
+    cx.notify();
+    cx.spawn(async inner => {
+      try {
+        const { result, ...status } = await this.client.request("reviewer.add", { source: box.source, targets });
+        this.reviewer = status;
+        this.reviewerPollAt = Date.now() + 1500;
+        display.notice = [
+          result.added && `${result.added} added to Inbox Reviewer.`,
+          result.updated && `${result.updated} updated in Inbox Reviewer.`,
+          result.already && `${result.already} already there.`,
+          result.changed && `${result.changed} changed and not added. Refresh, then add again.`,
+          result.restricted && `${result.restricted} not added: restricted from AI use.`,
+        ].filter(Boolean).join(" ");
+      } catch (error) {
+        display.notice = `Not confirmed. ${String(error?.message ?? error)}`;
+      } finally {
+        box.busy = false;
+        inner.notify();
+      }
+    });
+  }
+
+  pollReviewer(cx) {
+    this.reviewerPollAt = Infinity;
+    cx.spawn(async inner => {
+      try {
+        const status = await this.client.request("reviewer.status", {});
+        const changed = JSON.stringify(status) !== JSON.stringify(this.reviewer);
+        this.reviewer = status;
+        if (changed) this.notifyViewport(inner);
+      } catch {
+        this.reviewer = null;
+      } finally {
+        this.reviewerPollAt = Date.now() + 3000;
+      }
+    });
+  }
+
+  openReviewer(cx) {
+    const terminal = this.reviewer?.terminal;
+    if (agents().some(a => a.address === terminal)) run("agent.focus", { terminal });
+    else this.inbox.notice = "The Inbox Reviewer is closed. Add a conversation to reopen it.";
+    cx.notify();
   }
 
   inboxAction(patch, cx, detail = null) {
@@ -1671,7 +1704,7 @@ export default class MavenNexus extends View {
     const display = detail || box;
     display.preview = display.notice = box.notice = null;
     box.busy = true;
-    this.clearDiscuss(cx);
+    cx.notify();
     cx.spawn(async inner => {
       let saved = false;
       try {
@@ -2307,7 +2340,7 @@ export default class MavenNexus extends View {
       row_numbers: Object.fromEntries(tasks.map(t => [t.id, t.row])) }, cx, tasks);
   }
 
-  _preview(args, cx, tasks = null, inbox = null) {
+  _preview(args, cx, tasks = null) {
     this.clearDiscuss(cx);
     const epoch = this.discussEpoch;
     const session = this.client.sessionId;
@@ -2319,10 +2352,6 @@ export default class MavenNexus extends View {
           const item = preview.selection[i];
           return item.kind !== (task.kind || "task") || item.project_id !== task.project_id || item.id !== task.id || item.revision !== task.revision;
         }))) throw new Error("Selection changed or is ambiguous. Refresh and reselect.");
-        if (inbox) {
-          if (inbox !== this.inbox || this.currentActivity() !== "inbox") return;
-          preview.inboxSource = inbox.source;
-        }
         this.discussPreview = preview;
       } catch (err) {
         if (epoch === this.discussEpoch) this.statusNotice = `Discuss preview failed: ${String(err?.message ?? err)}`;
@@ -2334,16 +2363,6 @@ export default class MavenNexus extends View {
   confirmDiscuss(cx) {
     if (!this.client.isConnected() || !this.discussPreview) return;
     const p = this.discussPreview;
-    if (p.inboxSource) {
-      const rows = inboxTargets(this, this.detail);
-      const ids = [...new Set(rows.flatMap(row => row.discussion_ids))];
-      if (p.inboxSource !== this.inbox.source || ids.length !== p.selection_ids.length ||
-          ids.some((id, i) => id !== p.selection_ids[i])) {
-        this.clearDiscuss(cx);
-        this.statusNotice = "Selection changed. Check the conversations and discuss again.";
-        return;
-      }
-    }
     const rowMap = {};
     for (const item of p.selection || []) {
       if (item && typeof item.id === "string" && Number.isInteger(item.row)) rowMap[item.id] = item.row;
@@ -2355,7 +2374,7 @@ export default class MavenNexus extends View {
           target_kind: p.target_kind,
           project_id: p.project_id,
           selection_ids: p.selection_ids,
-          ...(!p.inboxSource && { row_numbers: rowMap }),
+          row_numbers: rowMap,
           note: p.note || "",
           expected_preview_digest: p.preview_digest,
         });

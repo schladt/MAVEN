@@ -41,7 +41,7 @@ def _frame(call, original, *, empty=False):
     if app == 'omp':
         proof = fleet_identity.observe(pid)
         if proof:
-            _need(proof['role'] == 'leader' and proof['terminal'] == terminal and proof.get('can_exit') is True,
+            _need(proof['terminal'] == terminal and proof.get('can_exit') is True,
                   'Worker, queued input, pending dialog or busy OMP session.')
             ready = proof.get('can_receive') is True
             _need(not empty or ready, 'OMP has pending input, a draft or a dialog.')

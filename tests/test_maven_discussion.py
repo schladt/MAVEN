@@ -34,32 +34,6 @@ def _seed_project(store: Store, title: str = 'Synthetic P4a Project') -> str:
     return pid
 
 
-def _seed_inbox_pair(store: Store) -> tuple[dict, dict]:
-    source = 'gmail:work@example.invalid'
-    store.put('nexus:vault', 'vault_source', source, {
-        'source': source, 'source_id': source, 'provider': 'gmail', 'enabled': True,
-    }, expected=None, request_id='register')
-    common = {
-        'source': source, 'source_id': source, 'provider': 'gmail', 'version': 1,
-        'thread_id': 'same-thread', 'location': {'bucket': 'inbox'},
-        'sender': 'alice@example.invalid', 'received_at': '2026-12-22T01:00:00Z',
-    }
-    first = store.put('nexus:vault', 'vault_message', f'{source}|msg-a', {
-        **common, 'id': 'msg-a', 'subject': 'Quarterly review action items',
-        'body': 'Please confirm budget line items before Friday. Token sk-proj-AbCdEf1234567890XyZ987654.',
-        'provider_extra': {'header': 'never send raw metadata'},
-    }, expected=None, request_id='vm-a')
-    second = store.put('nexus:vault', 'vault_message', f'{source}|msg-b', {
-        **common, 'id': 'msg-b', 'subject': 'Vendor contract renewal',
-        'body': 'Contract addendum attached for review.',
-    }, expected=None, request_id='vm-b')
-    return first, second
-
-
-def _alias(message: dict) -> str:
-    return 'inbox:' + message['revision']
-
-
 def _create_ui_handoff(
     store: Store,
     *,
@@ -90,7 +64,7 @@ def _create_ui_handoff(
     })
 
 
-class TestDiscussionStructuredPinsAndInbox(unittest.TestCase):
+class TestDiscussionStructuredPins(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
@@ -223,154 +197,32 @@ class TestDiscussionStructuredPinsAndInbox(unittest.TestCase):
         self.assertEqual(reasons['hdl-bare'], 'unpinned_bare_selection_rejected')
         self.assertEqual(reasons['hdl-grant'], 'untrusted_authority_or_disallowed_kind')
 
-    def _stage_messages(self, *messages):
-        target = dict(target_kind='nexus', harness='agy', harness_session_id='agy-nx')
-        discussion.handle(self.store, 'discussion.bind', dict(target, explicit_global_nexus=True))
-        handoff = _create_ui_handoff(
-            self.store, target_kind='nexus', target_session_id='agy-nx',
-            selection_ids=[_alias(message) for message in messages],
-        )
-        return target, handoff
-
-    def _confirm(self, prepared):
-        return discussion.handle(self.store, 'discussion.received', {
-            'delivery_id': prepared['delivery_id'], 'handoff_id': prepared['handoff_id'],
-            'harness': 'agy', 'harness_session_id': 'agy-nx',
-            'confirmed': True, 'confirmation_source': 'agy_transcript_verified',
-        })
-
-    def test_only_explicit_revisions_and_no_conversation_expansion(self):
-        first, second = _seed_inbox_pair(self.store)
-        target, handoff = self._stage_messages(second, first)
-        self.store.put('nexus:vault', 'vault_message', first['data']['source'] + '|new',
-                       dict(first['data'], id='new', body='New arrival not selected'),
-                       expected=None, request_id='vm-later')
-        self.assertFalse(discussion.handle(self.store, 'discussion.pending',
-                                          dict(target, harness_session_id='other'))['handoffs'])
-        prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
-        expected = [_alias(second), _alias(first)]
-        self.assertEqual(prepared['loaded_ids'], expected)
-        self.assertEqual(prepared['row_numbers'], [1, 2])
-        self.assertEqual(handoff['selection'][0], dict(id=expected[0], kind='vault_message',
-                                                      project_id='nexus:vault', revision=second['revision'], row=1))
-        self.assertNotIn(first['id'], json.dumps(handoff))
-        self.assertIn('Contract addendum attached', prepared['rendered_context'])
-        self.assertIn('Quarterly review action items', prepared['rendered_context'])
-        for text in ('New arrival not selected', 'never send raw metadata', 'sk-proj-AbCdEf1234567890XyZ987654'):
-            self.assertNotIn(text, prepared['rendered_context'])
-        self.assertEqual(self._confirm(prepared)['receipt']['loaded_ids'], expected)
-
-    def test_message_alias_cannot_be_redirected_to_project_or_unscoped_record(self):
-        first, second = _seed_inbox_pair(self.store)
-        alias = _alias(first)
-        for args in (dict(target_kind='project', project_id=self.pid),
-                     dict(target_kind='nexus', project_id=self.pid),
-                     dict(target_kind='nexus', target_device_id='remote')):
-            with self.assertRaises(ValueError):
-                ui.handle(self.store, 'ui.discuss.preview', dict(args, selection_ids=[alias]))
-        other = self.store.put(self.pid, 'vault_message', first['id'], first['data'],
-                               expected=None, request_id='other-project')
-        unsafe = [first['id'], first['revision'], 'inbox:1', _alias(other)]
-        preview = ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': unsafe})
-        self.assertEqual(preview['missing_ids'], unsafe)
-        self.assertFalse(ui.handle(self.store, 'ui.context.resolve', {'selection_ids': [alias]})['loaded'])
-        target, handoff = self._stage_messages(first)
-        pin, = handoff['selection']
-        for change in (dict(id=first['id']), dict(project_id=self.pid), dict(revision=second['revision'])):
-            self.store.db.execute('UPDATE ui_discuss_handoffs SET selection_json=? WHERE handoff_id=?',
-                                  (json.dumps([{**pin, **change}]), handoff['handoff_id']))
-            self.assertFalse(discussion.handle(self.store, 'discussion.pending', target)['handoffs'])
-        # A forged project handoff cannot be pulled through the regular project binding.
-        project = dict(target_kind='project', project_id=self.pid, harness='omp', harness_session_id='other')
-        discussion.handle(self.store, 'discussion.bind', project)
-        self.store.db.execute("""UPDATE ui_discuss_handoffs SET target_kind='project', project_id=?,
-                              target_session_id='other', selection_json=? WHERE handoff_id=?""",
-                              (self.pid, json.dumps([pin]), handoff['handoff_id']))
-        self.assertFalse(discussion.handle(self.store, 'discussion.pending', project)['handoffs'])
-        self.store.put(self.pid, 'task', alias, {'title': 'Alias collision'}, expected=None, request_id='collision')
-        collision = ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [alias]})
-        self.assertEqual(collision['ambiguous_ids'], [alias])
-        self.assertFalse(collision['selection'])
-
-    def test_changed_message_rejects_entire_handoff_even_at_same_version(self):
-        first, second = _seed_inbox_pair(self.store)
-        target, handoff = self._stage_messages(first, second)
-        prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
-        replacement = self.store.put('nexus:vault', 'vault_message', second['id'],
-                                     dict(second['data'], body='Different message content'),
-                                     expected=second['revision'], request_id='changed')
-        with self.assertRaises(ValueError):
-            self._confirm(prepared)
-        row = self.store.db.execute('SELECT status, receipt_json FROM ui_discuss_handoffs WHERE handoff_id=?',
-                                    (handoff['handoff_id'],)).fetchone()
-        self.assertEqual(tuple(row), ('requested', None))
-        pending = discussion.handle(self.store, 'discussion.pending', target)
-        self.assertFalse(pending['handoffs'])
-        self.assertFalse(pending['rendered_context'])
-        args = dict(selection_ids=[_alias(first), _alias(second)])
-        preview = ui.handle(self.store, 'ui.discuss.preview', args)
-        self.assertEqual(preview['missing_ids'], [_alias(second)])
-        with self.assertRaises(ValueError):
-            ui.handle(self.store, 'ui.discuss.request', dict(args, request_id='stale',
-                                                            expected_preview_digest=handoff['preview_digest']))
-        args['selection_ids'][1] = _alias(replacement)
-        self.assertEqual(ui.handle(self.store, 'ui.discuss.preview', args)['loaded_count'], 2)
-
-    def test_ineligible_messages_and_model_restrictions_do_not_resolve(self):
-        first, second = _seed_inbox_pair(self.store)
-        aliases = []
-        for index, changes in enumerate((
-            dict(credential_withheld=True), dict(erased=True), dict(unavailable=True), dict(deleted=True),
-            dict(historical=True), dict(location={'bucket': 'filed'}), dict(source_id='gmail:other@example.invalid'),
-            dict(source='gmail:other@example.invalid'), dict(version=True), dict(version=0),
-            dict(_scope={'projects': [self.pid]}),
-        )):
-            mid = f'msg-{index}'
-            msg = self.store.put('nexus:vault', 'vault_message', first['data']['source'] + '|' + mid,
-                                 dict(first['data'], id=mid, **changes), expected=None, request_id=mid)
-            aliases.append(_alias(msg))
-        self.store.restrict('project', self.pid, destinations=['model'])
-        self.store.restrict('record', dict(project_id='nexus:vault', kind='vault_message', id=second['id']),
-                            destinations=['model'])
-        aliases.append(_alias(second))
-        preview = ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [*aliases, _alias(first)]})
-        self.assertEqual(preview['missing_ids'], aliases)
-        self.assertEqual([pin['id'] for pin in preview['selection']], [_alias(first)])
-        self.store.restrict('source', first['data']['source'], destinations=['model'])
-        self.assertFalse(ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [_alias(first)]})['selection'])
-
-    def test_source_removed_or_model_withdrawn_before_confirmation(self):
-        first, second = _seed_inbox_pair(self.store)
-        target, _ = self._stage_messages(first, second)
-        prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
-        source = first['data']['source']
-        config = self.store.get('nexus:vault', 'vault_source', source)
-        removed = self.store.put('nexus:vault', 'vault_source', source, dict(config['data'], removed=True),
-                                 expected=config['revision'], request_id='removed')
-        with self.assertRaises(ValueError):
-            self._confirm(prepared)
-        self.assertFalse(discussion.handle(self.store, 'discussion.pending', target)['handoffs'])
-        self.store.put('nexus:vault', 'vault_source', source, dict(config['data'], enabled=False),
-                       expected=removed['revision'], request_id='disabled')
-        prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
-        self.store.restrict('record', dict(project_id='nexus:vault', kind='vault_source', id=source),
-                            destinations=['model'])
-        with self.assertRaises(ValueError):
-            self._confirm(prepared)
-        self.assertFalse(ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [_alias(first)]})['selection'])
+    def test_messages_are_not_discussable(self):
+        source = 'gmail:work@example.invalid'
+        message = self.store.put('nexus:vault', 'vault_message', source + '|msg-a', {'source': source, 'body': 'Private'},
+                                 expected=None, request_id='vm-a')
+        ids = [message['id'], 'inbox:' + message['revision']]
+        preview = ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': ids})
+        self.assertEqual((preview['selection'], preview['missing_ids']), ([], ids))
 
     def test_device_revocation_refuses_preview_preparation_and_confirmation(self):
-        first, _ = _seed_inbox_pair(self.store)
-        target, _ = self._stage_messages(first)
+        self.store.put(self.pid, 'task', 'task-1', {'title': 'Audit'}, expected=None, request_id='t1')
+        target = dict(target_kind='nexus', harness='agy', harness_session_id='agy-nx')
+        discussion.handle(self.store, 'discussion.bind', dict(target, explicit_global_nexus=True))
+        _create_ui_handoff(self.store, target_kind='nexus', target_session_id='agy-nx', selection_ids=['task-1'])
         prepared, = discussion.handle(self.store, 'discussion.pending', target)['handoffs']
         self.store.apply_controls([dict(origin='test', tag=digest(['device', self.store.device_id]),
                                         deny=['*'], revocation=True)])
         with self.assertRaises(ValueError):
-            ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': [_alias(first)]})
+            ui.handle(self.store, 'ui.discuss.preview', {'selection_ids': ['task-1']})
         with self.assertRaises(ValueError):
             discussion.handle(self.store, 'discussion.pending', target)
         with self.assertRaises(ValueError):
-            self._confirm(prepared)
+            discussion.handle(self.store, 'discussion.received', {
+                'delivery_id': prepared['delivery_id'], 'handoff_id': prepared['handoff_id'],
+                'harness': 'agy', 'harness_session_id': 'agy-nx',
+                'confirmed': True, 'confirmation_source': 'agy_transcript_verified',
+            })
 
 
 class TestIntegratedRuntimeDiscussionP4a(unittest.TestCase):
@@ -398,7 +250,7 @@ class TestIntegratedRuntimeDiscussionP4a(unittest.TestCase):
         shutil.rmtree(self.svc_dir, ignore_errors=True)
         shutil.rmtree(self.profile, ignore_errors=True)
 
-    def test_integrated_runtime_project_asset_and_global_nexus_inbox_omp_and_agy(self) -> None:
+    def test_integrated_runtime_project_asset_and_global_nexus_omp_and_agy(self) -> None:
         pid = str(uuid4())
         service.request(self.svc_dir, 'project.save', {
             'project_id': pid,
@@ -412,14 +264,14 @@ class TestIntegratedRuntimeDiscussionP4a(unittest.TestCase):
             'data': {'title': 'Verify P4a project discussion'},
             'request_id': 't-101',
         })
-        # Seed an inventory.asset and two current Inbox messages in the service's store.
+        # Seed an inventory.asset in the service's store.
         with closing(Store(self.svc_dir)) as s:
             s.put(
                 pid, 'inventory.asset', 'asset-202',
                 {'title': 'Release Checklist Asset', 'asset_type': 'checklist', 'sensitivity': 'internal'},
                 expected=None, request_id='a-202',
             )
-            message_ids = [_alias(message) for message in _seed_inbox_pair(s)]
+        record_ids = ['task-101', 'asset-202']
 
         with self.assertRaises(ValueError):
             self.rt.ui_call('discussion.bind', {'target_kind': 'project', 'project_id': pid,
@@ -507,11 +359,11 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
             self.assertEqual(rcpt_p['row_numbers'], [11, 25])
             self.assertEqual(rcpt_p['loaded_ids'], ['task-101', 'asset-202'])
 
-        # 2. Global Nexus discussion of both displayed messages via the AGY runner.
+        # 2. Global Nexus discussion of both displayed records via the AGY runner.
         prev_nx = self.rt.ui_call('ui.discuss.preview', {
             'target_kind': 'nexus',
             'target_session_id': 'agy-nx-p4a',
-            'selection_ids': message_ids,
+            'selection_ids': record_ids,
             'note': 'Discuss both messages.',
         })
         self.assertEqual(prev_nx['row_numbers'], [1, 2])
@@ -520,7 +372,7 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
             'expected_preview_digest': prev_nx['preview_digest'],
             'target_kind': 'nexus',
             'target_session_id': 'agy-nx-p4a',
-            'selection_ids': message_ids,
+            'selection_ids': record_ids,
             'note': 'Discuss both messages.',
         })
         agy_logs = self.profile / '.gemini' / 'antigravity-cli' / 'brain' / 'agy-nx-p4a' / '.system_generated' / 'logs'
@@ -543,8 +395,7 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
         self.assertEqual(len(start_out['injectSteps']), 1)
         sys_msg = start_out['injectSteps'][0]['systemMessage']
         self.assertIn('rows [1, 2]', sys_msg['metadata']['user_markdown'])
-        self.assertIn('Quarterly review action items', sys_msg['systemMessage'])
-        self.assertNotIn('sk-proj-AbCdEf1234567890XyZ987654', sys_msg['systemMessage'])
+        self.assertIn('Verify P4a project discussion', sys_msg['systemMessage'])
 
         # Still 'requested' before transcript evidence!
         with closing(Store(self.svc_dir)) as s:
@@ -568,14 +419,14 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
             rcpt_nx = json.loads(row_nx['receipt_json'])
             self.assertEqual(rcpt_nx['count'], 2)
             self.assertEqual(rcpt_nx['row_numbers'], [1, 2])
-            self.assertEqual(rcpt_nx['loaded_ids'], message_ids)
+            self.assertEqual(rcpt_nx['loaded_ids'], record_ids)
             self.assertIn('agy_transcript_verified', rcpt_nx['source'])
 
-        # 3. Global Nexus discussion of just one message via the Node OMP extension.
+        # 3. Global Nexus discussion of just one record via the Node OMP extension.
         prev_omp_nx = self.rt.ui_call('ui.discuss.preview', {
             'target_kind': 'nexus',
             'target_session_id': 'omp-nx-p4a',
-            'selection_ids': message_ids[:1],
+            'selection_ids': record_ids[:1],
             'note': 'Discuss the first message.',
         })
         req_omp_nx = self.rt.ui_call('ui.discuss.request', {
@@ -583,7 +434,7 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
             'expected_preview_digest': prev_omp_nx['preview_digest'],
             'target_kind': 'nexus',
             'target_session_id': 'omp-nx-p4a',
-            'selection_ids': message_ids[:1],
+            'selection_ids': record_ids[:1],
             'note': 'Discuss the first message.',
         })
         omp_ext_nx = self.profile / 'omp_nx.mjs'
@@ -617,7 +468,7 @@ console.log(JSON.stringify({{ hasMessage: !!inj?.message, notices }}));
         with closing(Store(self.svc_dir)) as s:
             row_omp_nx = s.db.execute('SELECT status, receipt_json FROM ui_discuss_handoffs WHERE handoff_id = ?', (req_omp_nx['handoff_id'],)).fetchone()
             self.assertEqual(row_omp_nx['status'], 'loaded')
-            self.assertEqual(json.loads(row_omp_nx['receipt_json'])['loaded_ids'], message_ids[:1])
+            self.assertEqual(json.loads(row_omp_nx['receipt_json'])['loaded_ids'], record_ids[:1])
 
         # 4. Workspace-scoped AGY runner (--workspace-scoped) delivers project discussion ONLY in bound workspace!
         ws_dir = self.profile / 'bound-disc-ws'

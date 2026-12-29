@@ -168,6 +168,31 @@ def _below(root, anchor, pane):
     raise PlacementError('The leader pane has no splittable parent.')
 
 
+def place_session(call, folder, terminal, name, previous=None):
+    """Give a project-level session its own tab in the project's space, or reuse its last pane."""
+    from .team_launch import CoreError
+    for _ in range(3):
+        doc, version = _snapshot(call)
+        if _locations(doc['spaces'], terminal):
+            return
+        prior = _locations(doc['spaces'], previous) if previous else []
+        if prior:
+            prior[0][2]['content'] = {'terminal': terminal}
+        else:
+            space = next((s for s in doc['spaces'] if s['folder'] == folder), None)
+            _require(space, 'Open the project folder in a Herdr space to show this session.')
+            tab = 'maven-tab-' + uuid4().hex
+            space['tabs'].append(dict(id=tab, name=name, root=dict(id=tab, type='row', children=[
+                dict(id='maven-pane-' + uuid4().hex, type='block', title=name, content={'terminal': terminal})])))
+        try:
+            call('doc.set', name='herdr-app', version=version, value=doc)
+            return
+        except CoreError as exc:
+            if exc.kind != 'conflict':
+                raise
+    raise PlacementError('Herdr layout changed concurrently.')
+
+
 def place(call, manifest):
     """Place by CAS; on lost acknowledgement recover only the original reserved slot."""
     from .team_launch import CoreError

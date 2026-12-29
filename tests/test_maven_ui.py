@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve as ws_serve
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+from tests.test_maven_nexus_scope import seed_nexus
 from tools.maven import secrets, service, ui
 from tools.maven.runtime import Runtime
 from tools.maven.store import Store
@@ -65,6 +67,12 @@ def _detail_modules(directory: Path) -> None:
             source.replace('from "gpui-kit"', 'from "./shim_kit.mjs"')
                   .replace('from "gpui-base"', 'from "./shim_base.mjs"')
                   .replace('from "./views.js"', 'from "./views.mjs"'), encoding="utf-8")
+
+
+def _reviewer_without_background(installed):
+    """Queue through the real handler. A test must never start a session in the person's Herdr."""
+    handler = installed["reviewer"]
+    return {**installed, "reviewer": lambda *args: handler(*args)}
 
 
 class _LiveServiceHarness:
@@ -591,7 +599,9 @@ assert.equal(render(), "Running build: unverified");
             s0.close()
 
         captured: dict = {}
-        with _LiveServiceHarness(self.root, extensions=maven_nexus.adapters()):
+        with closing(Store(self.root)) as nexus_store:
+            seed_nexus(nexus_store, str(uuid4()), Path(self.enterContext(tempfile.TemporaryDirectory())).resolve())
+        with _LiveServiceHarness(self.root, extensions=_reviewer_without_background(maven_nexus.adapters())):
             service.request(self.root, "project.save", {
                 "project_id": proj_a, "id": proj_a, "data": {"title": "Daily Ops", "state": "active"},
                 "expected": None, "request_id": f"p-{uuid4()}",
@@ -615,7 +625,7 @@ assert.equal(render(), "Running build: unverified");
                         restricted = service.request(self.root, "ui.ticket", opts)
                         async with ws_connect(restricted["url"]) as client:
                             await _auth_client(client, restricted)
-                            for op in ("collect.sync", "collect.configure", "inbox.decide"):
+                            for op in ("collect.sync", "collect.configure", "inbox.decide", "reviewer.add"):
                                 denied = await _rpc(client, {"type":"req", "id":str(uuid4()), "op":op,
                                     "args":{"source":source, "request_id":str(uuid4())}})
                                 self.assertEqual(denied["error"]["code"], error)
@@ -649,20 +659,10 @@ assert.equal(render(), "Running build: unverified");
                     current = targets(first)
                     item = await call("inbox.get", source=source, **current[0])
                     self.assertEqual(item["row"]["key"], current[0]["key"])
-                    ids = [rid for row in first["rows"] for rid in row["discussion_ids"]]
-                    self.assertEqual(len(ids), 2)
-                    bad_target = await _rpc(ws, {"type": "req", "id": "bad", "op": "ui.discuss.preview",
-                        "args": {"target_kind": "project", "project_id": proj_a, "selection_ids": ids}})
-                    self.assertFalse(bad_target["ok"])
-                    selection = dict(target_kind="nexus", selection_ids=ids)
-                    dp = await call("ui.discuss.preview", **selection)
-                    self.assertEqual([entry["id"] for entry in dp["selection"]], ids)
-                    self.assertTrue(all(entry["kind"] == "vault_message" and entry["id"] == "inbox:" + entry["revision"]
-                                        for entry in dp["selection"]))
-                    handoff = await call("ui.discuss.request", **selection, request_id=str(uuid4()),
-                                         expected_preview_digest=dp["preview_digest"])
-                    self.assertEqual(handoff["selection_ids"], ids)
-                    captured["discuss_preview"] = {**dp, "inboxSource": source}
+                    added = await call("reviewer.add", source=source, targets=current)
+                    self.assertEqual((added["result"]["added"], added["waiting"], added["read"]), (2, 2, 0))
+                    self.assertEqual((await call("reviewer.add", source=source, targets=current))["result"]["already"], 2)
+                    captured["reviewer"] = {**await call("reviewer.status"), "terminal": "t9"}
 
                     await call("inbox.decide", source=source, targets=current, action="trash",
                                read_state="read", add_projects=[proj_a], request_id=str(uuid4()))
@@ -681,15 +681,11 @@ assert.equal(render(), "Running build: unverified");
                                read_state=None, request_id=str(uuid4()))
                     self.assertEqual((await call("inbox.list", **page, filter="queued"))["rows"], [])
 
-                    # Only changed Vault evidence invalidates the discussed message, not a local mail choice.
+                    # Only changed Vault evidence updates a queued conversation, not a local mail choice.
+                    fresh = targets(await call("inbox.list", **page))
+                    self.assertEqual((await call("reviewer.add", source=source, targets=fresh))["result"]["already"], 2)
                     sdb = Store(self.root)
                     try:
-                        stored = sdb.db.execute("SELECT selection_json FROM ui_discuss_handoffs WHERE handoff_id=?",
-                                                (handoff["handoff_id"],)).fetchone()
-                        self.assertEqual(json.loads(stored["selection_json"]), dp["selection"])
-                        receipt = ui.handle(sdb, "ui.discuss.receipt", {"handoff_id": handoff["handoff_id"],
-                            "source": "omp", "loaded_ids": ids, "row_numbers": dp["row_numbers"], "status": "loaded"})
-                        self.assertEqual(receipt["status"], "loaded")
                         msg = item["messages"][0]
                         vault_mod.handle(sdb, "vault.write", {"source": source, "expected_revision": 1,
                             "cursor": {"history_id": "101"}, "items": [{"id": msg["id"], "deleted": False,
@@ -697,9 +693,10 @@ assert.equal(render(), "Running build: unverified");
                             "sender": "edited@example.org", "body": "Changed in Vault"}]})
                     finally:
                         sdb.close()
-                    stale = await _rpc(ws, {"type": "req", "id": "stale", "op": "ui.discuss.request",
-                        "args": {**selection, "request_id": str(uuid4()), "expected_preview_digest": dp["preview_digest"]}})
-                    self.assertFalse(stale["ok"])
+                    stale = (await call("reviewer.add", source=source, targets=fresh))["result"]
+                    self.assertEqual((stale["changed"], stale["already"]), (1, 1))
+                    newest = (await call("reviewer.add", source=source, targets=targets(await call("inbox.list", **page))))["result"]
+                    self.assertEqual((newest["updated"], newest["already"]), (1, 1))
 
                     # 4. Calendar overlays & hide_mirrors toggle via real calendar.list & calendar.source.list
                     srcs = await _rpc(ws, {"type": "req", "id": "cal0", "op": "calendar.source.list", "args": {}})
@@ -750,6 +747,8 @@ assert.equal(render(), "Running build: unverified");
                         },
                     })
                     self.assertTrue(t2["ok"])
+                    captured["discuss_preview"] = await call("ui.discuss.preview", target_kind="nexus",
+                                                             selection_ids=[task_prereq, task_main])
 
                     # Complete then REOPEN prereq task
                     t1_rev = t1["result"]["revision"]
@@ -849,6 +848,8 @@ export default class DailySpecCheck extends View {{
     this.nx.detailFolderInput = this.nx.inboxFolderInput;
     this.nx.sourceSettings(cx);
     this.nx.discussPreview = DATA.discuss_preview;
+    this.nx.reviewer = DATA.reviewer;
+    this.nx.client.scope = "ui.read_write";
     this.nx.calendarSources = DATA.cal_sources;
     this.nx.calendarRows = DATA.cal_rows;
     this.nx.calHideMirrors = false;
@@ -898,7 +899,8 @@ export default class DailySpecCheck extends View {{
             "Page 1 of 3",
             "← Previous",
             "Next →",
-            "Discuss in Nexus",
+            "Add to Inbox Reviewer (2)",
+            "Inbox Reviewer · 2 waiting · 0 read",
             "2 checked on this page",
             "Queue Read",
             "Queue Trash",
@@ -1283,6 +1285,7 @@ console.log("JS_HANDSHAKE_OK");
                 try:
                     s_js.put(proj_a, "project", proj_a, {"title": "JS Alpha", "state": "active"}, expected=None, request_id=f"jp-{uuid4()}")
                     s_js.put(proj_a, "task", task_a, {"title": "JS Task", "state": "open", "priority": 2}, expected=None, request_id=f"jt-{uuid4()}")
+                    seed_nexus(s_js, str(uuid4()), Path(self.enterContext(tempfile.TemporaryDirectory())).resolve())
                     _vm.handle(s_js, "vault.source_upsert", {"source": "gmail:js@example.org", "enabled": True})
                     _vm.handle(s_js, "vault.write", {
                         "source": "gmail:js@example.org", "expected_revision": 0, "cursor": {"h": "1"},
@@ -1293,7 +1296,7 @@ console.log("JS_HANDSHAKE_OK");
                     })
                 finally:
                     s_js.close()
-                with _LiveServiceHarness(js_ui_root, extensions=_nh.adapters()):
+                with _LiveServiceHarness(js_ui_root, extensions=_reviewer_without_background(_nh.adapters())):
                     # Exercise the real foreground process and socket check, stopping before 1Password.
                     probe = harness_dir / "python"
                     probe.write_text(f"""#!{sys.executable}
@@ -1327,7 +1330,7 @@ export const InputState = { new: (o = {}) => ({ _v: o.value || "", value() { ret
                         """
 export { exec, home } from "./shim_herdr.mjs";
 export function checking() { return true; }
-export function agents() { return []; }
+export function agents() { return globalThis.testAgents || []; }
 export function spaces() { return globalThis.testSpaces || []; }
 export function focused() { return globalThis.testFocused || null; }
 export function machines() { return globalThis.testMachines || []; }
@@ -1449,9 +1452,21 @@ assert.equal(view.detail, openRow);
 assert.equal(view.detailFolderInput.value(), "Unsent folder choice");
 globalThis.testFocused = null;
 view.client.request = track;
-view.discussItem(view.detail, cx);
+operations.length = 0;
+globalThis.testCommands = [];
+view.addToReviewer(cx, openRow);
 await drain();
-assert.deepEqual(view.discussPreview?.selection_ids, open.discussion_ids, view.statusNotice);
+assert.deepEqual(operations, [["reviewer.add", {{source:open.source, targets:[{{key:open.key, row_revision:open.row_revision}}]}}]]);
+assert.equal(openRow.notice, "1 added to Inbox Reviewer.");
+assert.equal(view.reviewer.waiting, 1);
+assert.deepEqual(globalThis.testCommands, []);
+view.openReviewer(cx);
+assert.match(view.inbox.notice, /closed/);
+view.reviewer.terminal = "t9";
+globalThis.testAgents = [{{address:"t9"}}];
+view.openReviewer(cx);
+assert.deepEqual(globalThis.testCommands, [["agent.focus", {{terminal:"t9"}}]]);
+view.inbox.notice = "";
 operations.length = 0;
 view.inboxAction({{read_state:"read"}}, cx, openRow);
 await drain();
@@ -1469,19 +1484,15 @@ const calls = operations.length;
 view.inboxAction({{read_state:"unread"}}, cx, openRow);
 await drain();
 assert.equal(operations.length, calls);
-view.discussInbox(cx);
+view.addToReviewer(cx);
 await drain();
-assert.deepEqual(view.discussPreview.selection_ids, checked.discussion_ids);
-view.confirmDiscuss(cx);
-await drain();
-assert.equal(view.discussHandoff.status, "requested");
-assert.deepEqual(view.discussHandoff.selection_ids, checked.discussion_ids);
-assert.ok(!("row_numbers" in operations.at(-1)[1]));
+assert.deepEqual(operations.at(-1)[1].targets.map(t => t.key), [checked.key]);
+assert.equal(view.inbox.notice, "1 added to Inbox Reviewer.");
+assert.equal(view.reviewer.waiting, 2);
 view.inboxQueryInput.set_value("JS Msg 4");
 view.queryInbox(cx);
 await drain();
 assert.equal(view.inbox.checked.size, 0);
-assert.equal(view.discussPreview, null);
 assert.deepEqual(view.inbox.rows.map(r => r.title), ["JS Msg 4"]);
 view.inboxQueryInput.set_value("");
 view.queryInbox(cx, 1, "queued");
@@ -1643,10 +1654,6 @@ await drain();
 assert.equal(view.inbox.syncNotice, "Source changed. Refresh before syncing.");
 view.client.request = normal;
 await view.loadInbox();
-view.inbox.rows[0].discussion_ids = Array.from({{length:51}}, (_,i)=>"inbox:"+i);
-view.toggleInboxRow(null, cx);
-view.discussInbox(cx);
-assert.match(view.inbox.notice, /50/);
 view.client.request = request;
 setShared("maven.nexus.activity", "today");
 

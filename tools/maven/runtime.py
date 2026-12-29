@@ -38,13 +38,14 @@ READ = {'system.status', 'changes.read', 'view.snapshot', 'operation.lookup', 'k
         'skill.list', 'rule.list', 'vault.source_list', 'vault.gaps', 'vault.search', 'vault.recent', 'collect.status',
         'collect.sources', 'collect.progress',
         'inbox.list', 'inbox.get', 'inbox.history', 'inbox.preview', 'inbox.reverse_preview', 'inbox.rule_list',
+        'reviewer.status',
         'planning.today', 'planning.week', 'planning.capacity', 'calendar.list', 'calendar.freshness',
         'calendar.availability', 'calendar.source.list', 'calendar.conflicts', 'calendar.why_busy'} | {
             f'{k}.{v}' for k in portfolio.KINDS for v in ('get', 'history', 'list')}
 EDIT = {'project.save', 'task.save', 'knowledge.save', 'container.save', 'focus.save'}
 HOOKS = {'memory.restore', 'memory.recall', 'memory.confirm_delivery', 'memory.status', 'turn.capture', 'turn.compact',
          'discussion.pending', 'discussion.received'}
-UI = (READ - {'peer.herdr.preview', 'vault.source_list'}) | EDIT | {'activity.undo', 'inbox.decide',
+UI = (READ - {'peer.herdr.preview', 'vault.source_list'}) | EDIT | {'activity.undo', 'inbox.decide', 'reviewer.add',
                     'collect.sync', 'collect.configure',
                     'ui.versions',
                     'ui.state.get', 'ui.state.save', 'ui.context.resolve', 'ui.workspace.resolve', 'ui.discuss.preview',

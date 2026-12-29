@@ -33,7 +33,29 @@ def _workspace(store, project, directory=None):
     return False
 
 
-def _check(store, project, device):
+def reviewer_session(store):
+    """The one local Inbox Reviewer session. Its queue belongs to the installed Inbox integration."""
+    if not store.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hm_inbox_reviewer'").fetchone():
+        return None
+    row = store.db.execute('SELECT session FROM hm_inbox_reviewer WHERE singleton=1').fetchone()
+    return row[0] if row else None
+
+
+def nexus_home(store):
+    """The selected Nexus project and its one bound local workspace, for a process running elsewhere."""
+    try:
+        selection = read_private(store.root / 'nexus-project')
+        project = selection['project_id']
+        paths = [Path(row['data']['path']) for row in store.list(project, 'workspace')
+                 if row['data'].get('device_id') == store.device_id and not row['data'].get('detached')]
+        home, = [path for path in paths if _workspace(store, project, path)]
+        _check(store, project, selection['device_id'], home)
+        return project, home
+    except (KeyError, TypeError, ValueError, OSError):
+        raise ValueError('Select Nexus on this machine first: run maven nexus from its one bound workspace.') from None
+
+
+def _check(store, project, device, directory=None):
     portfolio.uid(project)
     if (portfolio.uid(device) != store.device_id or store.revoked(device)
             or not store.db.execute('SELECT 1 FROM hm_profile WHERE singleton=1 AND device=?', (device,)).fetchone()):
@@ -41,7 +63,7 @@ def _check(store, project, device):
     current = store.get(project, 'project', project)
     if not current or current['data'].get('state') != 'active':
         raise ValueError(f'Nexus requires an active project: {project}.')
-    if not _workspace(store, project):
+    if not _workspace(store, project, directory):
         raise ValueError(f'Run nexus from a uniquely bound local workspace for {project}.')
 
 

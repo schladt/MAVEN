@@ -18,6 +18,8 @@ import re
 from typing import Any
 import uuid
 
+from . import nexus_scope
+
 
 GLOBAL_PROJECT_ID = '_global'
 
@@ -943,6 +945,9 @@ def _op_turn_capture(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         events = parsed['events']
         compactions = parsed['compactions']
         confirmed_deliveries = parsed['confirmed_deliveries']
+        if harness_session_id == nexus_scope.reviewer_session(store):
+            # Its turns quote private messages. Keep delivery evidence and the offset, never the text.
+            events = compactions = []
         next_byte_offset = parsed['next_byte_offset']
         if parsed['unsupported_entries']:
             unsupported_reasons.append(f'skipped_{parsed["unsupported_entries"]}_unsupported_entries')
@@ -1237,7 +1242,7 @@ def _op_turn_compact(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     model_window = int(args.get('model_window') or 200_000)
     req = _req_id(args, 'turn-compact')
 
-    summary_raw = str(args.get('summary_text') or '')
+    summary_raw = '' if harness_session_id == nexus_scope.reviewer_session(store) else str(args.get('summary_text') or '')
     summary_filter = filter_content(summary_raw, role='assistant')
     occ_before = args.get('occupancy_before')
     occ_after = args.get('occupancy_after')
