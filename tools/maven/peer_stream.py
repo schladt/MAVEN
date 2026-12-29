@@ -117,7 +117,7 @@ def _event(store, peer, stream, generation, row, sign):
                          args).fetchone()[0]
         db.execute('INSERT INTO hm_delivery(peer,stream,generation,origin,pos,revision) VALUES(?,?,?,?,?,?)',
                    (*args, pos, row['revision']))
-    db.execute('INSERT OR IGNORE INTO hm_exposure SELECT ?,tag FROM hm_labels WHERE doc=?', (peer, row['doc']))
+    db.execute('INSERT OR IGNORE INTO hm_exposure(peer,tag) SELECT ?,tag FROM hm_labels WHERE doc=?', (peer, row['doc']))
     return dict(position=pos, item=item, signature=signature)
 
 
@@ -197,7 +197,7 @@ def outbound(store, peer_id, *, delayed=False):
         if len(rev.canonical(batch).encode()) > _MAX:
             raise ValueError('Peer batch exceeds limit; reduce control or receipt backlog')
         if delayed:
-            db.execute('INSERT INTO hm_pending VALUES(?,?)', (peer_id, rev.canonical(batch)))
+            db.execute('INSERT INTO hm_pending(peer,batch) VALUES(?,?)', (peer_id, rev.canonical(batch)))
         return batch
 
 
@@ -318,7 +318,7 @@ def ingest(store, peer_id, batch, *, delayed=False):
             return dict(accepted=0, held=0, stale=True)
         for entry in batch['controls']:
             store._install_control(entry['control'], entry['signature'], received_from=peer_id)
-            db.execute('INSERT OR IGNORE INTO hm_notices VALUES(?,?)', (peer_id, rev.digest(entry['control'])))
+            db.execute('INSERT OR IGNORE INTO hm_notices(peer,rule) VALUES(?,?)', (peer_id, rev.digest(entry['control'])))
         identity.trusted(store, peer_id)
         _acknowledge(db, peer_id, batch)
         accepted = refused = 0
@@ -332,14 +332,14 @@ def ingest(store, peer_id, batch, *, delayed=False):
             if not store.permitted(*(item[k] for k in rev.KEYS), data=item['data'], destination=stream):
                 continue
             args = (*position[:3], item['origin'] or 'merge', event['position'], item['revision'])
-            db.execute('INSERT OR IGNORE INTO hm_received VALUES(?,?,?,?,?,?)', args)
+            db.execute('INSERT OR IGNORE INTO hm_received(peer,stream,generation,origin,pos,revision) VALUES(?,?,?,?,?,?)', args)
             if not db.execute('''SELECT 1 FROM hm_received WHERE peer=? AND stream=? AND generation=? AND origin=?
                               AND pos=? AND revision=?''', args).fetchone():
                 raise ValueError('Conflicting revision position')
             accepted += store._accept(item, event['signature'])
-            db.execute('INSERT OR IGNORE INTO hm_exposure SELECT ?,tag FROM hm_labels WHERE doc=?',
+            db.execute('INSERT OR IGNORE INTO hm_exposure(peer,tag) SELECT ?,tag FROM hm_labels WHERE doc=?',
                        (peer_id, rev.key_of(item)))
-        db.execute('INSERT INTO hm_batches VALUES(?,?,?,?,?,?,?)',
+        db.execute('INSERT INTO hm_batches(peer,stream,generation,sequence,digest,observed,frontier) VALUES(?,?,?,?,?,?,?)',
                    (*position, fingerprint, datetime.now(timezone.utc).isoformat(), batch['frontier']))
         return dict(accepted=accepted, held=_held(db), replayed=False, refused=refused)
 

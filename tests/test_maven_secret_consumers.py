@@ -371,7 +371,7 @@ class LocalConsumers(unittest.TestCase):
                 for profile, item in [('work', 'b'*26), ('other', 'c'*26)]:
                     grant = dict(skill='sample', profile=profile, module='adapter.py', fields={'key': 'rotate'},
                                  inputs={'key': secrets._parse_1password_ref(f'op://{self.vault}/{item}/password')})
-                    self.store.db.execute('INSERT INTO maven_secret_consumers VALUES(?,?,?,?)',
+                    self.store.db.execute('INSERT INTO maven_secret_consumers(device,project,name,grant_json) VALUES(?,?,?,?)',
                                           (self.store.device_id, 'desktop', 'sample:' + profile, json.dumps(grant)))
             nexus_scope.configure(self.store, self.project)
             self.assertEqual(self.command('access', 'show')['mode'], 'unconfigured')

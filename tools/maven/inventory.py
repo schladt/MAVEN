@@ -1412,8 +1412,10 @@ def _op_sync_configure(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     with store.transaction():
         store.db.execute(
             """
-            INSERT OR REPLACE INTO inventory_sync_writers (normalized_dest_path, rule_id, writer_id, project_id, updated_at)
+            INSERT INTO inventory_sync_writers (normalized_dest_path, rule_id, writer_id, project_id, updated_at)
             VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(normalized_dest_path) DO UPDATE SET rule_id=excluded.rule_id,
+                writer_id=excluded.writer_id,project_id=excluded.project_id,updated_at=excluded.updated_at
             """,
             (dest_path, rule_id, writer_id, project_id, now),
         )
@@ -1846,10 +1848,15 @@ def _op_transfer_commit(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         # Dest records the full origin_chain (including source) so echoing back to source or an ancestor is suppressed.
         store.db.execute(
             """
-            INSERT OR REPLACE INTO inventory_sync_guard (
+            INSERT INTO inventory_sync_guard (
                 guard_key, asset_id, location_id, normalized_path,
                 last_verified_digest, last_transfer_id, last_source_location_id, origin_chain_json, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guard_key) DO UPDATE SET asset_id=excluded.asset_id,
+                location_id=excluded.location_id,normalized_path=excluded.normalized_path,
+                last_verified_digest=excluded.last_verified_digest,last_transfer_id=excluded.last_transfer_id,
+                last_source_location_id=excluded.last_source_location_id,origin_chain_json=excluded.origin_chain_json,
+                updated_at=excluded.updated_at
             """,
             (
                 _guard_key(row["asset_id"], row["dest_location_id"]),
@@ -1866,10 +1873,15 @@ def _op_transfer_commit(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         # Source records its own pre-dest chain so re-running source->dest detects unchanged bytes instead of a self-loop.
         store.db.execute(
             """
-            INSERT OR REPLACE INTO inventory_sync_guard (
+            INSERT INTO inventory_sync_guard (
                 guard_key, asset_id, location_id, normalized_path,
                 last_verified_digest, last_transfer_id, last_source_location_id, origin_chain_json, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guard_key) DO UPDATE SET asset_id=excluded.asset_id,
+                location_id=excluded.location_id,normalized_path=excluded.normalized_path,
+                last_verified_digest=excluded.last_verified_digest,last_transfer_id=excluded.last_transfer_id,
+                last_source_location_id=excluded.last_source_location_id,origin_chain_json=excluded.origin_chain_json,
+                updated_at=excluded.updated_at
             """,
             (
                 _guard_key(row["asset_id"], row["source_location_id"]),
@@ -2100,10 +2112,15 @@ def _op_conflict_resolve(store: Any, args: dict[str, Any]) -> dict[str, Any]:
             for loc_id, p in ((c["source_location_id"], src_path), (c["dest_location_id"], dst_path)):
                 store.db.execute(
                     """
-                    INSERT OR REPLACE INTO inventory_sync_guard (
+                    INSERT INTO inventory_sync_guard (
                         guard_key, asset_id, location_id, normalized_path,
                         last_verified_digest, last_transfer_id, last_source_location_id, origin_chain_json, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guard_key) DO UPDATE SET asset_id=excluded.asset_id,
+                        location_id=excluded.location_id,normalized_path=excluded.normalized_path,
+                        last_verified_digest=excluded.last_verified_digest,last_transfer_id=excluded.last_transfer_id,
+                        last_source_location_id=excluded.last_source_location_id,origin_chain_json=excluded.origin_chain_json,
+                        updated_at=excluded.updated_at
                     """,
                     (
                         _guard_key(c["asset_id"], loc_id),

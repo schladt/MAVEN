@@ -171,20 +171,48 @@ export function formatTimestamp(ts) {
   const pad = n => String(n).padStart(2, "0");
   const offset = -d.getTimezoneOffset();
   const zone = `UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${zone}`;
+  const fraction = typeof ts === "string" ? ts.match(/(\.\d+)(?:Z|[+-]\d{2}:?\d{2})$/i)?.[1] || "" : "";
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${fraction} ${zone}`;
 }
 
 export function taskDates(row) {
-  const created = row.created_at ?? row.data?.created_at;
-  const updated = row.updated_at ?? row.data?.updated_at;
-  const arrival = !updated && row.recorded_at ? ` · Recorded here ${formatTimestamp(row.recorded_at)}` : "";
-  return `Created ${formatTimestamp(created)} · Updated ${formatTimestamp(updated)}${arrival}`;
+  const created = row.created_at ? `Created ${formatTimestamp(row.created_at)}`
+    : row.added_on ? `Added ${row.added_on} (date only)`
+    : row.created_by_time ? `Created by ${formatTimestamp(row.created_by_time)} (receipt)` : "Created Unknown";
+  const updated = row.updated_at ? `Updated ${formatTimestamp(row.updated_at)}`
+    : row.saved_by ? `Saved by ${formatTimestamp(row.saved_by)} (receipt)` : "Updated Unknown";
+  return [created, updated, ...sourceDates(row), !row.updated_at && arrival(row)].filter(Boolean).join(" · ");
 }
 
+function sourceDates(row) {
+  return [
+    row.imported_on && `Imported ${row.imported_on} (date only)`,
+    row.legacy_first_write && row.legacy_first_write !== row.legacy_written_at && `First retained write ${formatTimestamp(row.legacy_first_write)}`,
+    row.legacy_written_at && `Legacy write ${formatTimestamp(row.legacy_written_at)}`,
+  ];
+}
+
+function arrival(row) {
+  const basis = { portfolio: "Portfolio import", cutover: "Local cutover", vault_import: "Vault import batch", opsimp: "Operations import batch" };
+  return [row.imported_at && `${basis[row.import_basis] || "Import"} ${formatTimestamp(row.imported_at)}`,
+    row.recorded_at && row.recorded_at !== row.imported_at && `Recorded here ${formatTimestamp(row.recorded_at)}`].filter(Boolean).join(" · ");
+}
+
+const eventLabels = {
+  collected_at: "Message collected", archived_at: "Version archived", recorded_at: "Receipt recorded",
+  timestamp: "Calendar activity", observed_at: "Event observed", last_attempt_at: "Sync attempted",
+  last_synced_at: "Mirror last synced", updated_at: "Source updated",
+  vault_checkpoint: "Checkpoint updated", vault_gap: "Coverage gap updated",
+  vault_original_meta: "Original metadata updated", vault_attachment_segment: "Attachment index updated",
+};
+
 function revisionDate(row) {
-  const authored = row.updated_at ?? row.data?.updated_at ?? (row.parents?.length === 0 ? row.data?.created_at : null);
-  if (authored) return `Authored ${formatTimestamp(authored)}`;
-  return row.recorded_at ? `Recorded here ${formatTimestamp(row.recorded_at)}` : "Time unknown";
+  const when = row.updated_at ? `Authored ${formatTimestamp(row.updated_at)}`
+    : row.saved_by ? `Saved by ${formatTimestamp(row.saved_by)} (receipt)` : null;
+  const source = !row.parents?.length ? [!when && row.created_at && `Created ${formatTimestamp(row.created_at)}`,
+    row.added_on && `Added ${row.added_on} (date only)`, ...sourceDates(row)] : [];
+  const event = row.event_at && `${eventLabels[row.kind] || eventLabels[row.event_basis]} ${formatTimestamp(row.event_at)}`;
+  return [when, ...source, event, arrival(row)].filter(Boolean).join(" · ") || "Time unknown";
 }
 
 function hasRouteIssue(peer) {
@@ -1252,7 +1280,7 @@ export function renderDetail(ctx, t, m, detail) {
   const system = ["machine", "peer", "integrity", "service", "capability", "notice", "job", "exception", "effect"].includes(kind);
   body.child(div().text_color(t.accent).child(affiliation(ctx, extra.target || r, system ? "Global" : "Unassigned")));
   if (kind === "change") {
-    line(`Recorded here ${formatTimestamp(r.recorded_at)}`, t.muted);
+    line(revisionDate(r), t.muted);
     fields(r, ["kind", "sequence", "operation"]);
     if (detail.current) {
       const current = detail.current;
@@ -1312,6 +1340,7 @@ export function renderDetail(ctx, t, m, detail) {
     if (ctx._visible(pid)) action("project", `Discuss in project: ${projectName(ctx, pid)}`, cx => ctx.discussItem(detail, cx, "project"));
   }
   if (kind === "project" || kind === "knowledge") {
+    if (kind === "knowledge") line(revisionDate(r), t.muted);
     const go = (activity, cx) => {
       if (ctx.selectedProjectId !== pid) ctx.selectProject(pid, cx);
       ctx.setActivity(activity, cx, true);
@@ -1435,6 +1464,7 @@ export function renderKnowledgeView(ctx, t, m) {
             .child(div().flex_1().min_w(0).truncate().text_size(textSize(m.text)).font_medium().text_color(t.foreground).child(String(k.data?.title ?? kid)))
             .child(statusBadge(t, status === "accepted" ? "verified" : "held", status.toUpperCase()))
             .child(pillButton(t, `krec-hist-${kid}`, "History", (_e, cx) => ctx.inspectRecordHistory(k.project_id, "knowledge", kid, cx), { disabled: readOnly })))
+          .child(div().max_w_full().text_size(textSize(11)).text_color(t.muted).child(revisionDate(k)))
           .when(Boolean(k.data?.body), el2 => el2.child(
             div().text_size(textSize(11)).text_color(t.dim).truncate().child(String(k.data.body))
           ));
@@ -1982,7 +2012,7 @@ export function renderActivityView(ctx, t, m) {
         return inspectable(h_flex().id(`chg-row-${actPg.start + i}`), ctx, "change", ch)
           .min_h(28).px(8).py(4).gap(8).items_center().flex_wrap().rounded(5).bg(t.raised)
           .child(div().text_size(textSize(11)).font_semibold().text_color(t.accent).child(kind.replace(/[._]/g, " ").replace(/^./, c => c.toUpperCase())))
-          .child(div().max_w_full().text_size(textSize(11)).text_color(t.muted).child(`Recorded here ${formatTimestamp(ch.recorded_at)}`))
+          .child(div().max_w_full().text_size(textSize(11)).text_color(t.muted).child(revisionDate(ch)))
           .when(!kind.startsWith("vault_"), el => el.child(div().flex_1().min_w(0).truncate().text_size(textSize(11.5))
             .text_color(t.foreground).child(kind === "project" ? projectName(ctx, ch.project_id) : String(ch.id ?? ""))))
           .when(kind !== "project", el => el.child(div().text_size(textSize(11)).text_color(t.dim).truncate().child(affiliation(ctx, ch))))

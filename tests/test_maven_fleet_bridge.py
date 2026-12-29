@@ -67,7 +67,7 @@ class FleetBridge(unittest.TestCase):
             for sql in fleet_dispatch._SCHEMA:
                 db.execute(sql)
             req = uid()
-            db.execute('INSERT INTO fleet_requests VALUES (?,?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO fleet_requests(machine,project,request,assignment,fingerprint,origin,leader,generation) VALUES (?,?,?,?,?,?,?,?)',
                        (self.machine,self.p,req,self.task,'fp','owner',self.leader,0))
             db.execute('''INSERT INTO fleet_jobs(machine,project,assignment,request,binding,profile,nickname,
                        brief_sha256,state,session,terminal,created,launch,instance,route) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',

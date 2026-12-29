@@ -7,6 +7,8 @@ import stat
 from pathlib import Path
 import sqlite3
 
+from .maven import clocks
+
 from .address_names import machine_id
 from .maven.portfolio import uid
 from .maven.private_files import read_private, save_private, private_directory
@@ -66,7 +68,7 @@ def connect(home, *, read_only=False, create=False):
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
         raise ValueError('Use an owner-private Fleet database.')
     mode = 'ro' if read_only else 'rw'
-    db = sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, isolation_level=None, timeout=1)
+    db = (sqlite3.connect if read_only else clocks.connect)(path.as_uri() + '?mode=' + mode, uri=True, isolation_level=None, timeout=1)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA trusted_schema=OFF')
     if not read_only:
@@ -101,7 +103,7 @@ def _number(db, key, assignment, session, occupied):
     taken.update(n for n, in db.execute("SELECT number FROM workers WHERE machine=? AND project=? AND state != 'closed'", key))
     for n in range(1, 1000):
         if n not in taken:
-            db.execute("INSERT INTO workers VALUES (?,?,?,?,?, 'active')", (*key, assignment, session, n))
+            db.execute("INSERT INTO workers(machine,project,assignment,session,number,state) VALUES (?,?,?,?,?, 'active')", (*key, assignment, session, n))
             return n
     raise ValueError('all 999 worker numbers held or reserved; finish an assignment or wait for a reservation to clear')
 
@@ -141,7 +143,7 @@ def register_leader(home, machine, project, session, *, proof=None):
 
 
 def _leader(db, key, session):
-    db.execute('INSERT INTO leaders VALUES (?,?,?) ON CONFLICT(machine,project) DO NOTHING', (*key, session))
+    db.execute('INSERT INTO leaders(machine,project,session) VALUES (?,?,?) ON CONFLICT(machine,project) DO NOTHING', (*key, session))
     return db.execute('SELECT session FROM leaders WHERE machine=? AND project=?', key).fetchone()[0]
 
 
@@ -174,7 +176,7 @@ def _save_leader_proof(db, key, session, proof):
         if old != proof:
             raise ValueError('The registered leader incarnation changed. Use explicit handover; do not reuse its session UUID.')
         return
-    db.execute('INSERT OR REPLACE INTO leader_proofs VALUES (?,?,?,?)',
+    db.execute('INSERT INTO leader_proofs(machine,project,revision,proof) VALUES (?,?,?,?) ON CONFLICT(machine,project) DO UPDATE SET revision=excluded.revision,proof=excluded.proof',
                (*key, generation, json.dumps(proof, sort_keys=True)))
 
 
@@ -197,7 +199,7 @@ def handover(home, machine, project, expected_session, successor, *, proof=None)
         if db.execute('UPDATE leaders SET session=? WHERE machine=? AND project=? AND session=?',
                       (successor, *key, expected_session)).rowcount != 1:
             raise ValueError('leader changed or not registered; check the current assignment before handover')
-        db.execute('INSERT INTO leader_generations VALUES (?,?,1) ON CONFLICT(machine,project) '
+        db.execute('INSERT INTO leader_generations(machine,project,revision) VALUES (?,?,1) ON CONFLICT(machine,project) '
                    'DO UPDATE SET revision=revision+1', key)
         if proof is not None:
             _save_leader_proof(db, key, successor, proof)

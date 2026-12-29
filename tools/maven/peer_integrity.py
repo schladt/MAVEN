@@ -40,10 +40,9 @@ def _check(row):
     if row['body'] is None:
         raise ValueError('Invalid revision size')
     body = json.loads(row['body'])
-    if (not isinstance(body, dict) or body.keys() != rev.BODY | {'revision'}
-            or not isinstance(body['data'], dict) or row['doc'] != rev.key_of(body)
-            or any(row[k] != body[k] for k in (*rev.KEYS, 'origin', 'request_id', 'revision'))
-            or body['revision'] != rev.digest({k: body[k] for k in rev.BODY})):
+    rev.check_digest(body)
+    if (row['doc'] != rev.key_of(body)
+            or any(row[k] != body[k] for k in (*rev.KEYS, 'origin', 'request_id', 'revision'))):
         raise ValueError('Inconsistent revision')
 
 
@@ -90,5 +89,8 @@ def step(store):
     # must not overwrite a failure or rewind another process's cursor.
     with store.transaction():
         if _state(store) == prior:
-            store.db.execute('INSERT OR REPLACE INTO hm_peer_integrity VALUES(1,?,?,?,?,?,?,?)',
+            store.db.execute('''INSERT INTO hm_peer_integrity(singleton,through_seq,cursor,checked,started,verified,due,failed)
+                VALUES(1,?,?,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET through_seq=excluded.through_seq,
+                cursor=excluded.cursor,checked=excluded.checked,started=excluded.started,verified=excluded.verified,
+                due=excluded.due,failed=excluded.failed''',
                              (end, cursor, checked, started, verified, due, bad))

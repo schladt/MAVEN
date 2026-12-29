@@ -59,9 +59,11 @@ def public(item):
     return {k: item[k] for k in (*KEYS, 'revision', 'data')}
 
 
-def make(project_id, kind, record_id, data, parents, origin=None, request_id=None):
+def make(project_id, kind, record_id, data, parents, origin=None, request_id=None, *, authored=None):
     body = dict(project_id=project_id, kind=kind, id=record_id, data=data, parents=sorted(parents),
                 origin=origin, request_id=request_id, rule=EDIT if origin is not None else MERGE)
+    if authored is not None:
+        body['authored'] = authored
     return dict(body, revision=digest(body))
 
 
@@ -78,9 +80,26 @@ def _json_types(value):
         raise ValueError('Expected JSON values')
 
 
-def validate(item):
-    if not isinstance(item, dict) or item.keys() != BODY | {'revision'} or not isinstance(item['data'], dict):
+def check_digest(item):
+    # Untimed historical revisions retain their original signed bytes. Merges
+    # have no author clock, and must reduce identically on every receiver.
+    if not isinstance(item, dict):
         raise ValueError('Invalid record revision')
+    fields = BODY
+    if 'authored' in item:
+        dates = item['authored']
+        if (item.get('rule') != EDIT or not isinstance(dates, list) or len(dates) != 2 or
+                any(d is not None and (type(d) is not int or not -62135596800000000 <= d < 253402300800000000)
+                    for d in dates)):
+            raise ValueError('Invalid revision dates')
+        fields = BODY | {'authored'}
+    if (item.keys() != fields | {'revision'} or not isinstance(item['data'], dict)
+            or item['revision'] != digest({k: item[k] for k in fields})):
+        raise ValueError('Revision integrity check failed')
+
+
+def validate(item):
+    check_digest(item)
     key_of(item)
     parents = item['parents']
     if not isinstance(parents, list) or len(parents) > MAX_PARENTS or parents != sorted({revision_id(p) for p in parents}):
@@ -90,8 +109,6 @@ def validate(item):
         identifier(item['request_id'])
     elif item['rule'] != MERGE or len(parents) < 2 or item['origin'] is not None or item['request_id'] is not None:
         raise ValueError('Unsupported revision rule or author; check peer versions')
-    if item['revision'] != digest({k: item[k] for k in BODY}):
-        raise ValueError('Revision integrity check failed')
     if len(canonical(item).encode()) > MAX_REVISION:
         raise ValueError('Segment this record before storing it')
     try:

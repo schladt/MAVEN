@@ -311,7 +311,7 @@ def _load_workspaces_from_store(runtime_root: Path) -> list[tuple[str, Path]]:
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('PRAGMA trusted_schema=OFF')
         db.execute('BEGIN')
-        profile = db.execute('SELECT device FROM hm_profile WHERE singleton=1 AND version=1').fetchone()
+        profile = db.execute('SELECT device FROM hm_profile WHERE singleton=1 AND version IN (1,2)').fetchone()
         if not profile:
             raise ValueError('Missing or unsupported MAVEN profile.')
         local_dev = profile[0]

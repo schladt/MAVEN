@@ -61,7 +61,7 @@ def _table(store, name):
 def _one(store, name):
     rows = store.db.execute(f'SELECT * FROM {name} LIMIT 2').fetchall()
     _require(len(rows) == 1 and rows[0]['singleton'] == 1)
-    return dict(rows[0])
+    return {k: rows[0][k] for k in rows[0].keys() if k not in ('created_at_us', 'updated_at_us')}
 
 
 def _candidate(store):
@@ -284,7 +284,7 @@ def _review(store, args):
 
 def _save(store, state):
     store.db.execute(_SCHEMA)
-    store.db.execute('INSERT OR REPLACE INTO hm_activation VALUES(1,?,?)', (canonical(state), digest(state)))
+    store.db.execute('INSERT INTO hm_activation(singleton,state,receipt) VALUES(1,?,?) ON CONFLICT(singleton) DO UPDATE SET state=excluded.state,receipt=excluded.receipt', (canonical(state), digest(state)))
 
 
 def set_provider(store, kind, source, *, enabled):

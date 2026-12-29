@@ -165,7 +165,7 @@ def link(store, skill, profile, inputs, *, project=None, validate_input=None, re
         _check_items(store, refs, fields, name)
         if not prior:
             store.db.execute(consumers._SCHEMA)
-            store.db.execute('INSERT INTO maven_secret_consumers VALUES(?,?,?,?)',
+            store.db.execute('INSERT INTO maven_secret_consumers(device,project,name,grant_json) VALUES(?,?,?,?)',
                              (store.device_id, _LINKS, name, json.dumps(grant)))
     return dict(status='linked', skill=skill, profile=profile)
 

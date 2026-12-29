@@ -27,8 +27,11 @@ def configure(store, peer_id, host, port, server, interval=30):
         if server and store.db.execute('SELECT 1 FROM hm_routes WHERE peer<>? AND server AND host=? AND port=?',
                                        (peer_id, host, port)).fetchone():
             raise ValueError('Assign a distinct listener port to each pinned peer')
-        store.db.execute('''INSERT OR REPLACE INTO hm_routes(peer,configuration,host,port,server,interval)
-                            VALUES(?,?,?,?,?,?)''', (peer_id, str(uuid4()), host, port, server, interval))
+        store.db.execute('''INSERT INTO hm_routes(peer,configuration,host,port,server,interval)
+                            VALUES(?,?,?,?,?,?)
+        ON CONFLICT(peer) DO UPDATE SET configuration=excluded.configuration,
+            host=excluded.host,port=excluded.port,server=excluded.server,interval=excluded.interval,
+            due=0,failures=0,verified=NULL,error=NULL''', (peer_id, str(uuid4()), host, port, server, interval))
         return status(store, peer_id)
 
 

@@ -95,7 +95,7 @@ def _agent(store, op, args):
     items = (store.list(p, 'task') if op == 'agent.tasks'
              else portfolio.handle(store, action, args)['items'])
     visible = [r for r in items if eligible(r) and not r['data'].get('moved_to')]
-    return {'items': _task_summaries(visible) if op == 'agent.tasks' else visible}
+    return {'items': _task_summaries(portfolio._with_times(store, visible)) if op == 'agent.tasks' else visible}
 
 
 # A wire caller cannot assert its authority, supply an alternate service clock,
@@ -165,7 +165,7 @@ def _apply(store, op, args, owner):
         return {'status': 'saved_here', 'revision': receipt['revision'], 'replayed': True}
     result = portfolio.handle(store, op, args, owner=owner)
     revision = result.get('record', result)['revision']
-    store.db.execute('INSERT INTO maven_intents VALUES(?,?,?)',
+    store.db.execute('INSERT INTO maven_intents(intent,signature,revision) VALUES(?,?,?)',
                      (portfolio.digest(args['request_id']), signature, revision))
     return result
 

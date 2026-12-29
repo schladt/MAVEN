@@ -1671,7 +1671,7 @@ class IndependentBackupTests(unittest.TestCase):
                 "CREATE TABLE hm_transition(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
                 "run_id TEXT NOT NULL, stage TEXT NOT NULL, manifest TEXT, role TEXT NOT NULL)"
             )
-            s.db.execute("INSERT INTO hm_transition VALUES(1,'run-1','held',NULL,'primary')")
+            s.db.execute("INSERT INTO hm_transition(singleton,run_id,stage,manifest,role) VALUES(1,'run-1','held',NULL,'primary')")
         with self.assertRaisesRegex(ValueError, "compared primary"):
             ib.bootstrap_control_log(
                 profile_root=partial_prof,

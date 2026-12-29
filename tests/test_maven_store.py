@@ -110,10 +110,10 @@ db.close()
             self.assertEqual(reopened.search('indexed'), [committed])
             self.assertEqual(reopened.db.execute('SELECT count(*) FROM hm_routes').fetchone()[0], 0)
             self.assertIn('hm_seen', [r['name'] for r in reopened.db.execute('PRAGMA index_list(hm_received)')])
-        self.s.db.execute('UPDATE hm_profile SET version=2')
+        self.s.db.execute('UPDATE hm_profile SET version=99')
         with self.assertRaisesRegex(ValueError, 'Unsupported profile'):
             Store(self.root)
-        self.s.db.execute('UPDATE hm_profile SET version=1')
+        self.s.db.execute('UPDATE hm_profile SET version=2')
         self.s.db.execute('ALTER TABLE hm_routes DROP COLUMN error')
         with self.assertRaisesRegex(ValueError, 'migration required'):
             Store(self.root)
@@ -191,7 +191,7 @@ db.close()
                 clean.put('p', 'task', 't', first['data'], expected=None, request_id='new')
 
     def test_arrival_is_not_authorship_and_erasure_removes_times(self):
-        from tools.maven import portfolio
+        from tools.maven import clocks, portfolio
         self.s.put('p', 'task', 't', {'title': 'original', 'state': 'open'}, expected=None, request_id='a')
         self.s.put('p', 'task', 'import', {'title': 'source', 'state': 'open', 'created_at': '2025-01-01T01:00:00Z'},
                    expected=None, request_id='b')
@@ -201,11 +201,11 @@ db.close()
             self.assertEqual(other.export_records(), exported)
             rows = {row['id']: row for row in portfolio.task_view(other)}
             self.assertTrue(rows['t']['recorded_at'])
-            self.assertIsNone(rows['t']['created_at'])
-            self.assertIsNone(rows['t']['updated_at'])
-            self.assertEqual(rows['import']['created_at'], '2025-01-01T01:00:00Z')
+            self.assertEqual(rows['t']['created_at'], clocks.iso(exported[0]['authored'][0]))
+            self.assertEqual(rows['t']['updated_at'], clocks.iso(exported[0]['authored'][1]))
+            self.assertEqual(rows['import']['created_at'], '2025-01-01T01:00:00+00:00')
             other.erase('p', 'task', 't')
-            self.assertFalse(other.db.execute('SELECT 1 FROM hm_revision_time WHERE revision=?',
+            self.assertFalse(other.db.execute('SELECT 1 FROM hm_revisions WHERE revision=?',
                                               (rows['t']['revision'],)).fetchone())
 
     def test_mixed_contributors_intersect_destination_and_device_permissions(self):

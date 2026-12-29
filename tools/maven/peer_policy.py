@@ -107,14 +107,14 @@ class Policy:
         if not missing:
             return
         dependents = {doc} | {r[0] for r in self.db.execute('SELECT doc FROM hm_labels WHERE tag=?', (doc,))}
-        self.db.executemany('INSERT OR IGNORE INTO hm_labels VALUES(?,?)',
+        self.db.executemany('INSERT OR IGNORE INTO hm_labels(doc,tag) VALUES(?,?)',
                             ((dep, tag) for dep in dependents for tag in missing))
         # Earlier copies may lack the new label entirely. Send a record-level restriction
         # to their holders, never the sensitive new contributor name or a replacement body.
         for dep in dependents:
             if not self.db.execute('SELECT 1 FROM hm_exposure WHERE tag=?', (dep,)).fetchone():
                 continue
-            self.db.executemany('INSERT OR IGNORE INTO hm_late_labels VALUES(?,?)', ((tag, dep) for tag in missing))
+            self.db.executemany('INSERT OR IGNORE INTO hm_late_labels(tag,doc) VALUES(?,?)', ((tag, dep) for tag in missing))
             denied = [r[0] for r in self.db.execute('''SELECT DISTINCT target FROM hm_denials
                 WHERE tag IN (SELECT value FROM json_each(?)) ORDER BY target''', (canonical(sorted(missing)),))]
             if denied:
@@ -127,10 +127,10 @@ class Policy:
         validate_control(control)
         rule = digest(control)
         tag = control['tag']
-        if not self.db.execute('INSERT OR IGNORE INTO hm_rules VALUES(?,?,?,?)',
+        if not self.db.execute('INSERT OR IGNORE INTO hm_rules(rule,tag,body,signature) VALUES(?,?,?,?)',
                                (rule, tag, canonical(control), signature)).rowcount:
             return 0
-        self.db.executemany('INSERT OR IGNORE INTO hm_denials VALUES(?,?)', ((tag, d) for d in control['deny']))
+        self.db.executemany('INSERT OR IGNORE INTO hm_denials(tag,target) VALUES(?,?)', ((tag, d) for d in control['deny']))
         self._notify(None)
         if control.get('revocation'):
             for doc, in self.db.execute('SELECT doc FROM hm_grant_authors WHERE tag=?', (tag,)):
@@ -144,7 +144,7 @@ class Policy:
                     self.db.execute('DELETE FROM hm_herdr WHERE peer=?', (device,))
                     self._retire_parts(device)
                 else:
-                    self.db.execute('INSERT OR IGNORE INTO hm_exposure VALUES(?,?)', (device, tag))
+                    self.db.execute('INSERT OR IGNORE INTO hm_exposure(peer,tag) VALUES(?,?)', (device, tag))
         else:
             # A holder may have seen a record before a new source was linked to it.
             # Its old label map cannot enforce that source rule, so withdraw by document too.

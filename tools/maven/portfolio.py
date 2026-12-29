@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from uuid import UUID, uuid5, NAMESPACE_URL
 
+from . import clocks
+
 # The unassigned inbox is a namespace, never a project or a grant.
 INBOX = 'inbox'
 STATES = {'open': 'Not started', 'in_progress': 'In progress', 'blocked': 'Blocked',
@@ -242,11 +244,56 @@ def _with_times(store, rows):
     if not rows:
         return rows
     by_revision = {r['revision']: r for r in rows}
-    for stamp in store.db.execute('''SELECT * FROM hm_revision_time
+    for stamp in store.db.execute('''WITH roots AS (
+            SELECT doc, min(saved_by_us) AS seen FROM hm_revisions INDEXED BY hm_observed
+            WHERE saved_by_us IS NOT NULL AND json_array_length(body,'$.parents')=0
+              AND json_type(body,'$.data.origin') IS NULL GROUP BY doc HAVING count(*)=1)
+            SELECT revision,author_created_at_us,author_updated_at_us,created_at_us,saved_by_us,seen,
+                   imported_at_us,import_basis,event_at_us
+            FROM hm_revisions LEFT JOIN roots USING(doc)
             WHERE revision IN (SELECT value FROM json_each(?))''', (json.dumps(list(by_revision)),)):
         row = by_revision[stamp['revision']]
-        row.update(created_at=stamp['created_at'], updated_at=stamp['updated_at'], recorded_at=stamp['recorded_at'])
+        data = row['data']
+        row.update(created_at=clocks.iso(stamp['author_created_at_us']), updated_at=clocks.iso(stamp['author_updated_at_us']),
+                   recorded_at=clocks.iso(stamp['created_at_us']))
+        if not row['created_at'] and stamp['seen']:
+            row['created_by_time'] = clocks.iso(stamp['seen'])
+        if not row['updated_at'] and stamp['saved_by_us']:
+            row['saved_by'] = clocks.iso(stamp['saved_by_us'])
+        if row['kind'] in clocks.EVENT_FIELDS:
+            row.pop('authored', None)
+        if stamp['event_at_us'] is not None:
+            row.update(clocks.event_fields(row['kind'], stamp['event_at_us']))
+        if stamp['imported_at_us'] is not None:
+            row.update(imported_at=clocks.iso(stamp['imported_at_us']), import_basis=stamp['import_basis'])
+        if row['kind'] in ('task', 'knowledge'):
+            _legacy_dates(row, data)
     return rows
+
+
+def _legacy_dates(row, data):
+    # Projection only. Do not turn a calendar day into midnight or carry a
+    # source write forward as a later revision's modification time.
+    day = data.get('added_on')
+    if isinstance(day, str) and len(day) == 10:
+        try:
+            day = date.fromisoformat(day).isoformat()
+        except ValueError:
+            pass
+        else:
+            basis = data.get('added_on_basis')
+            row['imported_on' if basis == 'Import date; original creation date unknown.' else 'added_on'] = day
+    provenance = data.get('legacy_provenance')
+    written = provenance.get('written_at') if isinstance(provenance, dict) else None
+    if clocks.micros(written) is not None:
+        row['legacy_written_at'] = written
+    history = data.get('legacy_history')
+    if isinstance(history, list) and history:
+        times = [(us, item['written_at']) for item in history if isinstance(item, dict)
+                 and (us := clocks.micros(item.get('written_at'))) is not None]
+        if times:
+            row['legacy_first_write'] = min(times)[1]
+            row.setdefault('legacy_written_at', max(times)[1])
 
 
 def task_view(store, project=None):
@@ -342,15 +389,18 @@ def handle(store, op, args, *, owner=False):
         if type(limit) is not int or not 1 <= limit <= 250:
             raise ValueError('Choose a search limit from 1 to 250.')
         kinds = ['knowledge'] if args.get('kind') == 'knowledge' else None
-        return {'items': list(store.iter_search(required(args.get('query'), 'query'), project_id=p, kinds=kinds, limit=limit))}
+        rows = list(store.iter_search(required(args.get('query'), 'query'), project_id=p, kinds=kinds, limit=limit))
+        _with_times(store, [r for r in rows if r['kind'] == 'knowledge'])
+        return {'items': rows}
     if kind in KINDS:
         if action == 'save':
             return _save(store, kind, args, owner)
         if action == 'list':
-            return {'items': store.list(p, kind)}
+            rows = store.list(p, kind)
+            return {'items': _with_times(store, rows) if kind == 'knowledge' else rows}
         if action == 'get':
             record = store.get(p or INBOX, kind, args['id'])
-            if record and kind == 'task':
+            if record and kind in ('task', 'knowledge'):
                 _with_times(store, [record])
             return {'record': record}
         if action == 'history':

@@ -72,7 +72,7 @@ def _get(store, key):
 
 def _save(store, key, value):
     store.db.execute('CREATE TABLE IF NOT EXISTS hm_machine_local(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
-    store.db.execute('INSERT OR REPLACE INTO hm_machine_local VALUES(?,?)', (key, canonical(value)))
+    store.db.execute('INSERT INTO hm_machine_local(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, canonical(value)))
     return value
 
 

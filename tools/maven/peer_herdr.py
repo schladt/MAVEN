@@ -147,8 +147,11 @@ def _configure(store, review, prior, *, sole_peer=False):
         _require(_proof(store, {k: review[k] for k in _FIELDS}) == review)
         _require(not store.db.execute('SELECT 1 FROM hm_routes WHERE peer=?', (peer,)).fetchone(),
                  'Disable the existing TCP route before changing carriers')
-        store.db.execute('''INSERT OR REPLACE INTO hm_herdr(peer,configuration,review,signature,receiver)
-                            VALUES(?,?,?,?,?)''', (peer, config, canonical(review), signature, review['receiver']))
+        store.db.execute('''INSERT INTO hm_herdr(peer,configuration,review,signature,receiver)
+                            VALUES(?,?,?,?,?)
+        ON CONFLICT(peer) DO UPDATE SET configuration=excluded.configuration,
+            review=excluded.review,signature=excluded.signature,receiver=excluded.receiver,
+            due=0,failures=0,verified=NULL,error=NULL,watermark=-1''', (peer, config, canonical(review), signature, review['receiver']))
     return dict(enabled=True, peer_id=peer, transport='herdr', configuration=config)
 
 

@@ -1090,9 +1090,12 @@ def _handle_effect_surrender(store: Any, args: dict[str, Any]) -> dict[str, Any]
         }
         store.db.execute(
             """
-            INSERT OR REPLACE INTO maven_effect_local_surrenders
+            INSERT INTO maven_effect_local_surrenders
             (operation_id, project_id, surrender_id, surrendered_at, device_id, from_revision)
             VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(operation_id) DO UPDATE SET project_id=excluded.project_id,
+                surrender_id=excluded.surrender_id,surrendered_at=excluded.surrendered_at,
+                device_id=excluded.device_id,from_revision=excluded.from_revision
             """,
             (operation_id, project_id, surrender_id, now, store.device_id, rec["revision"]),
         )
@@ -1296,11 +1299,18 @@ def _handle_effect_submit(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         # Write local durable attempt record BEFORE external boundary
         store.db.execute(
             """
-            INSERT OR REPLACE INTO maven_effect_local_attempts
+            INSERT INTO maven_effect_local_attempts
             (operation_id, project_id, occurrence_id, action_type, idempotency, attempt_id,
              attempt_number, state, workflow_revision, preview_digest, grant_id,
              checkpoint_json, receipt_json, hold_reason, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(operation_id) DO UPDATE SET project_id=excluded.project_id,
+                occurrence_id=excluded.occurrence_id,action_type=excluded.action_type,
+                idempotency=excluded.idempotency,attempt_id=excluded.attempt_id,attempt_number=excluded.attempt_number,
+                state=excluded.state,workflow_revision=excluded.workflow_revision,preview_digest=excluded.preview_digest,
+                grant_id=excluded.grant_id,checkpoint_json=excluded.checkpoint_json,
+                receipt_json=excluded.receipt_json,hold_reason=excluded.hold_reason,
+                updated_at=excluded.updated_at
             """,
             (
                 operation_id,
@@ -2521,10 +2531,14 @@ def _handle_job_pause(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         ctrl = _local_job_control_get(store, workflow_id)
         store.db.execute(
             """
-            INSERT OR REPLACE INTO maven_job_local_controls
+            INSERT INTO maven_job_local_controls
             (workflow_id, project_id, paused_confirmed_rev, last_scheduled_slot_utc,
              scheduled_occurrences_emitted, last_tick_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workflow_id) DO UPDATE SET project_id=excluded.project_id,
+                paused_confirmed_rev=excluded.paused_confirmed_rev,last_scheduled_slot_utc=excluded.last_scheduled_slot_utc,
+                scheduled_occurrences_emitted=excluded.scheduled_occurrences_emitted,
+                last_tick_at=excluded.last_tick_at,updated_at=excluded.updated_at
             """,
             (
                 workflow_id,
@@ -3006,10 +3020,14 @@ def _handle_job_schedule_tick(store: Any, args: dict[str, Any]) -> dict[str, Any
                 ctrl = _local_job_control_get(store, wf_id)
                 store.db.execute(
                     """
-                    INSERT OR REPLACE INTO maven_job_local_controls
+                    INSERT INTO maven_job_local_controls
                     (workflow_id, project_id, paused_confirmed_rev, last_scheduled_slot_utc,
                      scheduled_occurrences_emitted, last_tick_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(workflow_id) DO UPDATE SET project_id=excluded.project_id,
+                        paused_confirmed_rev=excluded.paused_confirmed_rev,last_scheduled_slot_utc=excluded.last_scheduled_slot_utc,
+                        scheduled_occurrences_emitted=excluded.scheduled_occurrences_emitted,
+                        last_tick_at=excluded.last_tick_at,updated_at=excluded.updated_at
                     """,
                     (
                         wf_id,
@@ -3146,10 +3164,14 @@ def _handle_job_schedule_tick(store: Any, args: dict[str, Any]) -> dict[str, Any
             new_emitted = int(ctrl.get("scheduled_occurrences_emitted") or 0) + emitted_delta
             store.db.execute(
                 """
-                INSERT OR REPLACE INTO maven_job_local_controls
+                INSERT INTO maven_job_local_controls
                 (workflow_id, project_id, paused_confirmed_rev, last_scheduled_slot_utc,
                  scheduled_occurrences_emitted, last_tick_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(workflow_id) DO UPDATE SET project_id=excluded.project_id,
+                    paused_confirmed_rev=excluded.paused_confirmed_rev,last_scheduled_slot_utc=excluded.last_scheduled_slot_utc,
+                    scheduled_occurrences_emitted=excluded.scheduled_occurrences_emitted,
+                    last_tick_at=excluded.last_tick_at,updated_at=excluded.updated_at
                 """,
                 (
                     wf_id,

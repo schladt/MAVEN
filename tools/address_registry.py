@@ -21,7 +21,7 @@ def enroll_machine(home, stable_id, nickname):
         if old and tuple(old) != (stable_id, nickname):
             raise ValueError('Machine or nickname is already assigned. Review the local address directory.')
         if not old:
-            db.execute('INSERT INTO machines VALUES (?,?)', (stable_id, nickname))
+            db.execute('INSERT INTO machines(id,nickname) VALUES (?,?)', (stable_id, nickname))
     return {'machine_id': stable_id, 'nickname': nickname, 'changed': not old}
 
 
@@ -41,5 +41,5 @@ def stored_slug(home, project_id, label, *, rename=None):
             db.execute('UPDATE slugs SET slug=? WHERE project=?', (rename, project_id))
             return rename
         slug = project_slug(label, project_id, projects.values())
-        db.execute('INSERT INTO slugs VALUES (?,?)', (project_id, slug))
+        db.execute('INSERT INTO slugs(project,slug) VALUES (?,?)', (project_id, slug))
         return slug

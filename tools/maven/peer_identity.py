@@ -249,7 +249,7 @@ def admit(store, identity: dict, fingerprint: str) -> dict:
         if row is None:
             store.db.execute('INSERT INTO hm_identities(device_id,certificate) VALUES (?,?)',
                              (peer_id, der))
-            store.db.execute("""INSERT OR IGNORE INTO hm_exposure
+            store.db.execute("""INSERT OR IGNORE INTO hm_exposure(peer,tag)
                 SELECT ?,tag FROM hm_rules WHERE json_extract(body,'$.revocation')=1""", (peer_id,))
             return dict(device_id=peer_id, fingerprint=fingerprint, revoked=False)
         if row['revoked'] or row['certificate'] != der:

@@ -766,6 +766,28 @@ class SafetyAndRollbackTests(DaemonTestBase):
         st = daemon.status(self.profile, runner=runner, platform_name="darwin", home=self.home, user="u")
         self.assertEqual(st["state"], "running")
 
+    def test_update_upgrades_offline_schema_before_starting_new_launcher(self):
+        from tools.maven.store import _schema
+        old = self.profile
+        self._make_harness(old)
+        options = dict(runner=_FakeLaunchdRunner(self.harnesses), platform_name='darwin', home=self.home, user='u')
+        daemon.install(old, self.exe, **options)
+        daemon.stop(old, **options)
+        # A prior release left a schema-1 database and a stopped managed unit.
+        with closing(sqlite3.connect(':memory:', isolation_level=None)) as db:
+            for statement in _schema()[0]:
+                db.execute(statement)
+            db.execute('INSERT INTO hm_profile VALUES(1,?,1)', (self.device_id,))
+            with closing(sqlite3.connect(old / 'maven.sqlite3')) as target:
+                db.backup(target)
+                target.execute('PRAGMA journal_mode=WAL')
+        upgraded = daemon.update(old, self.exe_v2, expected_device=self.device_id, **options)
+        self.assertEqual(upgraded['live']['device_id'], self.device_id)
+        with closing(sqlite3.connect(old / upgraded['profile_snapshot'])) as db:
+            self.assertEqual(db.execute('SELECT version FROM hm_profile').fetchone(), (1,))
+        self.assertEqual(daemon.status(old, **options)['version']['schema'], 2)
+        self.assertIsNone(daemon.update(old, self.exe_v2, **options)['profile_snapshot'])
+
     def test_launcher_upgrade_preserves_root_binding(self):
         self._make_harness(self.profile)
         options = dict(runner=_FakeLaunchdRunner(self.harnesses), platform_name="darwin", home=self.home, user="u")
@@ -1062,7 +1084,7 @@ class PassTwoVerificationAndSmokeTests(DaemonTestBase):
         self.assertTrue(st["socket"]["extensions_verified"])
         self.assertEqual(st["socket"]["missing_capabilities"], [])
         self.assertEqual(st["version"]["live"], installed["live"]["version"])
-        self.assertEqual(st["version"]["schema"], 1)
+        self.assertEqual(st["version"]["schema"], 2)
         self.assertEqual(st["version"]["sqlite"], sqlite3.sqlite_version)
         self.assertTrue(st["database"]["healthy"])
         self.assertEqual(st["database"]["journal_mode"], "wal")

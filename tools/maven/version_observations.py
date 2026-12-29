@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+
+from . import clocks
 import stat
 import sys
 
@@ -43,7 +45,7 @@ def _database(root, write=False):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
         raise ValueError('Not a private observation cache')
-    return sqlite3.connect(path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True,
+    return (clocks.connect if write else sqlite3.connect)(path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True,
                            timeout=0.05 if write else 0)
 
 
@@ -82,7 +84,7 @@ def _record(root, pid, harness, project, software, *, instance=None, session='',
         entry = dict(harness=harness, project_id=project, build_id=software['build_id'], version=software['version'],
                      instance=instance, terminal=terminal, skills=list(by_name.values())[-64:])
         if entry != old:
-            db.execute('INSERT OR REPLACE INTO live VALUES(?,?,?,?)', (pid, birth, session, json.dumps(entry)))
+            db.execute('INSERT INTO live(pid,birth,session,evidence) VALUES(?,?,?,?) ON CONFLICT(pid) DO UPDATE SET birth=excluded.birth,session=excluded.session,evidence=excluded.evidence', (pid, birth, session, json.dumps(entry)))
             db.execute('DELETE FROM live WHERE rowid IN (SELECT rowid FROM live ORDER BY rowid DESC LIMIT -1 OFFSET ?)',
                        (_LIMIT,))
 

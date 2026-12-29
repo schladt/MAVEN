@@ -209,7 +209,7 @@ class _Fleet:
         if not 1 <= limit <= 999:
             raise TeamInputError('Set the worker limit between 1 and 999.')
         with self.write():
-            self.db.execute('INSERT INTO fleet_limits VALUES (?,?,?) ON CONFLICT(machine,project) '
+            self.db.execute('INSERT INTO fleet_limits(machine,project,capacity) VALUES (?,?,?) ON CONFLICT(machine,project) '
                             'DO UPDATE SET capacity=excluded.capacity', (*self.key, limit))
 
     def _settings(self):
@@ -260,13 +260,13 @@ class _Fleet:
                 raise TeamInputError('Another selection was saved. Reopen /fleet.')
             if chosen_permission:
                 self._set_permission(args.harness, chosen_permission)
-            self.db.execute('INSERT OR REPLACE INTO fleet_settings VALUES (?,?,?)',
+            self.db.execute('INSERT INTO fleet_settings(scope,route,revision) VALUES (?,?,?) ON CONFLICT(scope) DO UPDATE SET route=excluded.route,revision=excluded.revision',
                             (self.settings_key, json.dumps(route), serial + 1))
         return dict(status='settings', version=self._settings_version(route, serial + 1), current=_summary(route),
                     permissions=chosen_permission or permission)
 
     def _set_permission(self, harness, preset):
-        self.db.execute('INSERT OR REPLACE INTO fleet_permissions VALUES (?,?,?,?)',
+        self.db.execute('INSERT INTO fleet_permissions(machine,profile,harness,preset) VALUES (?,?,?,?) ON CONFLICT(machine,profile,harness) DO UPDATE SET preset=excluded.preset',
                         (self.key[0], self.seat['profile'], harness, preset))
 
     def permissions(self, args):
@@ -327,7 +327,7 @@ class _Fleet:
                                    'AND prompt_digest=? AND disposition IS NULL',
                                    (*self.key, self.intake_seat, args.prompt_digest)).fetchone():
                     raise TeamInputError('This delegation is already pending. Resume or cancel it with /fleet-pending.')
-                self.db.execute('INSERT INTO fleet_intakes VALUES (?,?,?,?,?,?,?,NULL)',
+                self.db.execute('INSERT INTO fleet_intakes(machine,project,request,seat,configured,prompt_digest,created,disposition) VALUES (?,?,?,?,?,?,?,NULL)',
                                 (*self.key, request, self.intake_seat, args.configured, args.prompt_digest, int(time.time())))
                 row = self._ticket(request)
             return self._intake_item(row)
@@ -398,7 +398,7 @@ class _Fleet:
             if ticket:
                 self.db.execute('DELETE FROM fleet_intakes WHERE machine=? AND project=? AND request=?',
                                 (*self.key, request))
-            self.db.execute('INSERT INTO fleet_batches VALUES (?,?,?,?,?,?,?)',
+            self.db.execute('INSERT INTO fleet_batches(machine,project,request,binding,actor,fingerprint,permissions) VALUES (?,?,?,?,?,?,?)',
                             (*self.key, request, self.binding, bound, fingerprint, permission))
             for item in ordered:
                 key = item['key']
@@ -411,9 +411,9 @@ class _Fleet:
                 payload = json.dumps({k: item[k] for k in ('title', 'brief', 'assignment') if k in item},
                                      ensure_ascii=False)
                 pin = sha256(item['brief'].encode()).hexdigest()
-                self.db.execute('INSERT INTO fleet_batch_members VALUES (?,?,?,?,?,?)',
+                self.db.execute('INSERT INTO fleet_batch_members(machine,project,batch,request,member,dependencies) VALUES (?,?,?,?,?,?)',
                                 (*self.key, request, sub, key, deps))
-                self.db.execute('INSERT INTO fleet_requests VALUES (?,?,?,?,?,?,?,?)',
+                self.db.execute('INSERT INTO fleet_requests(machine,project,request,assignment,fingerprint,origin,leader,generation) VALUES (?,?,?,?,?,?,?,?)',
                                 (*self.key, sub, assignment, digest([request, key]), args.origin, *self.actor[:2]))
                 self.db.execute('''INSERT INTO fleet_jobs (machine,project,assignment,request,binding,profile,nickname,
                     scope,payload,brief_sha256,state,route) VALUES (?,?,?,?,?,?,?,?,?,?,'admitted',?)''',

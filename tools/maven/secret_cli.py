@@ -139,7 +139,7 @@ def _install(store, options, *, recheck=None, instance=None, program_pin=None):
             entries[field] = dict(id=sid, revision=saved['revision'])
         grant = dict(program=options.program, sha256=pin, inputs=entries, vault_id=options.vault_id)
         store.db.execute(consumers._SCHEMA)
-        store.db.execute('INSERT INTO maven_secret_consumers VALUES(?,?,?,?)',
+        store.db.execute('INSERT INTO maven_secret_consumers(device,project,name,grant_json) VALUES(?,?,?,?)',
                          (store.device_id, options.project, options.name, json.dumps(grant)))
     return {'status': 'configured', 'consumers': [options.name]}
 

@@ -123,7 +123,7 @@ class Machines(unittest.TestCase):
         self.s.put('p','assignment','item',dict(device=self.device,state='running'),expected=None,request_id='busy')
         self.adapter.facts.update(leader_projects=['p'], pressure=True)
         recovery._ensure_schema(self.s)
-        self.s.db.execute("INSERT INTO recovery_drill_schedule VALUES('scheduled',24,1,'today')")
+        self.s.db.execute("INSERT INTO recovery_drill_schedule(schedule_id,cadence_hours,enabled,updated_at) VALUES('scheduled',24,1,'today')")
         health = self.call('health')
         self.assertEqual(health['sample']['active'], 2)
         self.assertEqual(health['protection']['selected_without_pin'], 1)

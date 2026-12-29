@@ -1042,10 +1042,15 @@ def _op_control_record(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     with store.transaction():
         store.db.execute(
             """
-            INSERT OR REPLACE INTO recovery_controls_local (
+            INSERT INTO recovery_controls_local (
                 control_id, control_type, origin_device_id, target_json, store_rules_json,
                 independently_protected, control_log_path, control_seq, entry_hash, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(control_id) DO UPDATE SET control_type=excluded.control_type,
+                origin_device_id=excluded.origin_device_id,target_json=excluded.target_json,
+                store_rules_json=excluded.store_rules_json,independently_protected=excluded.independently_protected,
+                control_log_path=excluded.control_log_path,control_seq=excluded.control_seq,
+                entry_hash=excluded.entry_hash,created_at=excluded.created_at
             """,
             (
                 control_id,
@@ -2862,8 +2867,10 @@ def _op_drill_schedule(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     with store.transaction():
         store.db.execute(
             """
-            INSERT OR REPLACE INTO recovery_drill_schedule (schedule_id, cadence_hours, enabled, updated_at)
+            INSERT INTO recovery_drill_schedule (schedule_id, cadence_hours, enabled, updated_at)
             VALUES ('default', ?, ?, ?)
+            ON CONFLICT(schedule_id) DO UPDATE SET cadence_hours=excluded.cadence_hours,
+                enabled=excluded.enabled,updated_at=excluded.updated_at
             """,
             (cadence_hours, 1 if enabled else 0, now),
         )
@@ -2952,7 +2959,7 @@ def _op_retention_policy(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     now = _now_iso()
     with store.transaction():
         store.db.execute(
-            "INSERT OR REPLACE INTO recovery_retention_policy (policy_id, backups_days, updated_at) VALUES ('default', ?, ?)",
+            "INSERT INTO recovery_retention_policy (policy_id, backups_days, updated_at) VALUES ('default', ?, ?) ON CONFLICT(policy_id) DO UPDATE SET backups_days=excluded.backups_days,updated_at=excluded.updated_at",
             (backups_days, now),
         )
     return {"backups_days": backups_days, "updated_at": now}

@@ -17,10 +17,10 @@ def candidate(store, peer, role):
     with store.transaction():
         store.db.execute('''CREATE TABLE hm_transition(singleton INTEGER PRIMARY KEY, run_id TEXT,
                             stage TEXT, manifest TEXT, role TEXT)''')
-        store.db.execute("INSERT INTO hm_transition VALUES(1,'cutover','verified',?,?)", ('a' * 64, role))
+        store.db.execute("INSERT INTO hm_transition(singleton,run_id,stage,manifest,role) VALUES(1,'cutover','verified',?,?)", ('a' * 64, role))
         store.db.execute('''CREATE TABLE hm_authority(singleton INTEGER PRIMARY KEY, manifest TEXT,
                             device_id TEXT, peer_id TEXT, decision TEXT)''')
-        store.db.execute('INSERT INTO hm_authority VALUES(1,?,?,?,?)',
+        store.db.execute('INSERT INTO hm_authority(singleton,manifest,device_id,peer_id,decision) VALUES(1,?,?,?,?)',
                          ('a' * 64, store.device_id, peer.device_id, 'b' * 64))
 
 

@@ -25,7 +25,7 @@ class Bindings:
         if not self.db.in_transaction:
             raise ValueError('Bind only inside the guarded publication transaction')
         dev, ino = _binding(info)
-        self.db.execute('INSERT OR REPLACE INTO hm_copies VALUES(?,?,?,?,?)', (doc, name, peer, dev, ino))
+        self.db.execute('INSERT INTO hm_copies(doc,name,peer,dev,ino) VALUES(?,?,?,?,?) ON CONFLICT(doc,name) DO UPDATE SET peer=excluded.peer,dev=excluded.dev,ino=excluded.ino', (doc, name, peer, dev, ino))
         self.db.execute('DELETE FROM hm_retired WHERE name=? AND dev=? AND ino=?', (name, dev, ino))
 
     def track_object(self, project_id, kind, record_id, digest):
@@ -46,7 +46,7 @@ class Bindings:
         rows = self.db.execute('DELETE FROM hm_copies WHERE ' + condition + ' RETURNING name,dev,ino', (value,)).fetchall()
         for row in rows:
             if not self.db.execute('SELECT 1 FROM hm_copies WHERE name=?', (row['name'],)).fetchone():
-                self.db.execute('INSERT OR IGNORE INTO hm_retired VALUES(?,?,?)', tuple(row))
+                self.db.execute('INSERT OR IGNORE INTO hm_retired(name,dev,ino) VALUES(?,?,?)', tuple(row))
                 self._cleanup_due = True
 
     def cleanup_pending(self):

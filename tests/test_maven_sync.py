@@ -46,6 +46,53 @@ class SyncTest(unittest.TestCase):
         send(self.a, self.c)
         return initial
 
+    def test_author_dates_survive_peer_signature_relay_and_visibility(self):
+        from tools.maven import clocks, portfolio
+        first = edit(self.a, dict(title='First', state='open'), 'create')
+        born = portfolio.task_view(self.a)[0]['created_at']
+        post = edit(self.a, dict(title='Post', state='open'), 'post')
+        modified = portfolio.task_view(self.a)[0]['updated_at']
+        for a, b in ((self.a, self.b), (self.b, self.c)):
+            send(a, b)
+            row, = portfolio.task_view(b)
+            self.assertEqual((row['created_at'], row['updated_at']), (born, modified))
+            self.assertEqual(row['revision'], post['revision'])
+            self.assertEqual(b.history('p', 'task', 'task')[0]['authored'], [clocks.micros(born)] * 2)
+        tampered = self.a.export_records()[0]
+        tampered['authored'][1] = None
+        with self.assertRaisesRegex(ValueError, 'integrity'):
+            self.c.restore_records([tampered])
+        self.assertEqual(self.c.history('p', 'task', 'task')[0]['revision'], first['revision'])
+
+    def test_provider_writes_and_replication_preserve_event_not_authorship(self):
+        from tools.maven import clocks, portfolio
+        for kind, field in (('vault_message','collected_at'), ('cal_event','observed_at'),
+                            ('vault_checkpoint','updated_at'), ('vault_gap','updated_at')):
+            first, second = '2020-01-01T01:02:03.123456Z', '2020-01-02T02:03:04.654321Z'
+            prior = None
+            for seq, event in enumerate((first, second)):
+                data = {'created_at': first, 'updated_at': second, field: event}
+                saved = self.a.put('p',kind,'one',data,expected=prior,request_id=f'{kind}-{seq}')
+                prior = saved['revision']
+            send(self.a, self.b)
+            original = self.a.history('p',kind,'one')
+            self.c.restore_records(original[::-1])
+            for node in self.nodes:
+                history = node.history('p',kind,'one')
+                self.assertEqual(history, original[::-1] if node is self.c else original)
+                self.assertTrue(all('authored' not in item for item in history))
+                rows = portfolio._with_times(node, history)
+                for row in rows:
+                    self.assertEqual(row['event_at'], clocks.iso(clocks.micros(row['data'][field])))
+                    self.assertEqual(row['event_basis'], field)
+                    self.assertIsNone(row['created_at'])
+                    self.assertIsNone(row['updated_at'])
+                    self.assertGreater(clocks.micros(row['recorded_at']), clocks.micros(second))
+                latest = [c for c in node.changes_since(0)['items'] if c['kind']==kind][-1]
+                self.assertEqual(latest['event_at'], clocks.iso(clocks.micros(second)))
+                self.assertIsNone(latest['updated_at'])
+                self.assertTrue(latest['recorded_at'])
+
     def test_independent_offline_edits_lost_ack_restart_and_new_project(self):
         a, b = self.a, self.b
         first = self.base_record()

@@ -1709,7 +1709,8 @@ console.log("JS_UI_METHODS_OK");
             })
             t0 = service.request(self.root, "task.save", {
                 "project_id": proj_a, "id": task_a,
-                "data": {"title": "Verify transport health", "state": "open", "priority": 1},
+                "data": {"title": "Verify transport health", "state": "open", "priority": 1,
+                         "added_on": "2020-01-02", "legacy_provenance": {"written_at": "2020-01-04T05:01:02.123456Z"}},
                 "expected": None, "request_id": f"t0-{uuid4()}",
             })
             t1_req = f"t1-{uuid4()}"
@@ -1723,6 +1724,10 @@ console.log("JS_UI_METHODS_OK");
             s_inv = Store(self.root)
             try:
                 from tools.maven import inventory as inv_mod
+                s_inv.put(proj_a, 'vault_message_version', 'v', dict(archived_at='2020-01-04T01:02:03.333222Z',
+                          received_at='2019-01-01T00:00:00Z'), expected=None, request_id='archive')
+                s_inv.put(proj_a, 'vault_checkpoint', 'cp', dict(updated_at='2020-01-04T01:02:03.444111Z'),
+                          expected=None, request_id='checkpoint')
                 for key, device, detached in (("local", s_inv.device_id, False), ("other", str(uuid4()), False),
                                               ("former", s_inv.device_id, True)):
                     s_inv.put(proj_b, "workspace", key, dict(project_id=proj_b, device_id=device,
@@ -1788,7 +1793,8 @@ console.log("JS_UI_METHODS_OK");
                         "type": "req", "id": "k1", "op": "knowledge.save",
                         "args": {
                             "project_id": proj_a, "id": "know-1",
-                            "data": {"title": "Runbook Note", "body": "Verify peer routes before sync.", "status": "proposed"},
+                            "data": {"title": "Runbook Note", "body": "Verify peer routes before sync.", "status": "proposed",
+                                     "legacy_provenance": {"written_at": "2020-01-05T05:01:02.654321Z"}},
                             "expected": None, "request_id": f"kn-{uuid4()}",
                         },
                     })
@@ -1797,6 +1803,7 @@ console.log("JS_UI_METHODS_OK");
                     kl = await _rpc(ws_nx, {"type": "req", "id": "k2", "op": "knowledge.list", "args": {"project_id": proj_a}})
                     self.assertTrue(kl["ok"])
                     self.assertEqual(len(kl["result"]["items"]), 1)
+                    self.assertEqual(kl["result"]["items"][0]["legacy_written_at"], "2020-01-05T05:01:02.654321Z")
 
                     ig = await _rpc(ws_nx, {"type": "req", "id": "i1", "op": "inventory.global.view", "args": {}})
                     self.assertTrue(ig["ok"])
@@ -1821,6 +1828,10 @@ console.log("JS_UI_METHODS_OK");
                     ch = await _rpc(ws_nx, {"type": "req", "id": "a1", "op": "changes.read", "args": {"sequence": 0, "wait": 0}})
                     self.assertTrue(ch["ok"])
                     self.assertGreaterEqual(len(ch["result"]["items"]), 3)
+                    for change in ch["result"]["items"]:
+                        if change["kind"] in ("vault_message_version", "vault_checkpoint"):
+                            self.assertIsNone(change["updated_at"])
+                            self.assertTrue(change["recorded_at"])
 
                     th = await _rpc(ws_nx, {"type": "req", "id": "a2", "op": "task.history", "args": {"project_id": proj_a, "id": task_a}})
                     self.assertTrue(th["ok"])
@@ -2056,6 +2067,13 @@ export default class OpsSpecCheck extends View {{
             "UNDO PREVIEW ONLY",
             "maven --root <data-directory> call activity.undo",
             "REVISION HISTORY",
+            "Legacy write ",
+            ".123456 UTC",
+            ".654321 UTC",
+            "Version archived ",
+            ".333222 UTC",
+            "Checkpoint updated ",
+            ".444111 UTC",
             "Authored ",
             "Recorded here ",
             "RECENT STORE ACTIVITY",
@@ -2444,6 +2462,10 @@ assert.deepEqual(routeIssue(nx,summary.firstIssue),{{label:"studio · Route unav
 assert.equal(formatTimestamp("no timestamp"), "Unknown");
 assert.match(formatTimestamp("2026-01-01T12:00:00Z"), /UTC[+-]\\d\\d:\\d\\d$/);
 assert.match(taskDates({{recorded_at:"2026-01-01T12:00:00Z"}}), /Created Unknown · Updated Unknown · Recorded here/);
+assert.match(taskDates({{added_on:"2020-03-01",legacy_written_at:"2020-03-03T09:01:02.123456Z"}}),
+  /Added 2020-03-01 \\(date only\\) · Updated Unknown · Legacy write .*\\.123456 UTC/);
+assert.match(taskDates({{imported_on:"2020-03-01",saved_by:"2020-03-03T12:00:00Z"}}),
+  /Created Unknown · Saved by .*\\(receipt\\) · Imported 2020-03-01/);
 nx.changeTextScale(140, cx);
 assert.equal(textSize(10), 14);
 assert.equal(herdr.shared("maven.nexus.textScale"), 140);

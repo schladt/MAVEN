@@ -338,8 +338,10 @@ def _get_local_config(store: Any) -> dict[str, Any]:
 def _set_local_config_key(store: Any, key: str, value: Any, now: str) -> None:
     store.db.execute(
         """
-        INSERT OR REPLACE INTO maven_secret_local_config (key, value_json, updated_at)
+        INSERT INTO maven_secret_local_config (key, value_json, updated_at)
         VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,
+            updated_at=excluded.updated_at
         """,
         (key, _canonical_json(value), now),
     )
@@ -1331,9 +1333,11 @@ def _handle_recipient_revoke(store: Any, args: dict[str, Any]) -> dict[str, Any]
         )
         store.db.execute(
             """
-            INSERT OR REPLACE INTO maven_secret_revocation_controls
+            INSERT INTO maven_secret_revocation_controls
             (device_id, key_id, revoked_at, reason)
             VALUES (?, ?, ?, ?)
+            ON CONFLICT(device_id,key_id) DO UPDATE SET revoked_at=excluded.revoked_at,
+                reason=excluded.reason
             """,
             (target_device, key_id, now, reason),
         )
@@ -1397,9 +1401,11 @@ def _handle_controls_import(store: Any, args: dict[str, Any]) -> dict[str, Any]:
             reason = _require_str(item.get("reason", "imported_revocation_control"), f"revocations[{idx}].reason")
             store.db.execute(
                 """
-                INSERT OR REPLACE INTO maven_secret_revocation_controls
+                INSERT INTO maven_secret_revocation_controls
                 (device_id, key_id, revoked_at, reason)
                 VALUES (?, ?, ?, ?)
+                ON CONFLICT(device_id,key_id) DO UPDATE SET revoked_at=excluded.revoked_at,
+                    reason=excluded.reason
                 """,
                 (dev_id, key_id, revoked_at, reason),
             )

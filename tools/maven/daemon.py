@@ -337,8 +337,8 @@ def _validate_root(
     except sqlite3.Error as exc:
         raise DaemonError(f"Unable to read profile identity from {db_path}: {exc}") from exc
 
-    if not row or row["version"] != 1:
-        raise DaemonError("Profile database lacks a valid schema-1 hm_profile identity.")
+    if not row or row["version"] not in (1, 2):
+        raise DaemonError("Profile database lacks a supported hm_profile identity.")
     device_id = _validate_uuid(row["device"], "profile device_id")
 
     if expected_device is not None:
@@ -1848,7 +1848,7 @@ def _inspect_database_health(root: Path, *, uid: int) -> dict[str, Any]:
                 except (ValueError, TypeError):
                     activation_stage = "unreadable"
 
-    healthy = bool(journal_mode == "wal" and schema_version == 1 and not peer_integrity.get("failed"))
+    healthy = bool(journal_mode == "wal" and schema_version in (1, 2) and not peer_integrity.get("failed"))
     return {
         "healthy": healthy,
         "journal_mode": journal_mode,
@@ -2309,6 +2309,16 @@ def update(
     if old_root.exists():
         _wait_for_stopped(old_root, timeout=timeout, probe_socket=probe)
 
+    # Never let a new service migrate behind an old unit's rollback path.
+    # Normal updates of an already-current database need no exclusive access.
+    from .timestamps import maintain
+    snapshot = None
+    if _inspect_database_health(validated_root, uid=ctx["uid"])["schema_version"] == 1:
+        try:
+            snapshot = maintain(validated_root, apply=True, expected_device=device_id, upgrade_only=True)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise DaemonError("Service stopped. Check other writers, free space and the offline timestamp report before updating.") from exc
+
     rotations = {
         "stdout": _rotate_single_log(
             stdout_log, max_log_bytes=max_bytes, max_log_files=max_files, running=False, force=False, uid=ctx["uid"]
@@ -2358,6 +2368,11 @@ def update(
                 _wait_for_stopped(validated_root, timeout=min(timeout, 5.0), probe_socket=probe)
             except DaemonError as wait_exc:
                 rollback_errors.append(str(wait_exc))
+            if snapshot:
+                raise DaemonError(
+                    f"Service upgrade failed after schema migration. Keep the prior launcher stopped. "
+                    f"Repair the new release or reconcile later writes and restore {snapshot} before reverting."
+                ) from exc
             try:
                 _atomic_write_unit(ctx["unit_path"], old_bytes, uid=ctx["uid"], mode=0o600)
                 if ctx["platform"] == "linux":
@@ -2386,6 +2401,7 @@ def update(
         "status": "ok",
         "schema": SCHEMA_VERSION,
         "action": "update",
+        "profile_snapshot": snapshot,
         "platform": ctx["platform"],
         "manager": "launchd" if ctx["platform"] == "darwin" else "systemd_user",
         "service_name": ctx["service_name"],

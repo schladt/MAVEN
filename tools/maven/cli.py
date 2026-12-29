@@ -153,6 +153,11 @@ def main(argv=None):
     ticket.add_argument('--scope', choices=('ui.read', 'ui.read_write', 'ui.project'), default='ui.read_write')
     ticket.add_argument('--project', help='Project UUID for ui.project')
     commands.add_parser('status', help='Check local runtime identity and capabilities')
+    times = commands.add_parser('timestamps', help='Offline timestamp coverage, upgrade and exact-revision evidence')
+    times.add_argument('--apply', action='store_true', help='Snapshot first and apply; default is read-only')
+    source = times.add_mutually_exclusive_group()
+    source.add_argument('--observations', action='store_true', help='Read metadata-only save observations as JSONL on stdin')
+    source.add_argument('--restore', metavar='SNAPSHOT', help='Restore this profile’s local SQLite snapshot with --apply')
     herdr = commands.add_parser('herdr', help='Manage the native Nexus overlay')
     herdr.add_argument('action', choices=('status', 'install', 'upgrade', 'restore', 'uninstall'))
     herdr.add_argument('--home', type=Path, help='Herdr app configuration directory')
@@ -177,6 +182,10 @@ def main(argv=None):
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, lambda *_: runtime.stop.set())
             serve(runtime, ui=options.ui, ready=emit)
+        elif options.command == 'timestamps':
+            from .timestamps import maintain
+            emit(maintain(root, apply=options.apply, restore=options.restore,
+                          observations=sys.stdin.buffer if options.observations else ()))
         elif options.command == 'nexus':
             from .nexus_scope import configure
             with closing(Store(root)) as store:

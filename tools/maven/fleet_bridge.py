@@ -128,7 +128,7 @@ def _record(store, op, args, identity, brief, result):
     if state and (state != record['data']['state'] or turn > record['data']['last_turn']):
         record = workforce.handle(store, 'workforce.observe', dict(base, status=state, turn=turn,
             request_id='fleet-observe:' + request, expected=record['revision'], brief_digest=portfolio.digest(brief)))
-    db.execute('INSERT OR REPLACE INTO hm_fleet_links VALUES(?,?,?,?,?,?)',
+    db.execute('INSERT INTO hm_fleet_links(project,assignment,proof,turn,request,revision) VALUES(?,?,?,?,?,?) ON CONFLICT(project,assignment) DO UPDATE SET proof=excluded.proof,turn=excluded.turn,request=excluded.request,revision=excluded.revision',
                (p, key, token, turn, request, record['revision']))
     return dict(result, revision=record['revision'], state=record['data']['state'], replayed=False)
 

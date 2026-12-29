@@ -51,7 +51,7 @@ def _record_close(db, m, outcome):
         PRIMARY KEY(machine, project, assignment, session)
     )''')
     closed_ms = time.time_ns() // 1_000_000
-    db.execute('INSERT INTO fleet_close_receipts VALUES (?,?,?,?,?,?,?,?,?,?)',
+    db.execute('INSERT INTO fleet_close_receipts(machine,project,assignment,session,number,launch_pin,finished_ms,exit_code,signal,closed_ms) VALUES (?,?,?,?,?,?,?,?,?,?)',
                (*_close_key(m), outcome['finished_ms'], outcome['exit_code'], outcome['signal'], closed_ms))
     return dict(status='closed', closed_ms=closed_ms, **outcome)
 

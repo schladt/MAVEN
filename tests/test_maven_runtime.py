@@ -189,11 +189,47 @@ class LocalWork(unittest.TestCase):
         self.runtime.dispatch('task.move', dict(project_id=self.pid, id='dated', destination=target,
                               expected=current['revision'], request_id='move'), channel='owner')
         self.assertEqual(self.q('task.get', project_id=target, id='dated')['record']['created_at'], created)
-        with closing(Store(self.root)) as store:
-            store.db.execute('DELETE FROM hm_revision_time')
-            store.db.execute('DELETE FROM hm_change_time')
-        self.assertNotIn('updated_at', self.q('task.history', id='dated')['items'][0])
-        self.assertIsNone(self.q('changes.read', sequence=0)['items'][0]['recorded_at'])
+        changes = self.q('changes.read', sequence=0)['items']
+        self.assertEqual([c['updated_at'] for c in changes if c['id'] == 'dated'][:2],
+                         [created, history[1]['updated_at']])
+
+    def test_legacy_source_dates_are_not_current_edits(self):
+        written = '2020-01-05T12:00:00.987654Z'
+        rev = self.save('prior', title='Imported', added_on='2020-01-02', legacy_provenance={'written_at': written},
+                        legacy_history=[{'written_at':'2020-01-03T11:00:00Z'}])
+        self.save('other', title='Only import known', added_on='2020-03-02',
+                  added_on_basis='Import date; original creation date unknown.')
+        self.save('prior', rev, state='completed')
+        for op, key in [('view.snapshot', 'tasks'), ('task.list', 'items'), ('agent.tasks', 'items')]:
+            rows = {r['id']: r for r in self.q(op)[key]}
+            self.assertEqual(rows['other']['imported_on'], '2020-03-02')
+            self.assertNotIn('added_on', rows['other'])
+            self.assertEqual(rows['prior']['added_on'], '2020-01-02')
+            self.assertEqual(rows['prior']['legacy_written_at'], written)
+            self.assertEqual(rows['prior']['legacy_first_write'], '2020-01-03T11:00:00Z')
+            self.assertNotIn('legacy_provenance', rows['prior']['data'])
+            self.assertIsNotNone(rows['prior']['updated_at'])
+            self.assertNotEqual(rows['prior']['updated_at'], written)
+        first, last = self.q('task.history', id='prior')['items']
+        self.assertIsNone(first['updated_at'])
+        self.assertEqual(self.q('task.get', id='prior')['record']['updated_at'], last['updated_at'])
+
+    def test_knowledge_original_write_is_not_a_later_edit(self):
+        written = '2019-05-06T17:05:04.009912Z'
+        rev = self.q('knowledge.save', id='k', request_id='source', data=dict(title='Archive', body='archived',
+                     legacy_provenance=dict(written_at=written)))['revision']
+        self.q('knowledge.save', id='k', expected=rev, request_id='native', data=dict(body='revised'))
+        for row in (self.q('knowledge.list')['items'][0], self.q('knowledge.search',query='revised',kind='knowledge')['items'][0],
+                    self.q('knowledge.get',id='k')['record']):
+            self.assertEqual(row['legacy_written_at'],written)
+            self.assertTrue(row['updated_at'])
+            self.assertNotEqual(row['updated_at'],written)
+        first, last = self.q('knowledge.history', id='k')['items']
+        self.assertIsNone(first['updated_at'])
+        self.assertEqual(last['updated_at'], row['updated_at'])
+        changes = [r for r in self.q('changes.read',sequence=0)['items'] if r['id']=='k']
+        self.assertEqual(changes[0]['legacy_written_at'], written)
+        self.assertNotIn('legacy_written_at', changes[1])
 
     def test_landing_view_excludes_import_history_without_losing_it_on_edit(self):
         history = [{'body': 'imported evidence' * 100}]
