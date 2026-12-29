@@ -100,10 +100,11 @@ def channel(local_core, stop=None):
             child.kill()
 
 
-def exchange(call, route, payload):
+def _run(call, route, module, *args, payload, timeout):
+    """Run the peer's own installed module. Its argv and output are never a shell."""
     _check(0 < len(payload) <= LIMIT)
-    result = call('machine.exec', on=route['route'], timeout=90,
-                  argv=[route['remote_python'], '-IB', '-m', 'tools.maven.peer_herdr', 'receive', route['remote_root']],
+    result = call('machine.exec', on=route['route'], timeout=timeout,
+                  argv=[route['remote_python'], '-IB', '-m', module, *args],
                   env={'OP_SERVICE_ACCOUNT_TOKEN': '', 'OP_CONNECT_HOST': '', 'OP_CONNECT_TOKEN': ''},
                   input=base64.b64encode(payload).decode('ascii'))
     raw = result.get('stdout')
@@ -113,3 +114,15 @@ def exchange(call, route, payload):
     data = base64.b64decode(raw, validate=True)
     _check(0 < len(data) <= LIMIT)
     return data
+
+
+def exchange(call, route, payload):
+    return _run(call, route, 'tools.maven.peer_herdr', 'receive', route['remote_root'], payload=payload, timeout=90)
+
+
+def request(call, route, op, args):
+    """One operation on the peer's own running service."""
+    result = json.loads(_run(call, route, 'tools.maven.cli', '--root', route['remote_root'], 'call', op,
+                             payload=json.dumps(args).encode(), timeout=10))
+    _check(isinstance(result, dict))
+    return result

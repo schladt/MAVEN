@@ -262,7 +262,7 @@ def render_omp_extension(
     *,
     target_kind: str = 'project',
 ) -> str:
-    """Render the OMP continuity/discussion extension bound to explicit executable, root, and target.
+    """Render the OMP continuity extension bound to explicit executable, root, and target.
 
     target_kind:
     - 'project': single explicit project UUID (or MAVEN_PROJECT_ID env override).
@@ -442,6 +442,41 @@ def _extract_text_blocks(content: Any) -> tuple[str, list[str]]:
 
 
 MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
+_DISCUSSION_RE = re.compile(r'<!-- MAVEN_DISCUSSION_BEGIN delivery_id=([A-Za-z0-9._:-]+) .*?-->.*?<!-- MAVEN_DISCUSSION_END -->', re.S)
+
+
+def _injected(entry: dict[str, Any], source: str) -> str:
+    """Text the harness itself put in the conversation. A person, model or tool quoting it is not proof."""
+    if source == 'agy':
+        content = entry.get('content')
+        native = str(entry.get('type')).upper() == 'SYSTEM_MESSAGE' and not entry.get('truncated_fields')
+        return content if native and isinstance(content, str) else ''
+    message = entry.get('message') if entry.get('type') == 'message' else entry if entry.get('type') == 'custom_message' else None
+    if not isinstance(message, dict):
+        return ''
+    native = (message.get('role') == 'toolResult' if source == 'reviewer' else message.get('customType') == 'maven.discussion')
+    text = _extract_text_blocks(message.get('content'))[0] if native else ''
+    return text if text.startswith(DISCUSSION_BEGIN_MARKER) else ''
+
+
+def delivered_blocks(path: str | Path, source: str) -> dict[str, str]:
+    """Hash each complete MAVEN block in a native transcript by delivery ID, without returning any text."""
+    found = {}
+    # A verified process or its fixed native location names this file. Long sessions outgrow the capture limit: read the end.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError('Untrusted transcript')
+        if info.st_size > MAX_TRANSCRIPT_BYTES // 4:
+            stream.seek(info.st_size - MAX_TRANSCRIPT_BYTES // 4)
+            stream.readline()  # Skip the entry this offset lands in.
+        for line in stream:
+            if b'MAVEN_DISCUSSION_BEGIN' in line and line.endswith(b'\n'):
+                for match in _DISCUSSION_RE.finditer(_injected(json.loads(line), source)):
+                    found[match[1]] = sha256_text(match[0])
+    return found
+
+
 _FORBIDDEN_PATH_PARTS = frozenset({'etc', 'proc', 'sys', 'dev', '.ssh', '.aws', '.gnupg', 'Keychains'})
 
 

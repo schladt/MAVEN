@@ -21,8 +21,9 @@ import {
   theme,
   window,
 } from "herdr";
-import { MavenClient, makeRequestId } from "./protocol.js";
+import { MavenClient, makeRequestId, makeUuidV4 } from "./protocol.js";
 import { isCurrent, inboxTargets, loadDetail } from "./details.js";
+import { closeDiscuss, detailItems, discussButton, pollDiscussions, renderDiscussions, taskItems } from "./discuss.js";
 import { renderVersionsView, loadVersions, refreshVersions } from "./versions.js";
 import {
   ACTIVITIES,
@@ -31,7 +32,6 @@ import {
   pillButton,
   renderActivityView,
   renderCalendarView,
-  renderDiscussBanner,
   renderDetail,
   renderHealthView,
   renderInboxView,
@@ -106,15 +106,6 @@ function saveDraftBackup(obj) {
   try {
     localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(obj));
   } catch {}
-}
-
-function makeUuidV4() {
-  const bytes = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function todayIsoDate() {
@@ -222,7 +213,11 @@ export default class MavenNexus extends View {
     this.archivedIds = new Set();
     this.selectedTasks = new Map();
     this.pinnedTasks = new Map();
-    this.discussEpoch = 0;
+    this.discuss = null;
+    this.discussions = [];
+    this.discussHidden = new Set();
+    this.discussFocus = null;
+    this.discussPollAt = 0;
     this.inboxPageSize = 50;
     this.inboxTargetProjectId = null;
 
@@ -289,8 +284,6 @@ export default class MavenNexus extends View {
     this.busyAction = null;
     this.pendingMutationReqId = null;
     this.statusNotice = null;
-    this.discussPreview = null;
-    this.discussHandoff = null;
     this.reviewer = null;
     this.reviewerPollAt = 0;
     this.pausedForHidden = false;
@@ -321,18 +314,17 @@ export default class MavenNexus extends View {
           this.machineList = [];
           this.inbox = newInbox();
           this.inboxTargetProjectId = null;
-          this.discussEpoch++;
-          this.discussPreview = this.discussHandoff = null;
+          closeDiscuss(this);
+          this.discussPollAt = 0;
         }
         this._dirty = true;
       },
       onEvent: (ev) => {
         if (ev.kind === "gap") {
           this.clearNavigation();
-          this.discussPreview = this.discussHandoff = null;
+          closeDiscuss(this);
           this.inbox = newInbox();
           this.inboxTargetProjectId = null;
-          this.discussEpoch++;
           this._needsSnapshot = true;
           this._forceNextRefresh = true;
           this._needsReload = true;
@@ -770,6 +762,7 @@ export default class MavenNexus extends View {
       return;
     }
     this._follow(cx);
+    if (this.discussPollAt <= Date.now()) pollDiscussions(this, cx);
     if (this._refreshInFlight) return;
 
     const activity = this.currentActivity();
@@ -855,12 +848,21 @@ export default class MavenNexus extends View {
     if (!this.selectedTasks.delete(key)) {
       this.selectedTasks.set(key, { project_id: rec.project_id, id: rec.id, revision: rec.revision, row });
     }
-    this.clearDiscuss(cx);
+    closeDiscuss(this);
+    cx.notify();
   }
 
   pinSelection(cx) {
     this.pinnedTasks = this.pinnedTasks.size ? new Map() : new Map(this.selectedTasks);
-    this.clearDiscuss(cx);
+    closeDiscuss(this);
+    cx.notify();
+  }
+
+  clearSelection(cx) {
+    this.pinnedTasks.clear();
+    this.selectedTasks.clear();
+    closeDiscuss(this);
+    cx.notify();
   }
 
   _clearHiddenProjects(snap) {
@@ -875,8 +877,7 @@ export default class MavenNexus extends View {
       for (const [key, task] of tasks) {
         if (!this.showArchived && this.archivedIds.has(task.project_id)) {
           tasks.delete(key);
-          this.discussEpoch++;
-          this.discussPreview = this.discussHandoff = null;
+          closeDiscuss(this);
         }
       }
     }
@@ -920,8 +921,7 @@ export default class MavenNexus extends View {
     this.tasksPage = this.knowPage = this.invPage = 1;
     this.selectedTasks.clear();
     this.pinnedTasks.clear();
-    this.discussEpoch++;
-    this.discussPreview = this.discussHandoff = null;
+    closeDiscuss(this);
     if (this.currentActivity() !== "activity") {
       this.historyTarget = this.undoPreview = null;
       this.recordHistory = [];
@@ -1103,7 +1103,7 @@ export default class MavenNexus extends View {
 
   openDetail(kind, record, cx, extra = {}) {
     if (!record || !this.client.isConnected()) return;
-    this.clearDiscuss(cx);
+    closeDiscuss(this);
     const activity = this.currentActivity();
     if (kind === "inbox") {
       if (activity !== "inbox" || this.fixedProject || record.source !== this.inbox.source ||
@@ -1143,7 +1143,8 @@ export default class MavenNexus extends View {
     else if (this.detailScroll !== this.backStack.at(-1)?.detailScroll) this.detailScroll?.release?.();
     this.detail = this.detailScroll = null;
     this.picker = null;
-    this.clearDiscuss(cx);
+    closeDiscuss(this);
+    cx.notify();
   }
 
   focusAgent(record, cx) {
@@ -1154,20 +1155,13 @@ export default class MavenNexus extends View {
     cx.notify();
   }
 
-  discussItem(detail, cx, target = "nexus") {
-    if (!isCurrent(this, detail) || detail.pending || detail.error) return;
-    if (detail.kind === "asset") {
-      const asset = detail.record;
-      if (!asset.revision || (this.fixedProject && target !== "project")) return;
-      this._preview({ target_kind: target, project_id: target === "project" ? asset.project_id : null,
-        selection_ids: [asset.asset_id] }, cx, [{ kind: "inventory.asset", project_id: asset.project_id,
-          id: asset.asset_id, revision: asset.revision }]);
-    } else {
-      const row = detail.current || detail.record;
-      if (!row.id || !row.revision || (this.fixedProject && target !== "project")) return;
-      this._preview({ target_kind: target, project_id: target === "project" ? row.project_id : null,
-        selection_ids: [row.id], row_numbers: { [row.id]: detail.extra.row || 1 } }, cx, [row]);
-    }
+  // The open record, or the pinned or checked tasks. Never both.
+  discussDetail(t, key, detail) {
+    return discussButton(this, t, key, isCurrent(this, detail) ? detailItems(detail) : []);
+  }
+
+  discussTasks(t, key) {
+    return discussButton(this, t, key, taskItems(this.pinnedTasks.size ? this.pinnedTasks : this.selectedTasks));
   }
 
   clearProjectTaskQuery(cx) {
@@ -2244,7 +2238,7 @@ export default class MavenNexus extends View {
     cx.notify();
   }
 
-  // --- Task editor & Discuss ---
+  // --- Task editor ---
 
   setDraftField(field, value, cx) {
     this.taskDraft[field] = value;
@@ -2331,66 +2325,6 @@ export default class MavenNexus extends View {
       }
       this.notifyViewport(innerCx);
     });
-  }
-
-  previewDiscuss(targetKind, projectId, cx) {
-    const tasks = [...(this.pinnedTasks.size ? this.pinnedTasks : this.selectedTasks).values()];
-    if (!tasks.length || (targetKind === "project" && (!projectId || tasks.some(t => t.project_id !== projectId)))) return;
-    this._preview({ target_kind: targetKind, project_id: projectId, selection_ids: tasks.map(t => t.id),
-      row_numbers: Object.fromEntries(tasks.map(t => [t.id, t.row])) }, cx, tasks);
-  }
-
-  _preview(args, cx, tasks = null) {
-    this.clearDiscuss(cx);
-    const epoch = this.discussEpoch;
-    const session = this.client.sessionId;
-    cx.spawn(async inner => {
-      try {
-        const preview = await this.client.request("ui.discuss.preview", args);
-        if (epoch !== this.discussEpoch || session !== this.client.sessionId) return;
-        if (tasks && (preview.selection.length !== tasks.length || tasks.some((task, i) => {
-          const item = preview.selection[i];
-          return item.kind !== (task.kind || "task") || item.project_id !== task.project_id || item.id !== task.id || item.revision !== task.revision;
-        }))) throw new Error("Selection changed or is ambiguous. Refresh and reselect.");
-        this.discussPreview = preview;
-      } catch (err) {
-        if (epoch === this.discussEpoch) this.statusNotice = `Discuss preview failed: ${String(err?.message ?? err)}`;
-      }
-      inner.notify();
-    });
-  }
-
-  confirmDiscuss(cx) {
-    if (!this.client.isConnected() || !this.discussPreview) return;
-    const p = this.discussPreview;
-    const rowMap = {};
-    for (const item of p.selection || []) {
-      if (item && typeof item.id === "string" && Number.isInteger(item.row)) rowMap[item.id] = item.row;
-    }
-    cx.spawn(async (innerCx) => {
-      try {
-        const handoff = await this.client.request("ui.discuss.request", {
-          request_id: makeRequestId("disc"),
-          target_kind: p.target_kind,
-          project_id: p.project_id,
-          selection_ids: p.selection_ids,
-          row_numbers: rowMap,
-          note: p.note || "",
-          expected_preview_digest: p.preview_digest,
-        });
-        if (this.discussPreview === p) this.discussHandoff = handoff;
-      } catch (err) {
-        if (this.discussPreview === p) this.statusNotice = `Discuss handoff rejected: ${String(err?.message ?? err)}`;
-      }
-      this.notifyViewport(innerCx);
-    });
-  }
-
-  clearDiscuss(cx) {
-    this.discussEpoch++;
-    this.discussPreview = null;
-    this.discussHandoff = null;
-    cx.notify();
   }
 
   toggleSidebar() {
@@ -2540,7 +2474,7 @@ export default class MavenNexus extends View {
     const m = densityMetrics(density);
     const activity = this.currentActivity();
     const liveAgents = agents();
-    const discussBanner = renderDiscussBanner(this, t, m);
+    const discussions = renderDiscussions(this, t, m);
     const inFlight = this.client.inFlight();
     const progressText = this.busyAction || (inFlight > 0 ? `${inFlight} request(s) in flight…` : null);
     const tProg = summarizeTransportProgress(this.peerStatus);
@@ -2583,15 +2517,17 @@ export default class MavenNexus extends View {
     return v_flex().id("nx-workspace").track_focus(handle)
       .on_size_change(({ width, height }, cx) => {
         const compact = width < 560;
-        if (this.compactHeader !== compact || this.panelHeight !== height) {
+        if (this.compactHeader !== compact || this.panelHeight !== height || this.panelWidth !== width) {
           this.compactHeader = compact;
           this.panelHeight = height;
+          this.panelWidth = width;
           cx.notify();
         }
       })
       .on_key_down((e, cx) => {
         if (e.key === "r" && e.modifiers?.control) { this.refreshSnapshot(cx); cx.stop_propagation(); }
-        if (e.key === "escape" && this.picker) { this.togglePicker(this.picker, cx); cx.stop_propagation(); }
+        if (e.key === "escape" && this.discuss) { closeDiscuss(this, cx); cx.stop_propagation(); }
+        else if (e.key === "escape" && this.picker) { this.togglePicker(this.picker, cx); cx.stop_propagation(); }
         else if (e.key === "escape" && (detail || this.backStack.length)) { this.back(cx); cx.stop_propagation(); }
       })
       .size_full().min_h(0).bg(t.background).text_color(t.foreground)
@@ -2643,7 +2579,7 @@ export default class MavenNexus extends View {
         .child(v_flex().id(detail ? "nx-detail" : "nx-ws-scroll").absolute().inset_0().p(m.pad).gap(m.gap + 2)
           .overflow_y_scroll().track_scroll(detail ? this.detailScroll : this.wsScrolls[activity] || this.wsScroll)
           .when(Boolean(detail), el => el.child(div().h(1).flex_none()))
-          .when(Boolean(discussBanner), el => el.child(discussBanner.flex_none()))
+          .when(Boolean(discussions), el => el.child(discussions))
           .child(body.flex_none()))
         .child(Scrollbar.vertical(detail ? "nx-detail" : "nx-ws-scroll").absolute().inset_0()));
   }

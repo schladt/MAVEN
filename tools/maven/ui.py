@@ -115,13 +115,12 @@ READ_OPS = frozenset({
     "ui.context.resolve",
     "ui.workspace.resolve",
     "ui.versions",
-    "ui.discuss.preview",
+    "discussion.sessions",
+    "discussion.status",
     "ui.approval.preview",
     "ui.outcome.get",
     "ui.templates.info",
 })
-# Note: ui.discuss.receipt is intentionally excluded from wire WRITE_OPS;
-# only verified native receipt paths calling ui.handle(store, ...) may set it.
 WRITE_OPS = frozenset({
     "secret.access.set",
     "project.save",
@@ -134,15 +133,18 @@ WRITE_OPS = frozenset({
     "collect.configure",
     "collect.sync",
     "ui.state.save",
-    "ui.discuss.request",
+    "discussion.start",
+    "discussion.cancel",
 })
 PROJECT_OPS = frozenset({
     "project.list",
     "task.save",
     "knowledge.save",
     "focus.save",
-    "ui.discuss.preview",
-    "ui.discuss.request",
+    "discussion.sessions",
+    "discussion.status",
+    "discussion.start",
+    "discussion.cancel",
     "project.get",
     "project.history",
     "task.list",
@@ -232,7 +234,7 @@ FORBIDDEN_AUTHORITY_KEYS = frozenset({
     "force_approve",
 })
 
-# Only safe, non-sensitive record kinds may be resolved for UI context / Discuss handoffs.
+# Only safe, non-sensitive record kinds may be resolved for UI context.
 SAFE_CONTEXT_KINDS = frozenset({
     "project",
     "task",
@@ -395,39 +397,14 @@ def _ensure_ui_tables(store: Any) -> None:
             )
             """
         )
-        store.db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ui_discuss_handoffs (
-                handoff_id TEXT PRIMARY KEY,
-                request_id TEXT NOT NULL UNIQUE,
-                input_digest TEXT NOT NULL,
-                target_kind TEXT NOT NULL,
-                device_id TEXT NOT NULL,
-                project_id TEXT,
-                target_session_id TEXT,
-                selection_json TEXT NOT NULL,
-                note TEXT NOT NULL,
-                preview_digest TEXT NOT NULL,
-                policy_epoch INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                expires_at INTEGER NOT NULL,
-                receipt_json TEXT
-            )
-            """
-        )
-        # Upgrade existing local tables lacking policy_epoch cleanly.
-        for table in ("ui_view_state", "ui_discuss_handoffs"):
-            cols = {row["name"] for row in store.db.execute(f"PRAGMA table_info({table})").fetchall()}
-            if "policy_epoch" not in cols:
-                store.db.execute(f"ALTER TABLE {table} ADD COLUMN policy_epoch INTEGER NOT NULL DEFAULT 0")
+        # Upgrade an existing local table lacking policy_epoch cleanly.
+        cols = {row["name"] for row in store.db.execute("PRAGMA table_info(ui_view_state)").fetchall()}
+        if "policy_epoch" not in cols:
+            store.db.execute("ALTER TABLE ui_view_state ADD COLUMN policy_epoch INTEGER NOT NULL DEFAULT 0")
 
 
 def _enforce_policy_epoch(store: Any) -> int:
-    """Scrub persisted drafts, selections, and handoff content from prior policy epochs.
-
-    Retains handoff request_id and input_digest rows (marked 'withdrawn') so replay is impossible.
-    """
+    """Scrub persisted drafts and selections from prior policy epochs."""
     epoch = _store_epoch(store)
     now = _utc_now()
     with store.transaction():
@@ -449,24 +426,6 @@ def _enforce_policy_epoch(store: Any) -> int:
                 WHERE policy_epoch < ?
                 """,
                 (epoch, now, epoch),
-            )
-        stale_handoffs = store.db.execute(
-            "SELECT 1 FROM ui_discuss_handoffs WHERE policy_epoch < ? LIMIT 1", (epoch,)
-        ).fetchone()
-        if stale_handoffs is not None:
-            store.db.execute(
-                """
-                UPDATE ui_discuss_handoffs
-                SET project_id = NULL,
-                    target_session_id = NULL,
-                    selection_json = '[]',
-                    note = '',
-                    receipt_json = NULL,
-                    status = 'withdrawn',
-                    policy_epoch = ?
-                WHERE policy_epoch < ?
-                """,
-                (epoch, epoch),
             )
     return epoch
 
@@ -512,12 +471,11 @@ def _is_record_permitted(store: Any, rec: dict[str, Any]) -> bool:
 
 
 def _resolve_row_number(record_id: str, *, fallback_rank: int, saved_rows: dict[str, int]) -> int:
-    """Number the handoff for display only. Never use a number to load a record."""
+    """Number the selection for display only. Never use a number to load a record."""
     return saved_rows.get(record_id, fallback_rank)
 
 
-def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model: bool = False) -> dict[str, Any]:
-    from .discussion import MAX_ITEMS_PER_HANDOFF, _is_model_permitted
+def _resolve_context(store: Any, args: dict[str, Any], epoch: int) -> dict[str, Any]:
     view_id = str(args.get("view_id") or "nexus").strip()
     if not view_id:
         raise ValueError("view_id must be non-empty")
@@ -553,8 +511,6 @@ def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model:
             if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
         ]
 
-    if for_model and len(requested_ids) > MAX_ITEMS_PER_HANDOFF:
-        raise ValueError(f"Select at most {MAX_ITEMS_PER_HANDOFF} items per discussion")
     by_id: dict[str, list[dict[str, Any]]] = {}
     if requested_ids:
         # Only search the safe kinds. Do not materialize Vault bodies to resolve IDs.
@@ -580,10 +536,6 @@ def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model:
             ambiguous.append(rec_id)
             continue
         rec = matches[0] if matches else None
-        if rec and for_model and not _is_model_permitted(
-            store, rec["project_id"], rec["kind"], rec_id, rec["data"]
-        ):
-            rec = None
         if not rec:
             missing.append(rec_id)
             continue
@@ -619,71 +571,6 @@ def _resolve_context(store: Any, args: dict[str, Any], epoch: int, *, for_model:
         "status": status,
         "policy_epoch": epoch,
         "read_only": True,
-    }
-
-
-def _build_discuss_preview(store: Any, args: dict[str, Any], epoch: int) -> dict[str, Any]:
-    if store.revoked(store.device_id):
-        raise ValueError("Discussion is unavailable on a revoked device")
-    target_kind = args.get("target_kind", "nexus")
-    if target_kind not in {"nexus", "project"}:
-        raise ValueError("target_kind must be 'nexus' or 'project'")
-
-    project_id = args.get("project_id")
-    if target_kind == "project":
-        if not isinstance(project_id, str) or not project_id.strip():
-            raise ValueError("project_id is required for target_kind='project'")
-        project_id = project_id.strip()
-    elif project_id is not None:
-        raise ValueError("Global Nexus discussions must not supply a project_id")
-
-    target_device_id = args.get("target_device_id") or store.device_id
-    if not isinstance(target_device_id, str) or not target_device_id.strip():
-        raise ValueError("target_device_id must be a non-empty string")
-    if target_kind == "nexus" and target_device_id != store.device_id:
-        raise ValueError("Global Nexus discussion must target the current machine's verified Nexus leader")
-
-    target_session_id = args.get("target_session_id")
-    if target_session_id is not None and (not isinstance(target_session_id, str) or not target_session_id.strip()):
-        raise ValueError("target_session_id must be a non-empty string or None")
-
-    note = args.get("note", "")
-    if not isinstance(note, str) or len(note) > 8192:
-        raise ValueError("note must be a string up to 8192 characters")
-
-    ctx = _resolve_context(
-        store,
-        {
-            "view_id": args.get("view_id", "nexus"),
-            "selection_ids": args.get("selection_ids"),
-            "row_numbers": args.get("row_numbers"),
-            "project_id": project_id if target_kind == "project" else None,
-        },
-        epoch,
-        for_model=True,
-    )
-
-    canonical = {
-        "target_kind": target_kind,
-        "device_id": target_device_id,
-        "project_id": project_id,
-        "target_session_id": target_session_id,
-        "selection": ctx["loaded"],
-        "selection_ids": ctx["requested_ids"],
-        "note": note,
-        "policy_epoch": epoch,
-    }
-    return {
-        **canonical,
-        "loaded_count": ctx["count"],
-        "missing_ids": ctx["missing_ids"],
-        "ambiguous_ids": ctx["ambiguous_ids"],
-        "row_numbers": ctx["row_numbers"],
-        "resolution_status": ctx["status"],
-        "preview_digest": _sha256_hex(_canonical_json(canonical)),
-        "read_only": True,
-        "owner_proof": False,
-        "expires_in": 300,
     }
 
 
@@ -813,196 +700,6 @@ def handle(store: Any, op: str, args: dict[str, Any] | None) -> dict[str, Any]:
 
     if op == "ui.context.resolve":
         return _resolve_context(store, args, epoch)
-
-    if op == "ui.discuss.preview":
-        return _build_discuss_preview(store, args, epoch)
-
-    if op == "ui.discuss.request":
-        request_id = args.get("request_id")
-        if not isinstance(request_id, str) or not request_id.strip():
-            raise ValueError("request_id must be a non-empty string")
-        request_id = request_id.strip()
-
-        expected_digest = args.get("expected_preview_digest")
-        if not isinstance(expected_digest, str) or not expected_digest.strip():
-            raise ValueError("expected_preview_digest must be a non-empty string")
-
-        ttl = args.get("ttl", 300)
-        if not isinstance(ttl, int) or isinstance(ttl, bool) or not (10 <= ttl <= 3600):
-            raise ValueError("ttl must be an integer between 10 and 3600")
-
-        preview = _build_discuss_preview(store, args, epoch)
-        input_digest = _sha256_hex(
-            _canonical_json({
-                "target_kind": preview["target_kind"],
-                "device_id": preview["device_id"],
-                "project_id": preview["project_id"],
-                "target_session_id": preview["target_session_id"],
-                "selection_ids": preview["selection_ids"],
-                "note": preview["note"],
-                "expected_preview_digest": expected_digest.strip(),
-            })
-        )
-
-        # Check existing request_id FIRST so withdrawn/conflicting replays are caught even if preview changed.
-        existing = store.db.execute(
-            "SELECT * FROM ui_discuss_handoffs WHERE request_id = ?", (request_id,)
-        ).fetchone()
-        if existing is not None:
-            if existing["status"] == "withdrawn":
-                raise ValueError("Discussion request was invalidated by a policy withdrawal or scope change; create a new request_id")
-            if existing["input_digest"] != input_digest:
-                raise ValueError("request_id reused with different discussion inputs")
-            if int(existing["expires_at"]) < int(time.time()):
-                raise ValueError("Discussion handoff has expired; create a new request_id")
-            stored_sel = json.loads(existing["selection_json"])
-            return {
-                "handoff_id": existing["handoff_id"],
-                "request_id": existing["request_id"],
-                "status": existing["status"],
-                "target_kind": existing["target_kind"],
-                "device_id": existing["device_id"],
-                "project_id": existing["project_id"],
-                "target_session_id": existing["target_session_id"],
-                "selection": stored_sel,
-                "selection_ids": [e["id"] if isinstance(e, dict) else e for e in stored_sel],
-                "note": existing["note"],
-                "preview_digest": existing["preview_digest"],
-                "policy_epoch": int(existing["policy_epoch"]),
-                "created_at": existing["created_at"],
-                "expires_at": int(existing["expires_at"]),
-                "read_only": True,
-                "owner_proof": False,
-                "receipt": json.loads(existing["receipt_json"]) if existing["receipt_json"] else None,
-            }
-
-        # Never stage partial, ambiguous, or empty discussion handoffs.
-        if preview["missing_ids"]:
-            raise ValueError(f"Cannot stage partial discussion handoff; missing records: {', '.join(preview['missing_ids'])}")
-        if preview["ambiguous_ids"]:
-            raise ValueError(f"Cannot stage discussion handoff with ambiguous record IDs: {', '.join(preview['ambiguous_ids'])}")
-        if not preview["selection"]:
-            raise ValueError("Cannot stage empty discussion handoff; select at least one permitted record")
-
-        if not hmac.compare_digest(preview["preview_digest"], expected_digest.strip()):
-            raise ValueError("Discussion target, selection, revisions, or policy epoch changed since preview; preserve selection and re-preview")
-
-        with store.transaction():
-            handoff_id = f"hdl-{secrets.token_hex(12)}"
-            now_iso = _utc_now()
-            expires_at = int(time.time()) + ttl
-            store.db.execute(
-                """
-                INSERT INTO ui_discuss_handoffs (
-                    handoff_id, request_id, input_digest, target_kind, device_id,
-                    project_id, target_session_id, selection_json, note, preview_digest,
-                    policy_epoch, status, created_at, expires_at, receipt_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                """,
-                (
-                    handoff_id,
-                    request_id,
-                    input_digest,
-                    preview["target_kind"],
-                    preview["device_id"],
-                    preview["project_id"],
-                    preview["target_session_id"],
-                    _canonical_json(preview["selection"]),
-                    preview["note"],
-                    preview["preview_digest"],
-                    epoch,
-                    "requested",
-                    now_iso,
-                    expires_at,
-                ),
-            )
-
-        return {
-            "handoff_id": handoff_id,
-            "request_id": request_id,
-            "status": "requested",
-            "target_kind": preview["target_kind"],
-            "device_id": preview["device_id"],
-            "project_id": preview["project_id"],
-            "target_session_id": preview["target_session_id"],
-            "selection": preview["selection"],
-            "selection_ids": list(preview["selection_ids"]),
-            "note": preview["note"],
-            "preview_digest": preview["preview_digest"],
-            "policy_epoch": epoch,
-            "created_at": now_iso,
-            "expires_at": expires_at,
-            "read_only": True,
-            "owner_proof": False,
-            "receipt": None,
-        }
-
-    if op == "ui.discuss.receipt":
-        handoff_id = args.get("handoff_id")
-        if not isinstance(handoff_id, str) or not handoff_id.strip():
-            raise ValueError("handoff_id must be a non-empty string")
-        source = args.get("source")
-        if not isinstance(source, str) or not source.strip():
-            raise ValueError("source must be a non-empty string")
-        loaded_ids = _normalize_str_list(args.get("loaded_ids", []), field="loaded_ids")
-        missing_ids = _normalize_str_list(args.get("missing_ids", []), field="missing_ids")
-        row_numbers = args.get("row_numbers", [])
-        if not isinstance(row_numbers, list) or not all(
-            isinstance(n, int) and not isinstance(n, bool) and n >= 1 for n in row_numbers
-        ):
-            raise ValueError("row_numbers must be a list of positive integers")
-
-        claimed_status = args.get("status")
-        if claimed_status is None:
-            if missing_ids and loaded_ids:
-                claimed_status = "partial"
-            elif missing_ids and not loaded_ids:
-                claimed_status = "failed"
-            else:
-                claimed_status = "loaded"
-        if claimed_status not in {"loaded", "partial", "failed"}:
-            raise ValueError("status must be 'loaded', 'partial', or 'failed'")
-        if missing_ids and claimed_status == "loaded":
-            raise ValueError("Cannot report full 'loaded' receipt when missing_ids is non-empty")
-
-        with store.transaction():
-            row = store.db.execute(
-                "SELECT * FROM ui_discuss_handoffs WHERE handoff_id = ?", (handoff_id.strip(),)
-            ).fetchone()
-            if row is None:
-                raise ValueError(f"Unknown handoff_id: {handoff_id!r}")
-            if row["status"] == "withdrawn" or int(row["policy_epoch"]) < epoch:
-                raise ValueError("Discussion handoff was withdrawn by a policy or scope change; receipt refused")
-            if int(row["expires_at"]) < int(time.time()):
-                raise ValueError("Discussion handoff has expired; receipt refused")
-            stored_sel = json.loads(row["selection_json"])
-            requested = {e["id"] if isinstance(e, dict) else e for e in stored_sel}
-            if requested and not set(loaded_ids).issubset(requested):
-                raise ValueError("loaded_ids must be a subset of the requested selection_ids")
-            if requested and len(loaded_ids) < len(requested) and claimed_status == "loaded":
-                raise ValueError("Cannot report full 'loaded' receipt when not all requested items loaded")
-
-            receipt = {
-                "source": source.strip(),
-                "loaded_ids": loaded_ids,
-                "missing_ids": missing_ids,
-                "row_numbers": row_numbers,
-                "count": len(loaded_ids),
-                "status": claimed_status,
-                "confirmed_at": _utc_now(),
-            }
-            store.db.execute(
-                "UPDATE ui_discuss_handoffs SET status = ?, receipt_json = ? WHERE handoff_id = ?",
-                (claimed_status, _canonical_json(receipt), handoff_id.strip()),
-            )
-
-        return {
-            "handoff_id": row["handoff_id"],
-            "request_id": row["request_id"],
-            "status": claimed_status,
-            "policy_epoch": epoch,
-            "receipt": receipt,
-        }
 
     raise ValueError(f"Unknown ui operation: {op!r}")
 
@@ -1421,19 +1118,15 @@ class _UIHub:
             })
             return
 
-        # A project ticket cannot be widened by a client-side picker or a global handoff.
+        # A project ticket cannot be widened by a client-side picker. Discussions check every item and session too.
         if session.bound_project_id and op != "ui.outcome.get":
             pid = session.bound_project_id
             if (op not in PROJECT_OPS or args.get("project_id", pid) != pid
-                    or (op in WRITE_OPS and args.get("project_id") != pid)
-                    or (op.startswith("ui.discuss.") and (args.get("target_kind") != "project"
-                                                         or not args.get("selection_ids")))):
+                    or (op in WRITE_OPS and args.get("project_id") != pid)):
                 await session.send_json({"type": "res", "id": msg_id, "ok": False,
                                          "error": {"code": "scope_violation", "message": "Outside this project scope"}})
                 return
             args = {**args, "project_id": pid}
-            if op.startswith("ui.discuss."):
-                args["view_id"] = f"project:{pid}"
 
         if op == "task.save":
             req_id = args.get("request_id")

@@ -239,7 +239,7 @@ def serve(runtime, *, ui=False, ready=None, services=None):
 
     with listener(runtime.root) as sock, concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         try:
-            from . import daemon, effects, sync
+            from . import daemon, discussion, effects, sync
             from contextlib import closing
             # Only the process which actually holds the profile lock may recover interrupted work.
             with closing(runtime.open(runtime.root)) as store:
@@ -254,6 +254,9 @@ def serve(runtime, *, ui=False, ready=None, services=None):
                 work = getattr(runtime.extensions.get(prefix), 'background', None)
                 if work is not None:
                     start(name, lambda work=work: work(runtime.root, runtime.stop))
+            # A slow or offline machine must not delay a session on this one.
+            start('discussions', lambda: discussion.background(runtime))
+            start('remote_discussions', lambda: discussion.background(runtime, remote=True))
             if os.environ.get('MAVEN_DAEMON_LOG_DIR'):
                 start('daemon_logs', lambda: daemon.run_log_maintenance(runtime.root, runtime.stop))
             if ui:

@@ -1,5 +1,6 @@
 """Disposable service, enrolled Herdr pair and native Versions view."""
 import asyncio
+import base64
 from contextlib import closing, nullcontext
 import json
 import os
@@ -35,7 +36,9 @@ class VersionFleet(unittest.TestCase):
         local, remote = 'a' * 32, 'b' * 32
         self.enterContext(patch.object(fleet, '_hosts', return_value={(local, remote): 'lab-host'}))
         machine = dict(id=remote, name='box', state='connected')
-        reply = dict(code=0, truncated=False, timed_out=False, stdout=json.dumps(host(b.device_id, 'lab-host')))
+        def output(report):
+            return base64.b64encode(json.dumps(report).encode()).decode()  # As Herdr returns it.
+        reply = dict(code=0, truncated=False, timed_out=False, stdout=output(host(b.device_id, 'lab-host')))
         calls = []
 
         def call(method, **params):
@@ -63,7 +66,7 @@ class VersionFleet(unittest.TestCase):
         machine['id'] = remote
         reply['truncated'] = True
         self.assertEqual(fleet.report(a, {})['machines'][1]['state'], 'unavailable')
-        reply.update(truncated=False, stdout=json.dumps(host(a.device_id, 'wrong-device')))
+        reply.update(truncated=False, stdout=output(host(a.device_id, 'wrong-device')))
         self.assertEqual(fleet.report(a, {})['machines'][1]['state'], 'unavailable')
         peer_identity.revoke(a, b.device_id)
         self.assertEqual([m['device_id'] for m in fleet.report(a, {})['machines']], [a.device_id])

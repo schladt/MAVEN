@@ -44,12 +44,13 @@ READ = {'system.status', 'changes.read', 'view.snapshot', 'operation.lookup', 'k
             f'{k}.{v}' for k in portfolio.KINDS for v in ('get', 'history', 'list')}
 EDIT = {'project.save', 'task.save', 'knowledge.save', 'container.save', 'focus.save'}
 HOOKS = {'memory.restore', 'memory.recall', 'memory.confirm_delivery', 'memory.status', 'turn.capture', 'turn.compact',
-         'discussion.pending', 'discussion.received'}
+         'discussion.read', 'discussion.release'}
 UI = (READ - {'peer.herdr.preview', 'vault.source_list'}) | EDIT | {'activity.undo', 'inbox.decide', 'reviewer.add',
                     'collect.sync', 'collect.configure',
                     'ui.versions',
-                    'ui.state.get', 'ui.state.save', 'ui.context.resolve', 'ui.workspace.resolve', 'ui.discuss.preview',
-                    'ui.discuss.request', 'ui.approval.preview', 'ui.templates.info', 'secret.access.set'}
+                    'ui.state.get', 'ui.state.save', 'ui.context.resolve', 'ui.workspace.resolve',
+                    'discussion.sessions', 'discussion.status', 'discussion.start', 'discussion.cancel',
+                    'ui.approval.preview', 'ui.templates.info', 'secret.access.set'}
 AGENT_OPS = {'agent.tasks': 'task.list', 'agent.search': 'knowledge.search',
              'agent.task': 'task.save', 'agent.propose': 'knowledge.save'}
 
@@ -104,7 +105,7 @@ def _agent(store, op, args):
 RESERVED = {'actor_channel', 'presence_proof', 'owner_confirmed', 'owner_directed',
             'approved', 'approved_by', 'owner_approved', 'now', 'owner_proof', 'os_owner_verified'}
 INTERNAL = {'secret.resolve', 'secret.os_store.get_local', 'effect.record_outcome',
-            'effect.reconcile_local', 'job.run.step_complete', 'ui.discuss.receipt', 'ui.ticket',
+            'effect.reconcile_local', 'job.run.step_complete', 'ui.ticket',
             'effect.submit', 'effect.guard', 'effect.resolve_uncertain', 'job.run.step_start',
             'calendar.mirror.confirm', 'calendar.effect.confirm', 'inbox.verify_effect', 'inbox.reverse_effect'}
 
@@ -294,11 +295,8 @@ class Runtime:
                     raise ValueError('Version discovery uses enrolled devices only.')
                 from .version_fleet import report
                 return report(store, self.status(), local_only=op == 'ui.versions.local')
-            # A discussion is scoped by its locally registered recipient, not by
-            # the viewer. The global Nexus binding intentionally has no project.
-            if op in HOOKS and op not in ('memory.confirm_delivery', 'discussion.received') and not (
-                    op == 'discussion.pending' and args.get('target_kind', 'nexus') == 'nexus'
-                    and args.get('project_id') is None):
+            # A discussion is scoped by its own request and the session it was sent to.
+            if op in HOOKS and op != 'memory.confirm_delivery' and prefix != 'discussion':
                 p = portfolio.uid(args.get('project_id'))
                 if not store.get(p, 'project', p) or not store.permitted(p, 'project', p, destination='model'):
                     raise ValueError('Select a configured project with approved model access.')

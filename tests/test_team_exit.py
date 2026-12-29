@@ -174,6 +174,19 @@ class ExitTests(fixture.CaseFixture):
         self.assertEqual((result['status'], result['finished_ms'], result['exit_code']), ('finished', 123, 0))
         self.assertEqual(self.sent, [['/', 'e', 'x', 'i', 't', 'enter']])
 
+    def test_current_agy_context_gauge_and_quota_still_count_as_an_empty_editor(self):
+        self.plain_worker('agy')
+        self.row.update(cols=60, status={'app': 'antigravity', 'state': 'done'})
+        gauge = '─' * 48 + ' ctx 28% ' + '─' * 3
+        screen = '\n'.join(('Done', '─' * 60, '>', gauge, '? for shortcuts      auto · Gemini Neon · high · █ 98%(6d)'))
+        for unsure in (screen.replace('\n>\n', '\n> draft\n'), screen.replace('ctx 28%', 'draft 28%')):
+            self.visible = unsure
+            self.assertEqual(self.supervise(send=True)['status'], 'manual_exit_required')
+        self.assertFalse(self.sent)
+        self.visible = screen
+        self.finish_on_keys = True
+        self.assertEqual(self.supervise(send=True)['status'], 'finished')
+
     def test_plain_narrow_agy_auto_exit_requires_exact_mode_hint_and_live_terminal(self):
         self.plain_worker('agy')
         self.row.update(cols=58, status={'app': 'antigravity', 'state': 'done'})

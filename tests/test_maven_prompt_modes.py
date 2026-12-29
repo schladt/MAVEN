@@ -51,7 +51,7 @@ class PromptModes(unittest.TestCase):
             self.assertEqual([s['systemMessage']['systemMessage'] for s in steps], ['ordinary memory'])
             self.assertEqual(event('Stop', executionNum=0, terminationReason='NO_TOOL_CALL'), {'decision': 'allow'})
             self.assertIn('turn.capture', calls)
-            self.assertIn('discussion.pending', calls)
+            self.assertFalse([op for op in calls if op.startswith('discussion.')])
             self.assertEqual(list(self.workspace.iterdir()), [])
 
     def test_suffixes_and_answers_advance_normal_incremental_cursors(self):
@@ -123,7 +123,7 @@ for (const role of ['review','approver']) {
   await commands[role]('my change',ctx);
   assert.ok((await start(sent.pop())).message.includes(`maven-${role}`));
 }
-for (const name of ['recall','maven-recall','memory-status','discuss-pull']) {
+for (const name of ['recall','maven-recall','memory-status']) {
   await commands[name]('history /chat-only',ctx);
   assert.deepEqual(sent,[]);
 }

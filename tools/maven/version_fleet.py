@@ -54,15 +54,8 @@ def _probe(route, deadline):
     """Request the receiver's local report only; it cannot fan out again."""
     with peer_hc.channel(route['local_core'], deadline) as call:
         peer_hc.connected(call, route['route'], route['remote_core'])
-        reply = call('machine.exec', on=route['route'], timeout=10,
-                     env={'OP_SERVICE_ACCOUNT_TOKEN': '', 'OP_CONNECT_HOST': '', 'OP_CONNECT_TOKEN': ''},
-                     argv=[route['remote_python'], '-IB', '-m', 'tools.maven.cli', '--root',
-                           route['remote_root'], 'call', 'ui.versions.local'])
-    if (reply.get('code') != 0 or reply.get('signal') or reply.get('timed_out') is not False
-            or reply.get('truncated') is not False):
-        raise ValueError('No complete version report')
-    report = json.loads(reply['stdout'])
-    if (not isinstance(report, dict) or report.get('device_id') != route['peer_id']
+        report = peer_hc.request(call, route, 'ui.versions.local', {})
+    if (report.get('device_id') != route['peer_id']
             or not all(isinstance(report.get(k), list) for k in ('skills', 'projects', 'sessions', 'issues'))):
         raise ValueError('Unexpected machine report')
     return report

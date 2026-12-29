@@ -1,4 +1,4 @@
-// MAVEN OMP native continuity & G7 discussion extension (template).
+// MAVEN OMP native continuity extension (template). Discussions arrive through the Fleet extension.
 // Rendered with an explicit executable, runtime root, target kind ('project' | 'workspace' | 'nexus'),
 // and canonical project UUID (when target_kind === 'project').
 // Calls `maven --root PATH call OP` (which routes through tools.maven.service.request).
@@ -17,7 +17,6 @@ const BOUND_PROJECT_ID = __MAVEN_PROJECT_ID__;
 const TARGET_KIND = __MAVEN_TARGET_KIND__;
 const SOFTWARE = __MAVEN_HOOK_SOFTWARE__;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const DELIVERY_MARKER_RE = /delivery_id=([A-Za-z0-9._:-]+)/g;
 
 const PERMITTED_OPS = new Set([
   'system.status',
@@ -28,8 +27,6 @@ const PERMITTED_OPS = new Set([
   'memory.recall',
   'memory.confirm_delivery',
   'memory.status',
-  'discussion.pending',
-  'discussion.received',
 ]);
 
 function resolveExplicitProjectId() {
@@ -85,7 +82,7 @@ function estimateTokens(text) {
   return Math.ceil(Buffer.byteLength(text, 'utf8') / 3);
 }
 
-async function getContextStats(ctx, pi, event, discussion) {
+async function getContextStats(ctx, pi, event) {
   const valid = value => Number.isSafeInteger(value) && value >= 0;
   let breakdown;
   let usage;
@@ -119,7 +116,7 @@ async function getContextStats(ctx, pi, event, discussion) {
   if (!event) return stats;
 
   // before_agent_start runs before these messages are appended. Allow for native message framing too.
-  stats.pending_tokens = estimateTokens(event.prompt) + estimateTokens(discussion) + 32;
+  stats.pending_tokens = estimateTokens(event.prompt) + 32;
   if (valid(breakdown?.thresholdTokens) && breakdown.thresholdTokens > 0) {
     stats.harness_limit_tokens = breakdown.thresholdTokens;
   }
@@ -141,28 +138,6 @@ async function getContextStats(ctx, pi, event, discussion) {
     stats.native_floor_tokens = floor;
   }
   return stats;
-}
-
-// Local transcript marker scan for global Nexus sessions (no project turn.capture).
-// Refuses symlinks and non-sessions paths.
-function scanNexusTranscriptMarkers(transcriptPath) {
-  const markers = new Set();
-  if (typeof transcriptPath !== 'string' || !transcriptPath.endsWith('.jsonl') || !transcriptPath.includes('/sessions/')) {
-    return markers;
-  }
-  try {
-    const st = fs.lstatSync(transcriptPath);
-    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || st.size > 32 * 1024 * 1024) return markers;
-    const raw = fs.readFileSync(transcriptPath, 'utf8');
-    let m;
-    DELIVERY_MARKER_RE.lastIndex = 0;
-    while ((m = DELIVERY_MARKER_RE.exec(raw)) !== null) {
-      markers.add(m[1]);
-    }
-  } catch {
-    return new Set();
-  }
-  return markers;
 }
 
 // Resolve the closest enrolled directory. Detached or replaced roots cannot inherit a parent.
@@ -237,7 +212,6 @@ export default function mavenContinuity(pi) {
   const sessionRestored = new Set();
   const pendingRecallCommands = new Map();
   const pendingDeliveries = new Map();
-  const pendingDiscussions = new Map();
 
   async function sessionInfo(ctx) {
     const harness_session_id = ctx.sessionManager?.getSessionId?.();
@@ -270,20 +244,6 @@ export default function mavenContinuity(pi) {
       policy_digest: policyDigest || null,
     });
     pendingDeliveries.set(sessionId, list);
-  }
-
-  function queuePendingDiscussion(sessionId, handoff) {
-    if (!handoff?.delivery_id || !handoff?.handoff_id) return;
-    const list = pendingDiscussions.get(sessionId) || [];
-    list.push({
-      delivery_id: handoff.delivery_id,
-      handoff_id: handoff.handoff_id,
-      projection_epoch: typeof handoff.projection_epoch === 'number' ? handoff.projection_epoch : null,
-      policy_digest: handoff.policy_digest || null,
-      loaded_ids: Array.isArray(handoff.loaded_ids) ? handoff.loaded_ids : [],
-      row_numbers: Array.isArray(handoff.row_numbers) ? handoff.row_numbers : [],
-    });
-    pendingDiscussions.set(sessionId, list);
   }
 
   // ctx.skills describes native registrations, not instructions read into the conversation.
@@ -378,20 +338,9 @@ export default function mavenContinuity(pi) {
     }
     if (!info) return blocks.length ? {message: blocks[0]} : undefined;
 
-    // Reserve room for the same turn's independently requested discussion before packing history.
-    const discArgs = {
-      target_kind: info.target_kind,
-      harness: 'omp',
-      harness_session_id: info.harness_session_id,
-    };
-    if (info.project_id) discArgs.project_id = info.project_id;
-    const disc = await runOp('discussion.pending', discArgs);
-    const hasDiscussion = disc.ok && disc.data?.bound && Array.isArray(disc.data.handoffs) && disc.data.handoffs.length > 0;
-    const discussion = hasDiscussion ? disc.data.rendered_context : null;
-
     const recallCmd = pendingRecallCommands.get(info.harness_session_id);
     if (info.project_id && (recallCmd || !sessionRestored.has(info.harness_session_id))) {
-      const stats = await getContextStats(ctx, pi, event, discussion);
+      const stats = await getContextStats(ctx, pi, event);
       if (recallCmd) {
         pendingRecallCommands.delete(info.harness_session_id);
         const rec = await runOp('memory.recall', {
@@ -461,13 +410,6 @@ export default function mavenContinuity(pi) {
       }
     }
 
-    if (hasDiscussion) {
-      for (const h of disc.data.handoffs) {
-        queuePendingDiscussion(info.harness_session_id, h);
-      }
-      if (discussion) blocks.push(discussion);
-    }
-
     if (!blocks.length) return;
     return { message: blocks.join('\n\n') };
   });
@@ -477,8 +419,6 @@ export default function mavenContinuity(pi) {
     if (!info) return;
     const pending = pendingDeliveries.get(info.harness_session_id) || [];
     pendingDeliveries.delete(info.harness_session_id);
-    const pendingDisc = pendingDiscussions.get(info.harness_session_id) || [];
-    pendingDiscussions.delete(info.harness_session_id);
 
     let confirmedSet = new Set();
     if (info.transcript_path && info.project_id) {
@@ -491,8 +431,6 @@ export default function mavenContinuity(pi) {
       if (cap.ok && Array.isArray(cap.data?.confirmed_deliveries)) {
         confirmedSet = new Set(cap.data.confirmed_deliveries);
       }
-    } else if (info.transcript_path && info.target_kind === 'nexus') {
-      confirmedSet = scanNexusTranscriptMarkers(info.transcript_path);
     }
 
     for (const item of pending) {
@@ -505,31 +443,6 @@ export default function mavenContinuity(pi) {
         expected_policy_digest: item.policy_digest,
         reason: verified ? null : 'delivery_marker_not_verified_in_omp_transcript',
       });
-    }
-
-    // Issue discussion.received ONLY with exact transcript evidence; display actual source/count/rows.
-    for (const item of pendingDisc) {
-      const verified = confirmedSet.has(item.delivery_id);
-      const rcptArgs = {
-        delivery_id: item.delivery_id,
-        handoff_id: item.handoff_id,
-        harness: 'omp',
-        harness_session_id: info.harness_session_id,
-        confirmed: verified,
-        confirmation_source: verified ? 'omp_transcript_verified' : 'omp_extension',
-        expected_projection_epoch: item.projection_epoch,
-        expected_policy_digest: item.policy_digest,
-        loaded_ids: item.loaded_ids,
-        row_numbers: item.row_numbers,
-        reason: verified ? null : 'discussion_marker_not_verified_in_omp_transcript',
-      };
-      if (info.project_id) rcptArgs.project_id = info.project_id;
-      const rcpt = await runOp('discussion.received', rcptArgs);
-      if (rcpt.ok && rcpt.data?.confirmed && rcpt.data?.display_summary) {
-        ctx.ui?.notify?.(rcpt.data.display_summary, 'info');
-      } else if (rcpt.ok && rcpt.data?.display_summary) {
-        ctx.ui?.notify?.(rcpt.data.display_summary, 'warning');
-      }
     }
   });
 
@@ -595,21 +508,6 @@ export default function mavenContinuity(pi) {
   };
   pi.registerCommand('recall', recall);
   pi.registerCommand('maven-recall', recall);
-
-  pi.registerCommand('discuss-pull', {
-    description: 'Check pending UI discussion handoffs for this verified session',
-    async handler(_args, ctx) {
-      const info = await sessionInfo(ctx);
-      if (!info) {
-        ctx.ui?.notify?.('MAVEN /discuss-pull requires explicit session binding.', 'warning');
-        return;
-      }
-      ctx.ui?.notify?.(
-        'Pending UI discussion handoffs for this bound session will be fetched fresh before your next turn.',
-        'info',
-      );
-    },
-  });
 
   pi.registerCommand('memory-status', {
     description: 'Inspect MAVEN continuity capture, sync, and delivery status',

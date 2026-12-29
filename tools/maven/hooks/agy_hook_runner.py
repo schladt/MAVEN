@@ -1,19 +1,19 @@
-"""Native AGY hooks.json stdin/stdout runner for MAVEN continuity & G7 discussion.
+"""Native AGY hooks.json stdin/stdout runner for MAVEN continuity and Discuss with….
 
 Uses `tools.maven.service.request(root, op, args)` exclusively (never constructs
 `Store` directly). Requires explicit canonical `MAVEN_PROJECT_ID` UUID (or explicit
-`--nexus` for a verified global Nexus binding) and runtime root; never infers project
+`--nexus` for a dedicated global Nexus profile) and runtime root; never infers project
 identity from `cwd` or `workspacePaths` basenames or chooses a default.
 
 Security & proof invariants:
-- Persists only proof markers (`delivery_id`, `handoff_id`, `projection_epoch`,
-  `policy_digest`, `loaded_ids`, `row_numbers`) in hook state — never caches rendered bodies.
+- Persists only proof markers (`delivery_id`, `projection_epoch`, `policy_digest`) in hook
+  state — never caches rendered bodies.
 - Validates `transcriptPath` via `adapters.validate_transcript_path(..., 'agy')` to
   deny untrusted symlinks and arbitrary non-transcript paths.
-- Marks memory `loaded` and issues `discussion.received` receipt ONLY once native
-  transcript evidence proves the injected delivery marker appeared in the trajectory
-  at the same projection epoch/policy; never issues a receipt on preparation.
-- Emits `/recall` and UI discussion handoffs only as non-authoritative `systemMessage`s.
+- Marks memory `loaded` ONLY once native transcript evidence proves the injected delivery
+  marker appeared in the trajectory at the same projection epoch/policy.
+- Loads a discussion only for the turn its own notice started, as a non-authoritative
+  `systemMessage`. The service, not this hook, checks the transcript for its receipt.
 """
 from __future__ import annotations
 
@@ -35,8 +35,7 @@ PERMITTED_HOOK_OPS = frozenset({
     'memory.recall',
     'memory.confirm_delivery',
     'memory.status',
-    'discussion.pending',
-    'discussion.received',
+    'discussion.read',
 })
 
 
@@ -128,16 +127,8 @@ def _model_window(payload: dict[str, Any]) -> int:
     return 200_000
 
 
-def _inject_step(
-    text: str,
-    delivery_id: str,
-    summary_note: str = '',
-    *,
-    handoff_id: str | None = None,
-) -> dict[str, Any]:
+def _inject_step(text: str, delivery_id: str, summary_note: str = '') -> dict[str, Any]:
     metadata: dict[str, Any] = {'maven_delivery_id': delivery_id}
-    if handoff_id:
-        metadata['maven_handoff_id'] = handoff_id
     if summary_note:
         metadata['user_markdown'] = summary_note
     return {
@@ -252,54 +243,23 @@ def process_hook_event(
             'policy_digest': policy_digest,
         })
 
-    def _queue_pending_discussion(handoff: dict[str, Any]) -> None:
-        did = handoff.get('delivery_id')
-        hid = handoff.get('handoff_id')
-        if not did or not hid:
-            return
-        pending = conv_state.setdefault('pending_discussions', [])
-        pending.append({
-            'delivery_id': did,
-            'handoff_id': hid,
-            'projection_epoch': handoff.get('projection_epoch'),
-            'policy_digest': handoff.get('policy_digest'),
-            'loaded_ids': list(handoff.get('loaded_ids') or []),
-            'row_numbers': list(handoff.get('row_numbers') or []),
-        })
+    def _load_discussion(last_input: str, inject_steps: list[dict[str, Any]]) -> None:
+        from tools.maven.discussion import NOTICE
 
-    def _pull_pending_discussions(inject_steps: list[dict[str, Any]]) -> None:
-        disc_args: dict[str, Any] = {
-            'target_kind': target_kind,
-            'harness': 'agy',
-            'harness_session_id': conversation_id,
-        }
-        if pid is not None:
-            disc_args['project_id'] = pid
+        notice = NOTICE.match(last_input)
+        if not notice:
+            return
         try:
-            disc = _call_service(requester, 'discussion.pending', disc_args)
+            text = _call_service(requester, 'discussion.read', {
+                'id': notice[1], 'harness': 'agy', 'session_id': conversation_id,
+                'terminal': os.environ.get('HC_TERMINAL_ID'),
+            }).get('text')
         except ValueError:
-            return
-        if not disc.get('bound') or not disc.get('handoffs'):
-            return
-        for handoff in disc['handoffs']:
-            rendered = handoff.get('rendered_context') or ''
-            if not rendered:
-                continue
-            _queue_pending_discussion(handoff)
-            inject_steps.append(
-                _inject_step(
-                    rendered,
-                    handoff['delivery_id'],
-                    (
-                        f'MAVEN UI discussion prepared (`{handoff["handoff_id"]}`, '
-                        f'{handoff["loaded_count"]} item(s), rows {handoff["row_numbers"]}; '
-                        'unconfirmed until verified in transcript).'
-                    ),
-                    handoff_id=handoff['handoff_id'],
-                )
-            )
+            return  # The notice itself tells the agent to say that nothing arrived.
+        if text:
+            inject_steps.append(_inject_step(text, notice[1], 'MAVEN loaded the records chosen for discussion.'))
 
-    def _verify_pending_from_transcript(confirmed_deliveries: list[str]) -> list[str]:
+    def _verify_pending_from_transcript(confirmed_deliveries: list[str]) -> None:
         confirmed_set = set(confirmed_deliveries)
         pending = conv_state.pop('pending_deliveries', [])
         for item in pending:
@@ -314,31 +274,6 @@ def process_hook_event(
                 'reason': None if verified else 'injected_marker_not_verified_in_transcript',
             })
 
-        confirmed_summaries: list[str] = []
-        pending_disc = conv_state.pop('pending_discussions', [])
-        for item in pending_disc:
-            did = item['delivery_id']
-            verified = did in confirmed_set
-            rcpt_args: dict[str, Any] = {
-                'delivery_id': did,
-                'handoff_id': item['handoff_id'],
-                'harness': 'agy',
-                'harness_session_id': conversation_id,
-                'confirmed': verified,
-                'confirmation_source': 'agy_transcript_verified' if verified else 'agy_hook',
-                'expected_projection_epoch': item.get('projection_epoch'),
-                'expected_policy_digest': item.get('policy_digest'),
-                'loaded_ids': item.get('loaded_ids', []),
-                'row_numbers': item.get('row_numbers', []),
-                'reason': None if verified else 'discussion_marker_not_verified_in_transcript',
-            }
-            if pid is not None:
-                rcpt_args['project_id'] = pid
-            rcpt = _call_service(requester, 'discussion.received', rcpt_args)
-            if rcpt.get('confirmed') and rcpt.get('display_summary'):
-                confirmed_summaries.append(str(rcpt['display_summary']))
-        return confirmed_summaries
-
     def _capture_confirmed_deliveries() -> tuple[list[str], list[dict[str, Any]]]:
         if not safe_transcript:
             return [], []
@@ -351,11 +286,7 @@ def process_hook_event(
                 'model_window': model_window,
             })
             return list(cap.get('confirmed_deliveries') or []), list(cap.get('compaction_recoveries') or [])
-        # Global Nexus mode (no project_id): parse validated transcript locally for proof markers only.
-        from tools.maven.hooks import adapters
-
-        parsed = adapters.parse_agy_transcript(safe_transcript)
-        return list(parsed.get('confirmed_deliveries') or []), []
+        return [], []  # A global Nexus profile has no project memory to confirm.
 
     if event == 'SessionStart':
         inject_steps: list[dict[str, Any]] = []
@@ -390,8 +321,6 @@ def process_hook_event(
                 )
         else:
             conv_state['session_restored'] = True
-
-        _pull_pending_discussions(inject_steps)
         _save_state(state_file, state)
         return {'injectSteps': inject_steps} if inject_steps else {}
 
@@ -404,16 +333,7 @@ def process_hook_event(
 
         if safe_transcript:
             confirmed_ids, comp_recoveries = _capture_confirmed_deliveries()
-            if conv_state.get('pending_deliveries') or conv_state.get('pending_discussions'):
-                summaries = _verify_pending_from_transcript(confirmed_ids)
-                for summary in summaries:
-                    # Display actual verified source/count/stable row numbers to user (model receives empty text).
-                    inject_steps.append({
-                        'systemMessage': {
-                            'systemMessage': '',
-                            'metadata': {'user_markdown': summary},
-                        }
-                    })
+            _verify_pending_from_transcript(confirmed_ids)
             if comp_recoveries:
                 observe_agy(runtime_root, payload, pid, reset=True)
             for comp in comp_recoveries:
@@ -442,8 +362,7 @@ def process_hook_event(
                 _queue_pending(restored.get('delivery_id'), restored.get('projection_epoch'), restored.get('policy_digest'))
                 inject_steps.append(_inject_step(restored['rendered_context'], restored['delivery_id']))
 
-        # Pull any newly requested pending UI discussions for this bound session.
-        _pull_pending_discussions(inject_steps)
+        _load_discussion(last_input, inject_steps)
 
         # Explicit /recall handling on turn boundary (debounced per step index).
         if last_input and last_input.split(maxsplit=1)[0].lower() == '/maven-recall':
@@ -479,12 +398,10 @@ def process_hook_event(
     if event in ('PostInvocation', 'Stop'):
         if safe_transcript:
             confirmed_ids, _ = _capture_confirmed_deliveries()
-            if conv_state.get('pending_deliveries') or conv_state.get('pending_discussions'):
-                summaries = _verify_pending_from_transcript(confirmed_ids)
-                if summaries:
-                    conv_state['last_confirmed_discussion_summaries'] = summaries
+            if conv_state.get('pending_deliveries'):
+                _verify_pending_from_transcript(confirmed_ids)
                 _save_state(state_file, state)
-        elif conv_state.get('pending_deliveries') or conv_state.get('pending_discussions'):
+        elif conv_state.get('pending_deliveries'):
             reason = (
                 'unsupported_or_untrusted_transcript_path'
                 if payload.get('transcriptPath')
@@ -499,21 +416,6 @@ def process_hook_event(
                     'expected_policy_digest': item.get('policy_digest'),
                     'reason': reason,
                 })
-            for item in conv_state.pop('pending_discussions', []):
-                rcpt_args = {
-                    'delivery_id': item['delivery_id'],
-                    'handoff_id': item['handoff_id'],
-                    'harness': 'agy',
-                    'harness_session_id': conversation_id,
-                    'confirmed': False,
-                    'confirmation_source': 'agy_hook',
-                    'expected_projection_epoch': item.get('projection_epoch'),
-                    'expected_policy_digest': item.get('policy_digest'),
-                    'reason': reason,
-                }
-                if pid is not None:
-                    rcpt_args['project_id'] = pid
-                _call_service(requester, 'discussion.received', rcpt_args)
             _save_state(state_file, state)
         return {'decision': 'allow'} if event == 'Stop' else {}
 

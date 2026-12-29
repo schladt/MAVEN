@@ -168,7 +168,7 @@ def main(argv=None):
     stage = commands.add_parser('stage', help='Render isolated Herdr and harness files for review. Never install.')
     binding = stage.add_mutually_exclusive_group(required=True)
     binding.add_argument('--project', help='Pin both harnesses and Nexus to a project UUID')
-    binding.add_argument('--nexus', action='store_true', help='Prepare global discussion hooks, not a project MCP')
+    binding.add_argument('--nexus', action='store_true', help='Prepare a dedicated global Nexus profile, not a project MCP')
     stage.add_argument('--destination', type=Path, required=True)
     stage.add_argument('--helper', type=Path, default=Path(sys.executable).with_name('maven'))
     mcp = commands.add_parser('mcp', help='Serve project-scoped tools over stdio')

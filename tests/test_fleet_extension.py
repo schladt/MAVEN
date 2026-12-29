@@ -11,8 +11,8 @@ import unittest
 
 from uuid import uuid4
 
-from tools.fleet_identity import endpoint, find_reviewer, observe, wake
-from tools.fleet_reviewer import _seen
+from tools.fleet_identity import endpoint, find_reviewer, observe, sessions, wake
+from tools.maven.hooks.adapters import delivered_blocks
 
 
 TEMPLATE = Path(__file__).resolve().parents[1] / 'maven_resources/templates/harness/maven-fleet.js'
@@ -41,7 +41,17 @@ class ExtensionTests(unittest.TestCase):
                 return json.dumps({'type': 'message', 'message': {'role': role, 'content': [{'type': 'text', 'text': text}]}})
             log.write_text('\n'.join((entry('toolResult', block.format(served)), entry('assistant', block.format(quoted)),
                                       entry('toolResult', 'Echo ' + block.format(quoted)), entry('toolResult', block.format(torn)))))
-            self.assertEqual(_seen(log), {served: hashlib.sha256(block.format(served).encode()).hexdigest()})
+            digest = {served: hashlib.sha256(block.format(served).encode()).hexdigest()}
+            self.assertEqual(delivered_blocks(log, 'reviewer'), digest)
+            self.assertEqual(delivered_blocks(log, 'omp'), {})
+            # A discussion counts only where its own harness put it: not in quotes, typed text or a shortened log entry.
+            rows = [dict(type='custom_message', customType='maven.discussion', content=block.format(served)),
+                    dict(type='custom_message', customType='other', content=block.format(quoted)),
+                    dict(type='SYSTEM_MESSAGE', content=f'The following is a <SYSTEM_MESSAGE>\n{block.format(served)}\n</SYSTEM_MESSAGE>'),
+                    dict(type='SYSTEM_MESSAGE', content=block.format(quoted), truncated_fields=['content']),
+                    dict(type='USER_INPUT', content=block.format(quoted))]
+            log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            self.assertEqual((delivered_blocks(log, 'omp'), delivered_blocks(log, 'agy')), (digest, digest))
 
     @unittest.skipUnless(shutil.which('node'), 'Node required for the JS hook fixture')
     def test_reviewer_wakes_only_when_ready_and_acts_only_on_the_owners_typed_words(self):
@@ -54,6 +64,12 @@ from tools.fleet_identity import observe
 cmd, *args = sys.argv[1:]
 if cmd == 'identify':
     print(json.dumps(dict(status='enrolled', root=os.getcwd(), role=os.environ['TEST_ROLE'])))
+elif cmd == 'discuss':
+    with open('calls', 'a') as out:
+        print(json.dumps([args[0], json.load(sys.stdin)]), file=out)
+    while os.path.exists('hold'):
+        pass
+    print(json.dumps(dict(status='ok', text='RECORDS')))
 elif cmd == 'reviewer':
     seat, body = observe(int(os.environ['MAVEN_FLEET_PID'])), json.load(sys.stdin)
     named = args[0] != 'act' or args[args.index('--request')+1] in seat['requests']
@@ -82,10 +98,21 @@ const ctx = {cwd:process.cwd(),mode:'tui',agent:{kind:'main'},ui:{notify(){},get
 await hooks.session_start({},ctx);
 const lines = createInterface({input:process.stdin})[Symbol.asyncIterator]();
 const step = async name => { console.log(name); await lines.next(); };
-if (process.env.TEST_ROLE === 'leader') {
+if (process.env.TEST_ROLE !== 'reviewer') {
   assert.ok(!tools.maven_inbox_review && !tools.maven_inbox_act);
-  await step('leader');
-  assert.equal(sent.length, 0);
+  const calls = () => fs.existsSync('calls') ? fs.readFileSync('calls','utf8').trim().split('\n').map(x=>JSON.parse(x)[0]) : [];
+  const settled = async n => { while (calls().length < n) await new Promise(r => setTimeout(r, 20)); await new Promise(r => setTimeout(r, 150)); };
+  draft = 'half a thought'; await step('draft');
+  draft = ''; idle = false; await step('busy');
+  // The person starts typing while the records load: nothing is sent and the request goes back.
+  idle = true; fs.writeFileSync('hold',''); await step('typing');
+  await settled(1); draft = 'new'; fs.unlinkSync('hold'); await settled(2);
+  assert.deepEqual([calls(), sent.length], [['read','release'], 0]);
+  draft = ''; await step('ready');
+  await settled(3);
+  assert.deepEqual(sent, [[{customType:'maven.discussion',display:true,content:'RECORDS'},{deliverAs:'followUp',triggerTurn:true}]]);
+  assert.equal((await hooks.tool_call({toolName:'bash',input:{command:'maven-fleet discuss read'}},ctx)).block, true);
+  fs.unlinkSync('calls');
 } else {
   draft = 'half a thought'; await step('draft');
   draft = ''; idle = false; await step('busy');
@@ -129,7 +156,7 @@ if (process.env.TEST_ROLE === 'leader') {
 hooks.session_shutdown({},ctx);
 console.log('done');
 ''')
-            for role in ('reviewer', 'leader'):
+            for role in ('reviewer', 'leader', 'session'):
                 session = str(uuid4())
                 proc = subprocess.Popen([shutil.which('node'), str(script)], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, env={'HOME': str(root), 'HC_TERMINAL_ID': 't42', 'PATH': os.defpath, 'TEST_ROLE': role,
@@ -137,10 +164,19 @@ console.log('done');
                                                         'PYTHONDONTWRITEBYTECODE': '1'})
                 sock = endpoint(proc.pid, root)
                 try:
-                    if role == 'leader':
-                        self.assertEqual(proc.stdout.readline().strip(), 'leader')
+                    if role != 'reviewer':
+                        (root / 'calls').unlink(missing_ok=True)
+                        chosen = f'discuss {uuid4()}'
+                        for step, receives in (('draft', False), ('busy', False), ('typing', True), ('ready', True)):
+                            self.assertEqual(proc.stdout.readline().strip(), step)
+                            proof, = sessions(home=root)
+                            self.assertEqual((proof['role'], proof['session_id'], proof['can_receive']), (role, session, receives))
+                            self.assertFalse(wake(proof, home=root))  # Only the reviewer has an Inbox queue.
+                            self.assertEqual(wake(proof, chosen, home=root), receives)
+                            if step != 'ready':
+                                proc.stdin.write('\n')
+                                proc.stdin.flush()
                         self.assertIsNone(find_reviewer(session, home=root))
-                        self.assertFalse(wake(observe(proc.pid, home=root), home=root))
                     else:
                         for step, receives in (('draft', False), ('busy', False), ('ready', True)):
                             self.assertEqual(proc.stdout.readline().strip(), step)

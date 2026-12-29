@@ -311,8 +311,9 @@ export function pillButton(t, id, label, action, { primary = false, disabled = f
     .text_color(disabled ? t.dim : primary ? t.solid_foreground : t.foreground).text_size(textSize(11.5)).font_medium()
     .when(Boolean(hint), node => node.tooltip(hint))
     .when(!disabled, node => node.cursor_pointer().hover(s => s.bg(primary ? t.accent : t.hover).text_color(primary ? t.accent_foreground : t.foreground)))
-    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .on_click((event, cx) => { cx.stop_propagation(); if (!disabled) action(event, cx); })
+    // A popover trigger has no action of its own: the popover owns the press.
+    .when(Boolean(action), node => node.on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((event, cx) => { cx.stop_propagation(); if (!disabled) action(event, cx); }))
     .child(label);
 }
 
@@ -973,21 +974,11 @@ function renderCommunicationDetail(ctx, t, m, detail) {
 function taskActions(ctx, t, key) {
   const pinned = ctx.pinnedTasks.size > 0;
   const tasks = pinned ? ctx.pinnedTasks : ctx.selectedTasks;
-  const pid = tasks.values().next().value?.project_id;
-  const single = pid && [...tasks.values()].every(row => row.project_id === pid);
-  const disabled = !ctx.client.isConnected();
   return h_flex().items_center().gap(5).flex_wrap().when(tasks.size > 0, el => el
     .child(div().text_color(t.muted).text_size(textSize(11)).child(`${tasks.size} ${pinned ? "pinned" : "selected"}`))
     .child(pillButton(t, `${key}-task-pin`, pinned ? "Unpin tasks" : "Pin tasks", (_e, cx) => ctx.pinSelection(cx)))
-    .when(!ctx.fixedProject, row => row.child(
-      pillButton(t, `${key}-nexus`, "Discuss in Nexus", (_e, cx) => ctx.previewDiscuss("nexus", null, cx), { disabled })))
-    .when(Boolean(single), row => row.child(
-      pillButton(t, `${key}-project`, `Discuss in project: ${projectName(ctx, pid)}`, (_e, cx) => ctx.previewDiscuss("project", pid, cx), { disabled })))
-    .child(pillButton(t, `${key}-clear`, "Clear", (_e, cx) => {
-      ctx.pinnedTasks.clear();
-      ctx.selectedTasks.clear();
-      ctx.clearDiscuss(cx);
-    })));
+    .child(ctx.discussTasks(t, `${key}-tasks`))
+    .child(pillButton(t, `${key}-clear`, "Clear", (_e, cx) => ctx.clearSelection(cx))));
 }
 
 function renderTaskRow(ctx, t, m, rec, rowNum) {
@@ -1349,10 +1340,7 @@ export function renderDetail(ctx, t, m, detail) {
   const pid = r.project_id;
   const history = ["task", "knowledge", "project", "workspace", "focus"].includes(kind);
   if (history && r.id && pid) action("history", "History", cx => ctx.inspectRecordHistory(pid, kind, r.id, cx));
-  if (history && kind !== "workspace" && r.revision && pid) {
-    if (!ctx.fixedProject) action("nexus", "Discuss in Nexus", cx => ctx.discussItem(detail, cx));
-    if (ctx._visible(pid)) action("project", `Discuss in project: ${projectName(ctx, pid)}`, cx => ctx.discussItem(detail, cx, "project"));
-  }
+  if (history && kind !== "workspace" && r.revision && pid) actions.child(ctx.discussDetail(t, "detail", detail));
   if (kind === "project" || kind === "knowledge") {
     if (kind === "knowledge") line(revisionDate(r), t.muted);
     const go = (activity, cx) => {
@@ -1708,11 +1696,7 @@ function renderResourceDetail(ctx, t, m, detail) {
       if (asset) link("resource-rule-asset", `Inspect ${asset.name}`, "asset", asset);
     } else {
       line(`${r.name} · ${formatHumanValue(r.asset_type)} · ${formatHumanValue(r.classification || "unclassified")}`);
-      body = body.child(h_flex().gap(6).flex_wrap()
-        .when(!ctx.fixedProject, el => el.child(pillButton(t, "asset-nexus", "Discuss in Nexus",
-          (_e, cx) => ctx.discussItem(detail, cx))))
-        .when(ctx._visible(r.project_id), el => el.child(pillButton(t, "asset-project", `Discuss in project: ${projectName(ctx, r.project_id)}`,
-          (_e, cx) => ctx.discussItem(detail, cx, "project")))));
+      body = body.child(h_flex().child(ctx.discussDetail(t, "asset", detail)));
       line(`${r.availability} · ${formatHumanValue(r.indexing_status)} · Last verified: ${formatTimestamp(r.last_verified)}`);
       line(`Protection: ${formatHumanValue(r.protection_status)} · Independent backup: ${formatHumanValue(r.independently_backed_up)}`);
       if (inv) {
@@ -2258,56 +2242,5 @@ export function renderSettingsView(ctx, t, m, layoutOpts = {}) {
       ))
       .child(div().text_size(textSize(11)).text_color(t.dim).child(
         "Secrets, credentials, peer enrollment, and protected approvals are never stored in UI state or editable over the UI socket."
-      )));
-}
-
-// ---------------------------------------------------------------------------
-// Discuss Handoff Banner
-// ---------------------------------------------------------------------------
-
-export function renderDiscussBanner(ctx, t, m) {
-  const preview = ctx.discussPreview;
-  const handoff = ctx.discussHandoff;
-  if (!preview && !handoff) return null;
-  const readOnly = !ctx.client.isConnected();
-  const hasPartial = Boolean(
-    preview && (
-      (Array.isArray(preview.missing_ids) && preview.missing_ids.length > 0) ||
-      (Array.isArray(preview.ambiguous_ids) && preview.ambiguous_ids.length > 0) ||
-      preview.loaded_count === 0
-    )
-  );
-  const rowsText = Array.isArray(preview?.row_numbers) && preview.row_numbers.length
-    ? `rows [${preview.row_numbers.map(n => `#${n}`).join(", ")}]`
-    : "no resolved rows";
-  return v_flex().p(m.pad).gap(6).rounded(8).bg(t.surface).border_1().border_color(hasPartial ? t.blocked : t.accent)
-    .child(h_flex().justify_between().items_center()
-      .child(div().text_size(textSize(11.5)).font_semibold().text_color(hasPartial ? t.blocked : t.accent).child(
-        handoff ? `DISCUSS HANDOFF · ${handoff.handoff_id}` : "DISCUSS PREVIEW (READ-ONLY · NO AUTO-SEND)"
-      ))
-      .child(statusBadge(t, handoff ? handoff.status : preview.resolution_status)))
-    .when(Boolean(preview), el => el.child(
-      div().text_size(textSize(11.5)).text_color(t.foreground).child(
-        `Target: ${preview.target_kind === "project" ? `Project: ${projectName(ctx, preview.project_id)}` : "verified Nexus leader"} · ${rowsText} · loaded ${preview.loaded_count} · missing ${(preview.missing_ids || []).length} · ambiguous ${(preview.ambiguous_ids || []).length}`
-      )
-    ))
-    .when(hasPartial && !handoff, el => el.child(
-      div().text_size(textSize(11)).text_color(t.blocked).child(
-        "Partial or ambiguous selection cannot be staged. Resolve missing/ambiguous items and re-preview."
-      )
-    ))
-    .when(Boolean(handoff?.receipt), el => el.child(
-      div().text_size(textSize(11.5)).text_color(t.done).child(
-        `Harness receipt (${handoff.receipt.source}): loaded ${handoff.receipt.count} · missing ${handoff.receipt.missing_ids.length}`
-      )
-    ))
-    .child(h_flex().gap(8).justify_end()
-      .child(pillButton(t, "disc-dismiss", "Clear", (_e, cx) => ctx.clearDiscuss(cx)))
-      .when(Boolean(preview) && !handoff, el => el.child(
-        pillButton(t, "disc-confirm", "Create read-only handoff", (_e, cx) => ctx.confirmDiscuss(cx), {
-          primary: true,
-          disabled: readOnly || hasPartial,
-          hint: hasPartial ? "Partial or ambiguous selections cannot be staged" : "Stage read-only handoff bound to exact preview digest",
-        })
       )));
 }

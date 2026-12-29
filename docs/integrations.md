@@ -12,6 +12,8 @@ With the service UI enabled, run `maven --root "$root" herdr install --verify` a
 
 Use **System & Ops → Versions** to compare installed MAVEN and private packages, project skill files and MCP configuration with running services and open sessions. Select a session to see its observed builds and skill versions. A registered skill is discoverable, not necessarily read. Older clients may have no observations, and a shared MCP process does not identify its clients. **Refresh** checks connected enrolled machines without restarting anything; offline and unverified are not evidence of an outdated installation.
 
+**Discuss with…** hands the open item, or the checked tasks, to an open OMP or Antigravity session, or to a new one in the project folder. It lists sessions on this machine and on connected machines with an approved MAVEN route. The machine running the session reads the records from its own store under its own sharing policy; only record IDs, revisions and the session ID cross the route. **Delivered** means the text is in that session's own transcript. Reload sessions that were already open when you installed this.
+
 Use [Fleet](fleet-routes.md) to delegate an explicit assignment. A leader supervises plain native workers. Peer messages are not owner instructions. For direct contact with a leader, use [verified addressing](../maven_resources/templates/skills/maven-core/references/addressing.md).
 
 ## Peer exchange

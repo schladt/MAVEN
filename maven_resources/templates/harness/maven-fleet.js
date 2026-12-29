@@ -74,7 +74,7 @@ function invoke(instance, args, input = '') {
 }
 
 // One read-only snapshot per connection. The OS identifies the serving TUI process.
-// Only an Inbox Reviewer also accepts a request to start one turn.
+// Each also accepts one request to start a turn: its own Inbox queue, or one chosen discussion by ID.
 async function listen(snapshot, wake) {
   const key = createHash('sha256').update(fs.realpathSync(os.homedir())).digest('hex').slice(0,24);
   const dir = `/tmp/maven-fleet-${process.getuid()}-${key}`;
@@ -90,10 +90,8 @@ async function listen(snapshot, wake) {
     conn.on('error', () => conn.destroy());
     const current = snapshot();
     if (!current) return conn.destroy();
-    const line = JSON.stringify(current) + '\n';
-    if (current.role !== 'reviewer') return conn.end(line);
-    conn.write(line);
-    conn.once('data', data => conn.end(JSON.stringify({woke:String(data) === 'wake\n' && wake()}) + '\n'));
+    conn.write(JSON.stringify(current) + '\n');
+    conn.once('data', data => conn.end(JSON.stringify({woke:wake(String(data))}) + '\n'));
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(socket, resolve));
   server.unref();
@@ -136,12 +134,27 @@ export default function fleet(pi) {
   };
   // Report readiness, never draft contents. Hints and peer widgets aren't input.
   const canReceive = a => canExit(a) && a.ctx.hasPendingMessages?.() === false && a.ctx.ui?.getEditorText?.() === '';
-  function wake() {
+  function wake(request) {
     const a = active;
-    if (!a || a.role !== 'reviewer' || !canReceive(a)) return false;
+    if (!a || !canReceive(a)) return false;
+    const chosen = /^discuss ([0-9a-f-]{36})\n$/.exec(request)?.[1];
+    if (a.role !== 'reviewer') return chosen ? discuss(a, chosen) : false;
+    if (request !== 'wake\n') return false;
     a.served = false;
     Promise.resolve(pi.sendMessage({customType:'maven.inbox.wake', display:true, content:reviewWake},
       {deliverAs:'followUp', triggerTurn:true})).catch(() => {});
+    return true;
+  }
+  // Load the chosen records, then send them only if the session is still idle with an empty editor.
+  function discuss(a, id) {
+    a.discussing = true;
+    const call = action => invoke(a.instance, ['discuss', action], JSON.stringify({id}));
+    call('read').then(async ({text}) => {
+      a.discussing = false;
+      if (!text) return;
+      if (!canReceive(a)) return call('release');
+      await pi.sendMessage({customType:'maven.discussion', display:true, content:text}, {deliverAs:'followUp', triggerTurn:true});
+    }).catch(() => { a.discussing = false; });
     return true;
   }
   function leave() {
@@ -156,7 +169,7 @@ export default function fleet(pi) {
     return a.requests.size || a.approvals.size || a.ctx.hasPendingMessages?.();
   }
   function canExit(a) {
-    return live(a) && !deferred(a) && !a.dialog && !a.inputs.length && a.ctx.isIdle?.() === true;
+    return live(a) && !deferred(a) && !a.dialog && !a.discussing && !a.inputs.length && a.ctx.isIdle?.() === true;
   }
   async function supervise(a) {
     if (deferred(a)) return;
@@ -449,7 +462,8 @@ export default function fleet(pi) {
 
   async function prepare(ctx, parsed) {
     if (ctx.mode !== 'tui' || ctx.hasUI === false || ctx.agent.kind !== 'main') return;
-    if (!current(ctx)) await enter(null,ctx);
+    // An ordinary session may have been registered as the leader since it started.
+    if (!current(ctx) || active.role === 'session') await enter(null,ctx);
     if (!current(ctx) || active.role !== 'leader') {
       ctx.ui.notify('Use /fleet in a registered OMP leader.', 'warning');
       return;
@@ -642,8 +656,8 @@ export default function fleet(pi) {
   pi.on('tool_call', async (event,ctx) => {
     if (!current(ctx)) return;
     const {toolName,input} = event;
-    if (toolName === 'bash' && /\bmaven-fleet\s+(?:cancel|settings|permissions|reviewer)\b/.test(input?.command))
-      return {block:true,reason:'Only the native Fleet and Inbox Reviewer tools can submit owner choices or changes.'};
+    if (toolName === 'bash' && /\bmaven-fleet\s+(?:cancel|settings|permissions|reviewer|discuss)\b/.test(input?.command))
+      return {block:true,reason:'Only the native MAVEN extension can submit owner choices, changes or discussion receipts.'};
   });
   pi.on('tool_approval_requested', (event,ctx) => {
     if (current(ctx)) active.approvals.add(event.approvalId);

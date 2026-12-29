@@ -121,6 +121,8 @@ def _leader_process(call, stable, terminal, *, caller=False, registering=False):
         if caller:
             require(launch._caller_pid(pid))
         native = fleet_identity.observe(pid)
+        if native and native['role'] == 'session':
+            native = None  # An ordinary session claims nothing here. A seat still needs its own proof.
     if registering:
         require(executable and (native is None or native['role'] == 'leader'))
     if (native is not None and native['role'] != 'leader') or (not executable and native is None):

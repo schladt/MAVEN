@@ -192,7 +192,9 @@ def _quiet(row):
 
 _AGY_EDITOR_HINT = '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
 _AGY_NARROW_HINT = '> Auto mode: edits & safe commands auto-approved (shi...'
-_AGY_FOOTER = re.compile(r'\? for shortcuts {2,}(?P<auto>auto · )?[^·]+ · (?:none|low|medium|high|xhigh|max)')
+# The border can carry a context gauge, and the footer a trailing quota figure.
+_AGY_BOTTOM = re.compile(r'─+(?: ctx (?:100|[0-9]{1,2})% ─+)?')
+_AGY_FOOTER = re.compile(r'\? for shortcuts {2,}(?P<auto>auto · )?[^·]+ · (?:none|low|medium|high|xhigh|max)(?: · [^·]+)?')
 _OMP_BAND = re.compile(r' π > .+ > .+ > .+─+(?:◀ ⚙\ufe0f? (?P<jobs>[0-9]+))?')
 _OMP_BACKGROUND_ROW = re.compile(r'  ⟳ \S(?:.*\S)? {2,}[0-9]\S*(?: [0-9]\S*)*')
 
@@ -205,7 +207,7 @@ def _plain_prompt(text, cols, *, agy):
         if len(lines) < 4:
             return False
         top, editor, bottom, footer = (line.rstrip(' \r') for line in lines[-4:])
-        if len(top) != cols or len(top) < 4 or top.strip('─') or bottom != top:
+        if len(top) != cols or len(top) < 4 or top.strip('─') or len(bottom) != cols or not _AGY_BOTTOM.fullmatch(bottom):
             return False
         native = _AGY_FOOTER.fullmatch(footer)
         if not native:

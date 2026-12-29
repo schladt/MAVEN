@@ -316,7 +316,7 @@ class LocalWork(unittest.TestCase):
             store.restrict('record', {'project_id': self.pid, 'kind': 'task', 'id': 'b'}, destinations=['model'])
         self.assertEqual([r['id'] for r in self.q('agent.search', query='fern')['items']], ['a'])
         self.assertEqual(len(self.q('knowledge.search', query='fern')['items']), 2)
-        for op in ('peer.erase', 'effect.approve', 'secret.get', 'ui.discuss.receipt'):
+        for op in ('peer.erase', 'effect.approve', 'secret.get', 'discussion.accept'):
             with self.assertRaises(ValueError):
                 self.runtime.ui_call(op, {'owner': True})
 
@@ -371,7 +371,7 @@ class LocalWork(unittest.TestCase):
                     request(self.root, op, args)
         for op, args in [('effect.approve', {'actor_channel': 'owner_direct'}), ('job.schedule_tick', {'now': '2030'}),
                          ('effect.record_outcome', {}), ('inbox.execute', {'outcomes': {}}),
-                         ('peer.admit', {'approved': True}), ('ui.discuss.receipt', {})]:
+                         ('peer.admit', {'approved': True}), ('discussion.start', {'owner_approved': True})]:
             with self.assertRaises(ValueError):
                 self.runtime.dispatch(op, args, channel='owner')
         self.assertEqual(self.q('machine.status')['device_id'], self.runtime.device)

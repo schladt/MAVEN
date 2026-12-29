@@ -28,7 +28,7 @@ _LOCAL = {f'{kind}.{action}' for kind in portfolio.KINDS for action in ('get', '
     'inventory.asset.list', 'inventory.project.view', 'inventory.health', 'inventory.global.view', 'inventory.conflict.list',
     'machine.status', 'machine.list', 'machine.health', 'machine.diagnose', 'machine.policy', 'machine.rollout.status',
     'workforce.list', 'skill.list', 'rule.list', 'recovery.authority.status', 'recovery.protection.check',
-    'inbox.preview', 'ui.discuss.preview', 'discussion.pending', 'discussion.received',
+    'inbox.preview', 'discussion.sessions', 'discussion.status', 'discussion.read', 'discussion.release',
     'local_binding.capabilities', 'local_binding.plan', 'local_binding.readiness', 'local_binding.backups',
     'local_binding.prepare', 'local_binding.revert', 'calendar_adapter.capabilities', 'calendar_adapter.sources',
     'mail_adapter.capabilities', 'mail_adapter.binding_list', 'mail_adapter.binding_get', 'mail_adapter.readiness',

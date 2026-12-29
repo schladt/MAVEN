@@ -58,14 +58,18 @@ async def _rpc(ws, payload: dict) -> dict:
     return json.loads(await ws.recv())
 
 
-def _detail_modules(directory: Path) -> None:
-    """Run the dashboard's actual detail and version modules with the same disposable UI primitives."""
+def _detail_modules(directory: Path, herdr: str = "shim_herdr") -> None:
+    """Run the dashboard's actual detail, discussion and version modules with the same disposable UI primitives."""
     (directory / "package.json").write_text('{"type":"module"}', encoding="utf-8")
-    for name in ("details.js", "versions.js"):
+    with (directory / "shim_base.mjs").open("a", encoding="utf-8") as base:
+        base.write("\nexport const Popover = { new: () => ({}) };\n")
+    for name in ("details.js", "discuss.js", "versions.js"):
         source = (ui._templates_dir() / "mods/maven-nexus" / name).read_text(encoding="utf-8")
         (directory / name).write_text(
             source.replace('from "gpui-kit"', 'from "./shim_kit.mjs"')
                   .replace('from "gpui-base"', 'from "./shim_base.mjs"')
+                  .replace('from "herdr"', f'from "./{herdr}.mjs"')
+                  .replace('from "./protocol.js"', 'from "./nx_protocol.mjs"')
                   .replace('from "./views.js"', 'from "./views.mjs"'), encoding="utf-8")
 
 
@@ -207,11 +211,12 @@ assert.equal(render(), "Running build: unverified");
                             pass
                     self.assertEqual(ctx.exception.response.status_code, 403)
 
-                # Wire allowlist checks: ui.discuss.receipt & stale inventory.list MUST be rejected;
+                # Wire allowlist checks: host-only discussion steps & stale inventory.list MUST be rejected;
                 # real inventory.health / inventory.global.view MUST succeed!
                 async with ws_connect(url) as ws:
                     await _auth_client(ws, tkt)
-                    for blocked in ("ui.discuss.receipt", "inventory.list", "inbox.open", "inbox.approve", "inbox.execute",
+                    for blocked in ("discussion.read", "discussion.accept", "discussion.hosted", "discussion.release",
+                                    "inventory.list", "inbox.open", "inbox.approve", "inbox.execute",
                                     "vault.source_list", "collect.run", "shell.exec"):
                         res = await _rpc(ws, {"type": "req", "id": f"b-{blocked}", "op": blocked, "args": {}})
                         self.assertFalse(res["ok"], f"{blocked} must be rejected on UI wire")
@@ -331,7 +336,7 @@ assert.equal(render(), "Running build: unverified");
                     sub_nx = await _rpc(ws_nx, {"type": "subscribe", "id": "sub0", "projections": ["tasks"], "sequence": snap0["result"]["sequence"]})
                     self.assertTrue(sub_nx["ok"])
 
-                    # Epoch 0: project client writes task, Nexus saves draft + discuss handoff
+                    # Epoch 0: project client writes task, Nexus saves draft
                     cur_list = await _rpc(ws_comp, {"type": "req", "id": "l1", "op": "task.list", "args": {"project_id": proj_a}})
                     rev0 = cur_list["result"]["items"][0]["revision"]
                     ws_req = f"ep-req-{uuid4()}"
@@ -356,7 +361,7 @@ assert.equal(render(), "Running build: unverified");
                     ok_other = await _rpc(ws_nx, {"type": "req", "id": "o2", "op": "ui.outcome.get", "args": {"request_id": ws_req}})
                     self.assertFalse(ok_other["result"]["found"])
 
-                    # Persist UI draft + discuss handoff at epoch 0
+                    # Persist UI draft at epoch 0
                     self.assertTrue((await _rpc(ws_nx, {
                         "type": "req", "id": "d1", "op": "ui.state.save",
                         "args": {
@@ -365,21 +370,6 @@ assert.equal(render(), "Running build: unverified");
                             "draft": {"title": "Sensitive unsent draft"},
                         },
                     }))["ok"])
-                    prev = await _rpc(ws_nx, {
-                        "type": "req", "id": "d2", "op": "ui.discuss.preview",
-                        "args": {"target_kind": "nexus", "selection_ids": [task_a], "note": "Sensitive note"},
-                    })
-                    disc_req_id = f"disc-{uuid4()}"
-                    handoff = await _rpc(ws_nx, {
-                        "type": "req", "id": "d3", "op": "ui.discuss.request",
-                        "args": {
-                            "request_id": disc_req_id, "target_kind": "nexus",
-                            "selection_ids": [task_a], "note": "Sensitive note",
-                            "expected_preview_digest": prev["result"]["preview_digest"],
-                        },
-                    })
-                    self.assertTrue(handoff["ok"])
-                    handoff_id = handoff["result"]["handoff_id"]
 
                     # === Trigger REAL Store.restrict(...) to advance live Store.projection_epoch() ===
                     def _do_restrict() -> int:
@@ -423,65 +413,6 @@ assert.equal(render(), "Running build: unverified");
                     self.assertEqual(st_after["result"]["pinned_ids"], [])
                     self.assertIsNone(st_after["result"]["project_id"])
                     self.assertEqual(st_after["result"]["policy_epoch"], new_epoch)
-
-                    # 4. Persisted ui_discuss_handoffs scrubbed, request_id retained -> replay refused
-                    disc_replay = await _rpc(ws_nx, {
-                        "type": "req", "id": "d5", "op": "ui.discuss.request",
-                        "args": {
-                            "request_id": disc_req_id, "target_kind": "nexus",
-                            "selection_ids": [task_a], "note": "Sensitive note",
-                            "expected_preview_digest": prev["result"]["preview_digest"],
-                        },
-                    })
-                    self.assertFalse(disc_replay["ok"])
-                    self.assertIn("invalidated", disc_replay["error"]["message"].lower())
-
-                    # 5. Direct native ui.handle receipt refused after withdrawal AND after expiry
-                    s2 = Store(self.root)
-                    try:
-                        row = s2.db.execute(
-                            "SELECT request_id, input_digest, note, selection_json, status FROM ui_discuss_handoffs WHERE handoff_id = ?",
-                            (handoff_id,),
-                        ).fetchone()
-                        self.assertEqual(row["request_id"], disc_req_id)
-                        self.assertEqual(len(row["input_digest"]), 64)
-                        self.assertEqual(row["note"], "")
-                        self.assertEqual(row["selection_json"], "[]")
-                        self.assertEqual(row["status"], "withdrawn")
-
-                        with self.assertRaises(ValueError) as ctx_w:
-                            ui.handle(s2, "ui.discuss.receipt", {
-                                "handoff_id": handoff_id, "source": "omp",
-                                "loaded_ids": [task_a], "row_numbers": [1], "status": "loaded",
-                            })
-                        self.assertIn("withdrawn", str(ctx_w.exception).lower())
-
-                        # Verify native receipt works for valid unexpired same-epoch handoff, and refuses expired
-                        prev2 = ui.handle(s2, "ui.discuss.preview", {"target_kind": "nexus", "selection_ids": [task_a]})
-                        h_ok = ui.handle(s2, "ui.discuss.request", {
-                            "request_id": f"disc-ok-{uuid4()}", "target_kind": "nexus",
-                            "selection_ids": [task_a], "expected_preview_digest": prev2["preview_digest"],
-                        })
-                        rcpt = ui.handle(s2, "ui.discuss.receipt", {
-                            "handoff_id": h_ok["handoff_id"], "source": "omp",
-                            "loaded_ids": [task_a], "row_numbers": [1], "status": "loaded",
-                        })
-                        self.assertEqual(rcpt["status"], "loaded")
-
-                        h_exp = ui.handle(s2, "ui.discuss.request", {
-                            "request_id": f"disc-exp-{uuid4()}", "target_kind": "nexus",
-                            "selection_ids": [task_a], "expected_preview_digest": prev2["preview_digest"], "ttl": 10,
-                        })
-                        with s2.transaction():
-                            s2.db.execute("UPDATE ui_discuss_handoffs SET expires_at = ? WHERE handoff_id = ?", (int(time.time()) - 5, h_exp["handoff_id"]))
-                        with self.assertRaises(ValueError) as ctx_e:
-                            ui.handle(s2, "ui.discuss.receipt", {
-                                "handoff_id": h_exp["handoff_id"], "source": "omp",
-                                "loaded_ids": [task_a], "row_numbers": [1], "status": "loaded",
-                            })
-                        self.assertIn("expired", str(ctx_e.exception).lower())
-                    finally:
-                        s2.close()
 
             asyncio.run(_epoch_flow())
 
@@ -747,8 +678,6 @@ assert.equal(render(), "Running build: unverified");
                         },
                     })
                     self.assertTrue(t2["ok"])
-                    captured["discuss_preview"] = await call("ui.discuss.preview", target_kind="nexus",
-                                                             selection_ids=[task_prereq, task_main])
 
                     # Complete then REOPEN prereq task
                     t1_rev = t1["result"]["revision"]
@@ -828,10 +757,11 @@ assert.equal(render(), "Running build: unverified");
         (nx_dir / "main.js").write_text(
             f"""
 import {{ View }} from "gpui-kit";
-import {{ v_flex }} from "gpui-base";
+import {{ v_flex, InputState, ScrollHandle }} from "gpui-base";
 import {{ theme }} from "herdr";
 import MavenNexus from "./orig_main.js";
-import {{ densityMetrics, renderTodayView, renderInboxView, renderCalendarView, renderProjectsView, renderHealthView, renderDiscussBanner, renderDetail }} from "./views.js";
+import {{ densityMetrics, renderTodayView, renderInboxView, renderCalendarView, renderProjectsView, renderHealthView, renderDetail }} from "./views.js";
+import {{ renderDiscussions }} from "./discuss.js";
 
 const DATA = {json.dumps(captured)};
 
@@ -847,7 +777,15 @@ export default class DailySpecCheck extends View {{
       checked: new Map(DATA.inbox_list.rows.map(row => [row.key, row.row_revision])) }});
     this.nx.detailFolderInput = this.nx.inboxFolderInput;
     this.nx.sourceSettings(cx);
-    this.nx.discussPreview = DATA.discuss_preview;
+    this.nx.discussions = [{{ id:"d1", state:"waiting", reason:"busy", detail:"Waiting for its turn to finish.", count:2, tasks:true,
+      harness:"omp", name:"atlas-leader", active:true, can_cancel:true, address:"box/t4", machine:"box" }}];
+    this.nx.selectedTasks.set("picked", DATA.snapshot.tasks[0]);
+    const session = (group, name, disabled = null) => ({{ group, name, disabled, harness:"agy", project:"Atlas", activity:"idle",
+      address:"t0", machine:"" }});
+    this.nx.discuss = {{ key:"projects-tasks", items:[1], input:InputState.new({{ placeholder:"Search sessions" }}), scroll:ScrollHandle.new(),
+      sessions:[session("project","Same project"), session("nexus","Portfolio"), session("other","Elsewhere","Works in Beta, not Atlas.")],
+      machines:[{{ name:"away", state:"offline" }}], checking:new Set(), showAll:true, error:"",
+      start:{{ title:"Atlas", folders:[{{ id:"w", path:"/work/atlas" }}], harnesses:["omp"], reason:null }} }};
     this.nx.reviewer = DATA.reviewer;
     this.nx.client.scope = "ui.read_write";
     this.nx.calendarSources = DATA.cal_sources;
@@ -860,7 +798,7 @@ export default class DailySpecCheck extends View {{
     const t = theme();
     const m = densityMetrics("comfortable");
     return v_flex().size_full()
-      .child(renderDiscussBanner(this.nx, t, m))
+      .child(renderDiscussions(this.nx, t, m))
       .child(renderInboxView(this.nx, t, m))
       .child(renderInboxView(Object.assign(Object.create(this.nx), {{ inbox: {{ ...this.nx.inbox, settings:null, choosing:true }} }}), t, m))
       .child(renderDetail(this.nx, t, m, {{ kind: "task", record: DATA.snapshot.tasks[0], extra: {{}} }}))
@@ -902,6 +840,15 @@ export default class DailySpecCheck extends View {{
             "Add to Inbox Reviewer (2)",
             "Inbox Reviewer · 2 waiting · 0 read",
             "2 checked on this page",
+            "Discuss with…",
+            "2 tasks · atlas-leader on box",
+            "Waiting for its turn to finish.",
+            "Same project",
+            "Nexus portfolio",
+            "Works in Beta, not Atlas.",
+            "away: offline",
+            "Start new project session",
+            "New Antigravity",
             "Queue Read",
             "Queue Trash",
             "Associate Project",
@@ -1007,81 +954,6 @@ export default class CoverageCheck extends View {
             # No raw private payload leaked!
             self.assertNotIn("SUPER_PRIVATE_BODY", json.dumps(ctx))
             self.assertNotIn("top-secret", json.dumps(ctx))
-
-            # 2. Never stage partial or ambiguous handoffs
-            prev_partial = ui.handle(store, "ui.discuss.preview", {
-                "target_kind": "nexus",
-                "selection_ids": [unique_task, "sec-1"],
-                "row_numbers": {unique_task: 7},
-            })
-            with self.assertRaises(ValueError) as ctx_p:
-                ui.handle(store, "ui.discuss.request", {
-                    "request_id": f"part-{uuid4()}",
-                    "target_kind": "nexus",
-                    "selection_ids": [unique_task, "sec-1"],
-                    "row_numbers": {unique_task: 7},
-                    "expected_preview_digest": prev_partial["preview_digest"],
-                })
-            self.assertIn("partial", str(ctx_p.exception).lower())
-
-            prev_amb = ui.handle(store, "ui.discuss.preview", {
-                "target_kind": "nexus",
-                "selection_ids": [shared_id],
-            })
-            with self.assertRaises(ValueError) as ctx_a:
-                ui.handle(store, "ui.discuss.request", {
-                    "request_id": f"amb-{uuid4()}",
-                    "target_kind": "nexus",
-                    "selection_ids": [shared_id],
-                    "expected_preview_digest": prev_amb["preview_digest"],
-                })
-            self.assertIn("ambiguous", str(ctx_a.exception).lower())
-
-            # 3. Valid task preview -> request preserves integer row=7 in selection_json & rejects stale revision
-            prev_ok = ui.handle(store, "ui.discuss.preview", {
-                "target_kind": "project",
-                "project_id": p1,
-                "selection_ids": [unique_task],
-                "row_numbers": {unique_task: 7},
-            })
-            self.assertEqual(prev_ok["selection"][0]["row"], 7)
-            self.assertEqual(prev_ok["selection_ids"], [unique_task])
-            staged = ui.handle(store, "ui.discuss.request", {
-                "request_id": f"ok-{uuid4()}",
-                "target_kind": "project",
-                "project_id": p1,
-                "selection_ids": [unique_task],
-                "row_numbers": {unique_task: 7},
-                "expected_preview_digest": prev_ok["preview_digest"],
-            })
-            self.assertEqual(staged["selection"][0]["row"], 7)
-            self.assertEqual(staged["selection_ids"], [unique_task])
-
-            linked = {"project_id": p2, "kind": "task", "id": shared_id}
-            store.put(p1, "task", "linked", {"title": "Mixed", "_scope": {"records": [linked]}},
-                      expected=None, request_id=str(uuid4()))
-            store.restrict("record", linked, destinations=["model"])
-            self.assertEqual(ui.handle(store, "ui.context.resolve", {"selection_ids": ["linked"]})["count"], 1)
-            restricted = ui.handle(store, "ui.discuss.preview", {"selection_ids": ["linked"]})
-            self.assertFalse(restricted["selection"])
-            with self.assertRaises(ValueError):
-                ui.handle(store, "ui.discuss.request", {
-                    "selection_ids": ["linked"], "request_id": str(uuid4()),
-                    "expected_preview_digest": restricted["preview_digest"],
-                })
-
-            # Mutate task revision -> old preview_digest is now stale and rejected
-            store.put(p1, "task", unique_task, {"title": "Edited", "state": "in_progress", "priority": 1},
-                      expected=prev_ok["selection"][0]["revision"], request_id=f"r-{uuid4()}")
-            with self.assertRaises(ValueError):
-                ui.handle(store, "ui.discuss.request", {
-                    "request_id": f"stale-{uuid4()}",
-                    "target_kind": "project",
-                    "project_id": p1,
-                    "selection_ids": [unique_task],
-                    "row_numbers": {unique_task: 7},
-                    "expected_preview_digest": prev_ok["preview_digest"],
-                })
         finally:
             store.close()
 
@@ -1360,7 +1232,7 @@ export function nextCommand() { return new Promise(() => {}); }
                         .replace('from "./views.js"', 'from "./views.mjs"'),
                         encoding="utf-8",
                     )
-                    _detail_modules(harness_dir)
+                    _detail_modules(harness_dir, "shim_herdr_ui")
                     ui_js_path = harness_dir / "run_ui_methods.mjs"
                     ui_js_path.write_text(
                         f"""
@@ -1926,7 +1798,8 @@ console.log("JS_UI_METHODS_OK");
                     for bad_op, bad_args in (
                         ("knowledge.list", {"project_id": proj_b}),
                         ("ui.workspace.resolve", {"terminal": "t1", "cwd": "/sample/local", "machine": None}),
-                        ("ui.discuss.preview", {"project_id": proj_a, "target_kind": "nexus", "selection_ids": [task_a]}),
+                        ("discussion.sessions", {"project_id": proj_b, "projects": [proj_b]}),
+                        ("discussion.start", {"id": str(uuid4()), "items": []}),
                         ("changes.read", {"sequence": 0}),
                         ("inventory.project.view", {"project_id": proj_b}),
                         ("inventory.global.view", {}),
@@ -2136,7 +2009,7 @@ export function exec(cmd, args = [], opts = {}) {
   });
 }
 export function checking() { return true; }
-export function agents() { return []; }
+export function agents() { return globalThis.testAgents || []; }
 export function spaces() { return globalThis.testSpaces || []; }
 export function focused() { return globalThis.testFocused || null; }
 export function machines() { return globalThis.testMachines || []; }
@@ -2220,6 +2093,7 @@ export const WebSocket = {
                     f"""
 import assert from "node:assert/strict";
 import MavenNexus from "./main.mjs";
+import {{ beginDiscuss, detailItems, openDiscuss, pollDiscussions, taskItems, visibleSessions }} from "./discuss.js";
 
 const root = {json.dumps(str(self.root))};
 const helperBin = {json.dumps(str(helper_bin))};
@@ -2257,16 +2131,67 @@ assert.equal(nx.projectView.inventory.assets.length, 1);
 const asset = nx.projectView.inventory.assets[0];
 nx.openDetail("asset", asset, cx);
 await drain();
-nx.discussItem(nx.detail, cx, "project");
+assert.deepEqual(detailItems(nx.detail), [{{ project_id:asset.project_id, kind:"inventory.asset", id:asset.asset_id, revision:asset.revision }}]);
+
+// One popover: this machine first, then each connected one. Only a session that can take the items starts anything.
+const live = nx.client.request, sent = [];
+const offered = (device_id, address, extra) => ({{ device_id, address, harness:"omp", session_id:"s-"+address, project_id:projA, project:"Atlas",
+  activity:"idle", name:"", group:"project", disabled:null, ...extra }});
+let started = 0;
+nx.client.request = async (op, args) => {{
+  sent.push([op, args]);
+  if (op === "discussion.sessions") return args.device_id
+    ? {{ sessions:[offered("far", "box/t4", {{ name:"Remote review" }})] }}
+    : {{ sessions:[offered("here", "t2", {{ name:"Audit" }}), offered("here", "t3", {{ name:"Beta work", group:"other", disabled:"Works in Beta, not Atlas." }})],
+        machines:[{{ device_id:"far", name:"box", state:"connected" }}, {{ device_id:null, name:"spare", state:"not_linked" }}],
+        start:{{ title:"Atlas", folders:[{{ id:"w1", path:"/alpha" }}], harnesses:["omp","agy"], reason:null }} }};
+  if (op === "discussion.start") {{
+    if (!started++) throw new Error("Lost reply");
+    return {{ id:args.id, state:"waiting", active:true, address:args.session?.address ?? null, count:1 }};
+  }}
+  if (op === "discussion.status") return {{ items:[{{ id:nx.discussions[0].id, state:"waiting", active:true, address:"t8", count:1 }}] }};
+  return live.call(nx.client, op, args);
+}};
+globalThis.testCommands = [];
+globalThis.testAgents = [{{ address:"t2" }}];
+openDiscuss(nx, "asset", detailItems(nx.detail), cx);
 await drain();
-assert.equal(nx.discussPreview?.selection[0].id, asset.asset_id, nx.statusNotice);
-assert.equal(nx.discussPreview.selection[0].kind, "inventory.asset");
-nx.openDetail("asset", {{...asset, revision:"earlier-displayed-revision"}}, cx);
-nx.discussItem(nx.detail, cx, "project");
+assert.deepEqual(sent.map(([op, a]) => [op, a.device_id]), [["discussion.sessions", undefined], ["discussion.sessions", "far"]]);
+const names = () => visibleSessions(nx.discuss).map(s => s.title);
+assert.deepEqual(names(), ["Audit", "Beta work", "Remote review"]);
+nx.discuss.input._v = "box remote";
+assert.deepEqual(names(), ["Remote review"]);
+// A lost reply keeps the popover open and retries the same request, not a second one.
+const choice = {{ session:{{ device_id:"here", harness:"omp", session_id:"s-t2", address:"t2", name:"Audit" }} }};
+beginDiscuss(nx, choice, cx);
 await drain();
-assert.equal(nx.discussPreview, null);
-assert.match(nx.statusNotice, /Selection changed/);
+assert.equal(nx.discuss.error, "Lost reply");
+assert.deepEqual(globalThis.testCommands, []);
+beginDiscuss(nx, choice, cx);
+await drain();
+const [first, second] = sent.filter(([op]) => op === "discussion.start").map(([, a]) => a);
+assert.equal(first.id, second.id);
+assert.deepEqual(second.items, detailItems(nx.detail));
+assert.equal(nx.discuss, null);
+assert.deepEqual(globalThis.testCommands, [["agent.focus", {{ terminal:"t2" }}]]);
+// A new session has no terminal yet. It is focused once, when the service reports one.
+openDiscuss(nx, "asset", detailItems(nx.detail), cx);
+await drain();
+beginDiscuss(nx, {{ new:{{ folder:"w1", harness:"agy" }} }}, cx);
+await drain();
+globalThis.testCommands.length = 0;
+pollDiscussions(nx, cx);
+await drain();
+pollDiscussions(nx, cx);
+await drain();
+assert.deepEqual(globalThis.testCommands, [["terminal.keep", {{ terminal:"t8", place:"tab" }}]]);
+// Changing what is open closes the choice, so items and session can never be mixed.
+openDiscuss(nx, "asset", detailItems(nx.detail), cx);
 nx.closeDetail(cx);
+assert.equal(nx.discuss, null);
+await drain();
+nx.client.request = live;
+globalThis.testAgents = [];
 await nx._loadActivityData("knowledge");
 assert.equal(nx.projectView.items.length, 1);
 nx.setActivity("knowledge", cx);
@@ -2421,10 +2346,7 @@ await drain();
 assert.equal(nx.selectedProjectId, projA);
 const picked = nx.snapshot.tasks.find(t => t.project_id === projA);
 nx.toggleSelect(picked, 1, cx);
-nx.previewDiscuss("project", projA, cx);
-await drain();
-assert.equal(nx.discussPreview.project_id, projA);
-assert.equal(nx.discussPreview.selection[0].revision, picked.revision);
+assert.deepEqual(taskItems(nx.selectedTasks), [{{ project_id:projA, kind:"task", id:picked.id, revision:picked.revision }}]);
 nx.taskDraft.title = "Remember Alpha";
 nx._persistLocalDraft();
 nx.openDetail("task", picked, cx);
@@ -2441,7 +2363,6 @@ globalThis.testFocused = null;
 nx.toggleScopePin(cx);
 await drain();
 assert.equal(nx.selectedProjectId, projB);
-assert.equal(nx.discussPreview, null);
 assert.equal(nx.selectedTasks.size, 0);
 assert.equal(nx.knowledgeDraft.title, "Only for Beta");
 assert.equal(nx.taskDraft.title, "");
@@ -2661,7 +2582,7 @@ export function exec(cmd, args = [], opts = {}) {
   });
 }
 export function checking() { return true; }
-export function agents() { return []; }
+export function agents() { return globalThis.testAgents || []; }
 export function spaces() { return globalThis.testSpaces || []; }
 export function focused() { return globalThis.testFocused || null; }
 export function machines() { return globalThis.testMachines || []; }
@@ -3116,7 +3037,7 @@ export function exec(cmd, args = [], opts = {}) {
   });
 }
 export function checking() { return true; }
-export function agents() { return []; }
+export function agents() { return globalThis.testAgents || []; }
 export function spaces() { return globalThis.testSpaces || []; }
 export function focused() { return globalThis.testFocused || null; }
 export function machines() { return globalThis.testMachines || []; }
