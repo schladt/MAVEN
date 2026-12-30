@@ -775,6 +775,8 @@ export default class DailySpecCheck extends View {{
     Object.assign(this.nx.inbox, DATA.inbox_list, {{ meta: DATA.source, sources: DATA.sources,
       queuedCount: DATA.inbox_list.queued_count, preview: DATA.inbox_preview,
       checked: new Map(DATA.inbox_list.rows.map(row => [row.key, row.row_revision])) }});
+    this.nx.inbox.rows = [...DATA.inbox_list.rows, {{ ...DATA.inbox_list.rows[0], key:"withheld", withheld:true,
+      title:"Email withheld: may contain a credential. Open it in your mail app." }}];
     this.nx.detailFolderInput = this.nx.inboxFolderInput;
     this.nx.sourceSettings(cx);
     this.nx.discussions = [{{ id:"d1", state:"waiting", reason:"busy", detail:"Waiting for its turn to finish.", count:2, tasks:true,
@@ -840,6 +842,7 @@ export default class DailySpecCheck extends View {{
             "Add to Inbox Reviewer (2)",
             "Inbox Reviewer · 2 waiting · 0 read",
             "2 checked on this page",
+            "Email withheld: may contain a credential. Open it in your mail app.",
             "Discuss with…",
             "2 tasks · atlas-leader on box",
             "Waiting for its turn to finish.",
@@ -1298,6 +1301,13 @@ view.sourceSettings(cx);
 view.inbox.notice = "";
 view.toggleInboxRow(null, cx);
 assert.equal(view.inbox.checked.size, 2);
+const [held, plain] = view.inbox.rows;
+view.inbox.checked.clear();
+held.withheld = true;
+view.toggleInboxRow(held, cx);
+assert.equal(view.inbox.checked.size, 0);
+view.toggleInboxRow(null, cx);
+assert.deepEqual([...view.inbox.checked.keys()], [plain.key]);
 view.queryInbox(cx, 2);
 await drain();
 assert.equal(view.inbox.checked.size, 0);

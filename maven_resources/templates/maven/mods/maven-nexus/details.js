@@ -10,7 +10,8 @@ export function inboxTargets(ctx, detail) {
   if (!box.meta || box.loading || box.error || box.busy || ctx.fixedProject ||
       ctx.currentActivity() !== "inbox" || !ctx.client.isConnected()) return [];
   if (detail) {
-    if (!isCurrent(ctx, detail) || detail.kind !== "inbox" || detail.pending || detail.error || !detail.messages) return [];
+    if (!isCurrent(ctx, detail) || detail.kind !== "inbox" || detail.pending || detail.error || !detail.messages ||
+        detail.record.withheld) return [];
     return [detail.record];
   }
   if (ctx.detail || box.choosing || box.settings) return [];

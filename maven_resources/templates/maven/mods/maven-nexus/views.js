@@ -704,7 +704,7 @@ export function renderInboxView(ctx, t, m) {
       { primary: box.filter === filter, disabled }))))
     .when(Boolean(pager), el => el.child(pager))
     .when(Boolean(box.rows.length), el => el.child(h_flex().gap(6).items_center()
-      .child(checkBox(t, "inbox-select-page", selected.length === box.rows.length,
+      .child(checkBox(t, "inbox-select-page", selected.length > 0 && selected.length === box.rows.filter(r => !r.withheld).length,
         (_e, cx) => ctx.toggleInboxRow(null, cx), disabled || box.error))
       .child(div().text_size(textSize(11.5)).text_color(t.muted).child("Select page"))
       .when(selected.length > 0, row => row.child(pillButton(t, "inbox-clear", "Clear selection",
@@ -719,13 +719,13 @@ export function renderInboxView(ctx, t, m) {
       return inspectable(v_flex().id(`conversation-${row.key}`).gap(4).px(9).py(7).rounded(7)
         .bg(checked ? t.selected : t.surface).border_1().border_color(checked ? t.accent : t.border)
         .child(h_flex().items_center().gap(7)
-          .child(checkBox(t, `check-${row.key}`, checked, (_e, cx) => ctx.toggleInboxRow(row, cx), disabled || box.error))
+          .child(checkBox(t, `check-${row.key}`, checked, (_e, cx) => ctx.toggleInboxRow(row, cx), disabled || box.error || row.withheld))
           .child(div().flex_1().min_w(0).truncate().text_size(textSize(m.text)).font_semibold().text_color(t.foreground)
             .child(row.title || row.subject || "Untitled conversation"))
           .child(div().text_size(textSize(11)).text_color(t.muted).child(`${row.message_count ?? 1} msg`)))
         .child(div().text_size(textSize(11)).text_color(t.muted).child([row.sender, row.received_at, row.provider_state?.read_state,
           row.urgent && "Urgent", row.incomplete && "Incomplete"].filter(Boolean).join(" · ")))
-        .child(div().text_size(textSize(11.5)).text_color(t.accent).child(`Project: ${affiliation(ctx, row)}`))
+        .when(!row.withheld, el => el.child(div().text_size(textSize(11.5)).text_color(t.accent).child(`Project: ${affiliation(ctx, row)}`)))
         .when(Boolean(row.summary && row.summary !== row.title), el => el.child(
           div().text_size(textSize(m.text)).truncate().text_color(t.muted).child(row.summary)))
         .when(row.queued || row.stale || row.has_held_effect, el => el.child(div().text_size(textSize(11.5)).text_color(t.blocked)
@@ -916,7 +916,7 @@ function renderCommunicationDetail(ctx, t, m, detail) {
       .when(item.queued || item.stale, el => el.child(div().text_color(t.blocked)
         .child(item.stale ? "Stale · clear queued changes and re-check" : `Queued: ${formatInboxAction(item)}`)))
       .when(Boolean(item.detail), el => el.child(div().text_color(t.blocked).child(item.detail)))
-      .child(inboxActions(ctx, t, m, [item], detail))
+      .when(!item.withheld, el => el.child(inboxActions(ctx, t, m, [item], detail)))
       .children((detail.messages || item.refs || []).map(msg => v_flex().gap(4).p(8).rounded(6).bg(t.raised)
         .child(line(msg.received_at, msg.sender, msg.id, msg.deleted && "Deleted", msg.unavailable && "Unavailable"))
         .when(!msg.deleted && !msg.unavailable, el => el

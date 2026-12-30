@@ -1628,11 +1628,12 @@ export default class MavenNexus extends View {
   toggleInboxRow(row, cx) {
     const box = this.inbox;
     if (box.busy || box.loading || box.error) return;
+    const open = box.rows.filter(item => !item.withheld);
     if (row) {
-      if (!box.rows.includes(row)) return;
+      if (!open.includes(row)) return;
       if (!box.checked.delete(row.key)) box.checked.set(row.key, row.row_revision);
-    } else if (box.checked.size === box.rows.length) box.checked.clear();
-    else for (const item of box.rows) box.checked.set(item.key, item.row_revision);
+    } else if (box.checked.size === open.length) box.checked.clear();
+    else for (const item of open) box.checked.set(item.key, item.row_revision);
     box.preview = null;
     cx.notify();
   }
