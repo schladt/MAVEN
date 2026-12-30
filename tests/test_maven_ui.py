@@ -828,6 +828,7 @@ export default class DailySpecCheck extends View {{
             "Change source",
             "work@example.org",
             "Last success:",
+            "Synced",
             "Automatic:",
             "Settings & troubleshoot",
             "Save source",
@@ -840,8 +841,8 @@ export default class DailySpecCheck extends View {{
             "← Previous",
             "Next →",
             "Add to Inbox Reviewer (2)",
-            "Inbox Reviewer · 2 waiting · 0 read",
             "2 checked on this page",
+            "Changes wait here until you apply them.",
             "Email withheld: may contain a credential. Open it in your mail app.",
             "Discuss with…",
             "2 tasks · atlas-leader on box",
@@ -852,14 +853,14 @@ export default class DailySpecCheck extends View {{
             "away: offline",
             "Start new project session",
             "New Antigravity",
-            "Queue Read",
-            "Queue Trash",
-            "Associate Project",
+            "Link project…",
+            "Unread",
+            "Trash",
+            "Move to…",
             "Clear queued",
             "Queued (2)",
             "Show queued changes",
             "Only the owner can apply mailbox changes outside Inbox.",
-            "not applied to the mailbox",
             "Mirrors: Shown",
             "Work Calendar",
             "MIRROR",
@@ -873,11 +874,14 @@ export default class DailySpecCheck extends View {{
         self.assertNotIn("[object Object]", spec)
         self.assertNotIn('{"', spec)
         self.assertNotIn('["', spec)
+        # The reviewer is working normally, so the Inbox does not mention its state.
+        self.assertNotIn("Inbox Reviewer:", spec)
+        self.assertNotIn("Refresh stored data", spec)
 
         # Render source states independently of the real fixture's local collector hold.
         (nx_dir / "main.js").write_text("""
 import { View } from "gpui-kit";
-import { v_flex } from "gpui-base";
+import { v_flex, InputState } from "gpui-base";
 import { theme } from "herdr";
 import MavenNexus from "./orig_main.js";
 import { densityMetrics, renderInboxView } from "./views.js";
@@ -887,33 +891,87 @@ export default class CoverageCheck extends View {
     this.nx.init(p, cx);
     this.nx.snapshot = {health:{extensions:["inbox","collect"]}};
     this.nx.client.isConnected = () => true;
+    this.nx.sourceLabelInput = InputState.new({value:"", placeholder:"Source label"});
   }
   render() {
+    const base = {source:"gmail:me@example.test", label:"gmail:me@example.test", account:"me@example.test", provider:"gmail",
+      enabled:true, supported:true, can_sync:true, revision:"r", health:"healthy", open_gaps:0,
+      last_sync_at:new Date(Date.now() - 200000).toISOString(), coverage:{unavailable:0, indexing:0, other:0}};
+    const row = (key, project_ids) => ({key, source:base.source, row_revision:"1", title:`Mail ${key}`, project_ids});
+    const scene = (name, {meta, inbox, ...ctx} = {}) => v_flex().child(`<<${name}>>`).child(renderInboxView(
+      Object.assign(Object.create(this.nx), {snapshot:{projects:[{id:"p1", data:{title:"Atlas", state:"active"}}],
+        health:{extensions:["inbox","collect","reviewer"]}}, ...ctx,
+        inbox:{...this.nx.inbox, rows:[row("a", ["p1"]), row("b", [])], checked:new Map(), meta:{...base, ...meta}, ...inbox}}),
+      theme(), densityMetrics("comfortable")));
+    const reviewer = {status:"idle", detail:"", waiting:0, read:9, changed:0, restricted:0};
+    const failed = {...reviewer, status:"failed", detail:"The reviewer did not start."};
+    const picked = {checked:new Map([["a", "1"]])};
+    const scenes = [
+      scene("quiet", {reviewer}),
+      scene("problem", {reviewer:{...failed, changed:2}}),
+      scene("dismissed", {reviewer:failed, reviewerDismissed:"Inbox Reviewer: The reviewer did not start."}),
+      scene("error", {inbox:{error:"Refresh failed."}}),
+      scene("rechecking", {meta:{rechecking:true, next_action:"Local 1Password check did not finish."}}),
+      scene("held", {meta:{hold:"Check 1Password link", can_sync:false, next_action:"MSS link requires exact vault and item IDs."}}),
+      scene("filters", {inbox:{filter:"held", queuedCount:3, heldCount:0}}),
+      scene("picked", {inbox:picked}),
+      scene("target", {inbox:{...picked, moving:true}, inboxTargetProjectId:"p1"}),
+      scene("end"),
+    ];
     const show = (health, other = 0, open = false) => {
       const meta = {source:"gmail:fixture", account:"fixture", provider:"gmail", local:false, enabled:true,
         supported:true, can_sync:true, revision:"current", routing_conflict:open, schedule_hold:open ? "Choose a timer host." : null,
         health, last_sync_at:"2026-01-02", open_gaps:5 + other,
         coverage:{unavailable:3, indexing:2, other, details:"private-gap-id"}};
       this.nx.inbox.meta = meta;
-      this.nx.inbox.coverageOpen = open;
+      this.nx.inbox.settings = open ? {enabled:true, original:meta} : null;
       return renderInboxView(this.nx, theme(), densityMetrics("comfortable"));
     };
-    return v_flex().child(show("healthy", 0, true)).child(show("healthy", 4))
+    return v_flex().children(scenes).child(show("healthy", 0, true)).child(show("healthy", 4))
       .children(["partial","failed","stale","delayed","offline","auth_required"].map(h => show(h)));
   }
 }
 """, encoding="utf-8")
-        rendered = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env,
-                                  capture_output=True, text=True, timeout=15, check=True).stdout
-        self.assertIn("Coverage (5)", rendered)
-        self.assertIn("Coverage (9)", rendered)
+        checked = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env,
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(checked.returncode, 0, f"source state check failed:\n{checked.stdout}\n{checked.stderr}")
+        rendered = checked.stdout
+
+        def scene(name):
+            return rendered.split(f"<<{name}>>", 1)[1].split("<<", 1)[0]
+
+        quiet = scene("quiet")
+        self.assertIn("me@example.test · gmail", quiet)
+        self.assertEqual(quiet.count("me@example.test"), 1)
+        self.assertIn("Synced 3 min ago", quiet)
+        self.assertEqual(quiet.count("Project: "), 1)
+        self.assertIn("Project: Atlas", quiet)
+        for hidden in ("Inbox Reviewer", "Try again", "Coverage", "Other gaps", "Held", "Queued", "Trash", "1Password"):
+            self.assertNotIn(hidden, quiet)
+        self.assertIn("Inbox Reviewer: 2 changed, add again. The reviewer did not start.", scene("problem"))
+        self.assertNotIn("The reviewer did not start.", scene("dismissed"))
+        self.assertIn("Try again", scene("error"))
+        self.assertIn("Checking 1Password access again…", scene("rechecking"))
+        self.assertNotIn("may be incomplete", scene("rechecking"))
+        self.assertNotIn("Held", scene("rechecking"))
+        self.assertIn("Held", scene("held"))
+        self.assertIn("Check 1Password link. MSS link requires exact vault and item IDs.", scene("held"))
+        self.assertIn("Held", scene("filters"))
+        self.assertIn("Queued (3)", scene("filters"))
+        for action in ("Add to Inbox Reviewer (1)", "Link project…", "Read", "Unread", "Trash", "Move to…",
+                       "Changes wait here until you apply them."):
+            self.assertIn(action, scene("picked"))
+        self.assertNotIn("Link to", scene("picked"))
+        self.assertIn("Link to Atlas", scene("target"))
+        self.assertIn("Change project", scene("target"))
+        self.assertEqual(rendered.count("Coverage: 5 unresolved gap(s) in stored data."), 1)
         self.assertIn("Automatic: Route conflict", rendered)
         self.assertIn("Choose a timer host. Sync Source still runs once here.", rendered)
         self.assertNotIn("Sync on the assigned machine", rendered)
         self.assertEqual(rendered.count("Unavailable message history: 3. This does not prove deletion."), 1)
         self.assertEqual(rendered.count("Indexing gaps: 2."), 1)
         self.assertEqual(rendered.count("Other gaps needing attention: 4"), 1)
-        self.assertEqual(rendered.count("Showing stored data; sync may be incomplete."), 6)
+        self.assertEqual(rendered.split("<<end>>", 1)[1].count("Showing stored data; sync may be incomplete."), 6)
         self.assertNotIn("private-gap-id", rendered)
 
     # ------------------------------------------------------------------
@@ -1270,12 +1328,6 @@ view.client.request = (op, args) => {{ operations.push([op, args]); return reque
 setShared("maven.nexus.activity", "inbox");
 view.inboxPageSize = 2;
 await view.loadInbox();
-view.toggleCoverage(cx);
-await drain();
-assert.equal(view.inbox.coverageOpen, true);
-view.toggleCoverage(cx);
-await drain();
-assert.equal(view.inbox.coverageOpen, false);
 assert.deepEqual(operations.map(([op]) => op), ["collect.sources","inbox.list"]);
 view.sourceSettings(cx);
 view.sourceLabelInput.set_value("Updated label");
@@ -1342,13 +1394,15 @@ assert.deepEqual(operations, [["reviewer.add", {{source:open.source, targets:[{{
 assert.equal(openRow.notice, "1 added to Inbox Reviewer.");
 assert.equal(view.reviewer.waiting, 1);
 assert.deepEqual(globalThis.testCommands, []);
-view.openReviewer(cx);
-assert.match(view.inbox.notice, /closed/);
-view.reviewer.terminal = "t9";
-globalThis.testAgents = [{{address:"t9"}}];
-view.openReviewer(cx);
-assert.deepEqual(globalThis.testCommands, [["agent.focus", {{terminal:"t9"}}]]);
-view.inbox.notice = "";
+const problem = {{status:"failed", detail:"The reviewer did not start.", changed:0, restricted:0}};
+view.reviewerDismissed = "Inbox Reviewer: The reviewer did not start.";
+for (const [status, kept] of [[problem, true], [{{...problem, status:"idle", detail:""}}, false]]) {{
+  view.client.request = async () => status;
+  view.pollReviewer(cx);
+  await drain();
+  assert.equal(Boolean(view.reviewerDismissed), kept);
+}}
+view.client.request = track;
 operations.length = 0;
 view.inboxAction({{read_state:"read"}}, cx, openRow);
 await drain();
@@ -1430,11 +1484,13 @@ view.client.request = async (op,args) => op === "collect.sync"
   ? {{ source:args.source, status:"already_running" }} : normal(op,args);
 view.syncSource(cx);
 await drain();
-assert.match(view.inbox.syncNotice, /External sync/);
-assert.equal(view.inbox.pollAt, undefined);
+assert.match(view.inbox.syncNotice, /already running/);
+assert.ok(view.inbox.pollAt);
 view.syncSource(cx, true);
 await drain();
-assert.equal(progress, 1);
+assert.equal(progress, 2);
+assert.equal(view.inbox.pollAt, undefined);
+assert.match(view.inbox.syncNotice, /partial/);
 view.client.request = async (op,args) => op === "collect.sync"
   ? {{ source:args.source, status:"complete", changes:{{new:3,changed:1,deleted:0,gaps:0}} }} : normal(op,args);
 view.syncSource(cx);
@@ -1489,14 +1545,15 @@ view.client.request = async (op,args) => {{ if (op === "inbox.list") throw Error
 await view.loadInbox();
 assert.equal(view.inbox.rows[0].key, "current");
 assert.ok(view.inbox.error && !view.inbox.error.includes("not safe"));
+view.client.request = normal;
+view.refreshSnapshot(cx);
+await drain();
+assert.equal(view.inbox.error, "");
 view.client.request = (op,args) => op === "inbox.list" ? new Promise(resolve => {{resolveFirst = resolve;}}) : normal(op,args);
 const delayed = view.loadInbox({{sources:catalog}});
 view.client.request = normal;
 view.chooseSource(secondary, cx);
 await drain();
-assert.equal(view.inbox.coverageOpen, false);
-view.toggleCoverage(cx);
-assert.equal(view.inbox.coverageOpen, true);
 view.syncSource(cx);
 await drain();
 assert.equal(syncs, 1);
@@ -1507,7 +1564,6 @@ view.chooseSource(primary, cx);
 await drain();
 resolveFirst(pageOf({{...stored, key:"stale"}}));
 await delayed;
-assert.equal(view.inbox.coverageOpen, false);
 assert.equal(view.inbox.rows[0].key, "current");
 assert.equal(view.inbox.source, primary.source);
 assert.equal(view.inbox.meta.label, "Latest account label");
@@ -1533,7 +1589,27 @@ view.client.request = async (op,args) => {{
 }};
 view.syncSource(cx);
 await drain();
-assert.equal(view.inbox.syncNotice, "Source changed. Refresh before syncing.");
+assert.match(view.inbox.syncNotice, /^Source changed[.]/);
+assert.equal(view.inbox.error, "");
+let listed = 0, checking = true, last = "2026-01-01T00:00:00Z";
+view.client.request = async (op,args) => {{
+  if (op === "collect.sources") return {{sources:[{{...freshPrimary, rechecking:checking, last_sync_at:last}}]}};
+  if (op === "inbox.list") listed++;
+  return normal(op,args);
+}};
+await view.loadInbox();
+assert.ok(view.inbox.meta.rechecking && view.inbox.sourcesAt - Date.now() <= 5000);
+checking = false;
+listed = 0;
+view.refreshSources(cx);
+await drain();
+assert.equal(view.inbox.meta.rechecking, false);
+assert.equal(listed, 0);
+last = "2026-01-01T00:15:00Z";
+view.refreshSources(cx);
+await drain();
+assert.equal(listed, 1);
+assert.equal(view.inbox.meta.last_sync_at, last);
 view.client.request = normal;
 await view.loadInbox();
 view.client.request = request;
@@ -2978,8 +3054,8 @@ export default class ScaleSpecCheck extends View {
         self.assertIn("Production Core · collector route · 2 versions", spec)
         self.assertNotIn("private-conflict-body", spec)
         self.assertNotIn("private-route-id", spec)
-        self.assertIn("Refresh stored data", spec)
-        self.assertNotIn("Queue Trash", spec)
+        self.assertIn("Try again", spec)
+        self.assertNotIn("Move to…", spec)
         # Peer integrity & route progress fields wired cleanly
         for needle in (
             "Test space / Test tab",

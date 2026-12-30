@@ -43,6 +43,7 @@ import {
   renderSettingsView,
   renderTodayView,
   renderWorkforceView,
+  reviewerWarning,
   statusBadge,
   summarizeTransportProgress,
   routeIssue,
@@ -63,9 +64,12 @@ function visibleForActivity(activity) {
 const REVIEWER_MAX = 100;
 
 function newInbox(sources = [], meta = null) {
-  return { sources, meta, source: meta?.source, coverageOpen: false, page: 1, query: "", filter: "all",
+  return { sources, meta, source: meta?.source, page: 1, query: "", filter: "all",
     rows: [], checked: new Map(), loading: false, busy: false };
 }
+
+// Pick up scheduled syncs, and soon repeat a local 1Password check that did not finish.
+const nextSourceCheck = meta => Date.now() + (meta?.rechecking ? 5000 : 60000);
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -285,6 +289,7 @@ export default class MavenNexus extends View {
     this.pendingMutationReqId = null;
     this.statusNotice = null;
     this.reviewer = null;
+    this.reviewerDismissed = "";
     this.reviewerPollAt = 0;
     this.pausedForHidden = false;
     this._fresh = false;
@@ -797,6 +802,10 @@ export default class MavenNexus extends View {
         !this.inbox.polling && !this.inbox.busy && !this.inbox.loading) {
       this.syncSource(cx, true);
       return;
+    }
+    if (activity === "inbox" && this.inbox.sourcesAt <= now && !this.inbox.busy && !this.inbox.loading &&
+        !this.inbox.polling && !this.inbox.error && !this.inbox.settings && !this.inbox.choosing) {
+      this.refreshSources(cx);
     }
     if (this._needsSnapshot || this._needsReload) {
       if (this._forceNextRefresh || (now - this._lastSnapshotAt) >= this.minSnapshotIntervalMs) {
@@ -1399,6 +1408,7 @@ export default class MavenNexus extends View {
       }
       if (meta.sync?.status === "running") box.pollAt ??= Date.now() + 2500;
       else box.pollAt = undefined;
+      box.sourcesAt = nextSourceCheck(meta);
       const result = await this.client.request("inbox.list", {
         source: box.source, view: "inbox", page, page_size: this.inboxPageSize, query, filter,
       });
@@ -1419,6 +1429,7 @@ export default class MavenNexus extends View {
         if (changed || count !== box.checked.size) box.preview = null;
       }
       box.queuedCount = result.queued_count;
+      box.heldCount = result.progress?.held_effects || 0;
       box.folders = result.folders || [];
       box.rows = result.rows;
       box.pagination = result.pagination;
@@ -1428,15 +1439,32 @@ export default class MavenNexus extends View {
       box.error = "";
     } catch {
       if (current()) box.error = box.pagination ? "Refresh failed. Showing the last available Vault data." :
-        "Inbox unavailable. Check the service and source settings, then Refresh.";
+        "Inbox unavailable. Check the service and source settings.";
     } finally {
       if (current()) box.loading = false;
     }
   }
 
-  toggleCoverage(cx) {
-    this.inbox.coverageOpen = !this.inbox.coverageOpen;
-    cx.notify();
+  // Reload conversations only when a sync ran, so the list does not flicker.
+  refreshSources(cx) {
+    const box = this.inbox, session = this.client.sessionId;
+    box.sourcesAt = Infinity;
+    cx.spawn(async inner => {
+      let sources;
+      try {
+        ({ sources } = await this.client.request("collect.sources", {}));
+      } catch {}
+      box.sourcesAt = nextSourceCheck(box.meta);
+      const meta = sources?.find(s => s.source === box.source);
+      if (!meta || box !== this.inbox || session !== this.client.sessionId || box.busy || box.loading ||
+          box.polling || box.pollAt || box.settings || box.choosing) return;
+      const synced = meta.last_sync_at !== box.meta.last_sync_at || meta.sync?.status === "running";
+      box.sources = sources;
+      box.meta = meta;
+      box.sourcesAt = nextSourceCheck(meta);
+      if (synced) await this.loadInbox({ sources });
+      this.notifyViewport(inner);
+    });
   }
 
   chooseSource(meta, cx) {
@@ -1517,7 +1545,7 @@ export default class MavenNexus extends View {
       } catch (err) {
         // Only the source service's corrective diagnoses, never raw transport or provider errors.
         const reason = err?.message || "";
-        box.notice = args.enabled === true && /^(Account not linked|Check 1Password access|Account mismatch|Collector not ready|Not configured here)\. /.test(reason)
+        box.notice = args.enabled === true && /^(Account not linked|Check 1Password access|Check 1Password link|Local 1Password check did not finish|Account mismatch|Collector not ready|Not configured here)\. /.test(reason)
           ? reason : args.enabled === true
             ? "Enable not confirmed. Check this account’s connector link and 1Password access here. Recheck before retrying."
             : "Save not confirmed. Recheck the label and source settings before retrying.";
@@ -1599,7 +1627,8 @@ export default class MavenNexus extends View {
         }
         box.pollAt = undefined;
         if (report.status === "already_running") {
-          box.syncNotice = "External sync in progress. Refresh shortly.";
+          box.syncNotice = "A sync is already running on this machine.";
+          box.pollAt = Date.now() + 2500;
           return;
         }
         const counts = report.changes;
@@ -1615,9 +1644,10 @@ export default class MavenNexus extends View {
         if (box !== this.inbox || session !== this.client.sessionId) return;
         box.pollAt = undefined;
         box.syncNotice = error?.message === "Source changed. Refresh before syncing."
-          ? "Source changed. Refresh before syncing."
-          : "Sync outcome unknown. Refresh the source status before trying again.";
-        box.error = "Last available Vault data shown.";
+          ? "Source changed. Check it, then sync again."
+          : "Sync outcome unknown. Check the last sync time before syncing again.";
+        if (box.busy || box.loading) this._needsLightReload = true;
+        else await this.loadInbox();
       } finally {
         box.polling = false;
         this.notifyViewport(inner);
@@ -1651,6 +1681,7 @@ export default class MavenNexus extends View {
       try {
         const { result, ...status } = await this.client.request("reviewer.add", { source: box.source, targets });
         this.reviewer = status;
+        this.reviewerDismissed = "";
         this.reviewerPollAt = Date.now() + 1500;
         display.notice = [
           result.added && `${result.added} added to Inbox Reviewer.`,
@@ -1675,6 +1706,8 @@ export default class MavenNexus extends View {
         const status = await this.client.request("reviewer.status", {});
         const changed = JSON.stringify(status) !== JSON.stringify(this.reviewer);
         this.reviewer = status;
+        // A dismissed problem that clears and returns is shown again.
+        if (!reviewerWarning(status)) this.reviewerDismissed = "";
         if (changed) this.notifyViewport(inner);
       } catch {
         this.reviewer = null;
@@ -1682,13 +1715,6 @@ export default class MavenNexus extends View {
         this.reviewerPollAt = Date.now() + 3000;
       }
     });
-  }
-
-  openReviewer(cx) {
-    const terminal = this.reviewer?.terminal;
-    if (agents().some(a => a.address === terminal)) run("agent.focus", { terminal });
-    else this.inbox.notice = "The Inbox Reviewer is closed. Add a conversation to reopen it.";
-    cx.notify();
   }
 
   inboxAction(patch, cx, detail = null) {
@@ -1714,6 +1740,7 @@ export default class MavenNexus extends View {
         saved = true;
         if (detail && this.detail === detail) this.closeDetail(inner);
         if (!detail) box.checked.clear();
+        box.moving = false;
         box.preview = null;
         box.notice = patch.add_projects ? "Project linked locally." : "Local mail decision saved. Mailbox unchanged.";
       } catch {

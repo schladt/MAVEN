@@ -475,9 +475,21 @@ export function renderTodayView(ctx, t, m) {
 // 2. Inbox — one source, only the conversations on screen.
 // ---------------------------------------------------------------------------
 
+// The default label is the source ID, which already contains the account.
 function sourceName(meta) {
   const account = meta.account || meta.source;
-  return [meta.label && meta.label !== account ? meta.label : "", account, meta.provider].filter(Boolean).join(" · ");
+  const label = meta.label && meta.label !== meta.source ? meta.label : "";
+  return [label, label.includes(account) ? "" : account, meta.provider].filter(Boolean).join(" · ");
+}
+
+function syncedAgo(source) {
+  if (!source.last_sync_at) return "Never synced";
+  const minutes = Math.floor((Date.now() - Date.parse(source.last_sync_at)) / 60000);
+  if (Number.isNaN(minutes)) return "Last sync unknown";
+  if (minutes < 1) return "Synced just now";
+  if (minutes < 60) return `Synced ${minutes} min ago`;
+  if (minutes < 48 * 60) return `Synced ${Math.floor(minutes / 60)} hr ago`;
+  return `Synced ${Math.floor(minutes / 1440)} days ago`;
 }
 
 function lastSuccess(source) {
@@ -505,7 +517,7 @@ function inboxHeader(ctx, t, m) {
       .child(div().text_size(textSize(m.head)).font_semibold().text_color(t.foreground).child(s ? sourceName(s) : "Inbox"))
       .when(Boolean(s), el => el.child(statusBadge(t, s.hold ? "held" : s.health, sourceState(s)))))
     .when(Boolean(s), el => el.child(div().text_size(textSize(11.5)).text_color(t.muted)
-      .child(`Last success: ${lastSuccess(s)} · Automatic: ${s.routing_conflict ? "Route conflict" : s.collector || "Not assigned"}`)))
+      .child(`${syncedAgo(s)} · Automatic: ${s.routing_conflict ? "Route conflict" : s.collector || "Not assigned"}`)))
     .child(h_flex().gap(6).items_center().flex_wrap()
       .child(pillButton(t, "source-choose", box.choosing ? "Close sources" : "Change source", (_e, cx) => {
         box.choosing = !box.choosing;
@@ -523,10 +535,10 @@ function inboxHeader(ctx, t, m) {
         }))
         .child(pillButton(t, "source-settings", box.settings ? "Cancel" : "Settings & troubleshoot",
           (_e, cx) => ctx.sourceSettings(cx), { disabled: offline || box.choosing }))))
-    .when(Boolean(box.error), el => el.child(div().text_size(textSize(m.text)).text_color(t.blocked).child(box.error)))
+    .when(Boolean(box.error), el => el.child(h_flex().gap(6).items_center().flex_wrap()
+      .child(div().text_size(textSize(m.text)).text_color(t.blocked).child(box.error))
+      .child(pillButton(t, "source-retry", "Try again", (_e, cx) => ctx.refreshSnapshot(cx), { disabled: active }))))
     .when(Boolean(box.syncNotice), el => el.child(div().text_size(textSize(m.text)).text_color(t.muted).child(box.syncNotice)))
-    .when(Boolean(box.error || box.syncNotice && !box.pollAt && !box.polling), el => el.child(
-      pillButton(t, "source-refresh", "Refresh stored data", (_e, cx) => ctx.refreshSnapshot(cx), { disabled: active })))
     .when(Boolean(box.notice), el => el.child(div().text_size(textSize(m.text)).text_color(t.foreground).child(box.notice)));
   if (box.choosing) return panel.child(div().relative().flex_none()
     .h(Math.max(56, Math.min(300, (ctx.panelHeight || 600) - 230, box.sources.length * 58)))
@@ -537,7 +549,7 @@ function inboxHeader(ctx, t, m) {
           .on_click((_e, cx) => ctx.chooseSource(meta, cx))
           .child(div().text_size(textSize(m.text)).font_medium().text_color(t.foreground).child(sourceName(meta)))
           .child(div().text_size(textSize(11)).text_color(t.muted)
-            .child(`${sourceState(meta)} · Automatic: ${meta.routing_conflict ? "Route conflict" : meta.collector || "Not assigned"} · ${lastSuccess(meta)}`)))))
+            .child(`${sourceState(meta)} · Automatic: ${meta.routing_conflict ? "Route conflict" : meta.collector || "Not assigned"} · ${syncedAgo(meta)}`)))))
     .child(Scrollbar.vertical("source-choices").absolute().inset_0()));
   if (!s) return panel.child(div().text_size(textSize(m.text)).text_color(t.muted).child(
     box.loading ? "Loading sources…" : box.error ? "Check the source list and connection." : "No sources configured. Register a Vault source to begin."));
@@ -547,28 +559,23 @@ function inboxHeader(ctx, t, m) {
       s.schedule_hold, s.can_sync && "Sync Source still runs once here.",
     ].filter(Boolean).join(" ")));
   }
-  const reason = s.hold || (!s.enabled ? "Source disabled." : "");
-  const warning = [reason, s.next_action, s.sync?.reason, s.sync?.next_action].filter(Boolean);
+  const reason = s.hold ? `${s.hold}.` : !s.enabled ? "Source disabled." : "";
+  if (s.rechecking) panel.child(div().text_size(textSize(11.5)).text_color(t.muted).child("Checking 1Password access again…"));
+  const warning = [reason, !s.rechecking && s.next_action, s.sync?.reason, s.sync?.next_action].filter(Boolean);
   if (warning.length || ["failed", "partial", "stale", "skipped", "delayed", "offline", "auth_required"].includes(sourceState(s))) {
     panel.child(div().text_size(textSize(11.5)).text_color(t.blocked)
       .child(`Showing stored data; sync may be incomplete. ${[...new Set(warning)].join(" ")}`.trimEnd()));
   }
   const { unavailable, indexing, other } = s.coverage;
-  panel.child(h_flex().gap(6).items_center().flex_wrap()
-    .child(pillButton(t, "source-coverage", `Coverage (${s.open_gaps}) ${box.coverageOpen ? "▴" : "▾"}`,
-      (_e, cx) => ctx.toggleCoverage(cx), { hint: "Unresolved gaps in stored data for this source" }))
-    .when(other > 0, row => row.child(div().text_size(textSize(11.5)).text_color(t.blocked)
-      .child(`Other gaps needing attention: ${other}`))));
-  if (box.coverageOpen) {
-    panel.child(v_flex().gap(3).text_size(textSize(11.5)).text_color(t.muted)
-      .child(`Unavailable message history: ${unavailable}. This does not prove deletion.`)
-      .child(`Indexing gaps: ${indexing}. Affected messages may not appear in search.`)
-      .when(!other, el => el.child("Other gaps: 0.")));
-  }
+  if (other > 0) panel.child(div().text_size(textSize(11.5)).text_color(t.blocked).child(`Other gaps needing attention: ${other}`));
   if (box.settings) {
     const draft = box.settings;
     panel.child(div().text_size(textSize(m.text)).text_color(t.muted)
-      .child(`${s.source} · Last attempt: ${formatTimestamp(s.last_attempt_at)}`))
+      .child(`${s.source} · Last success: ${lastSuccess(s)} · Last attempt: ${formatTimestamp(s.last_attempt_at)}`))
+      .child(v_flex().gap(3).text_size(textSize(11.5)).text_color(t.muted)
+        .child(`Coverage: ${s.open_gaps} unresolved gap(s) in stored data.`)
+        .child(`Unavailable message history: ${unavailable}. This does not prove deletion.`)
+        .child(`Indexing gaps: ${indexing}. Affected messages may not appear in search.`))
       .child(div().text_size(textSize(11.5)).text_color(t.muted)
         .child("Change the label or enable collection for this account. No sign-in or sync occurs on save."))
       .child(Input.new(ctx.sourceLabelInput).h(textSize(30)).px(8).rounded(5).bg(t.background).text_size(textSize(m.text)).text_color(t.foreground))
@@ -586,17 +593,18 @@ function inboxHeader(ctx, t, m) {
   return panel;
 }
 
-function inboxAssociation(ctx, t, disabled, detail) {
+// Choosing only names the project on the button. A second press links it.
+function linkProject(ctx, t, disabled, detail) {
   const target = ctx.inboxTargetProjectId;
-  return h_flex().gap(6).items_center().flex_wrap()
-    .child(pillButton(t, detail ? "inbox-detail-target" : "inbox-target",
-      target ? `Associate with ${projectName(ctx, target)}` : "Choose association target",
-      (_e, cx) => ctx.togglePicker("inbox", cx), { disabled }))
-    .child(pillButton(t, detail ? "inbox-detail-assoc" : "inbox-bulk-assoc", "Associate Project",
-      (_e, cx) => ctx.inboxAction({ add_projects: [target] }, cx, detail), {
-        disabled: disabled || !target,
-        hint: "Add local project links immediately, keeping existing associations.",
-      }));
+  const id = detail ? "inbox-detail" : "inbox";
+  const choose = (_e, cx) => ctx.togglePicker("inbox", cx);
+  if (!target) return [pillButton(t, `${id}-link-choose`, "Link project…", choose, { disabled, hint: "Choose a project. Nothing is linked yet." })];
+  return [
+    pillButton(t, `${id}-link`, `Link to ${projectName(ctx, target)}`,
+      (_e, cx) => ctx.inboxAction({ add_projects: [target] }, cx, detail),
+      { disabled, hint: "Links now and keeps existing projects. Does not change the mailbox." }),
+    pillButton(t, `${id}-link-change`, "Change project", choose, { disabled }),
+  ];
 }
 
 // Keep large secondary lists reachable without rendering every conflict or effect on each repaint.
@@ -616,41 +624,44 @@ function inboxActions(ctx, t, m, rows, detail = null) {
   const mailbox = ["gmail", "outlook"].includes(box.meta.provider);
   const button = (id, title, patch, unavailable = false) => pillButton(t, `mail-${id}`, title,
     (_e, cx) => ctx.inboxAction(patch, cx, detail), { disabled: disabled || unavailable });
+  const pending = rows.some(row => row.queued || row.stale);
+  const stale = rows.some(row => row.stale);
+  const actions = h_flex().gap(5).items_center().flex_wrap()
+    .when(hasCapability(ctx.snapshot, "reviewer"), el => el.child(pillButton(t, detail ? "reviewer-add-one" : "reviewer-add",
+      detail ? "Add to Inbox Reviewer" : `Add to Inbox Reviewer (${rows.length})`, (_e, cx) => ctx.addToReviewer(cx, detail), {
+        primary: true, disabled: disabled || rows.length > 100 || ctx.client.scope !== "ui.read_write",
+        hint: rows.length > 100 ? "Add up to 100 conversations at once." : "Queue exactly these conversations for the local Inbox Reviewer." })))
+    .when(projectRows(ctx, ctx.snapshot?.projects).length > 0, el => el.children(linkProject(ctx, t, disabled, detail)))
+    .when(mailbox, el => el
+      .child(button("read", "Read", { read_state: "read" }, stale))
+      .child(button("unread", "Unread", { read_state: "unread" }, stale))
+      .child(button("trash", "Trash", { action: "trash" }, stale))
+      .child(pillButton(t, "mail-move-open", "Move to…", (_e, cx) => { state.moving = !state.moving; cx.notify(); },
+        { primary: Boolean(state.moving), disabled: disabled || stale }))
+      .when(pending, row => row
+        .child(button("clear", "Clear queued", { action: "none", read_state: null }))
+        .child(button("show", "Show queued changes", null, stale || rows.some(row => !row.queued || row.has_held_effect)))));
   const panel = v_flex().gap(6).p(8).rounded(6).bg(t.raised)
-    .child(div().text_size(textSize(11.5)).font_medium().text_color(t.accent)
-      .child(detail ? "This conversation only" : `${rows.length} checked on this page`))
-    .child(h_flex().gap(6).flex_wrap()
-      .when(hasCapability(ctx.snapshot, "reviewer"), el => el.child(pillButton(t, detail ? "reviewer-add-one" : "reviewer-add",
-        detail ? "Add to Inbox Reviewer" : `Add to Inbox Reviewer (${rows.length})`, (_e, cx) => ctx.addToReviewer(cx, detail), {
-          primary: true, disabled: disabled || rows.length > 100 || ctx.client.scope !== "ui.read_write",
-          hint: rows.length > 100 ? "Add up to 100 conversations at once." : "Queue exactly these conversations for the local Inbox Reviewer." })))
-      .when(projectRows(ctx, ctx.snapshot?.projects).length > 0, el => el.child(inboxAssociation(ctx, t, disabled, detail))))
-    .child(div().text_size(textSize(11)).text_color(t.muted).child("Project links take effect locally now. Adding to the reviewer changes nothing."));
+    .child(h_flex().gap(6).items_center().flex_wrap().text_size(textSize(11.5))
+      .child(div().font_medium().text_color(t.accent).child(detail ? "This conversation only" : `${rows.length} checked on this page`))
+      .when(mailbox, el => el.child(div().text_color(t.muted).child("Changes wait here until you apply them."))))
+    .child(actions);
   if (detail && (detail.notice || box.error)) panel.child(div().text_size(textSize(m.text)).text_color(t.blocked).child(detail.notice || box.error));
   if (!mailbox) return panel;
   const input = detail ? ctx.detailFolderInput : ctx.inboxFolderInput;
   const folder = input.value().trim();
-  const pending = rows.some(row => row.queued || row.stale);
-  const stale = rows.some(row => row.stale);
   const protectedLabel = name => box.meta.provider === "gmail" &&
     /^(INBOX|TRASH|SPAM|SENT|DRAFT|CHAT|UNREAD|STARRED|IMPORTANT|CATEGORY_.*)$/i.test(name);
   const folders = (box.folders || []).filter(f => !protectedLabel(f) &&
     (!folder || f.toLowerCase().includes(folder.toLowerCase()))).slice(0, 6);
   return panel
-    .child(div().text_size(textSize(11.5)).text_color(t.muted).child("Mail queue · local only, not applied to the mailbox"))
-    .child(h_flex().gap(5).flex_wrap()
-      .child(button("read", "Queue Read", { read_state: "read" }, stale))
-      .child(button("unread", "Queue Unread", { read_state: "unread" }, stale))
-      .child(button("trash", "Queue Trash", { action: "trash" }, stale))
-      .when(pending, el => el
-        .child(button("clear", "Clear queued", { action: "none", read_state: null }))
-        .child(button("show", "Show queued changes", null, stale || rows.some(row => !row.queued || row.has_held_effect)))))
-    .child(h_flex().gap(6).items_center().flex_wrap()
-      .child(Input.new(input).h(textSize(28)).min_w(120).flex_1().px(8).rounded(5).bg(t.background).text_size(textSize(m.text)).text_color(t.foreground))
-      .child(button("move", "Queue Move", { action: "move", folder }, !folder || stale || protectedLabel(folder))))
-    .when(protectedLabel(folder), el => el.child(div().text_size(textSize(11)).text_color(t.blocked).child("Choose a non-system Gmail label.")))
-    .when(folders.length > 0, el => el.child(h_flex().gap(5).flex_wrap().children(folders.map((name, i) =>
-      pillButton(t, `mail-folder-${i}`, name, (_e, cx) => { input.set_value(name); cx.notify(); }, { disabled })))))
+    .when(Boolean(state.moving), el => el
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .child(Input.new(input).h(textSize(28)).min_w(120).flex_1().px(8).rounded(5).bg(t.background).text_size(textSize(m.text)).text_color(t.foreground))
+        .child(button("move", "Move", { action: "move", folder }, !folder || stale || protectedLabel(folder))))
+      .when(protectedLabel(folder), row => row.child(div().text_size(textSize(11)).text_color(t.blocked).child("Choose a non-system Gmail label.")))
+      .when(folders.length > 0, row => row.child(h_flex().gap(5).flex_wrap().children(folders.map((name, i) =>
+        pillButton(t, `mail-folder-${i}`, name, (_e, cx) => { input.set_value(name); cx.notify(); }, { disabled }))))))
     .when(Boolean(state.preview), el => el
       .child(h_flex().gap(6).items_center().flex_wrap()
         .child(div().text_size(textSize(11.5)).text_color(t.blocked).child("Queued locally. Only the owner can apply mailbox changes outside Inbox."))
@@ -663,15 +674,13 @@ function inboxActions(ctx, t, m, rows, detail = null) {
     })));
 }
 
-function reviewerStatus(ctx, t) {
-  const r = ctx.reviewer;
-  const counts = [r.waiting && `${r.waiting} waiting${r.partial ? `, ${r.partial} partly read` : ""}`, `${r.read} read`,
-    r.changed && `${r.changed} changed, add again`, r.restricted && `${r.restricted} restricted`].filter(Boolean);
-  return h_flex().gap(6).items_center().flex_wrap()
-    .child(pillButton(t, "reviewer-open", `Inbox Reviewer · ${counts.join(" · ")}`, (_e, cx) => ctx.openReviewer(cx),
-      { disabled: !r.terminal, hint: "Go to the reviewer" }))
-    .when(Boolean(r.detail), el => el.child(div().text_size(textSize(11.5)).text_color(
-      ["starting", "busy", "notified"].includes(r.status) ? t.muted : t.blocked).child(r.detail)));
+// The reviewer has its own tab. The Inbox mentions it only when the person has something to do.
+export function reviewerWarning(r) {
+  if (!r) return "";
+  const working = ["none", "idle", "starting", "busy", "notified"].includes(r.status);
+  const parts = [r.changed && `${r.changed} changed, add again.`, r.restricted && `${r.restricted} restricted from AI use.`,
+    !working && r.detail].filter(Boolean);
+  return parts.length ? `Inbox Reviewer: ${parts.join(" ")}` : "";
 }
 
 export function renderInboxView(ctx, t, m) {
@@ -681,10 +690,17 @@ export function renderInboxView(ctx, t, m) {
     return panel.child(capabilityBanner(t, m, "Inbox unavailable", "Open the global Nexus view with Inbox and collection enabled."));
   }
   panel.child(inboxHeader(ctx, t, m));
-  if (ctx.reviewer && ctx.reviewer.status !== "none") panel.child(reviewerStatus(ctx, t));
+  const warning = reviewerWarning(ctx.reviewer);
+  if (warning && warning !== ctx.reviewerDismissed) {
+    panel.child(h_flex().gap(6).items_center().flex_wrap()
+      .child(div().text_size(textSize(11.5)).text_color(t.blocked).child(warning))
+      .child(pillButton(t, "reviewer-dismiss", "Dismiss", (_e, cx) => { ctx.reviewerDismissed = warning; cx.notify(); })));
+  }
   if (!box.meta || box.choosing || box.settings) return panel;
   const disabled = !ctx.client.isConnected() || box.busy || box.loading;
   const selected = box.rows.filter(r => box.checked.get(r.key) === r.row_revision);
+  const empty = { held: !box.heldCount, queued: !box.queuedCount };
+  const filters = ["all", "unread", "unassigned", "urgent", "held", "queued"].filter(f => f === box.filter || !empty[f]);
   const page = box.pagination;
   const start = (box.page - 1) * ctx.inboxPageSize;
   const pager = page && renderPager(t, "inbox-pages", { start, end: start + box.rows.length,
@@ -698,7 +714,7 @@ export function renderInboxView(ctx, t, m) {
         ctx.inboxQueryInput.set_value("");
         ctx.queryInbox(cx);
       }, { disabled }))))
-    .child(h_flex().gap(5).flex_wrap().children(["all", "unread", "unassigned", "urgent", "held", "queued"].map(filter =>
+    .child(h_flex().gap(5).flex_wrap().children(filters.map(filter =>
       pillButton(t, `inbox-${filter}`, filter === "queued" ? `Queued (${box.queuedCount ?? 0})` :
         filter[0].toUpperCase() + filter.slice(1), (_e, cx) => ctx.queryInbox(cx, 1, filter),
       { primary: box.filter === filter, disabled }))))
@@ -715,6 +731,7 @@ export function renderInboxView(ctx, t, m) {
       .child(box.filter !== "all" || box.query ? "No matching conversations." :
         box.meta.last_sync_at ? "No conversations in the stored Inbox." : "No stored conversations yet. Check source settings and sync.")))
     .children(box.rows.map(row => {
+      const project = row.withheld ? "" : affiliation(ctx, row, "");
       const checked = box.checked.get(row.key) === row.row_revision;
       return inspectable(v_flex().id(`conversation-${row.key}`).gap(4).px(9).py(7).rounded(7)
         .bg(checked ? t.selected : t.surface).border_1().border_color(checked ? t.accent : t.border)
@@ -725,7 +742,7 @@ export function renderInboxView(ctx, t, m) {
           .child(div().text_size(textSize(11)).text_color(t.muted).child(`${row.message_count ?? 1} msg`)))
         .child(div().text_size(textSize(11)).text_color(t.muted).child([row.sender, row.received_at, row.provider_state?.read_state,
           row.urgent && "Urgent", row.incomplete && "Incomplete"].filter(Boolean).join(" · ")))
-        .when(!row.withheld, el => el.child(div().text_size(textSize(11.5)).text_color(t.accent).child(`Project: ${affiliation(ctx, row)}`)))
+        .when(Boolean(project), el => el.child(div().text_size(textSize(11.5)).text_color(t.accent).child(`Project: ${project}`)))
         .when(Boolean(row.summary && row.summary !== row.title), el => el.child(
           div().text_size(textSize(m.text)).truncate().text_color(t.muted).child(row.summary)))
         .when(row.queued || row.stale || row.has_held_effect, el => el.child(div().text_size(textSize(11.5)).text_color(t.blocked)
@@ -1205,7 +1222,7 @@ export function renderProjectPicker(ctx, t, m, activity) {
   const inbox = ctx.picker === "inbox";
   const pid = inbox ? ctx.inboxTargetProjectId : ctx.selectedProjectId;
   const global = !ctx.fixedProject && !["projects", "knowledge", "inventory"].includes(activity);
-  const label = pid ? projectName(ctx, pid) : inbox ? "No target" : "All projects";
+  const label = pid ? projectName(ctx, pid) : inbox ? "No project chosen" : "All projects";
   const workspaces = normalizeItems(ctx.snapshot?.workspaces);
   const paths = id => workspaces.filter(w => w.project_id === id)
     .map(workspacePath).join("  /  ");
@@ -1215,7 +1232,7 @@ export function renderProjectPicker(ctx, t, m, activity) {
       .child(div().flex_1().min_w(0).truncate().text_size(textSize(m.text)).font_semibold().text_color(t.accent)
         .when(!ctx.fixedProject, el => el.id("project-picker").cursor_pointer()
           .on_click((_e, cx) => ctx.togglePicker(inbox ? "inbox" : "scope", cx)))
-        .child(`${inbox ? "Inbox target: " : ""}${label}${ctx.fixedProject ? "" : " ▾"}`))
+        .child(`${inbox ? "Link conversations to: " : ""}${label}${ctx.fixedProject ? "" : " ▾"}`))
       .when(Boolean(pid) && !inbox, el => el.child(pillButton(t, "project-detail", "Details", (_e, cx) => {
         const project = ctx.snapshot?.projects.find(p => p.id === pid);
         if (project) ctx.openDetail("project", project, cx);
@@ -1225,7 +1242,7 @@ export function renderProjectPicker(ctx, t, m, activity) {
         { primary: ctx.scopePinned, hint: "Keep this scope when switching terminals" })))
       .when(Boolean(ctx.picker), el => el.child(pillButton(t, "picker-close", "Close", (_e, cx) => ctx.togglePicker(ctx.picker, cx)))))
     .child(div().text_size(textSize(11)).text_color(t.muted).truncate().child([
-      global ? "Global view" : "", inbox ? "Association only" : ctx.fixedProject ? "Project only" : ctx.scopePinned ? "Pinned" : ctx.scopeNote,
+      global ? "Global view" : "", inbox ? "Choosing links nothing yet" : ctx.fixedProject ? "Project only" : ctx.scopePinned ? "Pinned" : ctx.scopeNote,
       location || "",
     ].filter(Boolean).join(" · ")));
   if (!ctx.picker) return bar;
@@ -1237,7 +1254,7 @@ export function renderProjectPicker(ctx, t, m, activity) {
     .child(div().flex_none().relative().h(Math.max(32, Math.min(240, (ctx.panelHeight || 600) - 166,
       projects.length * 48 + (query ? 0 : 32))))
       .child(v_flex().id("project-choices").absolute().inset_0().overflow_y_scroll().track_scroll(ctx.projectScroll).gap(3)
-      .when(!query, el => el.child(pillButton(t, "scope-all", inbox ? "Clear target" : "All projects",
+      .when(!query, el => el.child(pillButton(t, "scope-all", inbox ? "Clear choice" : "All projects",
         (_e, cx) => ctx.selectProject(null, cx), { primary: !pid }).flex_none()))
       .children(projects.map(p => {
         const path = paths(p.id);
