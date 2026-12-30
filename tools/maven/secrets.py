@@ -318,7 +318,7 @@ def _audit(
 # ---------------------------------------------------------------------------
 
 def _get_local_config(store: Any) -> dict[str, Any]:
-    _ensure_local_schema(store)
+    """Read only. Creating tables here would wait on, and fail with, any other writer such as a running sync."""
     defaults: dict[str, Any] = {
         "default_mode": "native",
         "os_backend": "isolated_file",
@@ -328,6 +328,9 @@ def _get_local_config(store: Any) -> dict[str, Any]:
         "recovery_verified": False,
         "rotation_verified": False,
     }
+    if not store.db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='maven_secret_local_config'").fetchone():
+        return defaults
     rows = store.db.execute("SELECT key, value_json FROM maven_secret_local_config").fetchall()
     for row in rows:
         if row["key"] in defaults:
@@ -336,6 +339,7 @@ def _get_local_config(store: Any) -> dict[str, Any]:
 
 
 def _set_local_config_key(store: Any, key: str, value: Any, now: str) -> None:
+    _ensure_local_schema(store)
     store.db.execute(
         """
         INSERT INTO maven_secret_local_config (key, value_json, updated_at)

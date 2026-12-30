@@ -19,15 +19,22 @@ class SkillError(ValueError):
     """Safe corrective instruction for the caller, not a provider diagnostic."""
 
 
+_DENIED = 'MSS unavailable. Check the workspace, 1Password access and connector account on this machine.'
+_LOCAL = 'Local 1Password check did not finish. Try again in a moment.'
+
+
 @contextmanager
-def _safe(message):
+def _safe(message, local=None):
+    """Reads that change nothing pass `local`, so a failed local read is not reported as a bad link or access."""
     try:
         yield
     except SkillError:
         raise
     except secrets.AccessError as exc:
         raise SkillError(str(exc)) from None
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError, MemoryClientError):
+    except sqlite3.Error:
+        raise SkillError(local or message) from None
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, MemoryClientError):
         raise SkillError(message) from None
 
 
@@ -72,9 +79,10 @@ def _selector(skill, profile):
 
 def _permitted(store, refs):
     default = secrets._require_access(secrets._get_local_config(store))
-    for ref in refs.values():
-        if secrets._parse_1password_ref(ref['reference']) != ref:
-            raise SkillError('MSS link does not match its recorded vault, item and field.')
+    with _safe('MSS link requires exact vault and item IDs.'):
+        for ref in refs.values():
+            if secrets._parse_1password_ref(ref['reference']) != ref:
+                raise SkillError('MSS link does not match its recorded vault, item and field.')
     return default
 
 
@@ -83,7 +91,7 @@ def linked_inputs(store, skill, profile):
     grant = consumers._grant(store, _LINKS, _selector(skill, profile))
     if not grant:
         return {}
-    with _safe('MSS link requires exact vault and item IDs.'):
+    with _safe(_DENIED, _LOCAL):
         _permitted(store, grant['inputs'])
     return grant['inputs']
 
@@ -184,7 +192,7 @@ def _binding(store, skill, profile, service):
     name = _selector(skill, profile)
     workspace = None
     if service:
-        with _safe('MSS service workspace missing. Select Nexus on this device.'):
+        with _safe('MSS service workspace missing. Select Nexus on this device.', _LOCAL):
             project = read_private(store.root / 'nexus-project')['project_id']
             workspace, = (row['data']['path'] for row in store.list(project, 'workspace')
                           if row['data']['device_id'] == store.device_id and not row['data']['detached'])
@@ -196,17 +204,12 @@ def _binding(store, skill, profile, service):
     if not grant:
         secrets._require_access(secrets._get_local_config(store))
         raise SkillError(f'MSS link missing. Run maven-secrets link {skill} {profile} with the documented inputs.')
-    with _safe('MSS link requires exact vault and item IDs.'):
-        default = _permitted(store, grant['inputs'])
-    return project, workspace, name, grant, default
-
-
-_DENIED = 'MSS unavailable. Check the workspace, 1Password access and connector account on this machine.'
+    return project, workspace, name, grant, _permitted(store, grant['inputs'])
 
 
 def check_binding(store, skill, profile, *, service=True):
     """Readiness only; no provider or key-store access."""
-    with _safe(_DENIED):
+    with _safe(_DENIED, _LOCAL):
         _binding(store, skill, profile, service)
 
 
@@ -218,7 +221,7 @@ def open_skill(skill, profile, module_file):
         if Path(module_file).resolve(strict=True) != module:
             raise ValueError('Wrong release')
     service = os.environ.get('MAVEN_SKILL_SERVICE') == '1'
-    with _safe(_DENIED), consumers._installation() as store, store.transaction(write=False):
+    with _safe(_DENIED, _LOCAL), consumers._installation() as store, store.transaction(write=False):
         if service and Path.cwd() != store.root and Path.cwd().parent != store.root:
             raise SkillError('MSS service scope requires the authorized local collector.')
         project, workspace, name, grant, default = _binding(store, skill, profile, service)

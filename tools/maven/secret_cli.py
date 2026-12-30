@@ -59,6 +59,7 @@ def _keyring(device):
 def _provision(store, vault_id):
     if not vault_id or not _ID.fullmatch(vault_id):
         raise consumers.ConsumerError('vault')
+    secrets._ensure_local_schema(store)
     cfg = secrets._get_local_config(store)
     backend = secrets._service_backend()
     if (store.revoked(store.device_id) or cfg['os_store_locked']

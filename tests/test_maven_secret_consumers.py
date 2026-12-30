@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -226,6 +227,39 @@ class LocalConsumers(unittest.TestCase):
         with self.assertRaisesRegex(skill_secrets.SkillError, 'MSS link missing'):
             skill_secrets.check_binding(self.store, 'sample', 'mail')
         self.driver.assert_not_called()
+
+    def test_link_check_survives_a_busy_database_and_reports_the_real_cause(self):
+        self.enterContext(patch.object(skill_secrets, '_installed', return_value=(self.script, {'key': 'read'})))
+        skill_secrets.link(self.store, 'sample', 'mail', ['key=' + self.ref], project=self.project)
+        nexus_scope.configure(self.store, self.project)
+
+        def problem():
+            with self.assertRaises(skill_secrets.SkillError) as failed:
+                skill_secrets.check_binding(self.store, 'sample', 'mail')
+            return str(failed.exception)
+
+        # A running sync holds the write lock. Reading the settings must not need it.
+        self.store.db.execute('PRAGMA busy_timeout=50')
+        writer = sqlite3.connect(self.root / 'maven.sqlite3', isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute('BEGIN IMMEDIATE')
+        skill_secrets.check_binding(self.store, 'sample', 'mail')
+        writer.execute('ROLLBACK')
+
+        with patch.object(secrets, '_get_local_config', side_effect=sqlite3.OperationalError('private detail')):
+            self.assertEqual(problem(), 'Local 1Password check did not finish. Try again in a moment.')
+        skill_secrets.check_binding(self.store, 'sample', 'mail')
+
+        self.command('access', 'disabled')
+        self.assertIn('1Password access is disabled', problem())
+        self.command('access', 'service')
+        grant = consumers._grant(self.store, 'desktop', 'sample:mail')
+        for change, message in ((dict(item='c' * 26), 'does not match'), (dict(reference='op://Private/Mail/password'), 'exact vault and item')):
+            grant['inputs']['key'].update(change)
+            self.store.db.execute('UPDATE maven_secret_consumers SET grant_json=?', (json.dumps(grant),))
+            text = problem()
+            self.assertTrue(text.startswith('MSS link ') and message in text, text)
+            self.assertNotIn('Private', text)
 
     def test_mixed_vault_link_read_rotation_denial_and_disable_use_one_account(self):
         home = self.ws.parent
