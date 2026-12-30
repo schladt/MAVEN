@@ -24,6 +24,7 @@ class PlacementTests(TestCase):
                               {'id':'B', 'name':'project space', 'folder':'/other', 'tabs':[]}]}
         self.version = 1
         self.row = dict(address='t1', state='live', created_ms=102, cwd=self.cwd, pid=os.getpid())
+        self.terminals = [self.row]
         self.seat = dict(project_id='project', label='Project A', session_id='leader', generation=1,
                          terminal='t1', created_ms=102)
         self.writes = 0
@@ -34,6 +35,8 @@ class PlacementTests(TestCase):
         if method == 'terminal.get':
             self.assertEqual(params['terminal'], 't1')
             return self.row
+        if method == 'terminal.list':
+            return {'terminals':self.terminals}
         self.assertEqual(method, 'doc.set')
         self.assertEqual(params['name'], 'herdr-app')
         if self.version != params['version']:
@@ -64,8 +67,33 @@ class PlacementTests(TestCase):
         layout.place_session(self.rpc, self.cwd, 't6', 'Inbox Reviewer', 't5')
         moved, = self.doc['spaces'][0]['tabs'][1]['root']['children']
         self.assertEqual((moved['id'], moved['content']), (pane['id'], {'terminal': 't6'}))
-        with self.assertRaises(layout.PlacementError):
-            layout.place_session(self.rpc, '/unopened', 't7', 'Inbox Reviewer')
+
+    def test_project_space_follows_launch_folders_not_settings_names_or_stale_panes(self):
+        def tab(key, terminal):
+            return dict(id=key, name='', root=dict(id=key, type='row', children=[
+                dict(id=key + '-pane', type='block', content={'terminal': terminal})]))
+
+        def where(terminal):
+            (space, _, _), = layout._locations(self.doc['spaces'], terminal)
+            return space
+
+        # A's folder setting says this project, but its terminal was started in another one and later moved here.
+        self.row.update(cwd='/other', foreground={'cwd': self.cwd})
+        mixed, wrong = self.doc['spaces'][1], self.doc['spaces'][0]
+        mixed['tabs'] = [tab('leader', 't2'), tab('second', 't3')]
+        wrong['tabs'] += [tab('old', 't4'), tab('child', 't8')]
+        self.terminals += [dict(address='t2', cwd='/other'), dict(address='t3', cwd=self.cwd),
+                           dict(address='t4', cwd=self.cwd, labels={'maven_reviewer': 'x'}),
+                           dict(address='t8', cwd=self.cwd, parent='t1')]
+        layout.place_session(self.rpc, self.cwd, 't5', 'Inbox Reviewer', 't4')
+        self.assertEqual(where('t5')['id'], 'B')
+        self.assertEqual(where('t4')['id'], 'A')
+        # Without a terminal started here, a contradicted setting is not enough: the project gets its own space.
+        self.terminals = [t for t in self.terminals if t['address'] != 't3']
+        layout.place_session(self.rpc, self.cwd, 't6', 'Discuss')
+        layout.place_session(self.rpc, self.cwd, 't7', 'Discuss')
+        self.assertEqual((where('t6')['folder'], len(self.doc['spaces'])), (self.cwd, 3))
+        self.assertEqual(where('t7'), where('t6'))
 
     @patch.object(layout, '_rename_app', return_value=False)
     def test_fleet_four_workers_share_grid_by_seat_across_conflict_and_lost_reply(self, _rename):

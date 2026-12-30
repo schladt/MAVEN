@@ -497,6 +497,7 @@ def _start(store, args):
             raise ValueError(refusal)
         _insert(store, **common, host=store.device_id, harness=session['harness'], session=session['session_id'],
                 terminal=session['terminal'], name=session['name'])
+        _place(session['terminal'], session['name'] or 'Discuss')
     else:
         if reason := _problem(store, pins, peer=chosen['device_id']):
             raise ValueError(REASONS[reason])
@@ -507,6 +508,16 @@ def _start(store, args):
         _insert(store, **common, host=chosen['device_id'], harness=chosen['harness'], session=portfolio.uid(chosen['session_id']),
                 terminal=address[1], route=route['route'], name=str(chosen.get('name') or '')[:120])
     return _public(store, _row(store, key))
+
+
+def _place(terminal, name):
+    """Give an open session without a pane one in its own project's space, before the dashboard goes to it."""
+    from tools import native_session, team_placement
+    try:
+        with native_session.herdr() as call:
+            team_placement.place_session(call, call('terminal.get', terminal=terminal)['cwd'], terminal, name)
+    except _ERRORS:
+        pass  # The session works without a pane. Opening it from the dashboard gives it one.
 
 
 def _find(store, chosen):
@@ -642,11 +653,12 @@ def _launch(store, row):
             terminal = call('terminal.run', argv=argv, name='discuss-' + row['id'][:8], cwd=row['folder'],
                             labels={'maven_discussion': row['id']}, env=native_session.environment(),
                             outlive_parent=True, no_notify=True)['address']
-        _set(store, row['id'], terminal=terminal, **({'reason': 'starting'} if row['harness'] == 'omp' else {}))
         try:
             team_placement.place_session(call, row['folder'], terminal, 'Discuss')
-        except (ValueError, OSError):
+        except _ERRORS:
             pass  # The session works without a pane. Opening it from the dashboard gives it one.
+        # The dashboard goes to the session once it has an address, so its pane comes first.
+        _set(store, row['id'], terminal=terminal, **({'reason': 'starting'} if row['harness'] == 'omp' else {}))
 
 
 def _gone(call, row, front):

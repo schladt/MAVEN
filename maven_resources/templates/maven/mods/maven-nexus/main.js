@@ -2450,14 +2450,16 @@ export default class MavenNexus extends View {
               .cursor_pointer().on_click((_e, cx) => { this.machineFilter = f; cx.notify(); }).child(f)
           )))
       ))
-      .when(!narrow, el => el.children(filteredAgents.slice(0, 12).map(a =>
-        h_flex().id(`nx-ag-${a.address}`).h(24).px(8).gap(6).items_center().rounded(5)
+      .when(!narrow, el => el.children(filteredAgents.slice(0, 12).map(a => {
+        const label = `${a.space_name}: ${a.pane_name || a.tab_name}`;
+        return h_flex().id(`nx-ag-${a.address}`).h(24).px(8).gap(6).items_center().rounded(5)
           .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+          .tooltip(label)
           .on_click(() => run("agent.focus", { terminal: a.address }))
           .child(div().text_size(textSize(10)).text_color(t[a.status] ?? t.dim).child("●"))
-          .child(div().flex_1().min_w(0).truncate().text_size(textSize(11.5)).child(`${a.space_name}: ${a.tab_name}`))
-          .child(div().text_size(textSize(10)).text_color(t.dim).child(a.status))
-      )));
+          .child(div().flex_1().min_w(0).truncate().text_size(textSize(11.5)).child(label))
+          .child(div().text_size(textSize(10)).text_color(t.dim).child(a.status));
+      })));
   }
 
   renderFooter(t, narrow) {

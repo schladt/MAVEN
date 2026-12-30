@@ -1,6 +1,8 @@
 """Place native workers in their leader's shared Herdr grid without changing focus."""
+from collections import Counter
 import json
 import os
+from pathlib import Path
 import subprocess
 from uuid import uuid4
 
@@ -34,9 +36,9 @@ def _snapshot(call):
     result = call('doc.get', name='herdr-app')
     _require(isinstance(result, dict), 'Cannot read a versioned Herdr layout on the selected core.')
     doc, version = result.get('value'), result.get('version')
-    _require(isinstance(doc, dict) and doc.get('spaces'),
+    _require(isinstance(doc, dict) and isinstance(doc.get('spaces'), list),
              'Open the project root in a Herdr space on the selected core first; it has no shared project layout.')
-    _require(type(version) is int and version > 0 and isinstance(doc['spaces'], list) and all(
+    _require(type(version) is int and version > 0 and all(
         isinstance(s, dict) and isinstance(s.get('id'), str) and s['id'] and isinstance(s.get('folder'), str)
         and isinstance(s.get('tabs'), list) and all(isinstance(t, dict) and isinstance(t.get('id'), str) and t['id']
         and isinstance(t.get('name'), str) and _valid_node(t.get('root')) and t['root']['type'] in ('row', 'column')
@@ -168,19 +170,48 @@ def _below(root, anchor, pane):
     raise PlacementError('The leader pane has no splittable parent.')
 
 
+def _project_spaces(call, spaces, folder):
+    """Spaces that hold this folder's work, best first.
+
+    Herdr keeps a terminal's launch folder as `cwd`, so a later `cd` does not count. A space can hold
+    several projects. Its own folder setting is a fallback, unless its terminals were started elsewhere.
+    """
+    home = Path(folder).resolve()
+    started, elsewhere = Counter(), set()
+    for row in call('terminal.list')['terminals']:
+        # Children and sessions MAVEN started follow a project's space. They never define it.
+        if '/' in row['address'] or row.get('parent') or any(k.startswith('maven_') for k in row.get('labels') or {}):
+            continue
+        launched = Path(row['cwd']).resolve()
+        for space, _, _ in _locations(spaces, row['address']):
+            if launched == home:
+                started[space['id']] += 1
+            elif home not in launched.parents and launched not in home.parents:
+                elsewhere.add(space['id'])
+    return (sorted((s for s in spaces if started[s['id']]), key=lambda s: -started[s['id']])
+            or [s for s in spaces if s['folder'] and Path(s['folder']).resolve() == home and s['id'] not in elsewhere])
+
+
 def place_session(call, folder, terminal, name, previous=None):
-    """Give a project-level session its own tab in the project's space, or reuse its last pane."""
+    """Give a project session a tab in its project's space, creating the space if there is none.
+
+    A session that already has a pane stays there. Its last pane is reused only in a space of this project.
+    """
     from .team_launch import CoreError
     for _ in range(3):
         doc, version = _snapshot(call)
         if _locations(doc['spaces'], terminal):
             return
-        prior = _locations(doc['spaces'], previous) if previous else []
+        suitable = _project_spaces(call, doc['spaces'], folder)
+        prior = _locations(suitable, previous) if previous else []
         if prior:
             prior[0][2]['content'] = {'terminal': terminal}
         else:
-            space = next((s for s in doc['spaces'] if s['folder'] == folder), None)
-            _require(space, 'Open the project folder in a Herdr space to show this session.')
+            if suitable:
+                space = suitable[0]
+            else:
+                space = dict(id='sp' + uuid4().hex, name='', folder=folder, tabs=[])
+                doc['spaces'].append(space)
             tab = 'maven-tab-' + uuid4().hex
             space['tabs'].append(dict(id=tab, name=name, root=dict(id=tab, type='row', children=[
                 dict(id='maven-pane-' + uuid4().hex, type='block', title=name, content={'terminal': terminal})])))
