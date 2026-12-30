@@ -110,7 +110,7 @@ VALID_MISSED_POLICIES = frozenset({
 VALID_VERIFICATION_KINDS = frozenset({"exact_target_check", "destination_receipt"})
 FORBIDDEN_VERIFICATION_KINDS = frozenset({"mailbox_refresh", "generic_refresh", "timeout", "silence", "local_claim"})
 
-_ID_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,200}$")
+_PRINTABLE_RE = re.compile(r"[^\x00-\x1f\x7f]+")
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +195,7 @@ def _parse_iso(value: Any, field: str = "timestamp") -> datetime:
 def _require_nonempty_str(value: Any, field: str, max_len: int = 200) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty string")
-    if len(value) > max_len or not _ID_RE.match(value):
+    if len(value) > max_len or not _PRINTABLE_RE.fullmatch(value):
         raise ValueError(f"{field} contains invalid control characters or exceeds length limit")
     return value
 

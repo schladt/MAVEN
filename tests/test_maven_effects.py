@@ -61,6 +61,18 @@ class TestEffectsG2(unittest.TestCase):
         }
         return effects.handle(store, "effect.grant.create", args)
 
+    def test_each_field_keeps_its_own_length_limit_and_rejects_control_characters(self) -> None:
+        def propose(operation_id: str, target: str) -> dict:
+            return effects.handle(self.peer_a, "effect.propose", {
+                "project_id": "proj-1", "operation_id": operation_id, "action_type": "mail.move", "target": target,
+                "preview_summary": "Move", "assigned_peer": self.peer_a.device_id, "recovery_generation": 1,
+            })
+
+        self.assertEqual(propose("op-long", "t" * 500)["target"], "t" * 500)
+        for operation_id, target in (("op-over", "t" * 501), ("o" * 201, "msg"), ("op-nul", "msg\x00"), ("op-line", "msg\n")):
+            with self.subTest(operation_id[:8]), self.assertRaisesRegex(ValueError, "control characters or exceeds length"):
+                propose(operation_id, target)
+
     def test_operation_id_and_preview_approval_binding(self) -> None:
         self._create_grant(self.peer_a)
         prop_args = {
