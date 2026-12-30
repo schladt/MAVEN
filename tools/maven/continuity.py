@@ -462,6 +462,7 @@ def filter_content(
     if '\r' in cleaned:
         lines = []
         for raw_line in cleaned.split('\n'):
+            raw_line = raw_line.rstrip('\r')  # A CRLF line ending overwrites nothing.
             if '\r' in raw_line:
                 raw_line = raw_line.split('\r')[-1]
                 excluded.append('terminal_rendering_noise')

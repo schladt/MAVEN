@@ -86,6 +86,26 @@ class TestContinuityFilteringAndLineage(unittest.TestCase):
         hits = self.store.search('migrate queue', project_id='proj-1')
         self.assertEqual(len(hits), 1)
 
+    def test_crlf_text_survives_while_progress_lines_keep_their_last_segment(self) -> None:
+        for raw, expected, noise in (
+            ('First line\r\n\r\nSecond line\r\n', 'First line\n\nSecond line', False),
+            ('Twice converted\r\r\nNext\r\r\n', 'Twice converted\nNext', False),
+            ('Fetch 10%\rFetch 50%\rFetch 100%', 'Fetch 100%', True),
+            ('Intro\r\nFetch 10%\rFetch 100%\r\nDone\nLast', 'Intro\nFetch 100%\nDone\nLast', True),
+        ):
+            with self.subTest(raw=raw):
+                res = continuity.filter_content(raw)
+                self.assertEqual(res['filtered_text'], expected)
+                self.assertEqual('terminal_rendering_noise' in res['excluded_categories'], noise)
+
+        secret = ('Before\npassword = SuperSecret99\n-----BEGIN PRIVATE KEY-----\n'
+                  'MIIBVQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----\nAfter\n')
+        crlf = continuity.filter_content(secret.replace('\n', '\r\n'))
+        self.assertEqual(crlf, continuity.filter_content(secret))
+        self.assertTrue(crlf['filtered_text'].startswith('Before\n') and crlf['filtered_text'].endswith('\nAfter'))
+        for leaked in ('SuperSecret99', 'MIIBVQIBADAN'):
+            self.assertNotIn(leaked, crlf['filtered_text'])
+
     def test_worker_journal_and_raw_dump_filtering(self) -> None:
         wj = continuity.handle(self.store, 'turn.append', {
             'project_id': 'proj-1',
