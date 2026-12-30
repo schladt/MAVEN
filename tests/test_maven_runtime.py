@@ -495,8 +495,36 @@ class LocalWork(unittest.TestCase):
             limited = pool.submit(request, self.root, 'collect.run', selection, timeout=.05)
             with server.accept()[0] as client:
                 self.assertEqual(receive(client)['op'], 'collect.run')
-                with self.assertRaises(service.CollectionOutcomeUnknown):
+                with self.assertRaises(service.OutcomeUnknown):
                     limited.result(timeout=2)
+            server.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                server.accept()
+
+    def test_long_mail_apply_outlasts_the_deadline_and_a_lost_reply_is_unknown(self):
+        args = {'effect_ids': ['eff-1', 'eff-2']}
+
+        def command():
+            output = io.StringIO()
+            with patch.object(cli, '_body', return_value=args), redirect_stdout(output):
+                code = cli.main(['--root', str(self.root), 'call', 'mail_adapter.apply'])
+            return code, json.loads(output.getvalue())
+
+        with patch.object(service, '_RPC_TIMEOUT', .05), listener(self.root) as server, ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(command)
+            with server.accept()[0] as client:
+                self.assertEqual(receive(client)['args'], args)
+                with self.assertRaises(TimeoutError):
+                    waiting.result(timeout=.3)
+                client.sendall(encode(dict(protocol=1, instance='x', result={'ok': True})))
+            self.assertEqual(waiting.result(timeout=2), (0, {'ok': True}))
+            lost = pool.submit(command)
+            with server.accept()[0] as client:
+                receive(client)
+            code, result = lost.result(timeout=2)
+            self.assertEqual((code, result['status']), (2, 'outcome_unknown'))
+            self.assertIn('mail_adapter.verify', result['next_action'])
+            self.assertNotIn('eff-1', result['next_action'])
             server.setblocking(False)
             with self.assertRaises(BlockingIOError):
                 server.accept()

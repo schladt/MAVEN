@@ -22,12 +22,20 @@ _RPC_TIMEOUT = 35
 _DEFAULT = object()
 
 
-class CollectionOutcomeUnknown(ConnectionError):
-    """The collector may still be running after the client lost its reply."""
+# Provider work that can outlast the client deadline. Losing the reply does not stop it.
+_LONG = {
+    'collect.run': 'Collection may still be running. '
+                   'Check collect.status with the same selection on this machine before retrying.',
+    'mail_adapter.apply': 'Mail actions may still be running. Check each effect with inbox.history on this machine '
+                          'before retrying, and verify held effects with mail_adapter.verify.',
+}
 
-    def __init__(self):
-        super().__init__('collect.run outcome unknown. Collection may still be running. '
-                         'Check collect.status with the same selection on this machine before retrying.')
+
+class OutcomeUnknown(ConnectionError):
+    """The service may still be working after the client lost its reply."""
+
+    def __init__(self, op):
+        super().__init__(f'{op} outcome unknown. {_LONG[op]}')
 
 
 def private_fields(op, args):
@@ -139,9 +147,9 @@ def request(root, op, args, *, instance=None, timeout=_DEFAULT):
         try:
             sock.sendall(packet)
             del packet
-            # Collector waves and sleep recovery share one response. A client
-            # deadline cannot cancel the submitted work or make replay safe.
-            if op == 'collect.run' and timeout is _DEFAULT:
+            # Collector waves, sleep recovery and mail batches share one response. A
+            # client deadline cannot cancel the submitted work or make replay safe.
+            if op in _LONG and timeout is _DEFAULT:
                 sock.settimeout(None)
             reply = receive(sock)
             if reply.get('protocol') != PROTOCOL or (instance and instance != reply.get('instance')):
@@ -149,8 +157,8 @@ def request(root, op, args, *, instance=None, timeout=_DEFAULT):
             if 'error' not in reply and 'result' not in reply:
                 raise ValueError('Incomplete local response. Inspect the operation before retrying.')
         except (OSError, ValueError, KeyboardInterrupt):
-            if op == 'collect.run':
-                raise CollectionOutcomeUnknown() from None
+            if op in _LONG:
+                raise OutcomeUnknown(op) from None
             raise
         if 'error' in reply:
             raise ValueError(reply['error'])

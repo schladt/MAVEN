@@ -46,7 +46,7 @@ Ask your agent to run operations for you. For example, it can link a named conne
 
 For direct CLI use, `maven --root "$root" call OP` takes non-secret JSON arguments on stdin. The service checks the OS user on its private socket. The project MCP exposes a narrower interface.
 
-`collect.run` waits for the selected sources and calendars to finish, including recovery after sleep. Interrupting the CLI does not cancel collection. If the result is `outcome_unknown`, check `maven --root "$root" call collect.status` with the same JSON selection on the original machine. Do not restart the collection while its outcome is uncertain.
+`collect.run` waits for the selected sources and calendars to finish, including recovery after sleep. Interrupting the CLI does not cancel collection. If the result is `outcome_unknown`, check `maven --root "$root" call collect.status` with the same JSON selection on the original machine. Do not restart the collection while its outcome is uncertain. `mail_adapter.apply` also waits for its whole batch. After an unknown outcome, check each effect with `inbox.history` before applying anything again.
 
 **1Password:** Provision one service account on each machine. Ask your agent to launch `"$bin/maven-secrets" access provision --vault-id VAULT_ID` in a private terminal and enter the token at the hidden prompt. The vault ID sets the default, not an allowlist. An explicit reference can target any vault the account can access. A denied request stops without trying another vault or desktop sign-in. Nexus → Settings shows the default and lets you disable or resume access. See [service setup and connector links](maven_resources/templates/skills/maven-core/references/secrets.md).
 
