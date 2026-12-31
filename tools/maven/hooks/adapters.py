@@ -32,7 +32,6 @@ _RULES_BLOCK_RE = re.compile(
     r'<!-- MAVEN_MANAGED_RULES_BEGIN(?:\s+sha256=([0-9a-f]{64}))?\s*-->\n(.*?)\n<!-- MAVEN_MANAGED_RULES_END -->',
     re.DOTALL,
 )
-_DELIVERY_MARKER_RE = re.compile(r'delivery_id=([A-Za-z0-9._:-]+)')
 
 # Default relative locations within a harness profile root (synthetic or explicit).
 HARNESS_ADAPTER_PATHS: dict[str, dict[str, str]] = {
@@ -441,8 +440,9 @@ def _extract_text_blocks(content: Any) -> tuple[str, list[str]]:
     return '', excluded
 
 
-MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
-_DISCUSSION_RE = re.compile(r'<!-- MAVEN_DISCUSSION_BEGIN delivery_id=([A-Za-z0-9._:-]+) .*?-->.*?<!-- MAVEN_DISCUSSION_END -->', re.S)
+_TAIL_BYTES = 8 * 1024 * 1024
+_BLOCK_RE = re.compile(r'<!-- MAVEN_(DISCUSSION|RESTORE)_BEGIN delivery_id=([A-Za-z0-9._:-]+) .*?-->.*?<!-- MAVEN_\1_END -->', re.S)
+_INJECTED_TYPES = frozenset({'maven.discussion', 'maven.reconcile', 'maven.restore'})
 
 
 def _injected(entry: dict[str, Any], source: str) -> str:
@@ -454,26 +454,30 @@ def _injected(entry: dict[str, Any], source: str) -> str:
     message = entry.get('message') if entry.get('type') == 'message' else entry if entry.get('type') == 'custom_message' else None
     if not isinstance(message, dict):
         return ''
-    native = (message.get('role') == 'toolResult' if source == 'reviewer' else message.get('customType') == 'maven.discussion')
+    native = message.get('role') == 'toolResult' if source == 'reviewer' else message.get('customType') in _INJECTED_TYPES
     text = _extract_text_blocks(message.get('content'))[0] if native else ''
-    return text if text.startswith(DISCUSSION_BEGIN_MARKER) else ''
+    return text if text.startswith((DISCUSSION_BEGIN_MARKER, RESTORE_BEGIN_MARKER)) or message.get('customType') == 'maven.restore' else ''
 
 
 def delivered_blocks(path: str | Path, source: str) -> dict[str, str]:
     """Hash each complete MAVEN block in a native transcript by delivery ID, without returning any text."""
     found = {}
-    # A verified process or its fixed native location names this file. Long sessions outgrow the capture limit: read the end.
+    # A verified process or its fixed native location names this file. Only its recent end can hold a new delivery.
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
             raise ValueError('Untrusted transcript')
-        if info.st_size > MAX_TRANSCRIPT_BYTES // 4:
-            stream.seek(info.st_size - MAX_TRANSCRIPT_BYTES // 4)
+        if info.st_size > _TAIL_BYTES:
+            stream.seek(info.st_size - _TAIL_BYTES)
             stream.readline()  # Skip the entry this offset lands in.
         for line in stream:
-            if b'MAVEN_DISCUSSION_BEGIN' in line and line.endswith(b'\n'):
-                for match in _DISCUSSION_RE.finditer(_injected(json.loads(line), source)):
-                    found[match[1]] = sha256_text(match[0])
+            if (b'MAVEN_DISCUSSION_BEGIN' in line or b'MAVEN_RESTORE_BEGIN' in line) and line.endswith(b'\n'):
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue  # A torn line proves nothing, and must not hide a later delivery.
+                for match in _BLOCK_RE.finditer(_injected(entry, source) if isinstance(entry, dict) else ''):
+                    found[match[2]] = sha256_text(match[0])
     return found
 
 
@@ -496,7 +500,7 @@ def validate_transcript_path(path: str | Path, harness: str) -> Path:
 
     Denies relative paths, parent traversal, symlinks (file or ancestor directory),
     non-regular files, files not owned by the current user, hardlinked files,
-    oversized files, sensitive system directories, and arbitrary non-transcript paths.
+    sensitive system directories, and arbitrary non-transcript paths. Length is never a reason to refuse one.
     """
     if harness not in SUPPORTED_HARNESSES:
         raise ValueError(f'Unsupported harness for transcript capture: {harness}')
@@ -545,261 +549,7 @@ def validate_transcript_path(path: str | Path, harness: str) -> Path:
         raise ValueError('transcript_path must be owned by the current user')
     if target_st.st_nlink != 1:
         raise ValueError('Hardlinked transcript files are not permitted')
-    if target_st.st_size > MAX_TRANSCRIPT_BYTES:
-        raise ValueError('transcript_path exceeds maximum supported size')
     return file_path
-
-
-def _read_validated_transcript(path: str | Path, harness: str) -> bytes:
-    """Validate and read transcript bytes using O_NOFOLLOW to prevent symlink TOCTOU."""
-    file_path = validate_transcript_path(path, harness)
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-    try:
-        fd = os.open(file_path, flags)
-    except OSError as exc:
-        raise ValueError(f'Cannot safely open transcript file: {file_path}') from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
-            raise ValueError('Transcript file failed ownership or regular-file verification')
-        if st.st_size > MAX_TRANSCRIPT_BYTES:
-            raise ValueError('Transcript file exceeds maximum supported size')
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            block = os.read(fd, 65536)
-            if not block:
-                break
-            total += len(block)
-            if total > MAX_TRANSCRIPT_BYTES:
-                raise ValueError('Transcript file grew beyond maximum supported size')
-            chunks.append(block)
-        return b''.join(chunks)
-    finally:
-        os.close(fd)
-
-
-def parse_omp_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str, Any]:
-    """Incrementally parse an OMP JSONL session transcript from byte_offset."""
-    raw = _read_validated_transcript(path, 'omp')
-    if byte_offset < 0 or byte_offset > len(raw):
-        byte_offset = 0
-    chunk = raw[byte_offset:]
-    events: list[dict[str, Any]] = []
-    compactions: list[dict[str, Any]] = []
-    confirmed_deliveries: list[str] = []
-    unsupported_entries = 0
-    consumed = 0
-
-    for line in chunk.splitlines(keepends=True):
-        if not line.endswith(b'\n'):
-            break
-        consumed += len(line)
-        text = line.decode('utf-8', errors='replace').strip()
-        if not text:
-            continue
-        try:
-            obj = json.loads(text)
-        except json.JSONDecodeError:
-            unsupported_entries += 1
-            continue
-        if not isinstance(obj, dict):
-            unsupported_entries += 1
-            continue
-
-        entry_type = str(obj.get('type') or '').lower()
-        entry_id = str(obj.get('id') or obj.get('entryId') or obj.get('turn_id') or '')
-        parent_id = obj.get('parentId') or obj.get('parent_id') or obj.get('parent_turn_id')
-        branch_id = obj.get('branchId') or obj.get('branch_id')
-        created_at = obj.get('timestamp') or obj.get('created_at')
-
-        if entry_type in ('compaction', 'session_compaction', 'compact'):
-            summary, _ = _extract_text_blocks(obj.get('summary') or obj.get('content') or '')
-            compactions.append({
-                'native_compaction_id': entry_id or sha256_text(text)[:16],
-                'before_turn_id': parent_id,
-                'summary_text': summary,
-                'compacted_turn_ids': obj.get('compactedIds') or obj.get('compacted_turn_ids') or [],
-                'occupancy_before': obj.get('occupancyBefore') if 'occupancyBefore' in obj else obj.get('occupancy_before'),
-                'occupancy_after': obj.get('occupancyAfter') if 'occupancyAfter' in obj else obj.get('occupancy_after'),
-                'created_at': created_at,
-            })
-            continue
-
-        msg = obj.get('message') if isinstance(obj.get('message'), dict) else obj
-        role_raw = str(msg.get('role') or entry_type or '').lower()
-        if role_raw in ('session', 'header', 'model_change', 'credential_pin', 'metadata'):
-            continue
-
-        body, excluded = _extract_text_blocks(msg.get('content') if 'content' in msg else msg.get('text', ''))
-        for match in _DELIVERY_MARKER_RE.finditer(body):
-            confirmed_deliveries.append(match.group(1))
-        if role_raw in ('system', 'injected') or RESTORE_BEGIN_MARKER in body or DISCUSSION_BEGIN_MARKER in body:
-            continue
-
-        role_map = {
-            'user': 'owner',
-            'owner': 'owner',
-            'assistant': 'assistant',
-            'agent': 'assistant',
-            'tool': 'tool',
-            'toolresult': 'tool',
-            'tool_result': 'tool',
-        }
-        role = role_map.get(role_raw)
-        if not role:
-            unsupported_entries += 1
-            continue
-
-        events.append({
-            'native_turn_id': entry_id or sha256_text(f'{byte_offset + consumed}:{text}')[:24],
-            'role': role,
-            'content': body,
-            'parent_turn_id': parent_id,
-            'branch_id': branch_id,
-            'fork_from_turn_id': obj.get('forkFrom') or obj.get('fork_from_turn_id'),
-            'rewound_from_turn_id': obj.get('rewoundFrom') or obj.get('rewound_from_turn_id'),
-            'model': msg.get('model') or obj.get('model'),
-            'artifact_refs': obj.get('artifact_refs') or msg.get('artifact_refs') or [],
-            'tool_evidence': msg.get('toolName') or obj.get('tool_name'),
-            'excluded_blocks': excluded,
-            'created_at': created_at,
-        })
-
-    return {
-        'harness': 'omp',
-        'events': events,
-        'compactions': compactions,
-        'confirmed_deliveries': list(dict.fromkeys(confirmed_deliveries)),
-        'next_byte_offset': byte_offset + consumed,
-        'unsupported_entries': unsupported_entries,
-    }
-
-
-def parse_agy_transcript(path: str | Path, *, byte_offset: int = 0) -> dict[str, Any]:
-    """Incrementally parse visible AGY turns from the native hook transcript."""
-    raw = _read_validated_transcript(path, 'agy')
-    if byte_offset < 0 or byte_offset > len(raw):
-        byte_offset = 0
-    chunk = raw[byte_offset:]
-    events: list[dict[str, Any]] = []
-    compactions: list[dict[str, Any]] = []
-    confirmed_deliveries: list[str] = []
-    unsupported_entries = 0
-    consumed = 0
-
-    for line in chunk.splitlines(keepends=True):
-        if not line.endswith(b'\n'):
-            break
-        consumed += len(line)
-        text = line.decode('utf-8', errors='replace').strip()
-        if not text:
-            continue
-        try:
-            obj = json.loads(text)
-        except json.JSONDecodeError:
-            unsupported_entries += 1
-            continue
-        if not isinstance(obj, dict):
-            unsupported_entries += 1
-            continue
-
-        # A compact preview cannot prove a delivery or stand in for a complete turn.
-        if obj.get('truncated_fields'):
-            unsupported_entries += 1
-            continue
-        step_type = str(obj.get('type') or obj.get('stepType') or obj.get('role') or '').lower()
-        step = obj.get('step_index', obj.get('stepIdx', obj.get('id', obj.get('turn_id'))))
-        step_id = str(step) if type(step) in (str, int) else ''
-        parent_id = obj.get('parentId') or obj.get('parent_turn_id')
-        branch_id = obj.get('branchId') or obj.get('branch_id')
-        created_at = obj.get('timestamp') or obj.get('created_at')
-
-        if step_type in ('systemmessage', 'system_message', 'system'):
-            meta = obj.get('metadata') if isinstance(obj.get('metadata'), dict) else {}
-            if isinstance(meta.get('maven_delivery_id'), str) and meta['maven_delivery_id']:
-                confirmed_deliveries.append(meta['maven_delivery_id'])
-            sys_obj = obj.get('systemMessage')
-            sys_text = sys_obj.get('systemMessage', '') if isinstance(sys_obj, dict) else str(obj.get('content') or obj.get('text') or '')
-            if isinstance(sys_obj, dict):
-                smeta = sys_obj.get('metadata') or {}
-                if isinstance(smeta, dict) and isinstance(smeta.get('maven_delivery_id'), str):
-                    confirmed_deliveries.append(smeta['maven_delivery_id'])
-            for match in _DELIVERY_MARKER_RE.finditer(sys_text):
-                confirmed_deliveries.append(match.group(1))
-            continue
-
-        if step_type in ('compaction', 'compact', 'context_compaction', 'checkpoint_summary'):
-            summary, _ = _extract_text_blocks(obj.get('summary') or obj.get('content') or obj.get('text') or '')
-            compactions.append({
-                'native_compaction_id': step_id or sha256_text(text)[:16],
-                'before_turn_id': parent_id,
-                'summary_text': summary,
-                'compacted_turn_ids': obj.get('compactedStepIds') or obj.get('compacted_turn_ids') or [],
-                'occupancy_before': obj.get('occupancyBefore') if 'occupancyBefore' in obj else obj.get('occupancy_before'),
-                'occupancy_after': obj.get('occupancyAfter') if 'occupancyAfter' in obj else obj.get('occupancy_after'),
-                'created_at': created_at,
-            })
-            continue
-
-        if step_type in ('thought', 'thinking', 'reasoning'):
-            continue
-
-        body, excluded = _extract_text_blocks(
-            obj.get('userMessage', obj.get('content', obj.get('text', obj.get('response', ''))))
-        )
-        if step_type in ('user', 'owner', 'user_input', 'usermessage') and body.startswith('<USER_REQUEST>'):
-            # Host settings and metadata following the request are not owner statements.
-            request, end, _ = body.removeprefix('<USER_REQUEST>').rpartition('</USER_REQUEST>')
-            if not end:
-                unsupported_entries += 1
-                continue
-            body = request.strip()
-        # A quoted delivery ID in a user, model or tool turn is not proof.
-        if RESTORE_BEGIN_MARKER in body or DISCUSSION_BEGIN_MARKER in body:
-            continue
-
-        role_map = {
-            'user': 'owner',
-            'owner': 'owner',
-            'user_input': 'owner',
-            'usermessage': 'owner',
-            'assistant': 'assistant',
-            'model': 'assistant',
-            'planner_response': 'assistant',
-            'agent': 'assistant',
-            'tool': 'tool',
-            'tool_result': 'tool',
-            'toolresult': 'tool',
-        }
-        role = role_map.get(step_type)
-        if not role:
-            unsupported_entries += 1
-            continue
-
-        events.append({
-            'native_turn_id': step_id or sha256_text(f'{byte_offset + consumed}:{text}')[:24],
-            'role': role,
-            'content': body,
-            'parent_turn_id': parent_id,
-            'branch_id': branch_id,
-            'fork_from_turn_id': obj.get('forkFrom') or obj.get('fork_from_turn_id'),
-            'rewound_from_turn_id': obj.get('rewoundFrom') or obj.get('rewound_from_turn_id'),
-            'model': obj.get('modelName') or obj.get('model'),
-            'artifact_refs': obj.get('artifactRefs') or obj.get('artifact_refs') or [],
-            'tool_evidence': obj.get('toolName') or obj.get('tool_name'),
-            'excluded_blocks': excluded,
-            'created_at': created_at,
-        })
-
-    return {
-        'harness': 'agy',
-        'events': events,
-        'compactions': compactions,
-        'confirmed_deliveries': list(dict.fromkeys(confirmed_deliveries)),
-        'next_byte_offset': byte_offset + consumed,
-        'unsupported_entries': unsupported_entries,
-    }
 
 
 def probe_harness_capabilities(

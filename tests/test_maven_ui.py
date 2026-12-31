@@ -63,7 +63,7 @@ def _detail_modules(directory: Path, herdr: str = "shim_herdr") -> None:
     (directory / "package.json").write_text('{"type":"module"}', encoding="utf-8")
     with (directory / "shim_base.mjs").open("a", encoding="utf-8") as base:
         base.write("\nexport const Popover = { new: () => ({}) };\n")
-    for name in ("details.js", "discuss.js", "versions.js"):
+    for name in ("details.js", "discuss.js", "reconcile.js", "versions.js"):
         source = (ui._templates_dir() / "mods/maven-nexus" / name).read_text(encoding="utf-8")
         (directory / name).write_text(
             source.replace('from "gpui-kit"', 'from "./shim_kit.mjs"')
@@ -71,6 +71,21 @@ def _detail_modules(directory: Path, herdr: str = "shim_herdr") -> None:
                   .replace('from "herdr"', f'from "./{herdr}.mjs"')
                   .replace('from "./protocol.js"', 'from "./nx_protocol.mjs"')
                   .replace('from "./views.js"', 'from "./views.mjs"'), encoding="utf-8")
+
+
+# Contract-shaped `reconcile.overview` data, shared by the behavior and render tests.
+_RECONCILE_FIXTURE = """
+const pid = n => `${String(n).padStart(8, "0")}-0000-4000-8000-000000000000`;
+const session = (extra = {}) => ({ harness:"omp", name:"Atlas lead", address:"t2", machine:null, device_id:"here", session_id:"s-1", ...extra });
+const coverage = (state = "current", extra = {}) => ({ state, bytes_behind:0, captured_through:"2026-12-29T19:00:00Z", sessions:[], ...extra });
+const attempt = (n, state, extra = {}) => ({ run:"run-1", project_id:pid(n), title:`Project ${n}`, state, reason:"", detail:"", started_at:"2026-12-29T19:00:00Z",
+  finished_at:null, reviewed_through:null, counts:{ tasks_updated:0, proposals:0, conflicts:0, open_questions:0 }, coverage:null, session:session(), stale:false, ...extra });
+const project = (n, extra = {}) => ({ project_id:pid(n), title:`Project ${n}`, workspace:{ path:`/work/p${n}`, device:"Mac" }, state:"active", archived:false,
+  last:null, latest:null, coverage:coverage(), ...extra });
+const runOf = (attempts, extra = {}) => ({ id:"run-1", state:"waiting", reason:"queued", detail:"Waiting for the session.", active:true, can_cancel:true, all:false,
+  count:attempts.length, done:0, projects:attempts, ...session(), ...extra });
+const overview = (projects, extra = {}) => ({ device_id:"here", device:"Mac", projects, eligible:projects.filter(p => p.state === "active" && !p.archived).length, batch:null, ...extra });
+"""
 
 
 def _reviewer_without_background(installed):
@@ -145,7 +160,7 @@ const client = { status: "connected", instanceId: "ui-1" };
 const health = { build_id: "release-1", mode: "release", dirty: false };
 function render() {
   labels.length = 0;
-  renderHealthView({ client, snapshot: { instance_id: "ui-1", health } }, {}, densityMetrics("compact"));
+  renderHealthView({ client, reconcilePanel() {}, snapshot: { instance_id: "ui-1", health } }, {}, densityMetrics("compact"));
   return labels.find(label => label.startsWith("Running build:"));
 }
 assert.equal(render(), "Running build: release-1 · release");
@@ -2179,7 +2194,7 @@ export const WebSocket = {
                     f"""
 import assert from "node:assert/strict";
 import MavenNexus from "./main.mjs";
-import {{ beginDiscuss, detailItems, openDiscuss, pollDiscussions, taskItems, visibleSessions }} from "./discuss.js";
+import {{ arrive, beginDiscuss, detailItems, openDiscuss, pollDiscussions, taskItems, visibleSessions }} from "./discuss.js";
 
 const root = {json.dumps(str(self.root))};
 const helperBin = {json.dumps(str(helper_bin))};
@@ -2240,7 +2255,7 @@ nx.client.request = async (op, args) => {{
 }};
 globalThis.testCommands = [];
 globalThis.testAgents = [{{ address:"t2" }}];
-openDiscuss(nx, "asset", detailItems(nx.detail), cx);
+openDiscuss(nx, "asset", {{ items:detailItems(nx.detail) }}, cx);
 await drain();
 assert.deepEqual(sent.map(([op, a]) => [op, a.device_id]), [["discussion.sessions", undefined], ["discussion.sessions", "far"]]);
 const names = () => visibleSessions(nx.discuss).map(s => s.title);
@@ -2251,7 +2266,7 @@ assert.deepEqual(names(), ["Remote review"]);
 const choice = {{ session:{{ device_id:"here", harness:"omp", session_id:"s-t2", address:"t2", name:"Audit" }} }};
 beginDiscuss(nx, choice, cx);
 await drain();
-assert.equal(nx.discuss.error, "Lost reply");
+assert.match(nx.discuss.error, /^Lost reply[.] The request may have arrived/);
 assert.deepEqual(globalThis.testCommands, []);
 beginDiscuss(nx, choice, cx);
 await drain();
@@ -2261,7 +2276,7 @@ assert.deepEqual(second.items, detailItems(nx.detail));
 assert.equal(nx.discuss, null);
 assert.deepEqual(globalThis.testCommands, [["agent.focus", {{ terminal:"t2" }}]]);
 // A new session has no terminal yet. It is focused once, when the service reports one.
-openDiscuss(nx, "asset", detailItems(nx.detail), cx);
+openDiscuss(nx, "asset", {{ items:detailItems(nx.detail) }}, cx);
 await drain();
 beginDiscuss(nx, {{ new:{{ folder:"w1", harness:"agy" }} }}, cx);
 await drain();
@@ -2270,9 +2285,15 @@ pollDiscussions(nx, cx);
 await drain();
 pollDiscussions(nx, cx);
 await drain();
+// Its pane reaches this window a moment later. Without one, it still opens, just once.
+arrive(nx);
+assert.deepEqual(globalThis.testCommands, []);
+nx.goingTo.by = 0;
+arrive(nx);
+arrive(nx);
 assert.deepEqual(globalThis.testCommands, [["terminal.keep", {{ terminal:"t8", place:"tab" }}]]);
 // Changing what is open closes the choice, so items and session can never be mixed.
-openDiscuss(nx, "asset", detailItems(nx.detail), cx);
+openDiscuss(nx, "asset", {{ items:detailItems(nx.detail) }}, cx);
 nx.closeDetail(cx);
 assert.equal(nx.discuss, null);
 await drain();
@@ -3011,13 +3032,14 @@ export default class ScaleSpecCheck extends View {
   render() {
     const t = theme();
     const m = densityMetrics("comfortable");
-    return v_flex().size_full()
+    if (PASS === 0) return v_flex().size_full()
       .child(renderTodayView(this.nx, t, m))
       .child(renderInboxView(this.nx, t, m))
       .child(renderCalendarView(this.nx, t, m))
       .child(renderProjectsView(this.nx, t, m))
       .child(renderKnowledgeView(this.nx, t, m))
-      .child(renderInventoryView(this.nx, t, m))
+      .child(renderInventoryView(this.nx, t, m));
+    return v_flex().size_full()
       .child(renderWorkforceView(this.nx, t, m, [
         {address:"fake-terminal", app:"omp", status:"blocked", space_name:"Test space", tab_name:"Test tab"},
       ]))
@@ -3034,11 +3056,13 @@ export default class ScaleSpecCheck extends View {
 """,
             encoding="utf-8",
         )
-        t0 = time.monotonic()
-        spec_res = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env, capture_output=True, text=True, timeout=20)
-        elapsed = time.monotonic() - t0
-        self.assertEqual(spec_res.returncode, 0, f"Scale GPUI spec check failed ({elapsed:.2f}s):\n{spec_res.stdout}\n{spec_res.stderr}")
-        spec = spec_res.stdout
+        # The app shows one view at a time and stops a render that runs too long, so do not draw them all in one.
+        main, spec = (nx_dir / "main.js").read_text(encoding="utf-8"), ""
+        for part in range(2):
+            (nx_dir / "main.js").write_text(f"const PASS = {part};\n{main}", encoding="utf-8")
+            spec_res = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(spec_res.returncode, 0, f"Scale GPUI spec check failed:\n{spec_res.stdout}\n{spec_res.stderr}")
+            spec += spec_res.stdout
         # Bounded pagination: 3014 tasks & 2564 plan blocks render ONLY their current page (NOT row 3014 / block 2564!)
         self.assertIn("https://host.example.org/folder", spec)
         self.assertNotIn("hidden-user", spec)
@@ -3327,6 +3351,443 @@ export default class SettingsErrCheck extends View {
         spec_res = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(spec_res.returncode, 0, f"Settings error spec check failed:\n{spec_res.stdout}\n{spec_res.stderr}")
         self.assertIn("Last error: Start your local MAVEN service.", spec_res.stdout)
+
+    # ------------------------------------------------------------------
+    # 9. Project reconciliation: launch, repeat, scope and rendered status
+    # ------------------------------------------------------------------
+
+    def test_project_ticket_reconciles_only_its_own_project_and_saved_view(self) -> None:
+        with _LiveServiceHarness(self.root):
+            mine, other = str(uuid4()), str(uuid4())
+            hub = ui._ACTIVE_HUBS[self.root.resolve()]
+            real, reached = hub.dispatch, []
+
+            def dispatch(op, args):
+                if op.startswith("reconcile."):
+                    reached.append((op, args))
+                    return {"seen": op}
+                return real(op, args)
+
+            async def flow() -> None:
+                async def client(**ticket):
+                    tkt = service.request(self.root, "ui.ticket", ticket)
+                    ws = await ws_connect(tkt["url"])
+                    await _auth_client(ws, tkt)
+
+                    async def call(op, **args):
+                        reply = await _rpc(ws, {"type": "req", "id": op, "op": op, "args": args})
+                        return "ok" if reply["ok"] else reply["error"]["code"]
+                    return ws, call
+
+                ws, call = await client(scope="ui.project", project_id=mine)
+                start = dict(id=str(uuid4()), session={})
+                for allowed in (
+                    ("reconcile.overview", {}),
+                    ("reconcile.start", dict(start, project_id=mine, projects=[mine])),
+                    ("reconcile.cancel", dict(id=start["id"], project_id=mine)),
+                    ("ui.state.save", dict(project_id=mine, view_id=f"reconcile:{mine}", filters={"targets": {mine: {"name": "Lead"}}})),
+                    ("ui.state.get", dict(view_id=f"reconcile:{mine}")),
+                ):
+                    self.assertEqual(await call(allowed[0], **allowed[1]), "ok", allowed)
+                self.assertTrue(all(args["project_id"] == mine for _op, args in reached))
+                count = len(reached)
+                for op, args in (
+                    ("reconcile.overview", dict(project_id=other)),
+                    ("reconcile.start", dict(start, project_id=mine, projects=[other])),
+                    ("reconcile.start", dict(start, project_id=mine, projects=[mine, other])),
+                    ("reconcile.start", dict(start, project_id=mine, projects=[mine], all=True)),
+                    ("reconcile.start", dict(start, project_id=mine, all=True)),
+                    ("reconcile.start", dict(start, projects=[mine])),
+                    ("reconcile.cancel", dict(id=start["id"])),
+                    ("reconcile.cancel", dict(id=start["id"], project_id=other)),
+                    ("ui.state.get", {}),
+                    ("ui.state.get", dict(view_id="nexus")),
+                    ("ui.state.get", dict(view_id="reconcile")),
+                    ("ui.state.get", dict(view_id=f"reconcile:{other}")),
+                    ("ui.state.save", dict(project_id=mine, view_id="nexus", filters={})),
+                ):
+                    with self.subTest(op=op, args=args):
+                        self.assertEqual(await call(op, **args), "scope_violation")
+                self.assertEqual(len(reached), count)
+                await ws.close()
+
+                ws, call = await client(scope="ui.read")
+                self.assertEqual(await call("reconcile.overview"), "ok")
+                for op in ("reconcile.start", "reconcile.cancel"):
+                    self.assertEqual(await call(op, **start), "read_only_scope")
+                await ws.close()
+
+            hub.dispatch = dispatch
+            try:
+                asyncio.run(flow())
+            finally:
+                hub.dispatch = real
+
+    def test_reconcile_starts_once_repeats_in_one_click_and_never_switches_session(self) -> None:
+        if shutil.which("node") is None:
+            self.skipTest("node not installed")
+        base = ui._templates_dir() / "mods/maven-nexus"
+        (self.root / "shim_kit.mjs").write_text("export const div = () => ({});\n", encoding="utf-8")
+        (self.root / "shim_base.mjs").write_text(
+            "export const h_flex = () => ({}), v_flex = h_flex, Input = {}, Scrollbar = {};\n"
+            "export const ScrollHandle = { new: () => ({ release() {} }) };\n"
+            "export const InputState = { new: () => ({ _v:'', value() { return this._v; }, on() {}, focus() {}, release() {} }) };\n", encoding="utf-8")
+        (self.root / "shim_herdr.mjs").write_text(
+            "export const agents = () => globalThis.testAgents, panes = () => [];\n"
+            "export const run = (op, args) => globalThis.ran.push([op, args.terminal]);\n", encoding="utf-8")
+        (self.root / "nx_protocol.mjs").write_text(
+            "import { randomUUID } from 'node:crypto';\nexport const makeUuidV4 = () => randomUUID();\n", encoding="utf-8")
+        (self.root / "views.mjs").write_text(
+            (base / "views.js").read_text(encoding="utf-8").replace('from "gpui-kit"', 'from "./shim_kit.mjs"')
+            .replace('from "gpui-base"', 'from "./shim_base.mjs"'), encoding="utf-8")
+        _detail_modules(self.root)
+        (self.root / "run.mjs").write_text('import assert from "node:assert/strict";\n'
+            'import { arrive, beginDiscuss, closeDiscuss, openDiscuss } from "./discuss.js";\n'
+            'import { batchState, cancelRun, loadReconcile, newReconcile, pollReconcile, reconcileJob, repeatRun, visibleProjects } from "./reconcile.js";\n'
+            + _RECONCILE_FIXTURE + r"""
+const pending = [];
+const cx = { notify() {}, spawn(fn) { pending.push(Promise.resolve().then(() => fn(cx))); } };
+const drain = async () => { while (pending.length) await pending.shift(); };
+const refuse = text => { throw Object.assign(new Error(text), { code:"rejected" }); };
+const row = extra => ({ device_id:"here", harness:"omp", session_id:"s-1", address:"t2", name:"Atlas lead", project_id:pid(1), project:"Project 1",
+  group:"project", activity:"idle", disabled:null, ...extra });
+
+// One saved view store survives between panels, like the service does.
+const views = {};
+function panel(data, { fixedProject = null, scope = "ui.read_write" } = {}) {
+  const nx = { fixedProject, showArchived:false, discuss:null, discussions:[], polling:0, statusNotice:null, sent:[], data, sessions:[row()], activity:"health",
+    currentActivity() { return this.activity; }, notifyViewport() {}, start:args => runOf(args.projects?.map(p => attempt(Number(p.slice(0, 8)), "waiting", { run:args.id })) || [], { id:args.id }) };
+  nx.client = { sessionId:"ui", scope, isConnected:() => true, request:async (op, args) => {
+    nx.sent.push([op, structuredClone(args)]);
+    if (op === "ui.state.get") return { filters:structuredClone(views[args.view_id] || {}) };
+    if (op === "ui.state.save") { views[args.view_id] = structuredClone(args.filters); return {}; }
+    if (op === "reconcile.overview") return structuredClone(typeof nx.data === "function" ? nx.data() : nx.data);
+    if (op === "discussion.sessions") return { sessions:typeof nx.sessions === "function" ? nx.sessions() : nx.sessions, machines:[], start:null };
+    if (op === "reconcile.start") return nx.start(args);
+    if (op === "reconcile.cancel") return runOf([attempt(1, "cancelled", { run:args.id })], { id:args.id, state:"cancelled", active:false });
+    throw new Error(op);
+  } };
+  nx.reconcile = newReconcile(nx);
+  return nx;
+}
+const ops = (nx, op) => nx.sent.filter(([o]) => o === op).map(([, a]) => a);
+const pick = ({ device_id, harness, session_id, address, name } = row()) => ({ session:{ device_id, harness, session_id, address, name } });
+const open = async (nx, p) => { openDiscuss(nx, p ? `reconcile-${p.project_id}` : "reconcile-all", reconcileJob(nx, p), cx); await drain(); };
+globalThis.ran = [];
+globalThis.testAgents = [{ address:"t2" }, { address:"box/t9" }];
+
+let nx = panel(overview([project(1), project(2)]));
+await loadReconcile(nx);
+assert.equal(nx.reconcilePollAt, Infinity, "nothing active, nothing to poll");
+const [p1, p2] = nx.reconcile.data.projects;
+
+// Closing the picker starts nothing.
+await open(nx, p1);
+assert.deepEqual(ops(nx, "discussion.sessions"), [{ action:"reconcile", projects:[pid(1)] }]);
+closeDiscuss(nx, cx);
+await drain();
+assert.equal(ops(nx, "reconcile.start").length, 0);
+repeatRun(nx, p1, cx);
+await drain();
+assert.equal(ops(nx, "reconcile.start").length, 0, "no remembered session, no start");
+
+// Choosing starts once, even when pressed twice, and goes to the session.
+await open(nx, p1);
+beginDiscuss(nx, pick(), cx);
+beginDiscuss(nx, pick(), cx);
+await drain();
+assert.equal(ops(nx, "reconcile.start").length, 1);
+assert.deepEqual(ops(nx, "reconcile.start")[0].projects, [pid(1)]);
+assert.ok(!("items" in ops(nx, "reconcile.start")[0]));
+assert.equal(nx.discuss, null);
+assert.deepEqual(globalThis.ran, [["agent.focus", "t2"]]);
+assert.equal(nx.reconcile.data.projects[0].latest.state, "waiting");
+assert.ok(nx.reconcilePollAt < Infinity);
+
+// Remembered per project and for All, across a restart of the panel. One click repeats with a new request.
+nx = panel(overview([project(1), project(2)]));
+await loadReconcile(nx);
+assert.deepEqual(Object.keys(nx.reconcile.targets), [pid(1)]);
+nx.reconcile.outcomes = false;
+repeatRun(nx, p1, cx);
+repeatRun(nx, p1, cx);
+await drain();
+assert.equal(ops(nx, "reconcile.start").length, 1);
+assert.equal(nx.reconcile.outcomes, false, "one project's run leaves the hidden batch outcomes hidden");
+assert.equal(ops(nx, "discussion.sessions")[0].device_id, "here");
+repeatRun(nx, p2, cx);
+await drain();
+assert.equal(ops(nx, "reconcile.start").length, 1, "another project has no remembered session");
+await open(nx, null);
+assert.equal(ops(nx, "discussion.sessions").at(-1).all, true);
+beginDiscuss(nx, pick(row({ session_id:"s-nexus" })), cx);
+await drain();
+assert.deepEqual([nx.reconcile.targets.all.session_id, nx.reconcile.targets[pid(1)].session_id], ["s-nexus", "s-1"]);
+
+// Closed, replaced, disabled or unreachable: the picker returns with the reason and nothing starts.
+for (const [sessions, reason] of [
+  [[row({ session_id:"s-9", address:"t7" })], /closed/],
+  [[row({ session_id:"s-9" })], /different conversation/],
+  [[row({ disabled:"Works in Project 2, not Project 1." })], /Works in Project 2/],
+  [() => refuse("That machine did not answer."), /did not answer/],
+]) {
+  nx = panel(overview([project(1)]));
+  nx.sessions = sessions;
+  await loadReconcile(nx);
+  repeatRun(nx, p1, cx);
+  await drain();
+  assert.equal(nx.discuss.key, `reconcile-${pid(1)}`);
+  assert.match(nx.discuss.reason, reason);
+  assert.match(nx.discuss.reason, /Nothing was started/);
+  assert.equal(ops(nx, "reconcile.start").length, 0);
+}
+// A session that fails the service's own check does the same.
+nx = panel(overview([project(1)]));
+await loadReconcile(nx);
+nx.start = () => refuse("That session closed.");
+repeatRun(nx, p1, cx);
+await drain();
+assert.match(nx.discuss.reason, /That session closed/);
+
+// A lost reply is repeated with the same ID, from the row and from a reopened picker.
+nx = panel(overview([project(1)]));
+await loadReconcile(nx);
+const answer = nx.start;
+nx.start = () => { throw new Error("Request timed out"); };
+repeatRun(nx, p1, cx);
+await drain();
+assert.match(nx.reconcile.notes.get(pid(1)), /cannot start twice/);
+assert.equal(nx.discuss, null);
+nx.start = answer;
+repeatRun(nx, p1, cx);
+await drain();
+let [first, second] = ops(nx, "reconcile.start");
+assert.deepEqual(first, second);
+await open(nx, p1);
+nx.start = () => { throw new Error("Disconnected"); };
+beginDiscuss(nx, pick(), cx);
+await drain();
+assert.match(nx.discuss.error, /cannot start twice/);
+closeDiscuss(nx, cx);
+await open(nx, p1);
+nx.start = answer;
+beginDiscuss(nx, pick(), cx);
+await drain();
+[, , first, second] = ops(nx, "reconcile.start");
+assert.equal(first.id, second.id);
+assert.notEqual(first.id, ops(nx, "reconcile.start")[0].id, "a finished start is not replayed");
+
+// An overlapping run is shown, not replaced, and does not change the remembered session.
+nx = panel(overview([project(1)]));
+await loadReconcile(nx);
+nx.start = () => runOf([attempt(1, "running")], { existing:true, session_id:"s-other", address:"t5" });
+repeatRun(nx, p1, cx);
+await drain();
+assert.match(nx.reconcile.notes.get(pid(1)), /no second one was started/);
+assert.equal(nx.reconcile.targets[pid(1)].session_id, "s-1");
+
+// A new session is focused and remembered once the service knows it.
+globalThis.ran.length = 0;
+nx = panel(overview([project(3)]));
+await loadReconcile(nx);
+nx.start = ({ id }) => runOf([attempt(3, "waiting", { run:id, session:null })], { id, address:null, session_id:null });
+await open(nx, project(3));
+beginDiscuss(nx, { new:{ folder:"w", harness:"agy" } }, cx);
+await drain();
+assert.equal(nx.reconcile.targets[pid(3)], undefined);
+const id = ops(nx, "reconcile.start")[0].id;
+nx.activity = "today";
+nx.data = overview([project(3, { latest:attempt(3, "running", { run:id, session:session({ harness:"agy", address:"t8", session_id:"s-new" }) }) })]);
+pollReconcile(nx, cx);
+await drain();
+assert.equal(nx.polling, 0);
+assert.deepEqual(globalThis.ran, []);
+globalThis.testAgents.push({ address:"t8" });
+arrive(nx);
+arrive(nx);
+assert.deepEqual(globalThis.ran, [["agent.focus", "t8"]], "focused once, when its pane appears");
+assert.equal(nx.reconcile.targets[pid(3)].session_id, "s-new");
+const reads = nx.sent.length;
+pollReconcile(nx, cx);
+await drain();
+assert.equal(nx.sent.length, reads, "no polling away from the view once the session is known");
+cancelRun(nx, pid(3), id, cx);
+await drain();
+assert.deepEqual(ops(nx, "reconcile.cancel"), [{ id }]);
+
+// More than 50 projects: search narrows the list, never the batch.
+nx = panel(overview(Array.from({ length:60 }, (_, i) => project(i + 1, i > 57 ? { title:"Twin", workspace:{ path:`/work/twin-${i}`, device:"Mac" } } : {}))
+  .concat(project(99, { state:"archived", archived:true }))));
+await loadReconcile(nx);
+assert.equal(visibleProjects(nx).length, 60);
+nx.reconcile.input._v = "twin-58";
+assert.deepEqual(visibleProjects(nx).map(p => p.project_id), [pid(59)]);
+await open(nx, null);
+beginDiscuss(nx, pick(row({ session_id:"s-nexus" })), cx);
+await drain();
+const batch = ops(nx, "reconcile.start")[0];
+assert.equal(batch.all, true);
+assert.ok(!("projects" in batch));
+assert.match(reconcileJob(nx, null).title, /all 60 active/);
+nx.reconcile.input._v = "";
+nx.showArchived = true;
+assert.equal(visibleProjects(nx).length, 61);
+
+// A project panel keeps its scope and its own saved choice. A read-only viewer cannot start.
+nx = panel(overview([project(1)]), { fixedProject:pid(1) });
+await loadReconcile(nx);
+assert.equal(nx.reconcile.targets[pid(1)], undefined);
+await open(nx, p1);
+beginDiscuss(nx, pick(), cx);
+await drain();
+assert.ok(nx.sent.every(([, a]) => a.project_id === pid(1)));
+assert.ok(nx.sent.filter(([op]) => op.startsWith("ui.state")).every(([, a]) => a.view_id === `reconcile:${pid(1)}`));
+nx = panel(overview([project(1)]), { scope:"ui.read" });
+await loadReconcile(nx);
+repeatRun(nx, p1, cx);
+await drain();
+assert.equal(ops(nx, "discussion.sessions").length + ops(nx, "reconcile.start").length, 0);
+
+// Mixed outcomes are never a success, and a failed refresh keeps the last status.
+const mixed = [attempt(1, "completed"), attempt(2, "skipped")];
+assert.equal(batchState(runOf(mixed, { state:"completed", active:false })), "partial");
+assert.equal(batchState(runOf(mixed.slice(0, 1), { state:"completed", active:false })), "completed");
+nx.data = () => refuse("Profile is on hold.");
+await loadReconcile(nx);
+assert.equal(nx.reconcile.error, "Profile is on hold.");
+assert.equal(nx.reconcile.data.projects.length, 1);
+""", encoding="utf-8")
+        done = subprocess.run(["node", "run.mjs"], cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_reconcile_and_capture_status_render(self) -> None:
+        herdr_bin = shutil.which("herdr-app")
+        if herdr_bin is None:
+            self.skipTest("herdr-app binary not installed")
+        home = self.root / "herdr-reconcile"
+        for part in ("mods", "layouts", "themes"):
+            shutil.copytree(ui._templates_dir() / part, home / part)
+        nx_dir = home / "mods/maven-nexus"
+        (nx_dir / "main.js").rename(nx_dir / "orig_main.js")
+        (nx_dir / "main.js").write_text("""
+import { View } from "gpui-kit";
+import { v_flex, InputState, ScrollHandle } from "gpui-base";
+import { theme } from "herdr";
+import MavenNexus from "./orig_main.js";
+import { densityMetrics, renderHealthView, setTextScale } from "./views.js";
+""" + _RECONCILE_FIXTURE + r"""
+const last = { finished_at:new Date(Date.now() - 7200000).toISOString(), device:"Mac", reviewed_through:"2026-12-29T18:00:00Z", session:session({ name:"", address:null, session_id:"01a2c986-feedbeef" }),
+  counts:{ tasks_updated:2, proposals:1, conflicts:0, open_questions:3 }, coverage:coverage("current", { withheld:2 }) };
+const behind = coverage("catching_up", { bytes_behind:13002342, sessions:[
+  { harness:"omp", session_id:"01a2c986-abcdef12", state:"catching_up", bytes_behind:13002342, last_captured_at:last.finished_at, duplicates_skipped:2, excluded:1, recovering_until:900,
+    gaps:[{ id:"g", reason:"oversized", detail:"One record is too large to buffer.", start:10, end:90 }], reason:null },
+  { harness:"agy", session_id:"12345678-0000", state:"current", bytes_behind:0, last_captured_at:last.finished_at, gaps:[], reason:null },
+  { harness:"omp", session_id:"01a2c986-99999999", state:"blocked", bytes_behind:2048, last_captured_at:null, gaps:[], reason:"Transcript permissions changed." }] });
+const mixedRows = [attempt(1, "completed"), attempt(2, "partial", { detail:"History is still catching up." }), attempt(3, "failed"), attempt(4, "skipped"),
+  attempt(5, "cancelled"), attempt(6, "not_confirmed"), attempt(7, "running"), attempt(8, "waiting")];
+const rows = [
+  project(1, { title:"Twin", last, coverage:behind, latest:attempt(1, "completed", { questions:["Accept the proposal?"] }) }),
+  project(2, { title:"Twin", workspace:{ path:"/work/a/very/long/folder/name/that/does/not/fit/in/a/narrow/panel", device:"Box" }, latest:attempt(2, "partial", { detail:"History is still catching up." }) }),
+  project(3, { latest:attempt(3, "waiting", { run:"solo", detail:"Waiting for its draft to be sent.", stale:true, session:session({ machine:"box", address:"box/t9" }) }) }),
+  project(4, { error:"unavailable", coverage:null }), project(5, { state:"archived", archived:true, last }), project(6, { state:"paused" })];
+export default class ReconcileScenes extends View {
+  init(p, cx) {
+    this.nx = new MavenNexus();
+    this.nx.init(p, cx);
+    this.input = InputState.new({ placeholder:"Search sessions" });
+    this.scroll = ScrollHandle.new();
+  }
+  render() {
+    const scene = (name, { rc, client, scale = 100, ...ctx } = {}) => {
+      setTextScale(scale);
+      const model = Object.assign(Object.create(this.nx), { snapshot:{ health:{ services:{ ui:"started" } } }, discuss:null, ...ctx });
+      model.client = Object.assign(Object.create(this.nx.client), { isConnected:() => true, scope:"ui.read_write", ...client });
+      model.reconcile = { ...this.nx.reconcile, at:Date.now(), targets:{}, data:overview(rows, { eligible:3 }), ...rc };
+      return v_flex().child(`<<${name}>>`).child(renderHealthView(model, theme(), densityMetrics("comfortable")));
+    };
+    const target = session({ name:"Portfolio lead", machine:"box" });
+    const many = Array.from({ length:60 }, (_, i) => project(i + 1));
+    const job = { key:`reconcile-${pid(1)}`, action:"reconcile", projects:[pid(1)], title:"Reconcile Twin (00000001)", reason:"Atlas lead closed. Nothing was started. Choose a session.",
+      input:this.input, scroll:this.scroll, checking:new Set(), showAll:true, machines:[], error:"",
+      sessions:[{ ...session(), group:"project", project:"Twin", activity:"idle", disabled:null }, { ...session({ address:"t3", name:"Reviewer" }), group:"other", disabled:"Inbox Reviewer." }],
+      start:{ title:"Twin", folders:[{ id:"w", path:"/work/p1" }], harnesses:["omp", "agy"], reason:null } };
+    const done = runOf(mixedRows.slice(0, 4), { state:"completed", active:false, can_cancel:false });
+    return v_flex().children([
+      scene("portfolio", { rc:{ targets:{ all:target } } }),
+      scene("archived", { showArchived:true }),
+      scene("details", { rc:{ open:new Set([pid(1)]) } }),
+      scene("picker", { discuss:job }),
+      scene("batch", { rc:{ data:overview(rows, { batch:runOf(mixedRows, { state:"running" }) }) } }),
+      scene("unreachable", { rc:{ targets:{ [pid(3)]:target }, data:overview([rows[2]], { batch:runOf([attempt(3, "running", { stale:true })], { state:"running" }) }) } }),
+      scene("mixed", { rc:{ data:overview(rows, { batch:done }) } }),
+      scene("many", { rc:{ data:overview(many) } }),
+      scene("project", { fixedProject:pid(1), rc:{ data:overview(rows.slice(0, 1)) } }),
+      scene("reader", { client:{ scope:"ui.read" }, rc:{ data:overview(rows, { batch:runOf(mixedRows) }) } }),
+      scene("down", { rc:{ data:null, error:"MAVEN is on hold." } }),
+      scene("narrow", { scale:140, panelWidth:240, rc:{ targets:{ all:target, [pid(1)]:target } } }),
+      scene("end"),
+    ]);
+  }
+}
+""", encoding="utf-8")
+        checked = subprocess.run([herdr_bin, "check", str(nx_dir), "--print-spec"], env={**os.environ, "HERDR_APP_HOME": str(home)},
+                                 capture_output=True, text=True, timeout=20)
+        self.assertEqual(checked.returncode, 0, f"reconcile check failed:\n{checked.stdout[-3000:]}\n{checked.stderr}")
+        spec = checked.stdout
+
+        def scene(name):
+            return spec.split(f"<<{name}>>", 1)[1].split("<<", 1)[0]
+
+        def has(name, *needles):
+            for needle in needles:
+                self.assertIn(needle, scene(name), name)
+
+        def lacks(name, *needles):
+            for needle in needles:
+                self.assertNotIn(needle, scene(name), name)
+
+        has("portfolio", "Reconcile all (3)", "Portfolio lead · Runs on box", "Change session", "All covers 3 active projects",
+            "ID 00000001", "ID 00000002", "/work/p1 · Mac", "Last reconciled: 2 hr ago · 20", " UTC", " · Mac",
+            "Last reconciled: No verified run", "Latest attempt: Not started", "Partial", "History is still catching up.",
+            "Last known state. box is not answering", "Open session", "Cancel", "SESSION CAPTURE", "Catching up", "12.4 MB not read yet",
+            "Up to date · last captured 2 hr ago", "Blocked", "nothing captured yet", "Transcript permissions changed.",
+            "Capture status unavailable for 1 project.", "OMP …abcdef12", "OMP …99999999", "recovering earlier history", "2 duplicates skipped", "1 private or tool entry left out", "ENABLED CAPABILITIES")
+        lacks("portfolio", "(Archived)", f"Project ID: {'0' * 7}1")
+        # The unreadable project says so, and never claims there was no run.
+        row = scene("portfolio").split(':id[Str("reconcile-row-00000004', 1)[1].split(':id[Str("reconcile-row-', 1)[0]
+        self.assertIn("Last reconciled: Unavailable", row)
+        self.assertNotIn("No verified run", row)
+        has("archived", "Project 5 (Archived)", "Archived projects are not reconciled.", "Reconcile all (3)")
+        has("details", "Project ID: 00000001-0000-4000-8000-000000000000", "Success reviewed through: ", "Success session: Session feedbeef · OMP", "Question for you: Accept the proposal?", "2 items withheld by the sharing policy",
+            "2 tasks updated · 1 knowledge proposal · 0 conflicts · 3 open questions", "Unresolved gaps: 1", "bytes 10–90: One record is too large to buffer.", "Next step: ")
+        has("picker", "Select session", "Reconcile Twin (00000001). Choosing a session starts it now.", "Atlas lead closed. Nothing was started.",
+            "Inbox Reviewer.", "New OMP", "New Antigravity")
+        has("batch", "Latest batch: 6 of 8 finished", "Waiting", "Running", "Partial", "Failed", "Skipped", "Cancelled", "Not confirmed", "Completed")
+        lacks("batch", "Reconcile all (")
+        # A machine that stopped answering does not lock its projects, or All, until it returns.
+        has("unreachable", "Reconcile all (1)…", "is not answering", 'text "Reconcile"', "Portfolio lead · Runs on box", "Change session",
+            "Open session", "Cancel")
+        has("mixed", "Latest batch: 1 of 4 completed", "1 partial · 1 failed · 1 skipped · 1 completed")
+        self.assertIn('text "Partial"', scene("mixed").split("Latest batch", 1)[0].rsplit("All covers", 1)[1])
+        has("many", "Reconcile all (60)", "Showing 1–25 of 60 projects")
+        has("project", "PROJECT RECONCILIATION", "Twin", "SESSION CAPTURE", "SESSION BOUNDARY")
+        lacks("project", "Reconcile all", "All covers", "Search projects", "BACKGROUND SERVICES", "Machines")
+        has("reader", "Read-only view", "Open session", "Details")
+        lacks("reader", "Reconcile…", "Reconcile all (", 'text "Cancel"', "Change session")
+        has("down", "Unavailable: MAVEN is on hold.")
+        lacks("down", "No verified run")
+        # Enlarged text in a narrow pane: rows grow with their text, controls wrap, and nothing is cut to one line.
+        narrow = scene("narrow").split("PROJECT RECONCILIATION", 1)[1].split("SESSION BOUNDARY", 1)[0]
+        self.assertIn(".text_size[Number(16.1)]", narrow)
+        self.assertNotIn(".truncate", narrow)
+        self.assertNotIn(".overflow_hidden", narrow)
+        self.assertNotIn("absolute", narrow)
+        self.assertEqual([line.strip()[:40] for line in narrow.splitlines() if ".h[" in line and "Input" not in line], [])
+        for line in narrow.splitlines():
+            if ':id[Str("reconcile-row-' in line:
+                self.assertIn(".flex_none", line)
+        self.assertNotIn("[object Object]", spec)
+        self.assertNotIn("undefined", spec)
 
 
 if __name__ == "__main__":

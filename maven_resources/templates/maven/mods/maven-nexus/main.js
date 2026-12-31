@@ -23,7 +23,8 @@ import {
 } from "herdr";
 import { MavenClient, makeRequestId, makeUuidV4 } from "./protocol.js";
 import { isCurrent, inboxTargets, loadDetail } from "./details.js";
-import { closeDiscuss, detailItems, discussButton, pollDiscussions, renderDiscussions, taskItems } from "./discuss.js";
+import { arrive, closeDiscuss, detailItems, discussButton, pollDiscussions, renderDiscussions, taskItems } from "./discuss.js";
+import { loadReconcile, newReconcile, pollReconcile, renderReconcile } from "./reconcile.js";
 import { renderVersionsView, loadVersions, refreshVersions } from "./versions.js";
 import {
   ACTIVITIES,
@@ -206,7 +207,7 @@ export default class MavenNexus extends View {
     this.picker = null;
     this.projectFilter = "";
     this.activities = this.fixedProject
-      ? ACTIVITIES.filter(a => ["projects", "knowledge", "inventory", "activity", "today"].includes(a.id))
+      ? ACTIVITIES.filter(a => ["projects", "knowledge", "inventory", "activity", "today", "health"].includes(a.id))
       : ACTIVITIES;
     this.showArchived = shared("maven.nexus.show_archived") === true;
     if (this.part !== "workspace") {
@@ -221,7 +222,11 @@ export default class MavenNexus extends View {
     this.discussions = [];
     this.discussHidden = new Set();
     this.discussFocus = null;
+    this.goingTo = null;
+    this.polling = 0;
     this.discussPollAt = 0;
+    this.reconcile = newReconcile(this);
+    this.reconcilePollAt = Infinity;
     this.inboxPageSize = 50;
     this.inboxTargetProjectId = null;
 
@@ -321,6 +326,7 @@ export default class MavenNexus extends View {
           this.inboxTargetProjectId = null;
           closeDiscuss(this);
           this.discussPollAt = 0;
+          this.reconcilePollAt = Infinity;
         }
         this._dirty = true;
       },
@@ -560,6 +566,7 @@ export default class MavenNexus extends View {
     if (nested) this.remember();
     else if (this.backStack.length) this.clearNavigation();
     if (this.detail) this.closeDetail(cx, nested);
+    closeDiscuss(this);
     setShared("maven.nexus.activity", activityId);
     if (canShowWorkspace()) run("layout.show", { id: "nexus-workspace" });
     if (this.part === "workspace" && !this.fixedProject && this.client.isConnected()) {
@@ -639,6 +646,8 @@ export default class MavenNexus extends View {
       await this._fetchMachinesAndTransport();
     } else if (activity === "activity" && !this.fixedProject) {
       await this._fetchActivityData();
+    } else if (activity === "health") {
+      await loadReconcile(this);
     } else if (activity === "versions" && !this.fixedProject) {
       await loadVersions(this);
     } else if (activity === "settings") {
@@ -716,6 +725,7 @@ export default class MavenNexus extends View {
             if (this.snapshot) this.snapshot = { ...this.snapshot, health: { ...(this.snapshot.health || {}), ...st } };
           } catch {}
           try { this.peerStatus = await this.client.request("peer.status", {}); } catch {}
+          await loadReconcile(this);
         } else {
           await this._loadActivityData(activity);
         }
@@ -767,7 +777,9 @@ export default class MavenNexus extends View {
       return;
     }
     this._follow(cx);
+    arrive(this);
     if (this.discussPollAt <= Date.now()) pollDiscussions(this, cx);
+    if (this.reconcilePollAt <= Date.now()) pollReconcile(this, cx);
     if (this._refreshInFlight) return;
 
     const activity = this.currentActivity();
@@ -901,6 +913,10 @@ export default class MavenNexus extends View {
     this.tasksPage = this.todayTaskPage = this.planPage = this.workforcePage = 1;
     this.followKey = null;
     if (this.currentActivity() === "inventory") this.loadProjectView("inventory", cx);
+    if (this.currentActivity() === "health") {
+      closeDiscuss(this);
+      cx.spawn(async inner => { await loadReconcile(this); this.notifyViewport(inner); });
+    }
     cx.notify();
   }
 
@@ -1171,6 +1187,10 @@ export default class MavenNexus extends View {
 
   discussTasks(t, key) {
     return discussButton(this, t, key, taskItems(this.pinnedTasks.size ? this.pinnedTasks : this.selectedTasks));
+  }
+
+  reconcilePanel(t, m) {
+    return renderReconcile(this, t, m);
   }
 
   clearProjectTaskQuery(cx) {
@@ -2505,7 +2525,8 @@ export default class MavenNexus extends View {
     const activity = this.currentActivity();
     const liveAgents = agents();
     const discussions = renderDiscussions(this, t, m);
-    const inFlight = this.client.inFlight();
+    // A repeated status check is not progress. Showing it would move every button below the header.
+    const inFlight = this.client.inFlight() - this.polling;
     const progressText = this.busyAction || (inFlight > 0 ? `${inFlight} request(s) in flight…` : null);
     const tProg = summarizeTransportProgress(this.peerStatus);
     const affected = !this.fixedProject && tProg?.firstIssue;

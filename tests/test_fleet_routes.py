@@ -82,7 +82,7 @@ class RouteTests(TestCase):
         pid = row['foreground']['pid']
         self.agy_births.setdefault(pid, f'birth-{pid}')
         transcript = (self.base / '.gemini/antigravity-cli/brain' / session /
-                      '.system_generated/logs/transcript.jsonl')
+                      '.system_generated/logs/transcript_full.jsonl')
         transcript.parent.mkdir(parents=True, exist_ok=True)
         transcript.touch(mode=0o600)
         with patch.dict(os.environ, HC_TERMINAL_ID=row['address']):

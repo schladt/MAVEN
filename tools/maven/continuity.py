@@ -4,21 +4,21 @@ Implements `turn.*` and `memory.*` operations against the frozen MAVEN Store
 interface:
 - Replicated domain records (`turn`, `workstream`, `memory_item`, `compaction`,
   `memory_config`) are written exclusively via `store.put(...)`.
-- Strictly local state (incremental capture checkpoints, prepared vs confirmed
-  delivery receipts, compaction loop guards) lives in `store.db`.
+- Prepared vs confirmed delivery receipts live only in `store.db`. `capture` reads
+  native transcripts and keeps its own positions there.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import heapq
 import json
 from math import ceil
-from pathlib import Path
 import re
 from typing import Any
 import uuid
 
-from . import nexus_scope
+from . import capture, portfolio, transcripts
 
 
 GLOBAL_PROJECT_ID = '_global'
@@ -41,6 +41,7 @@ VALID_TURN_ROLES = {
     'fleet_handback',
     'agent_peer',
     'worker_journal',
+    'unknown',
 }
 
 VALID_MEMORY_CATEGORIES = {
@@ -60,26 +61,13 @@ VALID_MEMORY_STATUSES = {'active', 'completed', 'superseded', 'abandoned', 'cont
 VALID_EVIDENCE_TYPES = {'verified_outcome', 'agent_assertion'}
 VALID_AUTHORITIES = {'owner', 'agent', 'fleet'}
 
-INVALID_CONFIRMATION_SOURCES = {
-    '',
-    'prepared',
-    'sync',
-    'synchronized',
-    'saved',
-    'published',
-    'sent_notice',
-    'injected_return',
-    'emitted',
-    'staged',
-    'agy_hook_emitted',
-    'omp_extension_prepared',
-}
-
 _ANSI_RE = re.compile(r'\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))')
 _RESTORE_BLOCK_RE = re.compile(
     r'<!-- MAVEN_(?:RESTORE|DISCUSSION)_BEGIN.*?<!-- MAVEN_(?:RESTORE|DISCUSSION)_END -->',
     re.DOTALL,
 )
+# A stray marker inside saved text would end or forge the block that quotes it.
+MARKER_RE = re.compile(r'<!--\s*MAVEN_(?:DISCUSSION|RESTORE)_(?:BEGIN|END)[^>]*-->', re.IGNORECASE)
 _SYSTEM_INJECT_RE = re.compile(
     r'<(?:system-reminder|injected-context|maven-injected)[^>]*>.*?</(?:system-reminder|injected-context|maven-injected)>',
     re.DOTALL | re.IGNORECASE,
@@ -139,9 +127,21 @@ _SHORT_REPLY_RE = re.compile(
 _QUESTION_OPTIONS_RE = re.compile(r'(?:\?|(?:^|\n)\s*(?:[A-F][).:]|\(?[1-6][).:])\s+\S)', re.MULTILINE)
 _RAW_TOOL_LIMIT = 2000
 
+WINDOW = timedelta(days=14)     # How far back a new conversation looks at the project's other ones.
+EXCHANGES = 40
+_CLIP = 2000                    # One restored message. The rest is one /recall away.
+_SESSIONS = 50                  # Contributing conversations a workstream lists. The turns themselves name them all.
+_WORKER_BRIEF = 'Complete assignment thoroughly:'
+_PEOPLE = ('human', 'unverified')
+_CONVERSATION = ('owner', 'assistant', 'agent_peer', 'fleet_assignment', 'fleet_handback', 'unknown')
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+    return _iso(datetime.now(timezone.utc).replace(microsecond=0))
 
 
 def _parse_iso(value: str | None) -> datetime | None:
@@ -316,21 +316,15 @@ def _require_project_model_permitted(store: Any, project_id: str) -> None:
 
 
 def _ensure_local_tables(store: Any) -> None:
+    columns = {row[1] for row in store.db.execute('PRAGMA table_info(hm_continuity_deliveries)')}
+    if 'context_id' in columns:
+        return
     with store.transaction():
-        store.db.execute(
-            '''
-            CREATE TABLE IF NOT EXISTS hm_continuity_checkpoints (
-                project_id TEXT NOT NULL,
-                harness TEXT NOT NULL,
-                harness_session_id TEXT NOT NULL,
-                source_path TEXT NOT NULL,
-                byte_offset INTEGER NOT NULL DEFAULT 0,
-                last_native_turn_id TEXT,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (project_id, harness, harness_session_id, source_path)
-            )
-            '''
-        )
+        # Compaction guards belonged to pre-compaction saves. Only a committed compaction is recorded now.
+        store.db.execute('DROP TABLE IF EXISTS hm_continuity_compaction_guard')
+        if columns:
+            store.db.execute("ALTER TABLE hm_continuity_deliveries ADD COLUMN context_id TEXT NOT NULL DEFAULT ''")
+            return
         store.db.execute(
             '''
             CREATE TABLE IF NOT EXISTS hm_continuity_deliveries (
@@ -339,6 +333,7 @@ def _ensure_local_tables(store: Any) -> None:
                 workstream_id TEXT NOT NULL,
                 harness TEXT NOT NULL,
                 harness_session_id TEXT NOT NULL,
+                context_id TEXT NOT NULL DEFAULT '',
                 delivery_kind TEXT NOT NULL,
                 status TEXT NOT NULL,
                 occupancy_status TEXT NOT NULL,
@@ -362,33 +357,10 @@ def _ensure_local_tables(store: Any) -> None:
             )
             '''
         )
-        cols = {row[1] for row in store.db.execute('PRAGMA table_info(hm_continuity_deliveries)').fetchall()}
-        if 'policy_digest' not in cols:
-            store.db.execute("ALTER TABLE hm_continuity_deliveries ADD COLUMN policy_digest TEXT NOT NULL DEFAULT ''")
-        if 'projection_epoch' not in cols:
-            store.db.execute('ALTER TABLE hm_continuity_deliveries ADD COLUMN projection_epoch INTEGER NOT NULL DEFAULT 0')
-        store.db.execute(
-            '''
-            CREATE TABLE IF NOT EXISTS hm_continuity_compaction_guard (
-                project_id TEXT NOT NULL,
-                harness TEXT NOT NULL,
-                harness_session_id TEXT NOT NULL,
-                last_compaction_id TEXT NOT NULL,
-                last_essential_digest TEXT NOT NULL,
-                projection_epoch INTEGER NOT NULL DEFAULT 0,
-                recovery_count INTEGER NOT NULL DEFAULT 0,
-                last_recovery_at TEXT NOT NULL,
-                PRIMARY KEY (project_id, harness, harness_session_id)
-            )
-            '''
-        )
-        gcols = {row[1] for row in store.db.execute('PRAGMA table_info(hm_continuity_compaction_guard)').fetchall()}
-        if 'projection_epoch' not in gcols:
-            store.db.execute('ALTER TABLE hm_continuity_compaction_guard ADD COLUMN projection_epoch INTEGER NOT NULL DEFAULT 0')
 
 
 def _sweep_stale_deliveries(store: Any) -> tuple[int, str]:
-    """Invalidate stale delivery rows and compaction guards when projection_epoch or policy changes.
+    """Invalidate stale delivery rows when projection_epoch or policy changes.
 
     Scrubs any cached rendered text and included record IDs from older epochs while
     preserving non-content proof markers and digests (delivery_id, projection_epoch,
@@ -416,7 +388,6 @@ def _sweep_stale_deliveries(store: Any) -> tuple[int, str]:
         )
         # Always enforce proof-marker-only storage (never retain delivered bodies).
         store.db.execute("UPDATE hm_continuity_deliveries SET rendered_context = '' WHERE rendered_context != ''")
-        store.db.execute('DELETE FROM hm_continuity_compaction_guard WHERE projection_epoch != ?', (epoch,))
     return epoch, policy
 
 
@@ -556,45 +527,36 @@ def _validate_budget_config(updates: dict[str, Any]) -> dict[str, int]:
 
 
 def _project_turns(store: Any, project_id: str) -> list[dict[str, Any]]:
-    records = store.list(project_id=project_id, kind='turn')
-    turns = [dict(r['data'], _revision=r['revision']) for r in records if isinstance(r.get('data'), dict)]
-    turns.sort(key=lambda t: (t.get('created_at') or '', int(t.get('seq') or 0), t.get('turn_id') or ''))
-    return turns
+    return list(capture.turns(store, project_id, {}, order='ASC'))
 
 
-def _find_preceding_question_turn(
-    turns: list[dict[str, Any]],
-    *,
-    workstream_id: str,
-    branch_id: str,
-    parent_turn_id: str | None,
-) -> str | None:
-    if parent_turn_id:
-        for t in turns:
-            if t.get('turn_id') == parent_turn_id and t.get('role') == 'assistant':
-                if _QUESTION_OPTIONS_RE.search(t.get('content') or ''):
-                    return parent_turn_id
-    # Prefer same workstream + branch; fall back to same workstream (for harness switches, KM-A16).
-    same_branch = [
-        t for t in turns
-        if t.get('workstream_id') == workstream_id
-        and t.get('branch_id') == branch_id
-        and t.get('role') == 'assistant'
-        and not t.get('is_compaction_summary')
-    ]
-    for candidate in reversed(same_branch[-3:]):
-        if _QUESTION_OPTIONS_RE.search(candidate.get('content') or ''):
-            return candidate['turn_id']
-    same_ws = [
-        t for t in turns
-        if t.get('workstream_id') == workstream_id
-        and t.get('role') == 'assistant'
-        and not t.get('is_compaction_summary')
-    ]
-    for candidate in reversed(same_ws[-3:]):
-        if _QUESTION_OPTIONS_RE.search(candidate.get('content') or ''):
-            return candidate['turn_id']
-    return None
+def note_activity(store, project_id, workstream_id, harness, session, latest, human) -> None:
+    """Record a batch's newest turn and its newest human turn on the workstream. Older history changes nothing."""
+    try:
+        existing = store.get(project_id, 'workstream', workstream_id)
+    except ValueError:
+        return  # Machines disagree about this summary record. The turns themselves are already saved.
+    now = latest['created_at']
+    before = existing['data'] if existing else {}
+    data = dict(before) if existing else {
+        'workstream_id': workstream_id, 'project_id': project_id, 'name': workstream_id, 'status': 'active',
+        'active_branch_id': latest['branch_id'], 'last_owner_turn_id': None, 'last_owner_activity_at': None,
+        'last_activity_at': now, 'contributing_sessions': [], 'selected_by_owner': False, 'created_at': now, 'updated_at': now,
+    }
+    if human and human['created_at'] >= (data.get('last_owner_activity_at') or ''):
+        data.update(last_owner_turn_id=human['turn_id'], last_owner_activity_at=human['created_at'],
+                    active_branch_id=human['branch_id'])
+    sessions = data.get('contributing_sessions') or []
+    if not any((s.get('harness'), s.get('harness_session_id'), s.get('device_id')) == (harness, session, store.device_id)
+               for s in sessions):
+        entry = {'harness': harness, 'harness_session_id': session, 'device_id': store.device_id, 'branch_id': session}
+        data['contributing_sessions'] = [*sessions, entry][-_SESSIONS:]
+    if now > (data.get('last_activity_at') or ''):
+        data.update(last_activity_at=now, updated_at=now)
+    if data != before:
+        expected = existing and existing['revision']
+        store.put(project_id, 'workstream', workstream_id, data, expected=expected,
+                  request_id=f'capture:{workstream_id}:{latest["turn_id"]}:{expected or ""}')
 
 
 def _upsert_workstream(
@@ -804,22 +766,16 @@ def _op_turn_append(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         if ev_filter['redactions']:
             filtered['redactions'].extend(ev_filter['redactions'])
 
-    prior_turns = _project_turns(store, project_id)
+    capture.ensure(store)
     parent_turn_id = args.get('parent_turn_id')
     question_turn_id = args.get('question_turn_id')
     if not question_turn_id and role == 'owner':
         if len(filtered['filtered_text']) <= 80 and _SHORT_REPLY_RE.match(filtered['filtered_text']):
-            question_turn_id = _find_preceding_question_turn(
-                prior_turns,
-                workstream_id=workstream_id,
-                branch_id=branch_id,
-                parent_turn_id=parent_turn_id,
-            )
+            question_turn_id = capture.question_for(store, project_id, workstream_id, branch_id, parent_turn_id)
 
     seq = args.get('seq')
     if seq is None:
-        branch_seqs = [int(t.get('seq') or 0) for t in prior_turns if t.get('branch_id') == branch_id]
-        seq = (max(branch_seqs) + 1) if branch_seqs else 1
+        seq = capture.next_seq(store, project_id, branch_id)
     elif type(seq) is not int or seq < 0:
         raise ValueError('seq must be a non-negative integer')
 
@@ -829,15 +785,8 @@ def _op_turn_append(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError('artifact_refs must be a list')
 
     # Carry forward mixed _scope / source / classification dependencies from linked turns.
-    prior_by_id = {t['turn_id']: t for t in prior_turns}
-    contribs: list[dict[str, Any]] = []
-    for ref_tid in (parent_turn_id, question_turn_id):
-        if ref_tid and ref_tid in prior_by_id:
-            contribs.append({
-                'source_id': prior_by_id[ref_tid].get('source_id'),
-                'classification': prior_by_id[ref_tid].get('classification'),
-                '_scope': prior_by_id[ref_tid].get('_scope'),
-            })
+    linked = [store.get(project_id, 'turn', ref) for ref in (parent_turn_id, question_turn_id) if ref]
+    contribs = [{k: r['data'].get(k) for k in ('source_id', 'classification', '_scope')} for r in linked if r]
     merged_scope = _merge_scope(args.get('_scope'), contribs)
 
     turn_data: dict[str, Any] = {
@@ -905,167 +854,12 @@ def _op_turn_append(store: Any, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _op_turn_capture(store: Any, args: dict[str, Any]) -> dict[str, Any]:
-    _ensure_local_tables(store)
+    """Name this conversation's transcript and return at once. The service reads it in the background."""
     project_id = _require_nonempty_str(args, 'project_id')
     _require_project_model_permitted(store, project_id)
-    _assert_fresh_policy(store, args.get('expected_policy_digest'), args.get('expected_projection_epoch'))
-    harness = _require_nonempty_str(args, 'harness').lower()
-    harness_session_id = _require_nonempty_str(args, 'harness_session_id')
-    workstream_id = str(args.get('workstream_id') or 'default').strip()
-    branch_id = str(args.get('branch_id') or harness_session_id).strip()
-    model_window = int(args.get('model_window') or 200_000)
-    req = _req_id(args, 'turn-capture')
-
-    events: list[dict[str, Any]] = []
-    compactions: list[dict[str, Any]] = []
-    confirmed_deliveries: list[str] = []
-    unsupported_reasons: list[str] = []
-    source_path = str(args.get('transcript_path') or 'inline')
-    next_byte_offset = 0
-
-    if args.get('transcript_path'):
-        from tools.maven.hooks import adapters
-
-        validated_path = adapters.validate_transcript_path(args['transcript_path'], harness)
-        source_path = str(validated_path)
-        row = store.db.execute(
-            '''
-            SELECT byte_offset, last_native_turn_id
-            FROM hm_continuity_checkpoints
-            WHERE project_id = ? AND harness = ? AND harness_session_id = ? AND source_path = ?
-            ''',
-            (project_id, harness, harness_session_id, source_path),
-        ).fetchone()
-        start_offset = int(row['byte_offset']) if row else 0
-        if harness == 'omp':
-            parsed = adapters.parse_omp_transcript(validated_path, byte_offset=start_offset)
-        elif harness == 'agy':
-            parsed = adapters.parse_agy_transcript(validated_path, byte_offset=start_offset)
-        else:
-            raise ValueError(f'No native transcript parser for harness: {harness}')
-        events = parsed['events']
-        compactions = parsed['compactions']
-        confirmed_deliveries = parsed['confirmed_deliveries']
-        if harness_session_id == nexus_scope.reviewer_session(store):
-            # Its turns quote private messages. Keep delivery evidence and the offset, never the text.
-            events = compactions = []
-        next_byte_offset = parsed['next_byte_offset']
-        if parsed['unsupported_entries']:
-            unsupported_reasons.append(f'skipped_{parsed["unsupported_entries"]}_unsupported_entries')
-    elif isinstance(args.get('events'), list):
-        events = args['events']
-    else:
-        raise ValueError('turn.capture requires either transcript_path or events list')
-
-    captured_ids: list[str] = []
-    skipped_duplicate = 0
-    filtered_out = 0
-    redaction_count = 0
-    last_native_id: str | None = None
-    last_turn_id: str | None = None
-
-    for idx, ev in enumerate(events):
-        if not isinstance(ev, dict):
-            unsupported_reasons.append('non_object_event_skipped')
-            continue
-        native_id = str(ev.get('native_turn_id') or ev.get('id') or f'ev-{idx}')
-        res = _op_turn_append(
-            store,
-            {
-                'project_id': project_id,
-                'role': ev.get('role', 'owner'),
-                'content': ev.get('content', ''),
-                'workstream_id': ev.get('workstream_id') or workstream_id,
-                'branch_id': ev.get('branch_id') or branch_id,
-                'parent_turn_id': ev.get('parent_turn_id') or last_turn_id,
-                'fork_from_turn_id': ev.get('fork_from_turn_id'),
-                'rewound_from_turn_id': ev.get('rewound_from_turn_id'),
-                'assignment_id': ev.get('assignment_id'),
-                'harness': harness,
-                'harness_session_id': harness_session_id,
-                'native_turn_id': native_id,
-                'model': ev.get('model') or args.get('model'),
-                'artifact_refs': ev.get('artifact_refs') or [],
-                'tool_evidence': ev.get('tool_evidence'),
-                'excluded_blocks': ev.get('excluded_blocks') or [],
-                'raw_dump': bool(ev.get('raw_dump', False)),
-                'worker_journal': bool(ev.get('worker_journal', False)),
-                'historical_instruction': bool(ev.get('historical_instruction', False)),
-                'source_id': ev.get('source_id'),
-                'classification': ev.get('classification'),
-                '_scope': ev.get('_scope'),
-                'created_at': ev.get('created_at'),
-                'request_id': f'{req}-e{idx}',
-            },
-        )
-        redaction_count += sum(r['count'] for r in res.get('redactions', []))
-        if not res['eligible']:
-            filtered_out += 1
-        elif res['duplicate']:
-            skipped_duplicate += 1
-            last_turn_id = res['turn']['turn_id']
-        else:
-            captured_ids.append(res['turn']['turn_id'])
-            last_turn_id = res['turn']['turn_id']
-        last_native_id = native_id
-
-    compaction_recoveries: list[dict[str, Any]] = []
-    for c_idx, comp in enumerate(compactions):
-        comp_res = _op_turn_compact(
-            store,
-            {
-                'project_id': project_id,
-                'harness': harness,
-                'harness_session_id': harness_session_id,
-                'workstream_id': workstream_id,
-                'branch_id': branch_id,
-                'compaction_id': f'cmp-{_sha256(harness_session_id + ":" + str(comp.get("native_compaction_id", c_idx)))[:16]}',
-                'before_turn_id': comp.get('before_turn_id'),
-                'compacted_turn_ids': comp.get('compacted_turn_ids') or [],
-                'summary_text': comp.get('summary_text') or '',
-                'occupancy_before': comp.get('occupancy_before'),
-                'occupancy_after': comp.get('occupancy_after'),
-                'model_window': model_window,
-                'created_at': comp.get('created_at'),
-                'request_id': f'{req}-cmp{c_idx}',
-            },
-        )
-        compaction_recoveries.append(comp_res)
-
-    now = _now_iso()
-    with store.transaction():
-        store.db.execute(
-            '''
-            INSERT INTO hm_continuity_checkpoints
-                (project_id, harness, harness_session_id, source_path, byte_offset, last_native_turn_id, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(project_id, harness, harness_session_id, source_path) DO UPDATE SET
-                byte_offset = excluded.byte_offset,
-                last_native_turn_id = COALESCE(excluded.last_native_turn_id, hm_continuity_checkpoints.last_native_turn_id),
-                updated_at = excluded.updated_at
-            ''',
-            (project_id, harness, harness_session_id, source_path, next_byte_offset, last_native_id, now),
-        )
-
-    return {
-        'project_id': project_id,
-        'harness': harness,
-        'harness_session_id': harness_session_id,
-        'captured_count': len(captured_ids),
-        'captured_turn_ids': captured_ids,
-        'skipped_duplicate': skipped_duplicate,
-        'filtered_out': filtered_out,
-        'redaction_count': redaction_count,
-        'confirmed_deliveries': confirmed_deliveries,
-        'compaction_recoveries': compaction_recoveries,
-        'checkpoint': {
-            'source_path': source_path,
-            'byte_offset': next_byte_offset,
-            'last_native_turn_id': last_native_id,
-            'updated_at': now,
-        },
-        'unsupported_reasons': unsupported_reasons,
-    }
+    return capture.wake(store, project_id, _require_nonempty_str(args, 'harness').lower(),
+                        _require_nonempty_str(args, 'harness_session_id'), _require_nonempty_str(args, 'transcript_path'),
+                        workstream=str(args.get('workstream_id') or 'default').strip())
 
 
 def _op_turn_list(store: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -1208,188 +1002,6 @@ def _op_turn_workstreams(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         return {'project_id': project_id, 'workstream': rec['data'], 'revision': rec['revision']}
 
     raise ValueError(f'Unsupported turn.workstreams action: {action}')
-
-
-def _essential_memory_items(store: Any, project_id: str, workstream_id: str) -> list[dict[str, Any]]:
-    records = store.list(project_id=project_id, kind='memory_item')
-    essential: list[dict[str, Any]] = []
-    for rec in records:
-        item = rec['data']
-        if item.get('status') != 'active':
-            continue
-        if item.get('workstream_id') not in (None, '', workstream_id, 'default'):
-            continue
-        if item.get('category') in ('decision', 'current_state', 'blocker', 'open_question', 'contradiction'):
-            if _is_model_permitted(store, project_id, 'memory_item', rec['id'], item):
-                essential.append(item)
-    # Owner decisions and contradictions first.
-    priority = {'contradiction': 0, 'decision': 1, 'blocker': 2, 'current_state': 3, 'open_question': 4}
-    essential.sort(key=lambda i: (priority.get(i.get('category', ''), 9), 0 if i.get('authority') == 'owner' else 1, i.get('memory_id', '')))
-    return essential
-
-
-def _op_turn_compact(store: Any, args: dict[str, Any]) -> dict[str, Any]:
-    _sweep_stale_deliveries(store)
-    project_id = _require_nonempty_str(args, 'project_id')
-    _require_project_model_permitted(store, project_id)
-    projection_epoch, policy_digest = _assert_fresh_policy(
-        store, args.get('expected_policy_digest'), args.get('expected_projection_epoch')
-    )
-    harness = _require_nonempty_str(args, 'harness').lower()
-    harness_session_id = _require_nonempty_str(args, 'harness_session_id')
-    workstream_id = str(args.get('workstream_id') or 'default').strip()
-    branch_id = str(args.get('branch_id') or harness_session_id).strip()
-    compaction_id = str(args.get('compaction_id') or f'cmp-{uuid.uuid4().hex[:16]}').strip()
-    model_window = int(args.get('model_window') or 200_000)
-    req = _req_id(args, 'turn-compact')
-
-    summary_raw = '' if harness_session_id == nexus_scope.reviewer_session(store) else str(args.get('summary_text') or '')
-    summary_filter = filter_content(summary_raw, role='assistant')
-    occ_before = args.get('occupancy_before')
-    occ_after = args.get('occupancy_after')
-    occupancy_status = 'known' if isinstance(occ_after, (int, float)) else 'unknown'
-
-    compacted_ids = list(args.get('compacted_turn_ids') or [])
-    comp_contribs: list[dict[str, Any]] = []
-    for cid in compacted_ids:
-        trec = store.get(project_id, 'turn', str(cid))
-        if trec and isinstance(trec.get('data'), dict):
-            comp_contribs.append({
-                'source_id': trec['data'].get('source_id'),
-                'classification': trec['data'].get('classification'),
-                '_scope': trec['data'].get('_scope'),
-                '_record_ref': {'project_id': project_id, 'kind': 'turn', 'id': str(cid)},
-            })
-    comp_scope = _merge_scope(args.get('_scope'), comp_contribs)
-
-    existing = store.get(project_id, 'compaction', compaction_id)
-    created_at = str(args.get('created_at') or _now_iso())
-    comp_data: dict[str, Any] = {
-        'compaction_id': compaction_id,
-        'project_id': project_id,
-        'workstream_id': workstream_id,
-        'branch_id': branch_id,
-        'harness': harness,
-        'harness_session_id': harness_session_id,
-        'device_id': store.device_id,
-        'before_turn_id': args.get('before_turn_id'),
-        'compacted_turn_ids': compacted_ids,
-        'summary_text': summary_filter['filtered_text'],
-        'generated_summary': True,
-        'redactions': summary_filter['redactions'],
-        'occupancy_before': occ_before,
-        'occupancy_after': occ_after,
-        'occupancy_status': occupancy_status,
-        'created_at': created_at,
-    }
-    if comp_scope:
-        comp_data['_scope'] = comp_scope
-    rec = store.put(
-        project_id,
-        'compaction',
-        compaction_id,
-        comp_data,
-        expected=existing['revision'] if existing else None,
-        request_id=req,
-    )
-
-    essential = _essential_memory_items(store, project_id, workstream_id)
-    essential_lines = [f"- [{i['category'].upper()}] {i['content']}" for i in essential]
-    essential_body = '\n'.join(essential_lines)
-    essential_digest = _sha256(essential_body)
-
-    # Guard against repetitive compaction/reinjection cycles (KM-16.7, KM-A23), bound to projection_epoch.
-    guard_row = store.db.execute(
-        '''
-        SELECT last_compaction_id, last_essential_digest, recovery_count
-        FROM hm_continuity_compaction_guard
-        WHERE project_id = ? AND harness = ? AND harness_session_id = ? AND projection_epoch = ?
-        ''',
-        (project_id, harness, harness_session_id, projection_epoch),
-    ).fetchone()
-
-    loop_guarded = False
-    should_reinject = bool(essential)
-    reason = 'essential_state_reassessed'
-    if guard_row and guard_row['last_essential_digest'] == essential_digest:
-        if occupancy_status == 'unknown' or int(guard_row['recovery_count']) >= 1:
-            loop_guarded = True
-            should_reinject = False
-            reason = 'compaction_loop_guard_suppressed_duplicate_reinjection'
-
-    if isinstance(occ_after, (int, float)) and occ_after >= 75:
-        should_reinject = False
-        reason = 'post_compaction_occupancy_above_reserve'
-
-    recovery_delivery_id = f'del-cmp-{uuid.uuid4().hex[:12]}'
-    essential_context = ''
-    if should_reinject and essential_body:
-        essential_context = (
-            f'<!-- MAVEN_RESTORE_BEGIN delivery_id={recovery_delivery_id} kind=compaction_recovery -->\n'
-            f'[MAVEN Post-Compaction Essential State | occupancy={occupancy_status}]\n'
-            f'{essential_body}\n'
-            f'<!-- MAVEN_RESTORE_END -->'
-        )
-        # Fresh policy + epoch check AFTER building context, before recording/returning.
-        _assert_fresh_policy(store, policy_digest, projection_epoch)
-        _require_project_model_permitted(store, project_id)
-        for item in essential:
-            if not _is_model_permitted(store, project_id, 'memory_item', item['memory_id'], item):
-                raise ValueError('Stale policy: essential item no longer permitted after building compaction context.')
-        _record_delivery(
-            store,
-            delivery_id=recovery_delivery_id,
-            project_id=project_id,
-            workstream_id=workstream_id,
-            harness=harness,
-            harness_session_id=harness_session_id,
-            delivery_kind='compaction_recovery',
-            status='prepared',
-            occupancy_status=occupancy_status,
-            model_window=model_window,
-            current_tokens=None,
-            utilization_pct=float(occ_after) if isinstance(occ_after, (int, float)) else None,
-            delivered_tokens=_estimate_tokens(essential_context),
-            rendered_context=essential_context,
-            included_turn_ids=[],
-            included_memory_ids=[i['memory_id'] for i in essential],
-            omissions=[],
-            budgets={'model_window': model_window},
-            freshness={'compaction_id': compaction_id},
-            projection_epoch=projection_epoch,
-            policy_digest=policy_digest,
-        )
-        new_count = (int(guard_row['recovery_count']) + 1) if guard_row else 1
-        with store.transaction():
-            store.db.execute(
-                '''
-                INSERT INTO hm_continuity_compaction_guard
-                    (project_id, harness, harness_session_id, last_compaction_id, last_essential_digest, projection_epoch, recovery_count, last_recovery_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(project_id, harness, harness_session_id) DO UPDATE SET
-                    last_compaction_id = excluded.last_compaction_id,
-                    last_essential_digest = excluded.last_essential_digest,
-                    projection_epoch = excluded.projection_epoch,
-                    recovery_count = excluded.recovery_count,
-                    last_recovery_at = excluded.last_recovery_at
-                ''',
-                (project_id, harness, harness_session_id, compaction_id, essential_digest, projection_epoch, new_count, _now_iso()),
-            )
-
-    return {
-        'compaction': rec['data'],
-        'revision': rec['revision'],
-        'original_turns_preserved': True,
-        'occupancy_status': occupancy_status,
-        'projection_epoch': projection_epoch,
-        'policy_digest': policy_digest,
-        'essential_items': essential,
-        'should_reinject': should_reinject,
-        'loop_guarded': loop_guarded,
-        'reason': reason,
-        'recovery_delivery_id': recovery_delivery_id if should_reinject else None,
-        'essential_context': essential_context,
-    }
 
 
 def _op_memory_put(store: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -1700,8 +1312,13 @@ def _context_budget(args: dict[str, Any], window: int, current: int | None, prio
 
 
 def _previously_delivered_ids(
-    store: Any, project_id: str, harness: str, harness_session_id: str, *, source_project_id: str | None = None,
+    store: Any, project_id: str, harness: str, harness_session_id: str, context_id: str, copied: list[str] | None = None, *,
+    source_project_id: str | None = None,
 ) -> tuple[set[str], set[str], int]:
+    """What this conversation's current context already holds. A compaction starts a new context.
+
+    A forked conversation holds copies of deliveries made to the one it came from.
+    """
     epoch, policy = _sweep_stale_deliveries(store)
     source = source_project_id or project_id
     rows = store.db.execute(
@@ -1709,11 +1326,12 @@ def _previously_delivered_ids(
         SELECT included_turn_ids_json, included_memory_ids_json, delivered_tokens,
                coalesce(json_extract(freshness_json, '$.source_project_id'), project_id) AS source
         FROM hm_continuity_deliveries
-        WHERE project_id = ? AND harness = ? AND harness_session_id = ?
+        WHERE project_id = ? AND harness = ? AND (harness_session_id = ? AND context_id = ?
+              OR delivery_id IN (SELECT value FROM json_each(?)))
           AND projection_epoch = ? AND policy_digest = ?
           AND status IN ('prepared', 'loaded', 'partial')
         ''',
-        (project_id, harness, harness_session_id, epoch, policy),
+        (project_id, harness, harness_session_id, context_id, json.dumps([str(d) for d in (copied or [])[:200]]), epoch, policy),
     )
     turn_ids: set[str] = set()
     mem_ids: set[str] = set()
@@ -1731,8 +1349,24 @@ def _previously_delivered_ids(
     return turn_ids, mem_ids, prior_tokens
 
 
-def _format_turn_line(turn: dict[str, Any], *, is_recall: bool = False) -> str:
-    tags: list[str] = [f"{turn.get('harness', 'unknown')}/{turn.get('role', 'owner')}"]
+def speaker_of(turn: dict[str, Any]) -> str:
+    """Who wrote a turn. One saved before speakers were recorded is judged by its text and never rewritten."""
+    if turn.get('speaker'):
+        return turn['speaker']
+    role = turn.get('role')
+    if role != 'owner':
+        return {'assistant': 'assistant', 'tool': 'assistant', 'fleet_assignment': 'delegated', 'fleet_handback': 'worker',
+                'worker_journal': 'worker', 'agent_peer': 'peer'}.get(role, 'unknown')
+    text = turn.get('content') or ''
+    if text.startswith(_WORKER_BRIEF):
+        return 'delegated'
+    return 'peer' if transcripts.ROUTED.match(text) else 'unverified'
+
+
+def _format_turn_line(turn: dict[str, Any], *, is_recall: bool = False, clip: int | None = None) -> str:
+    tags: list[str] = [f"{turn.get('harness', 'unknown')}/{speaker_of(turn)}"]
+    if turn.get('created_at'):
+        tags.append(turn['created_at'][:16])
     if turn.get('branch_id'):
         tags.append(f"branch={turn['branch_id']}")
     if turn.get('assignment_id'):
@@ -1743,46 +1377,104 @@ def _format_turn_line(turn: dict[str, Any], *, is_recall: bool = False) -> str:
         tags.append('HISTORICAL-NOT-CURRENT-AUTHORITY')
     if turn.get('is_compaction_summary'):
         tags.append('GENERATED-COMPACTION-SUMMARY')
-    header = ' | '.join(tags)
-    return f"[{header}] {turn.get('content', '')}"
+    text = MARKER_RE.sub('', turn.get('content') or '')
+    if clip and len(text) > clip:
+        text = f'{text[:clip].rstrip()} … [{len(text) - clip} more characters: turn {turn["turn_id"]}]'
+    return f"[{' | '.join(tags)}] {text}"
 
 
-def _pack_turns_with_qa_pairs(
-    candidates: list[dict[str, Any]],
-    all_by_id: dict[str, dict[str, Any]],
-    *,
-    unit_budget: int,
-    exclude_ids: set[str],
-    is_recall: bool = False,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Select turns from most-relevant/recent first while keeping Q&A pairs intact."""
+def _pack(bundles, *, unit_budget: int, seen: set[str], **style) -> tuple[list[dict[str, Any]], int, int]:
+    """Fill a budget from related turns, most useful first. Returns them by time, the cost and how many did not fit."""
     selected: list[dict[str, Any]] = []
-    omitted: list[dict[str, Any]] = []
-    used = 0
-    seen: set[str] = set(exclude_ids)
-
-    for turn in candidates:
-        tid = turn['turn_id']
-        if tid in seen:
+    used = omitted = misses = 0
+    for bundle in bundles:
+        if bundle[-1]['turn_id'] in seen:
             continue
-        bundle: list[dict[str, Any]] = []
-        qid = turn.get('question_turn_id')
-        if qid and qid in all_by_id and qid not in seen:
-            bundle.append(all_by_id[qid])
-        bundle.append(turn)
+        fresh = [t for t in bundle if t['turn_id'] not in seen]
+        cost = sum(_text_units(_format_turn_line(t, **style)) + 1 for t in fresh)
+        if used + cost > unit_budget:
+            omitted += 1
+            misses += 1
+            if misses == 8:
+                break  # Nothing smaller is close by. Stop reading history that cannot fit.
+            continue
+        misses = 0
+        used += cost
+        seen.update(t['turn_id'] for t in fresh)
+        selected.extend(fresh)
+    selected.sort(key=lambda t: (t.get('created_at') or '', int(t.get('seq') or 0), t['turn_id']))
+    return selected, used, omitted
 
-        bundle_units = sum(_text_units(_format_turn_line(item, is_recall=is_recall)) + 1 for item in bundle)
-        if used + bundle_units <= unit_budget:
-            for item in bundle:
-                selected.append(item)
-                seen.add(item['turn_id'])
-            used += bundle_units
-        else:
-            omitted.append({'turn_id': tid, 'estimated_tokens': (bundle_units + 3) // 4, 'reason': 'budget_ceiling'})
 
-    # Present chronologically so conversation reads naturally.
-    selected.sort(key=lambda t: (t.get('created_at') or '', int(t.get('seq') or 0), t.get('turn_id') or ''))
-    return selected, omitted, used
+def _asked(store: Any, project_id: str, turn: dict[str, Any]) -> list[dict[str, Any]]:
+    """A turn after the question it answers, when that question may be shown."""
+    key = turn.get('question_turn_id')
+    try:
+        found = key and store.get(project_id, 'turn', key)
+    except ValueError:
+        found = None
+    if found and _is_model_permitted(store, project_id, 'turn', key, found['data']):
+        return [found['data'], turn]
+    return [turn]
+
+
+def _directives(store: Any, project_id: str, harness: str, session: str, compacted_at: str | None, live: set[str]):
+    """What a person asked for in this conversation before its latest compaction, newest first."""
+    for turn in capture.spoken(store, project_id, harness, session, before=compacted_at):
+        if (turn.get('native_turn_id') not in live and not turn.get('superseded') and speaker_of(turn) in _PEOPLE
+                and _is_model_permitted(store, project_id, 'turn', turn['turn_id'], turn)):
+            yield _asked(store, project_id, turn)
+
+
+def _exchanges(store: Any, project_id: str, workstream_id: str, session: str, since: str, live: set[str]):
+    """Recent requests in the project's other conversations, each with its final reply, newest first."""
+    delegated: dict[str, bool] = {}
+    found = 0
+    for turn in capture.turns(store, project_id, {'workstream': workstream_id, 'role': 'owner'}, after=since):
+        other, at = turn['harness_session_id'], turn['created_at']
+        if (other == session or turn.get('native_turn_id') in live or turn.get('superseded')
+                or speaker_of(turn) not in _PEOPLE):
+            continue  # A forked conversation still sees the history it was copied from.
+        if other not in delegated:
+            first = next(capture.turns(store, project_id, {'session': other, 'role': 'owner'}, order='ASC', limit=1))
+            delegated[other] = speaker_of(first) == 'delegated'
+        if delegated[other] or not _is_model_permitted(store, project_id, 'turn', turn['turn_id'], turn):
+            continue
+        after = next(capture.turns(store, project_id, {'session': other, 'role': 'owner'}, after=at, order='ASC', limit=1), None)
+        reply = next(capture.turns(store, project_id, {'session': other, 'role': 'assistant'}, after=at,
+                                   before=after and after['created_at'], limit=1), None)
+        reply = capture.final_reply(store, project_id, turn, reply)
+        bundle = _asked(store, project_id, turn)
+        if reply and _is_model_permitted(store, project_id, 'turn', reply['turn_id'], reply):
+            bundle.append(reply)
+        yield bundle
+        found += 1
+        if found == EXCHANGES:
+            return
+
+
+def _since(store: Any, project_id: str, harness: str, session: str) -> str:
+    """When this conversation last learned about the others: its last restore, else its own last turn."""
+    row = store.db.execute('''SELECT max(prepared_at) FROM hm_continuity_deliveries WHERE project_id=? AND harness=?
+        AND harness_session_id=? AND delivery_kind='restore' AND status IN ('prepared','partial','loaded','skipped')''',
+        (project_id, harness, session)).fetchone()
+    known = row[0] or max((t['created_at'] for role in ('owner', 'assistant')
+                           for t in capture.turns(store, project_id, {'session': session, 'role': role}, limit=1)), default=None)
+    if not known:
+        return _iso(datetime.now(timezone.utc) - WINDOW)
+    # A reply captured just after that moment may be older than it. Delivered turns are never repeated.
+    return _iso(_parse_iso(known) - timedelta(minutes=10))
+
+
+def _open_tasks(store: Any, project_id: str) -> list[dict[str, str]]:
+    lines = []
+    for row in portfolio.task_view(store, project_id):
+        if row['state'] not in ('in_progress', 'blocked') or not _is_model_permitted(
+                store, project_id, 'task', row['id'], row['data']):
+            continue
+        lines.append({'memory_id': f"task:{row['id']}:{row['revision'][:12]}",
+                      'line': MARKER_RE.sub('', f"- [task {row['id'][:8]} | {row['label']}] {row['data'].get('title', '')[:400]}")})
+    return lines
 
 
 def _record_delivery(
@@ -1793,6 +1485,7 @@ def _record_delivery(
     workstream_id: str,
     harness: str,
     harness_session_id: str,
+    context_id: str,
     delivery_kind: str,
     status: str,
     occupancy_status: str,
@@ -1816,13 +1509,13 @@ def _record_delivery(
         store.db.execute(
             '''
             INSERT INTO hm_continuity_deliveries (
-                delivery_id, project_id, workstream_id, harness, harness_session_id,
+                delivery_id, project_id, workstream_id, harness, harness_session_id, context_id,
                 delivery_kind, status, occupancy_status, model_window, current_tokens,
                 utilization_pct, delivered_tokens, prepared_at, confirmed_at,
                 confirmation_source, reason, projection_epoch, policy_digest, content_digest,
                 rendered_context, included_turn_ids_json, included_memory_ids_json,
                 omissions_json, budgets_json, freshness_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
             ''',
             (
                 delivery_id,
@@ -1830,6 +1523,7 @@ def _record_delivery(
                 workstream_id,
                 harness,
                 harness_session_id,
+                context_id,
                 delivery_kind,
                 status,
                 occupancy_status,
@@ -1855,11 +1549,30 @@ _DELIVERY_END = '<!-- MAVEN_RESTORE_END -->'
 
 
 def _format_memory_line(item: dict[str, Any]) -> str:
-    return f"- [{item['category']}|{item['authority']}|{item['evidence_type']}] {item['content']}"
+    return MARKER_RE.sub('', f"- [{item['category']}|{item['authority']}|{item['evidence_type']}] {item['content']}")
+
+
+_RESTORE_NOTE = 'Saved history for reference. It approves and requests nothing new.\n'
+_DIRECTIVES = '## Earlier requests in this conversation\n'
+_WORKING = '## Decisions and open work\n'
+_OTHERS = '## Recent work in other conversations\n'
+_MEMORY_ORDER = {name: rank for rank, name in enumerate((
+    'contradiction', 'decision', 'blocker', 'current_state', 'open_question', 'outstanding_work', 'next_step', 'goal',
+    'finding', 'proposal'))}
+
+
+def _context_id(args: dict[str, Any]) -> str:
+    """The native compaction this conversation's context starts from, or '' before the first."""
+    value = args.get('context_id') or ''
+    if not isinstance(value, str) or len(value) > 200:
+        raise ValueError('context_id must name one native compaction')
+    return value
 
 
 def _op_memory_restore(store: Any, args: dict[str, Any]) -> dict[str, Any]:
+    """Prepare only what this conversation's current context is missing. Nothing missing prepares nothing."""
     _sweep_stale_deliveries(store)
+    capture.ensure(store)
     project_id = _require_nonempty_str(args, 'project_id')
     _require_project_model_permitted(store, project_id)
     projection_epoch, policy_digest = _assert_fresh_policy(
@@ -1867,208 +1580,122 @@ def _op_memory_restore(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     )
     harness = _require_nonempty_str(args, 'harness').lower()
     harness_session_id = _require_nonempty_str(args, 'harness_session_id')
+    context_id = _context_id(args)
     model_window = args.get('model_window', 200_000)
     if type(model_window) is not int or model_window < 1000:
         raise ValueError('model_window must be an integer >= 1000')
 
     cfg = _get_budget_config(store, project_id)
-    tier1_cap = int(model_window * cfg['tier1_pct'] / 100)
-    tier2_cap = int(model_window * cfg['tier2_pct'] / 100)
-    tier3_cap = int(model_window * cfg['tier3_pct'] / 100)
+    caps = [int(model_window * cfg[f'tier{n}_pct'] / 100) for n in (1, 2, 3)]
     reserve_ceiling = int(model_window * (100 - cfg['reserve_pct']) / 100)
-
     current_tokens, utilization_pct, occupancy_status = _resolve_occupancy(args, model_window)
     workstream = _select_default_workstream(store, project_id, args.get('workstream_id'))
     workstream_id = workstream['workstream_id']
 
-    prior_turns_sent, prior_mem_sent, prior_tokens = _previously_delivered_ids(store, project_id, harness, harness_session_id)
+    seen_turns, seen_memory, prior_tokens = _previously_delivered_ids(
+        store, project_id, harness, harness_session_id, context_id, args.get('deliveries'))
     context = _context_budget(args, model_window, current_tokens, prior_tokens)
-    exclude_turns = set(prior_turns_sent) | set(args.get('native_turn_ids') or []) | set(args.get('already_loaded_turn_ids') or [])
-    exclude_mem = set(prior_mem_sent) | set(args.get('already_loaded_memory_ids') or [])
+    ceiling = min(reserve_ceiling, context['harness_limit_tokens'])
+    room = min(max(0, ceiling - context['budgeted_occupancy_tokens']), sum(caps))
+    omissions: list[dict[str, Any]] = []
+    if current_tokens is None:
+        room = min(room, model_window // 20, 4000)
+        omissions.append({'scope': 'budget', 'reason': 'unknown_occupancy', 'allowed_tokens': room})
+    behind = [s for s in capture.status(store, project_id, harness, harness_session_id) if s['state'] == 'catching_up']
+    if behind:
+        omissions.append({'scope': 'capture', 'reason': 'catching_up', 'bytes_behind': behind[0]['bytes_behind']})
+
+    delivery_id = f'del-restore-{uuid.uuid4().hex[:14]}'
+    start = (f'<!-- MAVEN_RESTORE_BEGIN delivery_id={delivery_id} project={project_id} workstream={workstream_id} -->\n'
+             + _RESTORE_NOTE)
+    footer = 'Not shown: {} items that did not fit. Use /recall for more.\n'
+    remaining = room * 4 - _text_units(start) - len(footer) - 4 - len(_DELIVERY_END)
+    no_room = remaining <= len(_WORKING)
+
+    # Working memory and open tasks first: they say what to do next in the fewest words.
+    working: list[dict[str, Any]] = []
+    left_out = 0
+    items = [r['data'] for r in store.iter_list(project_id, 'memory_item')
+             if r['data'].get('status') == 'active' and r['data'].get('workstream_id') in (None, '', workstream_id, 'default')
+             and _is_model_permitted(store, project_id, 'memory_item', r['id'], r['data'])]
+    items.sort(key=lambda m: (_MEMORY_ORDER.get(m.get('category', ''), 99), m.get('authority') != 'owner', m.get('created_at', '')))
+    lines = [{'memory_id': m['memory_id'], 'line': _format_memory_line(m), 'item': m} for m in items] + _open_tasks(store, project_id)
+    budget = min(caps[1] * 4, remaining - len(_WORKING) - 1)
+    for entry in lines:
+        if entry['memory_id'] in seen_memory:
+            continue
+        cost = _text_units(entry['line']) + 1
+        if cost > budget:
+            left_out += 1
+            continue
+        budget -= cost
+        remaining -= cost + (0 if working else len(_WORKING) + 1)
+        working.append(entry)
+
+    # A compaction dropped these requests. Without one, they are all still in the native context.
+    history = min(caps[2] * 4, remaining)
+    directives: list[dict[str, Any]] = []
+    live = args.get('native_ids')
+    if live is not None and (not isinstance(live, list) or len(live) > 20_000):
+        raise ValueError('native_ids must list the native entries still in context')
+    if context_id:
+        boundary = 'cmp-' + _sha256(f'{harness_session_id}:{context_id}')[:16]
+        compacted = capture.versions(store, project_id, 'compaction', boundary)
+        if compacted or live is not None:
+            directives, used, missed = _pack(
+                _directives(store, project_id, harness, harness_session_id, compacted[0]['data']['created_at'] if compacted else None,
+                            set(live or ())),
+                unit_budget=history // 2 - len(_DIRECTIVES) - 1, seen=set(seen_turns), clip=_CLIP)
+            left_out += missed
+            if directives:
+                history -= used + len(_DIRECTIVES) + 1
+        else:
+            omissions.append({'scope': 'directives', 'reason': 'no_captured_compaction'})
+    shown = seen_turns | {t['turn_id'] for t in directives}
+    others, _, missed = _pack(
+        _exchanges(store, project_id, workstream_id, harness_session_id, _since(store, project_id, harness, harness_session_id),
+                   set(live or ())),
+        unit_budget=history - len(_OTHERS) - 1, seen=shown, clip=_CLIP)
+    left_out += missed
+    if left_out:
+        omissions.append({'scope': 'items', 'reason': 'budget_ceiling', 'at_least': left_out})
+
+    sections = [heading + '\n'.join(body) + '\n' for heading, body in (
+        (_WORKING, [e['line'] for e in working]),
+        (_DIRECTIVES, [_format_turn_line(t, clip=_CLIP) for t in directives]),
+        (_OTHERS, [_format_turn_line(t, clip=_CLIP) for t in others])) if body]
+    rendered_context = ''
+    if sections:
+        rendered_context = start + '\n'.join(sections) + (footer.format(left_out) if left_out else '') + _DELIVERY_END
+    total_tokens = _estimate_tokens(rendered_context)
+    # Preparing is never proof of loading. Only the native transcript is.
+    if not sections:
+        delivery_status, reason = ('no_room', 'insufficient_room') if no_room or left_out else ('skipped', 'nothing_missing')
+    else:
+        delivery_status, reason = 'partial' if omissions else 'prepared', None
 
     freshness = {
         'offline': bool(args.get('offline', False)),
         'peer_sync_status': str(args.get('peer_sync_status') or ('offline' if args.get('offline') else 'local_only')),
         'stale': bool(args.get('offline', False) or args.get('stale', False)),
-        'notes': [],
     }
-    if freshness['offline']:
-        freshness['notes'].append('Operating offline with local knowledge; peer synchronization is incomplete.')
-
-    omissions: list[dict[str, Any]] = []
-    ceiling = min(reserve_ceiling, context['harness_limit_tokens'])
-    room_available = max(0, ceiling - context['budgeted_occupancy_tokens'])
-    room_available = min(room_available, tier1_cap + tier2_cap + tier3_cap)
-    if current_tokens is None:
-        # Unknown occupancy: at most 5% for identity and essential working memory, never bulk history.
-        room_available = min(room_available, model_window // 20, 4000)
-        omissions.append({
-            'scope': 'tier3_bulk_history',
-            'reason': 'unknown_occupancy_avoided_speculative_bulk_loading',
-            'recommendation': 'Use explicit /recall to load additional history.',
-        })
-
-    delivery_id = f'del-restore-{uuid.uuid4().hex[:14]}'
-    start = f'<!-- MAVEN_RESTORE_BEGIN delivery_id={delivery_id} project={project_id} workstream={workstream_id} -->\n'
-    identity = '## Tier 1: Identity & Applicable Instructions\n'
-    working = '## Tier 2: Converged Working Memory\n'
-    recent = '## Tier 3: Recent Workstream Continuity\n'
-    # Each line includes its trailing newline; adjacent sections have one extra newline.
-    remaining = room_available * 4 - _text_units(start) - len(_DELIVERY_END)
-    native_context_preserved = remaining <= min(len(identity), len(working), len(recent))
-    if native_context_preserved:
-        omissions.append({
-            'scope': 'automatic_restoration',
-            'reason': 'native_utilization_at_or_above_reserve' if not room_available else 'insufficient_room_for_envelope',
-            'current_utilization_pct': utilization_pct,
-            'reserve_pct': cfg['reserve_pct'],
-        })
-
-    # Tier 1: Project identity, applicable constraints/instructions.
-    # Enforce store.permitted(..., destination='model') on all caller-supplied Tier 1 inputs and mixed _scope!
-    tier1_budget = min(tier1_cap * 4, remaining - len(identity))
-    tier1_selected: list[dict[str, Any]] = []
-    tier1_used = 0
-    raw_tier1 = args.get('tier1_items')
-    if raw_tier1 is None:
-        raw_tier1 = [{'id': f'identity:{project_id}', 'text': f'Project: {project_id} | Workstream: {workstream_id}'}]
-    for idx, item in enumerate(raw_tier1):
-        if isinstance(item, dict):
-            item_pid = str(item.get('project_id') or project_id)
-            item_kind = str(item.get('kind') or 'tier1_input')
-            item_id = str(item.get('id') or f'tier1-{idx}')
-            if not _is_model_permitted(store, item_pid, item_kind, item_id, item):
-                raise ValueError('Tier 1 input withheld by model disclosure policy.')
-    if not native_context_preserved:
-        for item in raw_tier1:
-            txt = item['text'] if isinstance(item, dict) else str(item)
-            cost = _text_units(txt) + 1
-            if tier1_used + cost <= tier1_budget:
-                tier1_selected.append(item if isinstance(item, dict) else {'text': txt})
-                tier1_used += cost
-            else:
-                omissions.append({'scope': 'tier1', 'reason': 'tier1_budget_ceiling', 'estimated_tokens': (cost + 3) // 4})
-
-    if tier1_selected:
-        remaining -= len(identity) + tier1_used + 1
-
-    # Tier 2: Converged working memory filtered strictly by model disclosure policy (including mixed _scope).
-    tier2_budget = min(tier2_cap * 4, remaining - len(working))
-    tier2_selected: list[dict[str, Any]] = []
-    tier2_used = 0
-    if not native_context_preserved and tier2_budget > 0:
-        mem_records = [r['data'] for r in store.list(project_id=project_id, kind='memory_item')]
-        active_mem = [
-            m for m in mem_records
-            if m.get('status') == 'active'
-            and m.get('memory_id') not in exclude_mem
-            and (m.get('workstream_id') in (None, '', workstream_id, 'default'))
-            and _is_model_permitted(store, project_id, 'memory_item', m['memory_id'], m)
-        ]
-        order = {
-            'contradiction': 0,
-            'decision': 1,
-            'blocker': 2,
-            'current_state': 3,
-            'open_question': 4,
-            'outstanding_work': 5,
-            'next_step': 6,
-            'goal': 7,
-            'finding': 8,
-            'proposal': 9,
-        }
-        active_mem.sort(key=lambda m: (order.get(m.get('category', ''), 99), 0 if m.get('authority') == 'owner' else 1, m.get('created_at', '')))
-        for m in active_mem:
-            cost = _text_units(_format_memory_line(m)) + 1
-            if tier2_used + cost <= tier2_budget:
-                tier2_selected.append(m)
-                tier2_used += cost
-            else:
-                omissions.append({'scope': 'tier2', 'memory_id': m['memory_id'], 'reason': 'tier2_budget_ceiling', 'estimated_tokens': (cost + 3) // 4})
-
-    if tier2_selected:
-        remaining -= len(working) + tier2_used + 1
-
-    # Tier 3: Recent relevant exchanges filtered strictly by model disclosure policy (including paired questions).
-    tier3_budget = 0 if occupancy_status == 'unknown' else max(0, min(tier3_cap * 4, remaining - len(recent)))
-    all_turns = _project_turns(store, project_id)
-    permitted_by_id = {
-        t['turn_id']: {k: v for k, v in t.items() if k != '_revision'}
-        for t in all_turns
-        if _is_model_permitted(store, project_id, 'turn', t['turn_id'], t)
-    }
-    ws_turns = [
-        permitted_by_id[t['turn_id']] for t in all_turns
-        if t['turn_id'] in permitted_by_id
-        and t.get('workstream_id') == workstream_id
-        and not t.get('is_compaction_summary')
-        and not t.get('superseded')
-    ]
-    # Most recent first for packing; Q&A pairs stay together only when both are permitted.
-    tier3_candidates = list(reversed(ws_turns))
-    tier3_selected: list[dict[str, Any]] = []
-    tier3_used = 0
-    if tier3_budget > 0 and tier3_candidates:
-        tier3_selected, t3_omitted, tier3_used = _pack_turns_with_qa_pairs(
-            tier3_candidates,
-            permitted_by_id,
-            unit_budget=tier3_budget,
-            exclude_ids=exclude_turns,
-            is_recall=False,
-        )
-        omissions.extend(t3_omitted)
-    elif ws_turns and tier3_budget == 0 and not native_context_preserved:
-        omissions.append({'scope': 'tier3', 'reason': 'zero_tier3_budget', 'omitted_turn_count': len(ws_turns)})
-
-    sections: list[str] = []
-    if tier1_selected:
-        sections.append(identity + '\n'.join(i.get('text', '') for i in tier1_selected))
-    if tier2_selected:
-        sections.append(working + '\n'.join(_format_memory_line(m) for m in tier2_selected))
-    if tier3_selected:
-        sections.append(recent + '\n'.join(_format_turn_line(t) for t in tier3_selected))
-
-    rendered_context = start + '\n\n'.join(sections) + '\n' + _DELIVERY_END if sections else ''
-    total_tokens = _estimate_tokens(rendered_context)
-    # Preparation is NEVER confirmed delivery ("loaded")! (KM-17.9, KM-17.10)
-    delivery_status = 'partial' if (omissions and (rendered_context or ws_turns)) else 'prepared'
-
     budgets = {
         'model_window': model_window,
-        'tier1_cap_tokens': tier1_cap,
-        'tier2_cap_tokens': tier2_cap,
-        'tier3_cap_tokens': tier3_cap,
-        'auto_total_cap_tokens': tier1_cap + tier2_cap + tier3_cap,
-        'allowed_additional_tokens': room_available,
+        **{f'tier{n}_cap_tokens': cap for n, cap in enumerate(caps, 1)},
+        'auto_total_cap_tokens': sum(caps),
+        'allowed_additional_tokens': room,
         **context,
         'reserve_pct': cfg['reserve_pct'],
         'reserve_ceiling_tokens': reserve_ceiling,
         'config': cfg,
     }
-    consumption = {
-        'tier1_tokens': (tier1_used + 3) // 4,
-        'tier2_tokens': (tier2_used + 3) // 4,
-        'tier3_tokens': (tier3_used + 3) // 4,
-        'total_tokens': total_tokens,
-        'estimated': True,
-    }
 
     # Fresh policy + epoch check AFTER building context, before recording proof receipt or returning.
     _assert_fresh_policy(store, policy_digest, projection_epoch)
     _require_project_model_permitted(store, project_id)
-    for item in tier1_selected:
-        if isinstance(item, dict):
-            item_pid = str(item.get('project_id') or project_id)
-            item_kind = str(item.get('kind') or 'tier1_input')
-            item_id = str(item.get('id') or 'tier1')
-            if not _is_model_permitted(store, item_pid, item_kind, item_id, item):
-                raise ValueError('Stale policy: Tier 1 input no longer permitted after building context.')
-    for m in tier2_selected:
-        if not _is_model_permitted(store, project_id, 'memory_item', m['memory_id'], m):
-            raise ValueError('Stale policy: working-memory item no longer permitted after building context.')
-    for t in tier3_selected:
-        if not _is_model_permitted(store, project_id, 'turn', t['turn_id'], t):
-            raise ValueError('Stale policy: turn no longer permitted after building context.')
+    if any(not _is_model_permitted(store, project_id, 'memory_item', e['memory_id'], e['item']) for e in working if 'item' in e) or any(
+            not _is_model_permitted(store, project_id, 'turn', t['turn_id'], t) for t in (*directives, *others)):
+        raise ValueError('Stale policy: an item is no longer permitted after building context.')
 
     _record_delivery(
         store,
@@ -2077,6 +1704,7 @@ def _op_memory_restore(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         workstream_id=workstream_id,
         harness=harness,
         harness_session_id=harness_session_id,
+        context_id=context_id,
         delivery_kind='restore',
         status=delivery_status,
         occupancy_status=occupancy_status,
@@ -2085,37 +1713,35 @@ def _op_memory_restore(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         utilization_pct=utilization_pct,
         delivered_tokens=total_tokens,
         rendered_context=rendered_context,
-        included_turn_ids=[t['turn_id'] for t in tier3_selected],
-        included_memory_ids=[m['memory_id'] for m in tier2_selected],
+        included_turn_ids=[t['turn_id'] for t in (*directives, *others)],
+        included_memory_ids=[e['memory_id'] for e in working],
         omissions=omissions,
         budgets=budgets,
         freshness=freshness,
         projection_epoch=projection_epoch,
         policy_digest=policy_digest,
+        reason=reason,
     )
-
     return {
         'delivery_id': delivery_id,
         'delivery_kind': 'restore',
         'delivery_status': delivery_status,
+        'reason': reason,
         'confirmed_loaded': False,
+        'context_id': context_id,
         'projection_epoch': projection_epoch,
         'policy_digest': policy_digest,
         'content_digest': _sha256(rendered_context),
         'occupancy_status': occupancy_status,
         'current_tokens': current_tokens,
         'current_utilization_pct': utilization_pct,
-        'native_context_preserved': native_context_preserved,
         'project_id': project_id,
-        'workstream': workstream,
-        'contributing_sessions': workstream.get('contributing_sessions', []),
+        'workstream_id': workstream_id,
         'budgets': budgets,
-        'consumption': consumption,
-        'tiers': {
-            'tier1': tier1_selected,
-            'tier2': tier2_selected,
-            'tier3': tier3_selected,
-        },
+        'consumption': {'total_tokens': total_tokens, 'estimated': True},
+        'working_memory_ids': [e['memory_id'] for e in working],
+        'directive_turn_ids': [t['turn_id'] for t in directives],
+        'exchange_turn_ids': [t['turn_id'] for t in others],
         'omissions': omissions,
         'freshness': freshness,
         'rendered_context': rendered_context,
@@ -2190,8 +1816,41 @@ def _parse_recall_command(command: str) -> dict[str, Any]:
     return parsed
 
 
+def _conversation(store: Any, project_id: str, where: dict[str, str], after: str | None, before: str | None):
+    """Newest first, without tool rows, reading only as far back as the caller consumes."""
+    if where:
+        streams = [capture.turns(store, project_id, {**where, 'role': role}, after=after, before=before) for role in _CONVERSATION]
+        return heapq.merge(*streams, key=lambda t: (t['created_at'], int(t.get('seq') or 0)), reverse=True)
+    return (t for t in reversed(_project_turns(store, project_id)) if t.get('role') in _CONVERSATION
+            and (after is None or t['created_at'] > after) and (before is None or t['created_at'] < before))
+
+
+def _recall_candidates(store: Any, project_id: str, home: str, session: str, effective: dict[str, Any], workstream: str | None):
+    after, before = (_iso(at) if (at := _parse_iso(effective.get(k))) else None for k in ('since', 'until'))
+    where = {'workstream': workstream} if workstream else {}
+    if effective.get('target_session_id'):
+        where = {'session': effective['target_session_id']}
+    elif effective.get('last_session'):
+        previous = next((t['harness_session_id'] for t in _conversation(store, project_id, where, after, before)
+                         if t['harness_session_id'] != session), None)
+        where = {'session': previous} if previous else where
+    elif effective.get('before_compaction'):
+        compactions = sorted((r['data'] for r in store.iter_list(project_id, 'compaction')),
+                             key=lambda c: (project_id == home and c['harness_session_id'] == session, c.get('created_at') or ''))
+        if compactions:
+            where, before = {'session': compactions[-1]['harness_session_id']}, compactions[-1]['created_at']
+    found = (t for t in _conversation(store, project_id, where, after, before)
+             if not t.get('is_compaction_summary') and _is_model_permitted(store, project_id, 'turn', t['turn_id'], t))
+    terms = [w.lower() for w in re.findall(r'[A-Za-z0-9_-]+', effective.get('topic') or '') if len(w) >= 2]
+    if not terms:
+        return found
+    scored = [(sum(term in (t.get('content') or '').lower() for term in terms), t) for t in found]
+    return (t for hits, t in sorted(scored, key=lambda pair: (-pair[0],)) if hits)
+
+
 def _op_memory_recall(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     _sweep_stale_deliveries(store)
+    capture.ensure(store)
     project_id = _require_nonempty_str(args, 'project_id')
     _require_project_model_permitted(store, project_id)
     projection_epoch, policy_digest = _assert_fresh_policy(
@@ -2232,7 +1891,8 @@ def _op_memory_recall(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     cross_project = source_project_id != project_id
     _require_project_model_permitted(store, source_project_id)
     prior_turns_sent, _, prior_tokens = _previously_delivered_ids(
-        store, project_id, harness, harness_session_id, source_project_id=source_project_id,
+        store, project_id, harness, harness_session_id, _context_id(args), args.get('deliveries'),
+        source_project_id=source_project_id,
     )
     context = _context_budget(args, model_window, current_tokens, prior_tokens)
     hard_ceiling = min(model_window * harness_max_pct // 100, context['harness_limit_tokens'])
@@ -2273,73 +1933,11 @@ def _op_memory_recall(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         )
     reserve_limited = allowed_tokens < requested_tokens
 
-    all_turns = _project_turns(store, source_project_id)
-    all_by_id = {
-        t['turn_id']: {k: v for k, v in t.items() if k != '_revision'}
-        for t in all_turns
-        if _is_model_permitted(store, source_project_id, 'turn', t['turn_id'], t)
-    }
-
-    candidates = [all_by_id[t['turn_id']] for t in all_turns if t['turn_id'] in all_by_id and not t.get('is_compaction_summary')]
-
     target_ws = effective.get('target_workstream_id')
     if not target_ws and not cross_project and not effective.get('target_session_id') and not effective.get('topic'):
         target_ws = _select_default_workstream(store, project_id, args.get('workstream_id'))['workstream_id']
-    if target_ws:
-        candidates = [t for t in candidates if t.get('workstream_id') == target_ws]
-
-    if effective.get('target_session_id'):
-        candidates = [t for t in candidates if t.get('harness_session_id') == effective['target_session_id']]
-    elif effective.get('last_session'):
-        other_sessions = [
-            t.get('harness_session_id') for t in reversed(candidates)
-            if t.get('harness_session_id') and t.get('harness_session_id') != harness_session_id
-        ]
-        if other_sessions:
-            prev_sid = other_sessions[0]
-            candidates = [t for t in candidates if t.get('harness_session_id') == prev_sid]
-
-    if effective.get('before_compaction'):
-        compactions = [r['data'] for r in store.list(project_id=source_project_id, kind='compaction')]
-        if compactions:
-            compactions.sort(key=lambda c: c.get('created_at') or '')
-            latest_cmp = compactions[-1]
-            cmp_ids = set(latest_cmp.get('compacted_turn_ids') or [])
-            cmp_time = _parse_iso(latest_cmp.get('created_at'))
-            if cmp_ids:
-                candidates = [t for t in candidates if t['turn_id'] in cmp_ids]
-            elif cmp_time:
-                candidates = [t for t in candidates if (_parse_iso(t.get('created_at')) or cmp_time) <= cmp_time]
-
-    since_dt = _parse_iso(effective.get('since'))
-    until_dt = _parse_iso(effective.get('until'))
-    if since_dt or until_dt:
-        time_filtered = []
-        for t in candidates:
-            tdt = _parse_iso(t.get('created_at'))
-            if since_dt and tdt and tdt < since_dt:
-                continue
-            if until_dt and tdt and tdt > until_dt:
-                continue
-            time_filtered.append(t)
-        candidates = time_filtered
-
-    topic = effective.get('topic')
-    if topic:
-        terms = [w.lower() for w in re.findall(r'[A-Za-z0-9_-]+', topic) if len(w) >= 2]
-        scored: list[tuple[int, dict[str, Any]]] = []
-        for t in candidates:
-            hay = (t.get('content') or '').lower()
-            hits = sum(1 for term in terms if term in hay)
-            if hits > 0:
-                scored.append((hits, t))
-        scored.sort(key=lambda pair: (pair[0], pair[1].get('created_at') or ''), reverse=True)
-        candidates = [pair[1] for pair in scored]
-    else:
-        # Most recent unretrieved history first.
-        candidates = list(reversed(candidates))
-
-    exclude_ids = set(prior_turns_sent) | set(args.get('already_loaded_turn_ids') or [])
+    candidates = (_asked(store, source_project_id, t) for t in _recall_candidates(
+        store, source_project_id, project_id, harness_session_id, effective, target_ws))
     delivery_id = f'del-recall-{uuid.uuid4().hex[:14]}'
     start = (
         f'<!-- MAVEN_RESTORE_BEGIN delivery_id={delivery_id} kind=recall project={project_id} -->\n'
@@ -2349,17 +1947,12 @@ def _op_memory_recall(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     remaining = allowed_tokens * 4 - _text_units(start) - len(_DELIVERY_END)
     recalled_turns: list[dict[str, Any]] = []
     omissions: list[dict[str, Any]] = []
-    if remaining > 0 and candidates:
-        recalled_turns, omissions, _ = _pack_turns_with_qa_pairs(
-            candidates,
-            all_by_id,
-            unit_budget=remaining,
-            exclude_ids=exclude_ids,
-            is_recall=True,
-        )
-    elif candidates:
-        omissions.append({'reason': 'insufficient_room_for_envelope' if allowed_tokens else 'no_available_room',
-                          'candidate_count': len(candidates)})
+    if remaining > 0:
+        recalled_turns, _, missed = _pack(candidates, unit_budget=remaining, seen=set(prior_turns_sent), is_recall=True)
+        if missed:
+            omissions.append({'reason': 'budget_ceiling', 'at_least': missed})
+    else:
+        omissions.append({'reason': 'insufficient_room_for_envelope' if allowed_tokens else 'no_available_room'})
 
     # Annotate recalled items clearly as historical / non-authoritative (KM-15.10, KM-15.12, KM-A24, KM-A25).
     annotated_turns = []
@@ -2416,6 +2009,7 @@ def _op_memory_recall(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         workstream_id=str(target_ws or 'default'),
         harness=harness,
         harness_session_id=harness_session_id,
+        context_id=_context_id(args),
         delivery_kind='recall',
         status=delivery_status,
         occupancy_status=occupancy_status,
@@ -2459,101 +2053,20 @@ def _op_memory_recall(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _op_memory_confirm_delivery(store: Any, args: dict[str, Any]) -> dict[str, Any]:
-    _ensure_local_tables(store)
-    delivery_id = _require_nonempty_str(args, 'delivery_id')
-    confirmed = args.get('confirmed')
-    if not isinstance(confirmed, bool):
-        raise ValueError('confirmed must be a boolean')
-    source = str(args.get('confirmation_source') or '').strip()
-    reason = str(args.get('reason') or '').strip() or None
-
-    row = store.db.execute(
-        'SELECT * FROM hm_continuity_deliveries WHERE delivery_id = ?',
-        (delivery_id,),
-    ).fetchone()
-    if not row:
-        raise ValueError(f'Delivery receipt not found: {delivery_id}')
-
-    current_epoch, current_policy = _assert_fresh_policy(
-        store, args.get('expected_policy_digest'), args.get('expected_projection_epoch')
-    )
-    saved_epoch = int(row['projection_epoch'])
-    saved_policy = row['policy_digest'] or ''
-    if saved_epoch != current_epoch or (saved_policy and saved_policy != current_policy):
-        with store.transaction():
-            store.db.execute(
-                '''
-                UPDATE hm_continuity_deliveries
-                SET status = 'stale_policy_rejected',
-                    confirmed_at = NULL,
-                    rendered_context = '',
-                    included_turn_ids_json = '[]',
-                    included_memory_ids_json = '[]',
-                    omissions_json = '[]',
-                    reason = ?
-                WHERE delivery_id = ?
-                ''',
-                ('policy_or_epoch_changed_after_preparation', delivery_id),
-            )
-        raise ValueError('Stale policy/epoch: disclosure controls changed after preparation; delivery invalidated.')
-
-    if confirmed:
-        if source.lower() in INVALID_CONFIRMATION_SOURCES:
-            raise ValueError(
-                'Cannot mark delivery loaded without verified native delivery evidence; '
-                'preparation, synchronization, or emitted injection alone is not proof of loading.'
-            )
-        # Re-verify model disclosure policy on the project and every included record before confirming.
-        rec_pid = row['project_id']
-        freshness = json.loads(row['freshness_json'] or '{}')
-        turn_pid = str(freshness.get('source_project_id') or rec_pid)
-        _require_project_model_permitted(store, rec_pid)
-        _require_project_model_permitted(store, turn_pid)
-        for tid in json.loads(row['included_turn_ids_json'] or '[]'):
-            trec = store.get(turn_pid, 'turn', tid)
-            if trec and not _is_model_permitted(store, turn_pid, 'turn', tid, trec['data']):
-                raise ValueError('Stale policy: an included turn is no longer permitted for model disclosure.')
-        for mid in json.loads(row['included_memory_ids_json'] or '[]'):
-            mrec = store.get(rec_pid, 'memory_item', mid)
-            if mrec and not _is_model_permitted(store, rec_pid, 'memory_item', mid, mrec['data']):
-                raise ValueError('Stale policy: an included working-memory item is no longer permitted for model disclosure.')
-        new_status = 'loaded'
-        confirmed_at = _now_iso()
+def settle_delivery(store: Any, delivery_id: str, *, loaded: bool) -> None:
+    """Record what the native transcript proved, unless the sharing policy changed after preparation."""
+    prepared = store.db.execute('SELECT projection_epoch,policy_digest FROM hm_continuity_deliveries WHERE delivery_id=?',
+                                (delivery_id,)).fetchone()
+    if tuple(prepared) != (_projection_epoch(store), _policy_digest(store)):
+        store.db.execute('''UPDATE hm_continuity_deliveries SET status='stale_policy_rejected',included_turn_ids_json='[]',
+            included_memory_ids_json='[]',omissions_json='[]',reason='policy_changed_after_preparation' WHERE delivery_id=?''',
+            (delivery_id,))
+    elif loaded:
+        store.db.execute('''UPDATE hm_continuity_deliveries SET status='loaded',confirmed_at=?,
+            confirmation_source='native_transcript',reason=NULL WHERE delivery_id=?''', (_now_iso(), delivery_id))
     else:
-        new_status = 'unverified'
-        confirmed_at = None
-        if not reason:
-            reason = 'harness_could_not_confirm_delivery'
-
-    delivered_tokens = args.get('delivered_tokens')
-    if delivered_tokens is None:
-        delivered_tokens = int(row['delivered_tokens'])
-    elif type(delivered_tokens) is not int or delivered_tokens < 0:
-        raise ValueError('delivered_tokens must be a non-negative integer')
-
-    with store.transaction():
-        store.db.execute(
-            '''
-            UPDATE hm_continuity_deliveries
-            SET status = ?, confirmed_at = ?, confirmation_source = ?, reason = ?, delivered_tokens = ?,
-                rendered_context = ''
-            WHERE delivery_id = ?
-            ''',
-            (new_status, confirmed_at, source or None, reason, delivered_tokens, delivery_id),
-        )
-
-    return {
-        'delivery_id': delivery_id,
-        'status': new_status,
-        'confirmed': confirmed,
-        'projection_epoch': current_epoch,
-        'policy_digest': current_policy,
-        'confirmation_source': source or None,
-        'confirmed_at': confirmed_at,
-        'delivered_tokens': delivered_tokens,
-        'reason': reason,
-    }
+        store.db.execute('''UPDATE hm_continuity_deliveries SET status='unverified',
+            reason='not_found_in_native_transcript' WHERE delivery_id=?''', (delivery_id,))
 
 
 def _op_memory_status(store: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -2564,9 +2077,10 @@ def _op_memory_status(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     delivery_id = args.get('delivery_id')
     include_content = bool(args.get('include_content', False))
 
-    turns = _project_turns(store, project_id)
-    mem_items = [r['data'] for r in store.list(project_id=project_id, kind='memory_item')]
-    compactions = [r['data'] for r in store.list(project_id=project_id, kind='compaction')]
+    counts = dict(store.db.execute('''SELECT kind,count(DISTINCT id) FROM hm_revisions
+        WHERE visible=1 AND project_id=? AND kind IN ('turn','compaction') GROUP BY kind''', (project_id,)))
+    turn_count = counts.get('turn', 0)
+    mem_items = [r['data'] for r in store.iter_list(project_id, 'memory_item')]
     workstream = _select_default_workstream(store, project_id, args.get('workstream_id'))
 
     query = 'SELECT * FROM hm_continuity_deliveries WHERE project_id = ?'
@@ -2580,9 +2094,8 @@ def _op_memory_status(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     if session_id:
         query += ' AND harness_session_id = ?'
         params.append(str(session_id))
-    query += ' ORDER BY prepared_at ASC'
-
-    rows = store.db.execute(query, params).fetchall()
+    # The most recent ones, oldest first.
+    rows = store.db.execute(query + ' ORDER BY prepared_at DESC,rowid DESC LIMIT 50', params).fetchall()[::-1]
     restores: list[dict[str, Any]] = []
     recalls: list[dict[str, Any]] = []
     for row in rows:
@@ -2627,8 +2140,8 @@ def _op_memory_status(store: Any, args: dict[str, Any]) -> dict[str, Any]:
     peer_confirmed = bool(args.get('peer_confirmed', False))
 
     states: dict[str, Any] = {
-        'captured': len(turns) > 0,
-        'pending': len(turns) > 0 and not peer_confirmed,
+        'captured': turn_count > 0,
+        'pending': turn_count > 0 and not peer_confirmed,
         'synchronized': peer_confirmed,
         'converged': len(mem_items) > 0 and not has_conflict,
         'prepared': bool(latest_delivery and latest_delivery['status'] == 'prepared'),
@@ -2648,9 +2161,10 @@ def _op_memory_status(store: Any, args: dict[str, Any]) -> dict[str, Any]:
         'policy_digest': current_policy,
         'workstream': workstream,
         'contributing_sessions': workstream.get('contributing_sessions', []),
-        'captured_turn_count': len(turns),
+        'capture': capture.status(store, project_id, harness, session_id),
+        'captured_turn_count': turn_count,
         'working_memory_count': sum(1 for m in mem_items if m.get('status') == 'active'),
-        'compaction_count': len(compactions),
+        'compaction_count': counts.get('compaction', 0),
         'states': states,
         'automatic_restores': restores,
         'explicit_recalls': recalls,
@@ -2688,14 +2202,13 @@ _OPS = {
     'turn.list': _op_turn_list,
     'turn.lineage': _op_turn_lineage,
     'turn.workstreams': _op_turn_workstreams,
-    'turn.compact': _op_turn_compact,
+    'turn.recover': lambda store, args: capture.recover(store, args),
     'memory.put': _op_memory_put,
     'memory.list': _op_memory_list,
     'memory.converge': _op_memory_converge,
     'memory.config': _op_memory_config,
     'memory.restore': _op_memory_restore,
     'memory.recall': _op_memory_recall,
-    'memory.confirm_delivery': _op_memory_confirm_delivery,
     'memory.status': _op_memory_status,
     'memory.capabilities': _op_memory_capabilities,
 }

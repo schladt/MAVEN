@@ -14,7 +14,7 @@ class ProjectPackagingTests(unittest.TestCase):
         self.assertTrue(resource_path('templates/harness/maven-fleet.js').is_file())
         self.assertFalse((resource_path('templates/harness') / 'maven-turn.js').exists())
         skills = resource_path('templates/skills')
-        names = {'maven-core', 'maven-recall', 'maven-review', 'maven-approver'}
+        names = {'maven-core', 'maven-recall', 'maven-review', 'maven-approver', 'maven-reconcile'}
         self.assertEqual(set(skills.rglob('SKILL.md')), {skills / name / 'SKILL.md' for name in names})
         for name in names:
             self.assertIn(f'name: {name}', (skills / name / 'SKILL.md').read_text().splitlines())

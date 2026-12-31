@@ -69,7 +69,7 @@ class TestHarnessInstall(unittest.TestCase):
         for home in (stage / 'harness', self.profile_home):
             for root in (home / '.omp/agent/skills', home / '.agents/skills'):
                 self.assertEqual({p.parent.name for p in root.glob('*/SKILL.md')},
-                                 {'maven-core', 'maven-recall', 'maven-review', 'maven-approver'})
+                                 {'maven-core', 'maven-recall', 'maven-review', 'maven-approver', 'maven-reconcile'})
                 for name, body in bodies.items():
                     self.assertEqual((root / name).read_bytes(), body)
                 self.assertTrue((root / 'maven-core/references/project.md').is_file())
@@ -171,6 +171,37 @@ class TestHarnessInstall(unittest.TestCase):
         self.assertEqual(old.read_bytes(), b'original')
         self.assertEqual(login.read_bytes(), b'original')
         self.assertEqual(login.stat().st_mode & 0o777, 0o700)
+
+    def test_new_reconcile_skill_replaces_its_recorded_obsolete_namesake_and_is_never_retired(self):
+        home = self.profile_home / '.maven'
+        home.mkdir()
+        used, unused, edited = (self.profile_home / root / 'maven-reconcile/SKILL.md'
+                                for root in ('.omp/agent/skills', '.claude/skills', '.agents/skills'))
+
+        def record(*paths):
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'obsolete')
+                path.chmod(0o600)
+            receipt = {str(p): {'': dict(type='file', mode=0o600, uid=os.getuid(), ino=p.stat().st_ino, size=8,
+                                         sha256=hashlib.sha256(b'obsolete').hexdigest())} for p in paths}
+            manifest = home / 'installation.json'
+            manifest.write_text(json.dumps(dict(schema=1, active=True, home=str(home), skill_references=[str(p) for p in paths],
+                                                owned=receipt)))
+            manifest.chmod(0o600)
+
+        record(used, unused, edited)
+        edited.write_bytes(b'owner edits')
+        with self.assertRaisesRegex(ValueError, 'preserved'):
+            hi.apply_install(**self.skill_options, rollback_path=self.tmp / 'held')
+        self.assertEqual((used.read_bytes(), edited.read_bytes()), (b'obsolete', b'owner edits'))
+        record(used, unused, edited)
+        current = skill_bodies()['maven-reconcile/SKILL.md']
+        saved = self._apply_skills('replace')  # Planning again proposes no retirement.
+        self.assertEqual((used.read_bytes(), edited.read_bytes(), unused.exists()), (current, current, False))
+        hi.apply_rollback(saved)
+        for path in (used, unused, edited):
+            self.assertEqual(path.read_bytes(), b'obsolete')
 
     def test_retirement_keeps_only_the_current_release_forwarder(self):
         home = self.profile_home / '.maven'

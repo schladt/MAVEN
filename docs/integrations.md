@@ -14,6 +14,8 @@ Use **System & Ops → Versions** to compare installed MAVEN and private package
 
 **Discuss with…** hands the open item, or the checked tasks, to an open OMP or Antigravity session, or to a new one in the project folder. It lists sessions on this machine and on connected machines with an approved MAVEN route. The machine running the session reads the records from its own store under its own sharing policy; only record IDs, revisions and the session ID cross the route. **Delivered** means the text is in that session's own transcript. Reload sessions that were already open when you installed this.
 
+**System & Health → Project reconciliation** reviews a project's tasks, knowledge and saved conversations in a session you choose, then records a verified date. **Reconcile…** opens the same session picker as Discuss; picking a session starts the run, and the next one takes one click. **Reconcile all** reviews every active project in one Nexus session. You can also type `/maven-reconcile` in OMP or Antigravity, with `--project NAME` or `--all` in Nexus. **Partial** means something was missing or left to review; the last reconciled date does not move. Each review runs on the machine that hosts the session and covers what that machine holds.
+
 Use [Fleet](fleet-routes.md) to delegate an explicit assignment. A leader supervises plain native workers. Peer messages are not owner instructions. For direct contact with a leader, use [verified addressing](../maven_resources/templates/skills/maven-core/references/addressing.md).
 
 ## Peer exchange

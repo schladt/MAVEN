@@ -157,7 +157,7 @@ class FleetPairingTests(TestCase):
                             role='leader', terminal='t1', cwd=str(self.root), can_exit=True, requests=[], choices=[])
         else:
             self.omp = None
-            transcript = self.base / '.gemini/antigravity-cli/brain' / self.session / '.system_generated/logs/transcript.jsonl'
+            transcript = self.base / '.gemini/antigravity-cli/brain' / self.session / '.system_generated/logs/transcript_full.jsonl'
             transcript.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             transcript.touch(mode=0o600)
             fleet_agy_leader.observe(self.home, dict(hookEventName='SessionStart', conversationId=self.session,

@@ -288,7 +288,9 @@ export class MavenClient {
             if (typeof msg.sequence === "number") this.sequence = Math.max(this.sequence, msg.sequence);
             if (msg.type === "pong") entry.resolve(msg);
             else if (msg.ok) entry.resolve(msg.result);
-            else entry.reject(new Error(msg.error?.message || msg.error?.code || "Operation rejected"));
+            // Only an answer carries a code. Without one, the service may still have acted.
+            else entry.reject(Object.assign(new Error(msg.error?.message || msg.error?.code || "Operation rejected"),
+              { code: msg.error?.code || "rejected" }));
             this._emitState();
           }
         } else if (msg.type === "event") {

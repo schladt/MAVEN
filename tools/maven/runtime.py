@@ -16,7 +16,7 @@ from .store import Store
 
 PROTOCOL = 1
 MODULES = {'activation': 'activation', 'peer': 'sync', 'secret': 'secrets', 'effect': 'effects', 'job': 'effects', 'ui': 'ui',
-           'object': 'objects', 'discussion': 'discussion',
+           'object': 'objects', 'discussion': 'discussion', 'reconcile': 'reconcile',
            'turn': 'continuity', 'memory': 'continuity', 'skill': 'catalog', 'rule': 'catalog',
            'recovery': 'recovery', 'inventory': 'inventory',
            'workforce': 'workforce', 'machine': 'machines', 'fleet_bridge': 'fleet_bridge'}
@@ -43,13 +43,14 @@ READ = {'system.status', 'changes.read', 'view.snapshot', 'operation.lookup', 'k
         'calendar.availability', 'calendar.source.list', 'calendar.conflicts', 'calendar.why_busy'} | {
             f'{k}.{v}' for k in portfolio.KINDS for v in ('get', 'history', 'list')}
 EDIT = {'project.save', 'task.save', 'knowledge.save', 'container.save', 'focus.save'}
-HOOKS = {'memory.restore', 'memory.recall', 'memory.confirm_delivery', 'memory.status', 'turn.capture', 'turn.compact',
-         'discussion.read', 'discussion.release'}
+HOOKS = {'memory.restore', 'memory.recall', 'memory.status', 'turn.capture',
+         'discussion.read', 'discussion.release', 'reconcile.begin', 'reconcile.step'}
 UI = (READ - {'peer.herdr.preview', 'vault.source_list'}) | EDIT | {'activity.undo', 'inbox.decide', 'reviewer.add',
                     'collect.sync', 'collect.configure',
                     'ui.versions',
                     'ui.state.get', 'ui.state.save', 'ui.context.resolve', 'ui.workspace.resolve',
                     'discussion.sessions', 'discussion.status', 'discussion.start', 'discussion.cancel',
+                    'reconcile.overview', 'reconcile.start', 'reconcile.cancel',
                     'ui.approval.preview', 'ui.templates.info', 'secret.access.set'}
 AGENT_OPS = {'agent.tasks': 'task.list', 'agent.search': 'knowledge.search',
              'agent.task': 'task.save', 'agent.propose': 'knowledge.save'}
@@ -295,8 +296,8 @@ class Runtime:
                     raise ValueError('Version discovery uses enrolled devices only.')
                 from .version_fleet import report
                 return report(store, self.status(), local_only=op == 'ui.versions.local')
-            # A discussion is scoped by its own request and the session it was sent to.
-            if op in HOOKS and op != 'memory.confirm_delivery' and prefix != 'discussion':
+            # Discussions and reconciliations are scoped by their own request and its verified session.
+            if op in HOOKS and prefix not in ('discussion', 'reconcile'):
                 p = portfolio.uid(args.get('project_id'))
                 if not store.get(p, 'project', p) or not store.permitted(p, 'project', p, destination='model'):
                     raise ValueError('Select a configured project with approved model access.')

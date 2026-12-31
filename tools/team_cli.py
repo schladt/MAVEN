@@ -22,7 +22,8 @@ def main(argv=None):
     # Worker bootstrap must not depend on loading the leader's discovery or queue stack.
     words = sys.argv[1:] if argv is None else argv
     if not words or words[0] not in commands.choices:
-        from . import fleet_discuss, fleet_dispatch, fleet_intent, fleet_leader, fleet_reviewer, fleet_routes, fleet_watch
+        from . import (fleet_discuss, fleet_dispatch, fleet_intent, fleet_leader, fleet_reconcile, fleet_reviewer, fleet_routes,
+                       fleet_watch)
         fleet_dispatch.register(commands)
         fleet_routes.register(commands)
         fleet_intent.register(commands)
@@ -30,6 +31,7 @@ def main(argv=None):
         fleet_watch.register(commands)
         fleet_reviewer.register(commands)
         fleet_discuss.register(commands)
+        fleet_reconcile.register(commands)
     args = parser.parse_args(argv)
     with fleet_timing() as timing:
         result = _run(args)

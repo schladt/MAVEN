@@ -9,7 +9,7 @@
 // - Machines & Transport: machine.list, machine.health, machine.diagnose, machine.status, peer.status, peer.conflicts
 // - Activity & Undo: changes.read log, record revision history, activity.undo preview only,
 //   operation.lookup, effects/jobs summary
-// - System & Health: session boundary, capabilities, held notices, background services
+// - System & Health: project reconciliation and session capture, session boundary, capabilities, held notices, background services
 // - Settings: runtime root & reconnect/ping test, persisted non-sensitive UI preferences, catalog/vault/recovery status
 // Zero raw JSON output and zero [object Object].
 
@@ -97,7 +97,7 @@ export function paginateSlice(items, page, pageSize) {
   return { items: list.slice(start, end), page: safePage, totalPages, total, start, end };
 }
 
-function renderPager(t, idPrefix, pg, onPage, label = "items") {
+export function renderPager(t, idPrefix, pg, onPage, label = "items") {
   if (!pg || pg.totalPages <= 1) return null;
   return h_flex().justify_between().items_center().pt(4).border_t(1).border_color(t.border)
     .child(div().text_size(textSize(11)).text_color(t.dim).child(
@@ -154,7 +154,7 @@ export function summarizeTransportProgress(peerStatus) {
   };
 }
 
-function formatBytes(bytes) {
+export function formatBytes(bytes) {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "unknown";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -482,14 +482,19 @@ function sourceName(meta) {
   return [label, label.includes(account) ? "" : account, meta.provider].filter(Boolean).join(" · ");
 }
 
+export function ago(stamp) {
+  const minutes = Math.floor((Date.now() - Date.parse(stamp)) / 60000);
+  if (Number.isNaN(minutes)) return "";
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 48 * 60) return `${Math.floor(minutes / 60)} hr ago`;
+  return `${Math.floor(minutes / 1440)} days ago`;
+}
+
 function syncedAgo(source) {
   if (!source.last_sync_at) return "Never synced";
-  const minutes = Math.floor((Date.now() - Date.parse(source.last_sync_at)) / 60000);
-  if (Number.isNaN(minutes)) return "Last sync unknown";
-  if (minutes < 1) return "Synced just now";
-  if (minutes < 60) return `Synced ${minutes} min ago`;
-  if (minutes < 48 * 60) return `Synced ${Math.floor(minutes / 60)} hr ago`;
-  return `Synced ${Math.floor(minutes / 1440)} days ago`;
+  const age = ago(source.last_sync_at);
+  return age ? `Synced ${age}` : "Last sync unknown";
 }
 
 function lastSuccess(source) {
@@ -2069,15 +2074,16 @@ export function renderHealthView(ctx, t, m) {
   const coverage = health.coverage ? formatHumanValue(health.coverage) : "unknown";
   const tProg = summarizeTransportProgress(ctx.peerStatus);
 
-  return v_flex().w_full().gap(m.gap + 4)
+  const view = v_flex().w_full().gap(m.gap + 4)
     .child(sectionHeader(
       t, m, "System & Health",
       "Loopback mutual-secret session · no OS owner proof assumed",
-      h_flex().gap(6)
+      ctx.fixedProject ? null : h_flex().gap(6)
         .child(pillButton(t, "hlth-machines", "Machines", (_e, cx) => ctx.setActivity("machines", cx, true)))
         .child(pillButton(t, "hlth-activity", "Activity", (_e, cx) => ctx.setActivity("activity", cx, true)))
         .child(pillButton(t, "hlth-settings", "Settings", (_e, cx) => ctx.setActivity("settings", cx, true)))
     ))
+    .child(ctx.reconcilePanel(t, m))
     .child(v_flex().gap(6).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(t.border)
       .child(div().text_size(textSize(11.5)).font_semibold().text_color(t.accent).child("SESSION BOUNDARY"))
       .child(div().text_size(textSize(m.text)).text_color(t.foreground).child(
@@ -2099,7 +2105,9 @@ export function renderHealthView(ctx, t, m) {
       .when(conflicts > 0, el => el.child(statusBadge(t, "held", `${conflicts} CONFLICT(S) PENDING REVIEW`)))
       .when(Boolean(ctx.client.lastError), el => el.child(
         div().text_size(textSize(11.5)).text_color(t.ansi1 ?? t.blocked).child(`Last error: ${ctx.client.lastError}`)
-      )))
+      )));
+  if (ctx.fixedProject) return view;
+  return view
     .child(v_flex().gap(6).p(m.pad).rounded(8).bg(t.surface).border_1().border_color(t.border)
       .child(div().text_size(textSize(11.5)).font_semibold().text_color(t.muted).child("ENABLED CAPABILITIES"))
       .when(extensions.length === 0, el => el.child(
@@ -2125,7 +2133,7 @@ export function renderHealthView(ctx, t, m) {
       .when(services.length === 0, el => el.child(div().text_size(textSize(11.5)).text_color(t.dim).child("No background services reported.")))
       .children(services.map(([name, state]) =>
         inspectable(h_flex().id(`service-${name}`), ctx, "service", { name, state })
-          .min_h(26).justify_between().items_center().px(8).rounded(5).bg(t.raised)
+          .min_h(26).flex_wrap().gap(4).py(2).justify_between().items_center().px(8).rounded(5).bg(t.raised)
           .child(div().text_size(textSize(11.5)).text_color(t.foreground).child(`${name} · Global`))
           .child(statusBadge(t, state === "started" ? "started" : state === "stopped" ? "stopped" : "held", formatHumanValue(state).toUpperCase()))
       )));

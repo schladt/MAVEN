@@ -420,7 +420,7 @@ def _make_action(
 
 def skill_bodies(directory: Path | None = None) -> dict[str, bytes]:
     directory = directory or resource_path('templates/skills')
-    entries = ('maven-core', 'maven-recall', 'maven-review', 'maven-approver')
+    entries = ('maven-core', 'maven-recall', 'maven-review', 'maven-approver', 'maven-reconcile')
     files = [f'{name}/SKILL.md' for name in entries]
     files.extend(f'maven-core/references/{name}.md'
                  for name in ('project', 'reconcile', 'secrets', 'update', 'addressing', 'team'))
@@ -569,14 +569,14 @@ def _retire_cloud(actions, profile, owned, harnesses, maven_bin):
         roots.update(agy_skill_roots(profile))
     roots.update(profile / name for name in ('.claude/skills', '.copilot/skills', '.maven/skills'))
     old_names = ('maven', 'maven-setup', 'maven-connect', 'maven-skill-use', 'maven-start-work',
-                 'maven-checkpoint', 'maven-stop-work', 'maven-maintenance', 'maven-reconcile',
+                 'maven-checkpoint', 'maven-stop-work', 'maven-maintenance',
                  'maven-secrets', 'maven-update', 'maven-aws-login')
     references = set(installed.get('skill_references', ()))
     active_roots = {profile / adapters.HARNESS_ADAPTER_PATHS[h]['skills'] for h in SUPPORTED_HARNESSES}
     for root in roots:
         names = old_names
         if root not in active_roots:
-            names += ('maven-core', 'maven-recall', 'maven-approver', 'maven-review')
+            names += ('maven-core', 'maven-recall', 'maven-approver', 'maven-review', 'maven-reconcile')
         for slug in names:
             path = root / slug / 'SKILL.md'
             if str(path) in owned or str(path) in references:
@@ -596,16 +596,29 @@ def _retire_cloud(actions, profile, owned, harnesses, maven_bin):
     activation = home / 'activate'
     if str(activation) in records:
         candidates[activation] = records[str(activation)].get('')
+
+    def recorded(path, receipt, raw, mode):
+        """The digest an earlier installer recorded for this exact file, or None."""
+        if receipt and receipt.get('type') == 'file':
+            info = path.lstat()
+            if (receipt.get('mode'), receipt.get('uid'), receipt.get('ino'), receipt.get('size')) == (
+                    mode, info.st_uid, info.st_ino, len(raw)):
+                return receipt.get('sha256')
+        return None
+
+    # The new command reuses an obsolete skill's name. Its unedited recorded copy is replaced in place, with rollback.
+    for root in roots & active_roots:
+        path = root / 'maven-reconcile/SKILL.md'
+        if str(path) in owned or str(path) not in references or str(path) in shared:
+            continue
+        raw, mode = _read_safe_bytes(path)
+        if raw is not None and recorded(path, records.get(str(path), {}).get(''), raw, mode) == _sha256_bytes(raw):
+            owned[str(path)] = _sha256_bytes(raw)
     for path, receipt in candidates.items():
         raw, mode = _read_safe_bytes(path)
         if raw is None:
             continue
-        expected = owned.get(str(path))
-        if expected is None and receipt and receipt.get('type') == 'file':
-            info = path.lstat()
-            if (receipt.get('mode'), receipt.get('uid'), receipt.get('ino'), receipt.get('size')) == (
-                    mode, info.st_uid, info.st_ino, len(raw)):
-                expected = receipt.get('sha256')
+        expected = owned.get(str(path)) or recorded(path, receipt, raw, mode)
         conflict = None
         if str(path) in shared or expected != _sha256_bytes(raw):
             conflict = f'Edited, shared or unverified old MAVEN entry preserved: {path}. Review it outside discovery.'

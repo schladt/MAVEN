@@ -18,6 +18,25 @@ Both modes allow read-only tools, including shell commands, Herdr, MCP, scoped M
 
 `/recall` and `/maven-recall` request historical context, not authorization. In OMP, the hook stages recall for the next ordinary turn.
 
+## Long conversations
+
+MAVEN saves each conversation as it grows, in the background, at any length. It saves the words typed by you, other agents and the assistant, with who wrote them. Of tools it keeps only names, outcomes and written files, never their input or output. Resume and compact a conversation as you like: there is no need to start a new one for memory's sake.
+
+Nothing is added to a conversation that already has what it needs. A new conversation gets open work and recent requests with their final replies from the project's other conversations. After a compaction, it also gets back the earlier requests of yours that the compaction dropped.
+
+`/recall status` in OMP shows whether this conversation is up to date and lists any recorded gap. The dashboard shows the same under **System & Health**.
+
+Earlier versions stopped saving a conversation once its transcript passed 32 MiB. New messages are saved again from the first use of this version, and the missed part is recorded as a gap. Fill it with the same profile's `maven --root ABS`:
+
+```sh
+maven --root ABS recover inventory --project UUID              # Count what is missing. Changes nothing.
+maven --root ABS recover start --project UUID --session ID     # Read the missed part in the background.
+maven --root ABS recover stop --project UUID --session ID      # Keep what was recovered and leave the rest as a gap.
+maven --root ABS recover verify --project UUID --session ID    # Compare the whole transcript with what is saved.
+```
+
+Add `--harness agy` for Antigravity. New messages keep being saved during a recovery, a restart continues where it stopped, and repeating a recovery adds nothing twice. Recover a conversation on one machine only; its messages reach the others by normal sync.
+
 ## Choose the project
 
 In 0.2.0, match the project UUID and the physical workspace on the current device. Use `workspace.preview` and `workspace.save` to bind a path on that device. Check `maven_project_scope()` before using project tools. A missing or changed binding is not permission to switch projects.

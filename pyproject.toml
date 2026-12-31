@@ -39,6 +39,7 @@ maven_resources = [
   "templates/harness/*.md", "templates/harness/maven-fleet.js",
   "templates/skills/maven-core/SKILL.md", "templates/skills/maven-recall/SKILL.md",
   "templates/skills/maven-approver/SKILL.md", "templates/skills/maven-review/SKILL.md",
+  "templates/skills/maven-reconcile/SKILL.md",
   "templates/skills/maven-core/references/*.md",
 ]
 "tools.maven" = ["hooks/*", "hooks/**/*"]

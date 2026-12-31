@@ -137,6 +137,33 @@ def _stage(root, project, destination, executable):
             if project else None}
 
 
+def _recover(root, options):
+    """Measure in this process, reading a snapshot. Only the service moves a capture position."""
+    from . import capture
+    if options.action in ('start', 'stop'):
+        if not options.session:
+            raise ValueError('Name one conversation with --session.')
+        return request(root, 'turn.recover', {
+            'project_id': options.project, 'harness': options.harness, 'session': options.session, 'action': options.action,
+            'rerun': options.rerun, 'transcript_path': options.transcript and str(options.transcript.expanduser().absolute())})
+    if options.transcript and not options.session:
+        raise ValueError('Name the conversation that transcript belongs to with --session.')
+    with closing(Store(root)) as store:
+        targets = [(options.harness, options.session)] if options.session else [
+            (s['harness'], s['session_id']) for s in capture.status(store, options.project)]
+        results = []
+        for harness, session in targets:
+            try:
+                results.append(capture.audit(store, options.project, harness, session, options.transcript,
+                                             sample=5 if options.action == 'verify' else 0))
+            except (OSError, ValueError) as exc:
+                results.append({'harness': harness, 'session_id': session, 'unavailable':
+                                str(exc) if isinstance(exc, ValueError) else 'The transcript could not be read.'})
+    complete = bool(results) and all(
+        'unavailable' not in r and not r['unread'] and not r['counts'].keys() & {'missing', 'changed'} for r in results)
+    return {'project_id': options.project, 'complete': complete, 'sessions': results}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True, help='Private MAVEN data directory outside all workspaces')
@@ -171,6 +198,14 @@ def main(argv=None):
     binding.add_argument('--nexus', action='store_true', help='Prepare a dedicated global Nexus profile, not a project MCP')
     stage.add_argument('--destination', type=Path, required=True)
     stage.add_argument('--helper', type=Path, default=Path(sys.executable).with_name('maven'))
+    recover = commands.add_parser('recover', help='Find and capture conversation history an earlier version missed')
+    recover.add_argument('action', choices=('inventory', 'start', 'stop', 'verify'),
+                         help='inventory and verify only read; start and stop move one capture position')
+    recover.add_argument('--project', required=True, metavar='UUID')
+    recover.add_argument('--harness', choices=('omp', 'agy'), default='omp')
+    recover.add_argument('--session', help='One native conversation ID')
+    recover.add_argument('--transcript', type=Path, help='Its transcript, if MAVEN has not followed it yet')
+    recover.add_argument('--rerun', action='store_true', help='Start from the beginning, not from the recorded gap')
     mcp = commands.add_parser('mcp', help='Serve project-scoped tools over stdio')
     mcp.add_argument('--project', required=True)
     options = parser.parse_args(argv)
@@ -186,6 +221,8 @@ def main(argv=None):
             from .timestamps import maintain
             emit(maintain(root, apply=options.apply, restore=options.restore,
                           observations=sys.stdin.buffer if options.observations else ()))
+        elif options.command == 'recover':
+            emit(_recover(root, options))
         elif options.command == 'nexus':
             from .nexus_scope import configure
             with closing(Store(root)) as store:

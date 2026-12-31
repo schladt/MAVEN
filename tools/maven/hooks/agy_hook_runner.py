@@ -6,14 +6,11 @@ Uses `tools.maven.service.request(root, op, args)` exclusively (never constructs
 identity from `cwd` or `workspacePaths` basenames or chooses a default.
 
 Security & proof invariants:
-- Persists only proof markers (`delivery_id`, `projection_epoch`, `policy_digest`) in hook
-  state — never caches rendered bodies.
+- Hook state names only which context was restored and which command was handled — never bodies.
 - Validates `transcriptPath` via `adapters.validate_transcript_path(..., 'agy')` to
   deny untrusted symlinks and arbitrary non-transcript paths.
-- Marks memory `loaded` ONLY once native transcript evidence proves the injected delivery
-  marker appeared in the trajectory at the same projection epoch/policy.
 - Loads a discussion only for the turn its own notice started, as a non-authoritative
-  `systemMessage`. The service, not this hook, checks the transcript for its receipt.
+  `systemMessage`. The service, not this hook, reads the transcript for turns and receipts.
 """
 from __future__ import annotations
 
@@ -30,12 +27,11 @@ PERMITTED_HOOK_OPS = frozenset({
     'system.status',
     'workspace.list',
     'turn.capture',
-    'turn.compact',
     'memory.restore',
     'memory.recall',
-    'memory.confirm_delivery',
     'memory.status',
     'discussion.read',
+    'reconcile.begin',
 })
 
 
@@ -233,16 +229,6 @@ def process_hook_event(
     state = _load_state(state_file)
     conv_state = state.setdefault(conversation_id, {})
 
-    def _queue_pending(delivery_id: str | None, projection_epoch: int | None, policy_digest: str | None) -> None:
-        if not delivery_id:
-            return
-        pending = conv_state.setdefault('pending_deliveries', [])
-        pending.append({
-            'delivery_id': delivery_id,
-            'projection_epoch': projection_epoch,
-            'policy_digest': policy_digest,
-        })
-
     def _load_discussion(last_input: str, inject_steps: list[dict[str, Any]]) -> None:
         from tools.maven.discussion import NOTICE
 
@@ -259,68 +245,38 @@ def process_hook_event(
         if text:
             inject_steps.append(_inject_step(text, notice[1], 'MAVEN loaded the records chosen for discussion.'))
 
-    def _verify_pending_from_transcript(confirmed_deliveries: list[str]) -> None:
-        confirmed_set = set(confirmed_deliveries)
-        pending = conv_state.pop('pending_deliveries', [])
-        for item in pending:
-            did = item['delivery_id']
-            verified = did in confirmed_set
-            _call_service(requester, 'memory.confirm_delivery', {
-                'delivery_id': did,
-                'confirmed': verified,
-                'confirmation_source': 'agy_transcript_verified' if verified else 'agy_hook',
-                'expected_projection_epoch': item.get('projection_epoch'),
-                'expected_policy_digest': item.get('policy_digest'),
-                'reason': None if verified else 'injected_marker_not_verified_in_transcript',
-            })
+    def _wake() -> str:
+        """Tell the service this transcript grew. Returns the compaction its context starts from."""
+        if not safe_transcript or pid is None:
+            return ''  # A global Nexus profile has no project memory.
+        try:
+            return _call_service(requester, 'turn.capture', {
+                'project_id': pid, 'harness': 'agy', 'harness_session_id': conversation_id, 'transcript_path': safe_transcript,
+            }).get('context') or ''
+        except ValueError:
+            return ''  # A refused transcript must not cost the user their restore or command.
 
-    def _capture_confirmed_deliveries() -> tuple[list[str], list[dict[str, Any]]]:
-        if not safe_transcript:
-            return [], []
-        if pid is not None:
-            cap = _call_service(requester, 'turn.capture', {
-                'project_id': pid,
-                'harness': 'agy',
-                'harness_session_id': conversation_id,
-                'transcript_path': safe_transcript,
-                'model_window': model_window,
-            })
-            return list(cap.get('confirmed_deliveries') or []), list(cap.get('compaction_recoveries') or [])
-        return [], []  # A global Nexus profile has no project memory to confirm.
+    def _restore(context: str) -> list[dict[str, Any]]:
+        """Restore once per context: at the start and after a compaction."""
+        if pid is None or conv_state.get('restored') == context:
+            return []
+        prepared = _call_service(requester, 'memory.restore', {
+            'project_id': pid,
+            'harness': 'agy',
+            'harness_session_id': conversation_id,
+            'context_id': context,
+            'model_window': model_window,
+            'current_tokens': payload.get('currentTokens'),
+            'current_utilization_pct': payload.get('currentUtilizationPct'),
+        })
+        conv_state['restored'] = context
+        text = prepared.get('rendered_context')
+        return [_inject_step(text, prepared['delivery_id'], 'MAVEN restored saved project context.')] if text else []
 
     if event == 'SessionStart':
-        inject_steps: list[dict[str, Any]] = []
-        if pid is not None:
-            restored = _call_service(requester, 'memory.restore', {
-                'project_id': pid,
-                'harness': 'agy',
-                'harness_session_id': conversation_id,
-                'model_window': model_window,
-                'current_tokens': payload.get('currentTokens'),
-                'current_utilization_pct': payload.get('currentUtilizationPct'),
-            })
-            conv_state['session_restored'] = True
-            rendered = restored.get('rendered_context') or ''
-            if not rendered:
-                _call_service(requester, 'memory.confirm_delivery', {
-                    'delivery_id': restored['delivery_id'],
-                    'confirmed': False,
-                    'confirmation_source': 'agy_hook',
-                    'expected_projection_epoch': restored.get('projection_epoch'),
-                    'expected_policy_digest': restored.get('policy_digest'),
-                    'reason': 'no_context_emitted_at_session_start',
-                })
-            else:
-                _queue_pending(restored.get('delivery_id'), restored.get('projection_epoch'), restored.get('policy_digest'))
-                inject_steps.append(
-                    _inject_step(
-                        rendered,
-                        restored['delivery_id'],
-                        f'MAVEN memory prepared (`{restored["delivery_status"]}`, occupancy `{restored["occupancy_status"]}`; unconfirmed until verified).',
-                    )
-                )
-        else:
-            conv_state['session_restored'] = True
+        # A resumed conversation has a transcript already. A new one has nothing to read yet.
+        context = _wake() if safe_transcript and Path(safe_transcript).exists() else ''
+        inject_steps = _restore(context)
         _save_state(state_file, state)
         return {'injectSteps': inject_steps} if inject_steps else {}
 
@@ -328,46 +284,35 @@ def process_hook_event(
         invocation_num = payload.get('invocationNum', 0)
         if invocation_num != 0:
             return {}
-        inject_steps = []
         last_input = str(payload.get('lastUserInput') or '').strip()
-
-        if safe_transcript:
-            confirmed_ids, comp_recoveries = _capture_confirmed_deliveries()
-            _verify_pending_from_transcript(confirmed_ids)
-            if comp_recoveries:
-                observe_agy(runtime_root, payload, pid, reset=True)
-            for comp in comp_recoveries:
-                if comp.get('should_reinject') and comp.get('essential_context'):
-                    rec_did = comp.get('recovery_delivery_id')
-                    _queue_pending(rec_did, comp.get('projection_epoch'), comp.get('policy_digest'))
-                    inject_steps.append(
-                        _inject_step(
-                            comp['essential_context'],
-                            rec_did or f'compact-{conversation_id}',
-                            'MAVEN post-compaction essential context prepared.',
-                        )
-                    )
-
-        if pid is not None and not conv_state.get('session_restored'):
-            restored = _call_service(requester, 'memory.restore', {
-                'project_id': pid,
-                'harness': 'agy',
-                'harness_session_id': conversation_id,
-                'model_window': model_window,
-                'current_tokens': payload.get('currentTokens'),
-                'current_utilization_pct': payload.get('currentUtilizationPct'),
-            })
-            conv_state['session_restored'] = True
-            if restored.get('rendered_context'):
-                _queue_pending(restored.get('delivery_id'), restored.get('projection_epoch'), restored.get('policy_digest'))
-                inject_steps.append(_inject_step(restored['rendered_context'], restored['delivery_id']))
-
+        context = _wake()
+        if conv_state.get('restored', context) != context:
+            observe_agy(runtime_root, payload, pid, reset=True)
+        inject_steps = _restore(context)
         _load_discussion(last_input, inject_steps)
+
+        from tools.maven.transcripts import typed
+        typed_now = typed(safe_transcript) if last_input.startswith('/') and safe_transcript else None
+        if last_input.split(maxsplit=1)[:1] == ['/maven-reconcile'] and typed_now is not False:
+            step_key = f'{payload.get("initialNumSteps", 0)}:{last_input}'
+            if conv_state.get('last_reconcile_key') != step_key:
+                conv_state['last_reconcile_key'] = step_key
+                try:
+                    if typed_now is None:
+                        raise ValueError('This conversation’s transcript could not be read, so nobody can confirm who typed it.')
+                    begun = _call_service(requester, 'reconcile.begin', {
+                        'request': step_key, 'harness': 'agy', 'session_id': conversation_id,
+                        'terminal': os.environ.get('HC_TERMINAL_ID'), 'command': last_input,
+                    })
+                    text = begun['text']
+                except ValueError as exc:
+                    text = f'MAVEN could not start this project reconciliation: {exc} Tell the user. Change nothing.'
+                inject_steps.append(_inject_step(text, step_key, 'MAVEN project reconciliation'))
 
         # Explicit /recall handling on turn boundary (debounced per step index).
         if last_input and last_input.split(maxsplit=1)[0].lower() == '/maven-recall':
             last_input = '/recall' + last_input[len('/maven-recall'):]
-        if pid is not None and last_input and last_input.split(maxsplit=1)[0].lower() == '/recall':
+        if pid is not None and typed_now is not False and last_input and last_input.split(maxsplit=1)[0].lower() == '/recall':
             step_key = f'recall:{payload.get("initialNumSteps", 0)}:{last_input}'
             if conv_state.get('last_recall_key') != step_key:
                 conv_state['last_recall_key'] = step_key
@@ -377,11 +322,11 @@ def process_hook_event(
                     'harness_session_id': conversation_id,
                     'model_window': model_window,
                     'command': last_input,
+                    'context_id': context,
                     'current_tokens': payload.get('currentTokens'),
                     'current_utilization_pct': payload.get('currentUtilizationPct'),
                 })
                 if recalled.get('rendered_context'):
-                    _queue_pending(recalled.get('delivery_id'), recalled.get('projection_epoch'), recalled.get('policy_digest'))
                     inject_steps.append(
                         _inject_step(
                             recalled['rendered_context'],
@@ -395,31 +340,8 @@ def process_hook_event(
             return {'injectSteps': inject_steps, 'terminationBehavior': ''}
         return {}
 
-    if event in ('PostInvocation', 'Stop'):
-        if safe_transcript:
-            confirmed_ids, _ = _capture_confirmed_deliveries()
-            if conv_state.get('pending_deliveries'):
-                _verify_pending_from_transcript(confirmed_ids)
-                _save_state(state_file, state)
-        elif conv_state.get('pending_deliveries'):
-            reason = (
-                'unsupported_or_untrusted_transcript_path'
-                if payload.get('transcriptPath')
-                else 'transcript_unavailable_cannot_confirm_delivery'
-            )
-            for item in conv_state.pop('pending_deliveries', []):
-                _call_service(requester, 'memory.confirm_delivery', {
-                    'delivery_id': item['delivery_id'],
-                    'confirmed': False,
-                    'confirmation_source': 'agy_hook',
-                    'expected_projection_epoch': item.get('projection_epoch'),
-                    'expected_policy_digest': item.get('policy_digest'),
-                    'reason': reason,
-                })
-            _save_state(state_file, state)
-        return {'decision': 'allow'} if event == 'Stop' else {}
-
-    return {}
+    _wake()
+    return {'decision': 'allow'} if event == 'Stop' else {}
 
 
 def main(argv: list[str] | None = None) -> int:

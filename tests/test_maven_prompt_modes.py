@@ -54,49 +54,11 @@ class PromptModes(unittest.TestCase):
             self.assertFalse([op for op in calls if op.startswith('discussion.')])
             self.assertEqual(list(self.workspace.iterdir()), [])
 
-    def test_suffixes_and_answers_advance_normal_incremental_cursors(self):
-        sessions = self.root / 'sessions'
-        sessions.mkdir()
-        for parser, path in [(adapters.parse_omp_transcript, sessions / 's.jsonl'),
-                             (adapters.parse_agy_transcript, self.transcript)]:
-            def append(role, content):
-                with path.open('a') as out:
-                    out.write(json.dumps(dict(role=role, content=content)) + '\n')
-            append('user', 'topic /plan-only')
-            first = parser(path)
-            self.assertEqual([e['content'] for e in first['events']], ['topic /plan-only'])
-            self.assertEqual(first['next_byte_offset'], path.stat().st_size)
-            append('assistant', 'plan')
-            append('user', 'MAVEN request: /chat-only question')
-            append('assistant', 'answer')
-            tail = parser(path, byte_offset=first['next_byte_offset'])
-            self.assertEqual([e['content'] for e in tail['events']],
-                             ['plan', 'MAVEN request: /chat-only question', 'answer'])
-            self.assertEqual(tail['next_byte_offset'], path.stat().st_size)
-
-    def test_truncated_rows_never_publish_previews_borrow_sibling_or_block_complete_rows(self):
-        rows = [dict(type='USER_INPUT', step_index=0, content='partial input'),
-                dict(type='PLANNER_RESPONSE', step_index=1, content='partial response'),
-                dict(type='SYSTEM_MESSAGE', step_index=2, metadata={'maven_delivery_id': 'unverified'}),
-                dict(type='COMPACTION', step_index=3, summary='partial summary')]
-        (self.logs / 'transcript_full.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
-        compact = ''.join(json.dumps(dict(row, truncated_fields=['content'])) + '\n' for row in rows)
-        complete = json.dumps(dict(type='USER_INPUT', step_index=4, content='<USER_REQUEST>next</USER_REQUEST>metadata'))
-        self.transcript.write_text(compact + complete)
-        first = adapters.parse_agy_transcript(self.transcript)
-        self.assertEqual(first['events'], [])
-        self.assertEqual(first['confirmed_deliveries'], [])
-        self.assertEqual(first['compactions'], [])
-        self.assertEqual(first['next_byte_offset'], len(compact.encode()))
-        with self.transcript.open('a') as out:
-            out.write('\n')
-        tail = adapters.parse_agy_transcript(self.transcript, byte_offset=first['next_byte_offset'])
-        self.assertEqual([e['content'] for e in tail['events']], ['next'])
-
     def test_omp_only_forwards_typed_commands_and_keeps_capture_active(self):
         runner = self.root / 'runner'
         runner.write_text('#!/bin/sh\ncat >/dev/null\necho "$4" >> calls\necho "{}"\n')
         runner.chmod(0o700)
+        (self.root / 'session.jsonl').touch()
         (self.root / 'hook.mjs').write_text(adapters.render_omp_extension(runner, self.root, self.pid))
         driver = r'''
 import ext from './hook.mjs';
@@ -121,7 +83,7 @@ assert.deepEqual(fs.readdirSync(ctx.cwd),[]);
 assert.equal(fs.readFileSync('calls','utf8').split('\n').filter(op=>op==='turn.capture').length,4);
 for (const role of ['review','approver']) {
   await commands[role]('my change',ctx);
-  assert.ok((await start(sent.pop())).message.includes(`maven-${role}`));
+  assert.ok((await start(sent.pop())).message.content.includes(`maven-${role}`));
 }
 for (const name of ['recall','maven-recall','memory-status']) {
   await commands[name]('history /chat-only',ctx);

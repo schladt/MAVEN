@@ -136,7 +136,7 @@ def _hook_parent(pid):
 def _transcript(session, claimed=None):
     home = fleet_agy.native_home()
     trail = ('.gemini', 'antigravity-cli', 'brain', session, '.system_generated', 'logs')
-    filename = 'transcript.jsonl'
+    filename = 'transcript_full.jsonl'  # The log AGY names in its hooks.
     _require(claimed is None or claimed == str(home.joinpath(*trail, filename)))
     # Walk beneath the opened native HOME. Use metadata only, without following
     # symlinks even if a component is replaced during the lookup.

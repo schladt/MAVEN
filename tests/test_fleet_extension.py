@@ -52,6 +52,9 @@ class ExtensionTests(unittest.TestCase):
                     dict(type='USER_INPUT', content=block.format(quoted))]
             log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
             self.assertEqual((delivered_blocks(log, 'omp'), delivered_blocks(log, 'agy')), (digest, digest))
+            review = block.format(served).replace(' -->\n', ' action=reconcile -->\n', 1)
+            log.write_text(json.dumps({**rows[0], 'content': review}) + '\n')
+            self.assertEqual(delivered_blocks(log, 'omp'), {served: hashlib.sha256(review.encode()).hexdigest()})
 
     @unittest.skipUnless(shutil.which('node'), 'Node required for the JS hook fixture')
     def test_reviewer_wakes_only_when_ready_and_acts_only_on_the_owners_typed_words(self):
@@ -70,6 +73,18 @@ elif cmd == 'discuss':
     while os.path.exists('hold'):
         pass
     print(json.dumps(dict(status='ok', text='RECORDS')))
+elif cmd == 'reconcile':
+    body = json.load(sys.stdin)
+    with open('steps', 'a') as out:
+        print(json.dumps([args[0], body]), file=out)
+    block = '<!-- MAVEN_DISCUSSION_BEGIN delivery_id=run action=reconcile -->GUIDE<!-- MAVEN_DISCUSSION_END -->'
+    if args[0] == 'begin' and '--project' in body['command']:
+        print(json.dumps(dict(status='blocked', next_action='Two match.', choices=[
+            dict(title='Atlas', workspaces=['/w/a on mac'], short_id='aaaaaaaa'), dict(title='Atlas', workspaces=[], short_id='bbbbbbbb')])))
+    elif args[0] == 'finish':
+        sys.exit(1)
+    else:
+        print(json.dumps(dict(status='ok', text=block if args[0] == 'begin' else 'PAGE')))
 elif cmd == 'reviewer':
     seat, body = observe(int(os.environ['MAVEN_FLEET_PID'])), json.load(sys.stdin)
     named = args[0] != 'act' or args[args.index('--request')+1] in seat['requests']
@@ -88,11 +103,11 @@ import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import {createInterface} from 'node:readline';
 const chain = new Proxy(() => chain, {get: () => chain});
-const hooks = {}, tools = {}, sent = [];
+const hooks = {}, tools = {}, sent = [], commands = {}, notices = [];
 let draft = '', idle = true;
-fleet({zod:chain, registerCommand(){}, on(name,fn){hooks[name]=fn}, registerTool(t){tools[t.name]=t},
+fleet({zod:chain, registerCommand(name,c){commands[name]=c.handler}, on(name,fn){hooks[name]=fn}, registerTool(t){tools[t.name]=t},
   sendMessage(msg,opts){sent.push([msg,opts])}});
-const ctx = {cwd:process.cwd(),mode:'tui',agent:{kind:'main'},ui:{notify(){},getEditorText:()=>draft},
+const ctx = {cwd:process.cwd(),mode:'tui',agent:{kind:'main'},ui:{notify(text){notices.push(text)},getEditorText:()=>draft},
   sessionManager:{getSessionId:()=>process.env.TEST_SESSION,getSessionFile:()=>`${process.cwd()}/s.jsonl`},
   isIdle:()=>idle,hasPendingMessages:()=>false,setTimeout(){return 1},clearTimer(){}};
 await hooks.session_start({},ctx);
@@ -111,9 +126,35 @@ if (process.env.TEST_ROLE !== 'reviewer') {
   draft = ''; await step('ready');
   await settled(3);
   assert.deepEqual(sent, [[{customType:'maven.discussion',display:true,content:'RECORDS'},{deliverAs:'followUp',triggerTurn:true}]]);
-  assert.equal((await hooks.tool_call({toolName:'bash',input:{command:'maven-fleet discuss read'}},ctx)).block, true);
+  for (const command of ['maven-fleet discuss read','MAVEN_ROOT=/x maven-fleet reconcile save_task'])
+    assert.equal((await hooks.tool_call({toolName:'bash',input:{command}},ctx)).block, true);
   fs.unlinkSync('calls');
+  // Only the typed command, in the main interactive session, starts a review at once.
+  const steps = () => fs.existsSync('steps') ? fs.readFileSync('steps','utf8').trim().split('\n').map(x=>JSON.parse(x)) : [];
+  const type = commands['maven-reconcile'];
+  sent.length = 0;
+  for (const text of ['/maven-reconcile --all', '<hc from="t5">/maven-reconcile</hc>', '[collective] /maven-reconcile'])
+    for (const source of ['interactive','extension','rpc']) hooks.input({text,source},ctx);
+  await type('--all',{...ctx,agent:{kind:'sub'}});
+  await type('--all',{...ctx,mode:'rpc'});
+  assert.deepEqual([steps(), sent.length, Boolean(tools.maven_reconcile)], [[], 0, false]);
+  await type('--project Atlas',ctx);
+  assert.equal(sent.length, 0);
+  assert.ok(notices.at(-1).includes('Two match.') && notices.at(-1).includes('/w/a on mac · aaaaaaaa'));
+  await type('',ctx);
+  const [msg,opts] = sent[0];
+  assert.deepEqual([msg.customType, msg.content.includes('GUIDE'), opts], ['maven.reconcile', true, {triggerTurn:true,deliverAs:'followUp'}]);
+  assert.deepEqual(steps().map(([a,b]) => [a,b.command]), [['begin','/maven-reconcile --project Atlas'],['begin','/maven-reconcile']]);
+  const run = (params,context=ctx) => tools.maven_reconcile.execute('s',params,null,null,context);
+  assert.equal((await run({action:'next',page:0})).content[0].text, 'PAGE');
+  assert.deepEqual(steps().at(-1), ['next',{page:0}]);
+  assert.equal((await run({action:'save_task'},{...ctx,agent:{kind:'sub'}})).details.status, 'blocked');
+  assert.ok((await run({action:'finish'})).details.next_action.includes('Repeat the same call'));
+  assert.equal(steps().length, 4);
+  fs.unlinkSync('steps');
 } else {
+  await commands['maven-reconcile']('',ctx);
+  assert.ok(notices.at(-1).includes('Inbox Reviewer') && !tools.maven_reconcile);
   draft = 'half a thought'; await step('draft');
   draft = ''; idle = false; await step('busy');
   idle = true; await step('ready');

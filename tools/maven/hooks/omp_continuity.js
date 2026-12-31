@@ -22,10 +22,8 @@ const PERMITTED_OPS = new Set([
   'system.status',
   'workspace.list',
   'turn.capture',
-  'turn.compact',
   'memory.restore',
   'memory.recall',
-  'memory.confirm_delivery',
   'memory.status',
 ]);
 
@@ -209,9 +207,9 @@ export default function mavenContinuity(pi) {
     });
   }
 
-  const sessionRestored = new Set();
+  // Session ID -> the compaction its restored context started from ('' before the first).
+  const restored = new Map();
   const pendingRecallCommands = new Map();
-  const pendingDeliveries = new Map();
 
   async function sessionInfo(ctx) {
     const harness_session_id = ctx.sessionManager?.getSessionId?.();
@@ -235,15 +233,40 @@ export default function mavenContinuity(pi) {
     };
   }
 
-  function queuePendingDelivery(sessionId, deliveryId, projectionEpoch, policyDigest) {
-    if (!deliveryId) return;
-    const list = pendingDeliveries.get(sessionId) || [];
-    list.push({
-      delivery_id: deliveryId,
-      projection_epoch: typeof projectionEpoch === 'number' ? projectionEpoch : null,
-      policy_digest: policyDigest || null,
-    });
-    pendingDeliveries.set(sessionId, list);
+  // Tell the service this transcript grew. It reads in the background, so a wake during a wake only repeats once.
+  const waking = new Map();
+  function wake(info) {
+    if (!info?.project_id || !info.transcript_path) return;
+    const {project_id, harness, harness_session_id, transcript_path} = info;
+    const current = waking.get(harness_session_id);
+    if (current) {
+      current.again = true;
+      return current.done;
+    }
+    const state = {again: true};
+    state.done = (async () => {
+      while (state.again) {
+        state.again = false;
+        await runOp('turn.capture', {project_id, harness, harness_session_id, transcript_path});
+      }
+      waking.delete(harness_session_id);
+    })();
+    waking.set(harness_session_id, state);
+    return state.done;
+  }
+
+  // What the model can still see natively: the latest compaction and the messages kept after it, or nothing after /clear.
+  function nativeContext(ctx) {
+    const branch = ctx.sessionManager?.getBranch?.() ?? [];
+    const at = branch.findLastIndex(entry => entry.type === 'compaction' || entry.type === 'reset_boundary');
+    if (branch[at]?.type === 'reset_boundary') return {context_id: branch[at].id};
+    const kept = at < 0 ? 0 : branch.findIndex(entry => entry.id === branch[at].firstKeptEntryId);
+    const live = branch.slice(kept < 0 ? at : kept);
+    // A fork copies what was restored into the conversation it came from.
+    const deliveries = live.filter(entry => entry.customType === 'maven.restore')
+      .flatMap(entry => /^<!-- MAVEN_RESTORE_BEGIN delivery_id=(\S+)/m.exec(entry.content)?.[1] ?? []);
+    return {context_id: branch[at]?.id ?? '', deliveries: deliveries.slice(-200),
+      native_ids: live.filter(entry => entry.message?.role === 'user').slice(-20_000).map(entry => entry.id)};
   }
 
   // ctx.skills describes native registrations, not instructions read into the conversation.
@@ -291,6 +314,8 @@ export default function mavenContinuity(pi) {
   }
   for (const event of ['session_switch', 'session_clear', 'session_branch', 'session_tree', 'session_compact']) {
     pi.on(event, async (_event, ctx) => {
+      const info = await sessionInfo(ctx);
+      if (info?.transcript_path && fs.existsSync(info.transcript_path)) await wake(info);
       if (ctx.agent?.kind === 'sub') return;
       await observe(ctx, null).catch(() => {});
       refresh = true;
@@ -311,17 +336,8 @@ export default function mavenContinuity(pi) {
   pi.on('session_start', async (_event, ctx) => {
     const info = await sessionInfo(ctx);
     await observe(ctx, info?.project_id ?? null).catch(() => {});
-    if (!info || !info.project_id) return;
-    const st = await runOp('memory.status', {
-      project_id: info.project_id,
-      harness: 'omp',
-      harness_session_id: info.harness_session_id,
-    });
-    if (!st.ok) return;
-    ctx.ui?.notify?.(
-      `MAVEN continuity ready (epoch ${st.data?.projection_epoch ?? 0}; restore runs fresh before first turn)`,
-      'info',
-    );
+    // Whatever an interrupted run left unread is captured now.
+    if (info?.transcript_path && fs.existsSync(info.transcript_path)) await wake(info);
   });
 
   pi.on('before_agent_start', async (event, ctx) => {
@@ -339,7 +355,10 @@ export default function mavenContinuity(pi) {
     if (!info) return blocks.length ? {message: blocks[0]} : undefined;
 
     const recallCmd = pendingRecallCommands.get(info.harness_session_id);
-    if (info.project_id && (recallCmd || !sessionRestored.has(info.harness_session_id))) {
+    const native = nativeContext(ctx);
+    // A subagent works from its own assignment. Restore once per context: at the start and after a compaction.
+    const missing = ctx.agent?.kind !== 'sub' && restored.get(info.harness_session_id) !== native.context_id;
+    if (info.project_id && (recallCmd || missing)) {
       const stats = await getContextStats(ctx, pi, event);
       if (recallCmd) {
         pendingRecallCommands.delete(info.harness_session_id);
@@ -348,135 +367,65 @@ export default function mavenContinuity(pi) {
           harness: 'omp',
           harness_session_id: info.harness_session_id,
           command: recallCmd,
+          context_id: native.context_id,
+          deliveries: native.deliveries,
           ...stats,
         });
-        if (rec.ok && rec.data?.delivery_id) {
-          if (rec.data.reserve_explanation) ctx.ui?.notify?.(rec.data.reserve_explanation, 'warning');
-          if (!rec.data.rendered_context) {
-            await runOp('memory.confirm_delivery', {
-              delivery_id: rec.data.delivery_id,
-              confirmed: false,
-              confirmation_source: 'omp_extension',
-              expected_projection_epoch: rec.data.projection_epoch,
-              expected_policy_digest: rec.data.policy_digest || null,
-              reason: rec.data.reserve_explanation || 'no_content_injected',
-            });
-          } else {
-            queuePendingDelivery(
-              info.harness_session_id,
-              rec.data.delivery_id,
-              rec.data.projection_epoch,
-              rec.data.policy_digest,
-            );
-            blocks.push(rec.data.rendered_context);
-          }
-        }
+        if (rec.data?.reserve_explanation) ctx.ui?.notify?.(rec.data.reserve_explanation, 'warning');
+        if (rec.data?.rendered_context) blocks.push(rec.data.rendered_context);
+        else ctx.ui?.notify?.(rec.ok ? 'MAVEN /recall found nothing new to add.' : 'MAVEN /recall is unavailable.', 'warning');
       } else {
         const res = await runOp('memory.restore', {
           project_id: info.project_id,
           harness: 'omp',
           harness_session_id: info.harness_session_id,
+          ...native,
           ...stats,
         });
-        if (res.ok && res.data?.delivery_id) {
-          sessionRestored.add(info.harness_session_id);
-          if (!res.data.rendered_context) {
-            if (res.data.native_context_preserved) {
-              ctx.ui?.notify?.(
-                'MAVEN restore skipped: insufficient context room. Use a larger model window or explicitly choose a shorter system prompt and fewer tools. --no-tools disables extensions.',
-                'warning',
-              );
-            }
-            await runOp('memory.confirm_delivery', {
-              delivery_id: res.data.delivery_id,
-              confirmed: false,
-              confirmation_source: 'omp_extension',
-              expected_projection_epoch: res.data.projection_epoch,
-              expected_policy_digest: res.data.policy_digest || null,
-              reason: res.data.native_context_preserved
-                ? 'native_context_preserved_no_injection'
-                : 'no_missing_context_to_inject',
-            });
-          } else {
-            queuePendingDelivery(
-              info.harness_session_id,
-              res.data.delivery_id,
-              res.data.projection_epoch,
-              res.data.policy_digest,
-            );
-            blocks.push(res.data.rendered_context);
+        if (res.ok) {
+          restored.set(info.harness_session_id, native.context_id);
+          if (res.data?.rendered_context) blocks.push(res.data.rendered_context);
+          else if (res.data?.delivery_status === 'no_room') {
+            ctx.ui?.notify?.('MAVEN restored nothing: this context has too little room left. Use a larger model window or fewer tools.',
+              'warning');
           }
         }
       }
     }
 
     if (!blocks.length) return;
-    return { message: blocks.join('\n\n') };
+    return {message: {customType: 'maven.restore', content: blocks.join('\n\n'), display: true, attribution: 'agent'}};
   });
 
-  pi.on('agent_end', async (_event, ctx) => {
+  const lastWake = new Map();
+  pi.on('turn_end', async (_event, ctx) => {
+    // A long run is saved as it goes, at most once a minute. The run never waits for it.
+    const id = ctx.sessionManager?.getSessionId?.();
+    if (Date.now() - (lastWake.get(id) ?? 0) < 60_000) return;
+    lastWake.set(id, Date.now());
+    sessionInfo(ctx).then(wake).catch(() => {});
+  });
+  // OMP can exit before an agent_end handler is done, as with --print. It waits for the shutdown handler.
+  for (const event of ['agent_end', 'session_shutdown']) pi.on(event, async (_event, ctx) => {
     const info = await sessionInfo(ctx);
-    if (!info) return;
-    const pending = pendingDeliveries.get(info.harness_session_id) || [];
-    pendingDeliveries.delete(info.harness_session_id);
-
-    let confirmedSet = new Set();
-    if (info.transcript_path && info.project_id) {
-      const cap = await runOp('turn.capture', {
-        project_id: info.project_id,
-        harness: 'omp',
-        harness_session_id: info.harness_session_id,
-        transcript_path: info.transcript_path,
-      });
-      if (cap.ok && Array.isArray(cap.data?.confirmed_deliveries)) {
-        confirmedSet = new Set(cap.data.confirmed_deliveries);
-      }
-    }
-
-    for (const item of pending) {
-      const verified = confirmedSet.has(item.delivery_id);
-      await runOp('memory.confirm_delivery', {
-        delivery_id: item.delivery_id,
-        confirmed: verified,
-        confirmation_source: verified ? 'omp_transcript_verified' : 'omp_extension',
-        expected_projection_epoch: item.projection_epoch,
-        expected_policy_digest: item.policy_digest,
-        reason: verified ? null : 'delivery_marker_not_verified_in_omp_transcript',
-      });
-    }
+    if (info?.transcript_path && fs.existsSync(info.transcript_path)) await wake(info);
   });
 
-  pi.on('session_before_compact', async (event, ctx) => {
-    const info = await sessionInfo(ctx);
-    if (!info || !info.project_id) return;
-    const stats = await getContextStats(ctx, pi);
-    if (info.transcript_path) {
-      await runOp('turn.capture', {
-        project_id: info.project_id,
-        harness: 'omp',
-        harness_session_id: info.harness_session_id,
-        transcript_path: info.transcript_path,
-      });
+  function describeStatus(data) {
+    const [source] = data.capture ?? [];
+    const latest = data.latest_delivery;
+    const lines = [`${data.captured_turn_count} saved messages, ${data.working_memory_count} memory items in this project.`];
+    if (!source) lines.push('This conversation has not been captured yet.');
+    else {
+      const states = {current: 'up to date', catching_up: `${source.bytes_behind} bytes behind`,
+        partial: `${source.gaps.length} recorded gaps`, blocked: `stopped: ${source.reason}`};
+      lines.push(`This conversation's capture: ${states[source.state] ?? source.state}.`);
+      for (const gap of source.gaps.slice(0, 5)) lines.push(`Gap at byte ${gap.start}: ${gap.detail}`);
     }
-    const compact = await runOp('turn.compact', {
-      project_id: info.project_id,
-      harness: 'omp',
-      harness_session_id: info.harness_session_id,
-      summary_text: event?.summary || '',
-      occupancy_before: stats.current_utilization_pct ?? null,
-      occupancy_after: null,
-      model_window: stats.model_window,
-    });
-    if (compact.ok && compact.data?.should_reinject && compact.data?.essential_context) {
-      queuePendingDelivery(
-        info.harness_session_id,
-        compact.data.recovery_delivery_id,
-        compact.data.projection_epoch,
-        compact.data.policy_digest,
-      );
-      return { additionalContext: compact.data.essential_context };
-    }
-  });
+    lines.push(latest ? `Last ${latest.delivery_kind}: ${latest.status}${latest.reason ? ` (${latest.reason})` : ''}, about ` +
+      `${latest.delivered_tokens} tokens.` : 'Nothing restored into this conversation yet.');
+    return lines.join('\n');
+  }
 
   const recall = {
     description: 'Expand MAVEN project historical context (+30% default reserve-aware)',
@@ -494,7 +443,7 @@ export default function mavenContinuity(pi) {
           harness_session_id: info.harness_session_id,
         });
         ctx.ui?.notify?.(
-          res.ok ? JSON.stringify(res.data) : 'MAVEN /recall status unavailable.',
+          res.ok ? describeStatus(res.data) : 'MAVEN /recall status unavailable.',
           res.ok ? 'info' : 'warning',
         );
         return;
@@ -523,7 +472,7 @@ export default function mavenContinuity(pi) {
         harness_session_id: info.harness_session_id,
       });
       ctx.ui?.notify?.(
-        res.ok ? JSON.stringify(res.data) : 'MAVEN memory status unavailable.',
+        res.ok ? describeStatus(res.data) : 'MAVEN memory status unavailable.',
         res.ok ? 'info' : 'warning',
       );
     },

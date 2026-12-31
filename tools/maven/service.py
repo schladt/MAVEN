@@ -247,7 +247,7 @@ def serve(runtime, *, ui=False, ready=None, services=None):
 
     with listener(runtime.root) as sock, concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         try:
-            from . import daemon, discussion, effects, sync
+            from . import capture, daemon, discussion, effects, sync
             from contextlib import closing
             # Only the process which actually holds the profile lock may recover interrupted work.
             with closing(runtime.open(runtime.root)) as store:
@@ -256,6 +256,7 @@ def serve(runtime, *, ui=False, ready=None, services=None):
                     effects.handle(store, 'effect.reconcile_local', {})
             start('exchange', lambda: sync.run(runtime.root, runtime.stop))
             start('scheduler', lambda: _schedule(runtime))
+            start('capture', lambda: capture.background(runtime))
             # The installed collector revalidates local opt-in and provider pins on every run.
             # The Inbox Reviewer outlives the click that queued a conversation.
             for name, prefix in (('collection', 'collect'), ('reviewer', 'reviewer')):

@@ -117,6 +117,7 @@ READ_OPS = frozenset({
     "ui.versions",
     "discussion.sessions",
     "discussion.status",
+    "reconcile.overview",
     "ui.approval.preview",
     "ui.outcome.get",
     "ui.templates.info",
@@ -135,6 +136,8 @@ WRITE_OPS = frozenset({
     "ui.state.save",
     "discussion.start",
     "discussion.cancel",
+    "reconcile.start",
+    "reconcile.cancel",
 })
 PROJECT_OPS = frozenset({
     "project.list",
@@ -145,6 +148,11 @@ PROJECT_OPS = frozenset({
     "discussion.status",
     "discussion.start",
     "discussion.cancel",
+    "reconcile.overview",
+    "reconcile.start",
+    "reconcile.cancel",
+    "ui.state.get",
+    "ui.state.save",
     "project.get",
     "project.history",
     "task.list",
@@ -1121,8 +1129,11 @@ class _UIHub:
         # A project ticket cannot be widened by a client-side picker. Discussions check every item and session too.
         if session.bound_project_id and op != "ui.outcome.get":
             pid = session.bound_project_id
+            # Its saved view is its own, and a run covers this project only. The service checks a cancelled run's project.
             if (op not in PROJECT_OPS or args.get("project_id", pid) != pid
-                    or (op in WRITE_OPS and args.get("project_id") != pid)):
+                    or (op in WRITE_OPS and args.get("project_id") != pid)
+                    or (op in ("ui.state.get", "ui.state.save") and args.get("view_id") != f"reconcile:{pid}")
+                    or (op == "reconcile.start" and (args.get("projects") != [pid] or "all" in args))):
                 await session.send_json({"type": "res", "id": msg_id, "ok": False,
                                          "error": {"code": "scope_violation", "message": "Outside this project scope"}})
                 return

@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 from uuid import uuid4
@@ -32,6 +34,26 @@ def _create_folderless_project(root: Path, title: str = 'Synthetic Folderless Pr
         'request_id': f'proj-{pid[:8]}',
     })
     return pid
+
+
+def _omp_log(session: str, *messages: str) -> str:
+    """A native OMP transcript of typed messages."""
+    at = datetime.now(timezone.utc).isoformat()
+    rows = [{'type': 'title', 'v': 1, 'title': 'Synthetic', 'pad': ''}, {'type': 'session', 'version': 3, 'id': session, 'timestamp': at}]
+    rows += [{'type': 'message', 'id': f'm{n}', 'parentId': f'm{n - 1}' if n else None, 'timestamp': at,
+              'message': {'role': 'user', 'attribution': 'user', 'content': text}} for n, text in enumerate(messages)]
+    return ''.join(json.dumps(row) + '\n' for row in rows)
+
+
+def _captured(root: Path, project: str, session: str) -> dict:
+    """Wait for the service's background reader."""
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        found = service.request(root, 'memory.status', {'project_id': project, 'harness_session_id': session})['capture']
+        if found and found[0]['state'] == 'current':
+            return found[0]
+        time.sleep(.05)
+    raise AssertionError(f'Not captured: {found}')
 
 
 class TestContinuityFilteringAndLineage(unittest.TestCase):
@@ -329,11 +351,11 @@ class TestBudgetsRecallCompactionAndDelivery(unittest.TestCase):
             'model_window': 200_000,
             'current_utilization_pct': 80,
         })
-        self.assertTrue(r_80['native_context_preserved'])
+        self.assertEqual(r_80['delivery_status'], 'no_room')
         self.assertEqual(r_80['rendered_context'], '')
         self.assertEqual(r_80['consumption']['total_tokens'], 0)
 
-        # Unknown occupancy avoids speculative bulk Tier 3 loading (KM-17.6).
+        # Unknown occupancy keeps the whole restore small, and says so.
         r_unk = continuity.handle(self.store, 'memory.restore', {
             'project_id': 'proj-1',
             'harness': 'agy',
@@ -341,8 +363,8 @@ class TestBudgetsRecallCompactionAndDelivery(unittest.TestCase):
             'model_window': 200_000,
         })
         self.assertEqual(r_unk['occupancy_status'], 'unknown')
-        self.assertEqual(r_unk['tiers']['tier3'], [])
-        self.assertTrue(any(o.get('reason') == 'unknown_occupancy_avoided_speculative_bulk_loading' for o in r_unk['omissions']))
+        self.assertLessEqual(r_unk['consumption']['total_tokens'], 4000)
+        self.assertTrue(any(o.get('reason') == 'unknown_occupancy' for o in r_unk['omissions']))
 
     def test_small_window_counts_whole_delivery_and_does_not_consume_skipped_items(self) -> None:
         args = {'project_id': 'proj-1', 'harness': 'omp', 'model_window': 8192, 'pending_tokens': 100}
@@ -369,7 +391,7 @@ class TestBudgetsRecallCompactionAndDelivery(unittest.TestCase):
                     self.assertIn('HISTORICAL REFERENCE ONLY', text)
                     self.assertEqual(result['consumption']['resulting_tokens'], 5800 + cost)
 
-    def test_unknown_occupancy_caps_all_recall_modes_and_restores_essential_memory_only(self) -> None:
+    def test_unknown_occupancy_caps_restore_and_all_recall_modes(self) -> None:
         args = {'project_id': 'proj-1', 'harness': 'omp', 'model_window': 8192}
         continuity.handle(self.store, 'memory.put', {
             'project_id': 'proj-1', 'category': 'goal', 'content': 'Long item ' + '界' * 500,
@@ -378,7 +400,6 @@ class TestBudgetsRecallCompactionAndDelivery(unittest.TestCase):
         self.assertIsNone(restored['current_tokens'])
         self.assertIn('staged canary', restored['rendered_context'])
         self.assertNotIn('Long item', restored['rendered_context'])
-        self.assertEqual(restored['tiers']['tier3'], [])
         self.assertLessEqual(restored['consumption']['total_tokens'], 8192 // 20)
         for cmd in ('/recall', '/recall 20k', '/recall 100%', '/recall full'):
             with self.subTest(command=cmd):
@@ -499,100 +520,24 @@ class TestBudgetsRecallCompactionAndDelivery(unittest.TestCase):
         remote = continuity.handle(self.store, 'memory.recall', dict(second, target_project_id='other'))
         self.assertIn('other milestone', remote['rendered_context'])
 
-    def test_compaction_preserves_originals_and_guards_loops(self) -> None:
-        before_turns = continuity.handle(self.store, 'turn.list', {'project_id': 'proj-1'})['turns']
-        c1 = continuity.handle(self.store, 'turn.compact', {
-            'project_id': 'proj-1',
-            'harness': 'agy',
-            'harness_session_id': 'agy-c1',
-            'summary_text': 'Compacted earlier discussion with token sk-proj-SecretValue1234567890',
-            'compacted_turn_ids': [before_turns[0]['turn_id'], before_turns[1]['turn_id']],
-            'occupancy_before': 88,
-            'occupancy_after': None,
-        })
-        self.assertTrue(c1['original_turns_preserved'])
-        self.assertEqual(c1['occupancy_status'], 'unknown')
-        self.assertTrue(c1['compaction']['generated_summary'])
-        self.assertNotIn('SecretValue1234567890', c1['compaction']['summary_text'])
-        self.assertTrue(c1['should_reinject'])
-        self.assertFalse(c1['loop_guarded'])
+    def test_nothing_missing_restores_nothing(self) -> None:
+        args = {'project_id': 'proj-1', 'harness': 'omp', 'harness_session_id': 'fresh', 'model_window': 200_000,
+                'current_tokens': 0, 'offline': True}
+        first = continuity.handle(self.store, 'memory.restore', args)
+        self.assertIn('Historical turn 11', first['rendered_context'])
+        self.assertNotIn('Historical turn 3 ', first['rendered_context'])  # Superseded.
+        again = continuity.handle(self.store, 'memory.restore', args)
+        self.assertEqual((again['rendered_context'], again['delivery_status'], again['reason']), ('', 'skipped', 'nothing_missing'))
+        # A compaction dropped what was restored earlier, so the memory is needed once more.
+        compacted = continuity.handle(self.store, 'memory.restore', dict(args, context_id='c1'))
+        self.assertIn('staged canary', compacted['rendered_context'])
 
-        # Second compaction with unchanged essential state and unknown occupancy triggers loop guard (KM-A23).
-        c2 = continuity.handle(self.store, 'turn.compact', {
-            'project_id': 'proj-1',
-            'harness': 'agy',
-            'harness_session_id': 'agy-c1',
-            'summary_text': 'Compacted again',
-            'occupancy_after': None,
-        })
-        self.assertTrue(c2['loop_guarded'])
-        self.assertFalse(c2['should_reinject'])
-
-        # Original pre-compaction turns remain retrievable via /recall before compaction (KM-16.2, KM-16.8).
-        rec = continuity.handle(self.store, 'memory.recall', {
-            'project_id': 'proj-1',
-            'harness': 'agy',
-            'harness_session_id': 'agy-c2',
-            'model_window': 200_000,
-            'current_utilization_pct': 20,
-            'command': '/recall before compaction',
-        })
-        recalled_ids = {t['turn_id'] for t in rec['turns']}
-        self.assertIn(before_turns[0]['turn_id'], recalled_ids)
-        self.assertIn(before_turns[1]['turn_id'], recalled_ids)
-
-    def test_confirmed_vs_unverified_delivery_and_status(self) -> None:
-        restored = continuity.handle(self.store, 'memory.restore', {
-            'project_id': 'proj-1',
-            'harness': 'omp',
-            'harness_session_id': 'omp-del',
-            'model_window': 200_000,
-            'current_tokens': 1000,
-            'offline': True,
-        })
-        did = restored['delivery_id']
-        # Preparation or synchronization alone cannot confirm loaded delivery (KM-17.8, KM-17.9).
-        for bad_source in ('', 'prepared', 'synchronized', 'sent_notice'):
-            with self.assertRaises(ValueError):
-                continuity.handle(self.store, 'memory.confirm_delivery', {
-                    'delivery_id': did,
-                    'confirmed': True,
-                    'confirmation_source': bad_source,
-                })
-
-        # Unverified delivery stays explicitly unverified (KM-17.10, KM-A30).
-        unv = continuity.handle(self.store, 'memory.confirm_delivery', {
-            'delivery_id': did,
-            'confirmed': False,
-            'confirmation_source': 'omp_extension',
-            'reason': 'hook_injection_unavailable',
-        })
-        self.assertEqual(unv['status'], 'unverified')
-
-        st_unv = continuity.handle(self.store, 'memory.status', {
-            'project_id': 'proj-1',
-            'harness': 'omp',
-            'harness_session_id': 'omp-del',
-            'offline': True,
-            'include_content': True,
-        })
-        self.assertTrue(st_unv['states']['unverified'])
-        self.assertFalse(st_unv['states']['loaded'])
-        self.assertTrue(st_unv['states']['offline'])
-        self.assertTrue(st_unv['states']['stale'])
-        # Proof markers/digests only; rendered context bodies are never persisted locally.
-        self.assertEqual(st_unv['automatic_restores'][0]['content_policy'], 'proof_digest_only')
-        self.assertFalse(st_unv['automatic_restores'][0]['content_persisted'])
-        self.assertNotIn('rendered_context', st_unv['automatic_restores'][0])
-        self.assertEqual(st_unv['automatic_restores'][0]['content_digest'], restored['content_digest'])
-
-        # Explicit harness confirmation transitions delivery to loaded.
-        ok = continuity.handle(self.store, 'memory.confirm_delivery', {
-            'delivery_id': did,
-            'confirmed': True,
-            'confirmation_source': 'omp_extension',
-        })
-        self.assertEqual(ok['status'], 'loaded')
+        status = continuity.handle(self.store, 'memory.status', dict(args, include_content=True))
+        self.assertTrue(status['states']['offline'])
+        self.assertTrue(status['states']['stale'])
+        receipt = status['automatic_restores'][0]
+        self.assertEqual((receipt['content_policy'], receipt['content_digest']), ('proof_digest_only', first['content_digest']))
+        self.assertNotIn('rendered_context', receipt)
 
 
 class TestNativeHookAdaptersInSyntheticProfiles(unittest.TestCase):
@@ -704,162 +649,14 @@ console.log(JSON.stringify({full, unknown, usable, blocked, allowed}));
         for key in ('full', 'unknown', 'blocked'):
             self.assertNotIn(key, output)
         for key in ('usable', 'allowed'):
-            self.assertIn('Choose staged delivery.', output[key]['message'])
+            self.assertIn('Choose staged delivery.', output[key]['message']['content'])
+            self.assertEqual((output[key]['message']['customType'], output[key]['message']['attribution']), ('maven.restore', 'agent'))
         for sid, expected in (('full', 11746), ('unknown', None), ('usable', 2300)):
             receipt = continuity.handle(self.store, 'memory.status', {
                 'project_id': pid, 'harness_session_id': sid,
             })['latest_delivery']
             self.assertEqual(receipt['model_window'], 8192)
             self.assertEqual(receipt['current_tokens'], expected)
-
-    def test_omp_and_agy_incremental_transcript_capture_and_agy_hook_lifecycle(self) -> None:
-        pid = str(uuid4())
-        # 1. Incremental OMP JSONL transcript capture under native sessions/ directory.
-        omp_sessions = self.profile / '.omp' / 'agent' / 'sessions'
-        omp_sessions.mkdir(parents=True, exist_ok=True)
-        omp_log = omp_sessions / 'omp-session.jsonl'
-        omp_log.write_text(
-            json.dumps({'id': 'e1', 'type': 'message', 'message': {'role': 'user', 'content': 'Need plan for phase 2'}}) + '\n'
-            + json.dumps({'id': 'e2', 'parentId': 'e1', 'type': 'message', 'message': {'role': 'assistant', 'content': [{'type': 'thinking', 'text': 'secret thought'}, {'type': 'text', 'text': 'Option A or Option B?'}]}}) + '\n',
-            encoding='utf-8',
-        )
-        c1 = continuity.handle(self.store, 'turn.capture', {
-            'project_id': pid,
-            'harness': 'omp',
-            'harness_session_id': 'omp-s9',
-            'transcript_path': str(omp_log),
-        })
-        self.assertEqual(c1['captured_count'], 2)
-
-        # Append one more line; incremental checkpoint captures only the new line with 0 duplicates.
-        with omp_log.open('a', encoding='utf-8') as f:
-            f.write(json.dumps({'id': 'e3', 'parentId': 'e2', 'type': 'message', 'message': {'role': 'user', 'content': 'Option B'}}) + '\n')
-        c2 = continuity.handle(self.store, 'turn.capture', {
-            'project_id': pid,
-            'harness': 'omp',
-            'harness_session_id': 'omp-s9',
-            'transcript_path': str(omp_log),
-        })
-        self.assertEqual(c2['captured_count'], 1)
-        self.assertEqual(c2['skipped_duplicate'], 0)
-
-        # 2. AGY hook runner lifecycle via requester callback (never constructs Store directly).
-        agy_logs_dir = self.profile / '.gemini' / 'antigravity-cli' / 'brain' / 'conv-agy-1' / '.system_generated' / 'logs'
-        agy_logs_dir.mkdir(parents=True, exist_ok=True)
-        agy_transcript = agy_logs_dir / 'transcript.jsonl'
-        art_dir = self.profile / 'artifacts'
-        art_dir.mkdir()
-        common = {
-            'conversationId': 'conv-agy-1',
-            'workspacePaths': ['/tmp/unrelated-basename'],
-            'transcriptPath': str(agy_transcript),
-            'artifactDirectoryPath': str(art_dir),
-            'modelName': 'model-200k',
-            'cwd': '/tmp/unrelated-basename',
-        }
-        requester = lambda op, args: continuity.handle(self.store, op, args)
-        start_out = agy_hook_runner.process_hook_event(
-            requester, {**common, 'hookEventName': 'SessionStart'},
-            project_id=pid, runtime_root=self.store.root,
-        )
-        # Strict protojson keys only.
-        self.assertEqual(set(start_out.keys()), {'injectSteps'})
-        step = start_out['injectSteps'][0]
-        delivery_id = step['systemMessage']['metadata']['maven_delivery_id']
-
-        # Before transcript verification, delivery MUST remain prepared (never loaded!).
-        st_pre = continuity.handle(self.store, 'memory.status', {
-            'project_id': pid,
-            'harness': 'agy',
-            'harness_session_id': 'conv-agy-1',
-            'delivery_id': delivery_id,
-        })
-        self.assertEqual(st_pre['latest_delivery']['status'], 'partial')
-
-        # PreInvocation with invocationNum=1 is debounced to {}.
-        self.assertEqual(
-            agy_hook_runner.process_hook_event(
-                requester, {**common, 'hookEventName': 'PreInvocation', 'invocationNum': 1},
-                project_id=pid, runtime_root=self.store.root,
-            ),
-            {},
-        )
-
-        # A leftover slash command combined with /exit must not disclose history.
-        def no_recall(op, args):
-            self.assertNotEqual(op, 'memory.recall')
-            return requester(op, args)
-
-        agy_hook_runner.process_hook_event(
-            no_recall, {**common, 'hookEventName': 'PreInvocation', 'invocationNum': 0,
-                        'lastUserInput': '/recall/exit'},
-            project_id=pid, runtime_root=self.store.root,
-        )
-        # Simulate AGY writing the injected systemMessage and a user/assistant exchange into transcript.jsonl.
-        agy_transcript.write_text(
-            json.dumps({'stepIdx': 0, 'type': 'systemMessage', 'systemMessage': step['systemMessage']}) + '\n'
-            + json.dumps({'stepIdx': 1, 'type': 'userMessage', 'userMessage': 'Continue work'}) + '\n'
-            + json.dumps({'stepIdx': 2, 'type': 'planner_response', 'text': 'Continuing from Option B.'}) + '\n',
-            encoding='utf-8',
-        )
-        post_out = agy_hook_runner.process_hook_event(
-            requester, {**common, 'hookEventName': 'PostInvocation'},
-            project_id=pid, runtime_root=self.store.root,
-        )
-        self.assertEqual(post_out, {})
-
-        # Verify delivery is now confirmed 'loaded' via transcript proof.
-        st = continuity.handle(self.store, 'memory.status', {
-            'project_id': pid,
-            'harness': 'agy',
-            'harness_session_id': 'conv-agy-1',
-            'delivery_id': delivery_id,
-        })
-        self.assertEqual(st['latest_delivery']['status'], 'loaded')
-        self.assertEqual(st['latest_delivery']['confirmation_source'], 'agy_transcript_verified')
-
-        # Stop hook must emit {"decision": "allow"} and never trap the loop.
-        stop_out = agy_hook_runner.process_hook_event(
-            requester, {**common, 'hookEventName': 'Stop'},
-            project_id=pid, runtime_root=self.store.root,
-        )
-        self.assertEqual(stop_out, {'decision': 'allow'})
-
-    def test_agy_full_transcript_confirms_system_delivery_and_captures_visible_turns(self) -> None:
-        pid = str(uuid4())
-        root = self.profile / 'brain' / 'native'
-        logs = root / '.system_generated' / 'logs'
-        logs.mkdir(parents=True)
-        path = logs / 'transcript_full.jsonl'
-        common = dict(conversationId='native', artifactDirectoryPath=str(root), transcriptPath=str(path))
-
-        def invoke(event):
-            return agy_hook_runner.process_hook_event(
-                lambda op, args: continuity.handle(self.store, op, args),
-                {**common, 'hookEventName': event}, project_id=pid, runtime_root=self.store.root,
-            )
-
-        step = invoke('SessionStart')['injectSteps'][0]['systemMessage']
-        delivery = step['metadata']['maven_delivery_id']
-        rows = [
-            dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT',
-                 content='<USER_REQUEST>\nWhich observatory?\n</USER_REQUEST>\n'
-                         '<ADDITIONAL_METADATA>Clock</ADDITIONAL_METADATA>\n'
-                         '<USER_SETTINGS_CHANGE>Model notice</USER_SETTINGS_CHANGE>'),
-            dict(step_index=1, type='SYSTEM_MESSAGE', content=step['systemMessage']),
-            dict(step_index=2, type='PLANNER_RESPONSE', content='Firefly', thinking='not for memory'),
-            dict(step_index=3, type='TOOL_RESULT', content='delivery_id=quoted-id'),
-            dict(step_index=4, type='USER_INPUT', content='<USER_REQUEST>Incomplete request'),
-        ]
-        path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
-        self.assertEqual(adapters.parse_agy_transcript(path)['confirmed_deliveries'], [delivery])
-        invoke('PostInvocation')
-        invoke('Stop')
-        status = continuity.handle(self.store, 'memory.status', {'project_id': pid, 'delivery_id': delivery})
-        self.assertEqual(status['latest_delivery']['status'], 'loaded')
-        turns = continuity.handle(self.store, 'turn.list', {'project_id': pid})['turns']
-        self.assertCountEqual([(t['native_turn_id'], t['content']) for t in turns],
-                              [('0', 'Which observatory?'), ('2', 'Firefly'), ('3', 'delivery_id=quoted-id')])
 
     def test_live_service_agy_and_omp_hooks_strict_uuid_and_delivery_evidence(self) -> None:
         import subprocess
@@ -893,17 +690,14 @@ console.log(JSON.stringify({full, unknown, usable, blocked, allowed}));
             omp_sessions = self.profile / '.omp' / 'agent' / 'sessions'
             omp_sessions.mkdir(parents=True, exist_ok=True)
             seed_log = omp_sessions / 'seed-omp.jsonl'
-            seed_log.write_text(
-                json.dumps({'id': 's1', 'type': 'message', 'message': {'role': 'user', 'content': 'Remember decision X for project.'}}) + '\n',
-                encoding='utf-8',
-            )
-            cap = service.request(svc_dir, 'turn.capture', {
+            seed_log.write_text(_omp_log('omp-seed', 'Remember decision X for project.'), encoding='utf-8')
+            service.request(svc_dir, 'turn.capture', {
                 'project_id': pid,
                 'harness': 'omp',
                 'harness_session_id': 'omp-seed',
                 'transcript_path': str(seed_log),
             })
-            self.assertEqual(cap['captured_count'], 1)
+            _captured(svc_dir, pid, 'omp-seed')
 
             # 1. AGY hook runner subprocess talks strictly via service.request(root, op, args).
             art_dir = self.profile / 'sub_art'
@@ -949,10 +743,9 @@ console.log(JSON.stringify({full, unknown, usable, blocked, allowed}));
 
             # Verify AGY hook state file stores ONLY proof markers, never rendered bodies.
             state_text = (art_dir / 'scratch' / '.maven_agy_hook_state.json').read_text(encoding='utf-8')
-            self.assertIn(did, state_text)
             self.assertNotIn('Remember decision X', state_text)
 
-            # PostInvocation with missing transcript -> marks delivery 'unverified', NEVER 'loaded'.
+            # Without a transcript there is no proof, so the delivery is never 'loaded'.
             p2 = subprocess.run(
                 [sys.executable, '-B', '-m', 'tools.maven.hooks.agy_hook_runner', '--root', str(svc_dir), '--project-id', pid],
                 input=json.dumps({**start_payload, 'hookEventName': 'PostInvocation'}),
@@ -962,14 +755,13 @@ console.log(JSON.stringify({full, unknown, usable, blocked, allowed}));
                 check=True,
             )
             self.assertEqual(json.loads(p2.stdout), {})
-            self.assertIn('memory.confirm_delivery', audited_ops)
             st_agy = service.request(svc_dir, 'memory.status', {
                 'project_id': pid,
                 'harness': 'agy',
                 'harness_session_id': 'conv-svc-1',
                 'delivery_id': did,
             })
-            self.assertEqual(st_agy['latest_delivery']['status'], 'unverified')
+            self.assertEqual(st_agy['latest_delivery']['status'], 'partial')
 
             # 2. Rendered OMP extension executed in Node against real `maven --root PATH call OP`.
             audited_ops.clear()
@@ -1009,18 +801,17 @@ const ctx = {{
 }};
 await handlers.get('session_start')({{}}, ctx);
 const injected = await handlers.get('before_agent_start')({{}}, ctx);
-// Write transcript WITHOUT the delivery marker first -> must stay unverified, never loaded.
-fs.writeFileSync({json.dumps(str(omp_transcript))}, JSON.stringify({{id:'t1',type:'message',message:{{role:'user',content:'hello'}}}}) + '\\n');
+// Write the transcript WITHOUT the delivery first -> never loaded.
+fs.writeFileSync({json.dumps(str(omp_transcript))}, {json.dumps(_omp_log('omp-node-1', 'hello'))});
 await handlers.get('agent_end')({{}}, ctx);
 
-// Trigger /recall: must NOT call sendUserMessage; stages for next before_agent_start.
+// Now write the restore into the transcript, as OMP does -> the service confirms it.
+fs.appendFileSync({json.dumps(str(omp_transcript))}, JSON.stringify({{id:'sys1',type:'custom_message',...injected.message}}) + '\\n');
+await handlers.get('agent_end')({{}}, ctx);
+
+// Trigger /recall: must NOT call sendUserMessage; stages for next before_agent_start. It adds nothing already here.
 await commands.get('recall').handler('decision X', ctx);
 const recallInjected = await handlers.get('before_agent_start')({{}}, ctx);
-// Now write the recall delivery block into the transcript -> agent_end confirms loaded.
-if (recallInjected?.message) {{
-  fs.appendFileSync({json.dumps(str(omp_transcript))}, JSON.stringify({{id:'sys1',type:'message',message:{{role:'system',content:recallInjected.message}}}}) + '\\n');
-}}
-await handlers.get('agent_end')({{}}, ctx);
 console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!recallInjected?.message, userMessageCalled }}));
 ''',
                 encoding='utf-8',
@@ -1029,21 +820,21 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
             p_node = subprocess.run(['node', str(node_driver)], capture_output=True, text=True, env=node_env, check=True)
             node_res = json.loads(p_node.stdout.strip())
             self.assertTrue(node_res['injected'])
+            self.assertFalse(node_res['recallInjected'])
             self.assertFalse(node_res['userMessageCalled'])
             # Audit: OMP extension actually invoked the local Unix-socket service API!
-            self.assertIn('memory.status', audited_ops)
             self.assertIn('memory.restore', audited_ops)
             self.assertIn('memory.recall', audited_ops)
             self.assertIn('turn.capture', audited_ops)
-            self.assertIn('memory.confirm_delivery', audited_ops)
 
+            _captured(svc_dir, pid, 'omp-node-1')
             st_omp = service.request(svc_dir, 'memory.status', {
                 'project_id': pid,
                 'harness': 'omp',
                 'harness_session_id': 'omp-node-1',
             })
-            # First restore had no transcript proof -> unverified (never marked loaded from returning {message}).
-            self.assertEqual(st_omp['automatic_restores'][0]['status'], 'unverified')
+            self.assertEqual([r['status'] for r in st_omp['automatic_restores']], ['loaded'])
+            self.assertEqual(st_omp['explicit_recalls'][0]['delivered_tokens'], 0)
         finally:
             rt.stop.set()
             srv_thread.join(timeout=3)
@@ -1076,8 +867,8 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
             'current_tokens': 0,
         })
         self.assertEqual(r0['projection_epoch'], epoch0)
-        self.assertEqual([t['turn_id'] for t in r0['tiers']['tier3']], [t1['turn']['turn_id']])
-        self.assertEqual([m['memory_id'] for m in r0['tiers']['tier2']], [m1['item']['memory_id']])
+        self.assertEqual(r0['exchange_turn_ids'], [t1['turn']['turn_id']])
+        self.assertEqual(r0['working_memory_ids'], [m1['item']['memory_id']])
 
         # Confirm SQLite NEVER stored rendered_context body text — only proof markers & content_digest!
         raw_row = self.store.db.execute(
@@ -1094,13 +885,8 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
         epoch1 = self.store.projection_epoch()
         self.assertGreater(epoch1, epoch0)
 
-        # Confirming the older-epoch delivery is rejected and scrubs included IDs!
-        with self.assertRaises(ValueError):
-            continuity.handle(self.store, 'memory.confirm_delivery', {
-                'delivery_id': r0['delivery_id'],
-                'confirmed': True,
-                'confirmation_source': 'omp_transcript_verified',
-            })
+        # Transcript proof of an older-epoch delivery is rejected and scrubs included IDs!
+        continuity.settle_delivery(self.store, r0['delivery_id'], loaded=True)
 
         # memory.status sweeps stale rows: status invalidated, included IDs scrubbed, proof digest retained!
         st = continuity.handle(self.store, 'memory.status', {
@@ -1125,7 +911,7 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
             'current_tokens': 0,
         })
         self.assertEqual(r1['projection_epoch'], epoch1)
-        self.assertEqual([t['turn_id'] for t in r1['tiers']['tier3']], [t1['turn']['turn_id']])
+        self.assertEqual(r1['exchange_turn_ids'], [t1['turn']['turn_id']])
 
     def test_post_build_fresh_policy_check_rejects_mid_build_epoch_change(self) -> None:
         pid = str(uuid4())
@@ -1177,19 +963,6 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
                     'current_tokens': 0,
                 })
 
-            # turn.compact calls projection_epoch in sweep(1), entry check(2), post-build check(3).
-            state.update(n=0, trip_at=3)
-            with self.assertRaises(ValueError):
-                continuity.handle(self.store, 'turn.compact', {
-                    'project_id': pid,
-                    'harness': 'omp',
-                    'harness_session_id': 'omp-race3',
-                    'summary_text': 'Compaction race test',
-                })
-            rows_cmp = self.store.db.execute(
-                "SELECT * FROM hm_continuity_deliveries WHERE harness_session_id = 'omp-race3'"
-            ).fetchall()
-            self.assertEqual(rows_cmp, [])
         finally:
             self.store.projection_epoch = orig_epoch  # type: ignore[method-assign]
 
@@ -1249,7 +1022,8 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
                     'transcript_path': bad_agy,
                 })
 
-        # AGY hook runner denies symlinked transcriptPath and marks delivery unverified (never reads symlink!).
+        # AGY hook runner denies a symlinked transcriptPath, so it can never confirm a delivery.
+        continuity.handle(self.store, 'memory.put', {'project_id': pid, 'category': 'goal', 'content': 'Ship it.'})
         art_dir = self.profile / 'sym_art'
         art_dir.mkdir()
         requester = lambda op, args: continuity.handle(self.store, op, args)
@@ -1284,8 +1058,8 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
             'harness_session_id': 'conv-sym',
             'delivery_id': did,
         })
-        self.assertEqual(st['latest_delivery']['status'], 'unverified')
-        self.assertEqual(st['latest_delivery']['reason'], 'unsupported_or_untrusted_transcript_path')
+        self.assertEqual(st['latest_delivery']['status'], 'partial')
+        self.assertEqual(st['capture'], [])
 
     def test_model_policy_enforcement_mixed_scope_and_stale_policy_rejection(self) -> None:
         pid = str(uuid4())
@@ -1322,21 +1096,10 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
             'model_window': 200_000,
             'current_tokens': 0,
         })
-        self.assertEqual([t['turn_id'] for t in r1['tiers']['tier3']], [t_ok['turn']['turn_id']])
-        self.assertEqual(r1['tiers']['tier2'], [])
+        self.assertEqual(r1['exchange_turn_ids'], [t_ok['turn']['turn_id']])
+        self.assertEqual(r1['working_memory_ids'], [])
         self.assertNotIn('Confidential client detail', r1['rendered_context'])
         self.assertNotIn('Combined summary', r1['rendered_context'])
-
-        # Explicitly supplying a denied _scope in tier1_items is rejected before restore.
-        with self.assertRaises(ValueError):
-            continuity.handle(self.store, 'memory.restore', {
-                'project_id': pid,
-                'harness': 'omp',
-                'harness_session_id': 'omp-pol2',
-                'model_window': 200_000,
-                'current_tokens': 0,
-                'tier1_items': [{'id': 'bad-t1', 'text': 'Restricted snippet', '_scope': {'sources': ['src-restricted']}}],
-            })
 
         # Recall also withholds restricted turns and rejects stale policy digest.
         old_digest = r1['policy_digest']
@@ -1351,13 +1114,8 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
                 'expected_policy_digest': old_digest,
             })
 
-        # Confirming delivery prepared under stale policy is rejected and flagged stale!
-        with self.assertRaises(ValueError):
-            continuity.handle(self.store, 'memory.confirm_delivery', {
-                'delivery_id': r1['delivery_id'],
-                'confirmed': True,
-                'confirmation_source': 'omp_transcript_verified',
-            })
+        # Proof of a delivery prepared under a stale policy is rejected and flagged stale!
+        continuity.settle_delivery(self.store, r1['delivery_id'], loaded=True)
         st = continuity.handle(self.store, 'memory.status', {
             'project_id': pid,
             'harness': 'omp',
@@ -1366,13 +1124,12 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
         })
         self.assertTrue(st['states']['stale_policy'])
 
-        # Denying the project itself for destination='model' blocks restore, recall, compact, and capture.
+        # Denying the project itself for destination='model' blocks restore, recall, and capture.
         self.store.restrict('project', pid, destinations=['model'])
         for op, payload in (
             ('memory.restore', {'project_id': pid, 'harness': 'omp', 'harness_session_id': 's', 'model_window': 200_000}),
             ('memory.recall', {'project_id': pid, 'harness': 'omp', 'harness_session_id': 's', 'model_window': 200_000}),
-            ('turn.compact', {'project_id': pid, 'harness': 'omp', 'harness_session_id': 's'}),
-            ('turn.capture', {'project_id': pid, 'harness': 'omp', 'harness_session_id': 's', 'events': []}),
+            ('turn.capture', {'project_id': pid, 'harness': 'omp', 'harness_session_id': 's', 'transcript_path': '/x/sessions/s.jsonl'}),
         ):
             with self.assertRaises(ValueError):
                 continuity.handle(self.store, op, payload)
@@ -1465,10 +1222,12 @@ console.log(JSON.stringify({{ injected: !!injected?.message, recallInjected: !!r
             omp_sessions.mkdir(parents=True, exist_ok=True)
             log_a = omp_sessions / 'seed-a.jsonl'
             log_b = omp_sessions / 'seed-b.jsonl'
-            log_a.write_text(json.dumps({'id': 'a1', 'type': 'message', 'message': {'role': 'user', 'content': 'ALPHA_ONLY_FACT'}}) + '\n', encoding='utf-8')
-            log_b.write_text(json.dumps({'id': 'b1', 'type': 'message', 'message': {'role': 'user', 'content': 'BETA_ONLY_FACT'}}) + '\n', encoding='utf-8')
+            log_a.write_text(_omp_log('sa', 'ALPHA_ONLY_FACT'), encoding='utf-8')
+            log_b.write_text(_omp_log('sb', 'BETA_ONLY_FACT'), encoding='utf-8')
             service.request(svc_dir, 'turn.capture', {'project_id': pid_a, 'harness': 'omp', 'harness_session_id': 'sa', 'transcript_path': str(log_a)})
             service.request(svc_dir, 'turn.capture', {'project_id': pid_b, 'harness': 'omp', 'harness_session_id': 'sb', 'transcript_path': str(log_b)})
+            _captured(svc_dir, pid_a, 'sa')
+            _captured(svc_dir, pid_b, 'sb')
 
             clean_env = {k: v for k, v in os.environ.items() if k not in ('MAVEN_PROJECT_ID', 'MAVEN_ROOT')}
             repo_root = str(Path(__file__).resolve().parents[1])
@@ -1540,7 +1299,7 @@ async function probe(sid, cwd) {{
 const a = await probe('omp-ws-a', {json.dumps(str(ws_a_nested))});
 const b = await probe('omp-ws-b', {json.dumps(str(ws_b))});
 const u = await probe('omp-ws-u', {json.dumps(str(ws_unbound))});
-console.log(JSON.stringify({{ a: a?.message || '', b: b?.message || '', u: u?.message || '' }}));
+console.log(JSON.stringify({{ a: a?.message.content || '', b: b?.message.content || '', u: u?.message.content || '' }}));
 ''',
                 encoding='utf-8',
             )

@@ -51,7 +51,7 @@ class NativeLeaderTests(TestCase):
         self.fail((pid, names))
 
     def transcript(self, session):
-        path = (self.base / '.gemini/antigravity-cli/brain' / session / '.system_generated/logs/transcript.jsonl')
+        path = (self.base / '.gemini/antigravity-cli/brain' / session / '.system_generated/logs/transcript_full.jsonl')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'not JSON: private synthetic transcript')
         path.chmod(0o600)
