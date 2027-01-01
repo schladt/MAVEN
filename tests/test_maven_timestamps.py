@@ -13,6 +13,20 @@ from tools.maven import clocks, peer_revision as rev, portfolio, service, timest
 from tools.maven.store import Store, _schema
 
 
+def outdate(path):
+    """Put back the triggers earlier releases stored, which some Linux builds of SQLite cannot compile."""
+    with closing(sqlite3.connect(path)) as db, db:
+        changed = 0
+        for name, table, sql in db.execute("""SELECT name,tbl_name,sql FROM sqlite_schema WHERE type='trigger'
+                AND (name='maven_insert_'||tbl_name OR name='maven_update_'||tbl_name)""").fetchall():
+            old = sql.replace(f'{clocks.quote(table)}._rowid_=', '_rowid_=').replace(f'{clocks.quote(table)}."', '"')
+            if old != sql:
+                db.execute(f'DROP TRIGGER {clocks.quote(name)}')
+                db.execute(old)
+                changed += 1
+    return changed
+
+
 class TimestampTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp'))).resolve()
@@ -305,6 +319,52 @@ class TimestampTests(unittest.TestCase):
             s.db.create_function('maven_now_us',0,lambda: fixed+7001)
             s.db.execute("INSERT INTO hm_log(doc) VALUES('separate')")
             self.assertEqual(s.db.execute("SELECT created_at_us FROM hm_log WHERE doc='separate'").fetchone()[0],fixed+7001)
+
+    def test_opening_a_profile_replaces_outdated_triggers_and_nothing_else(self):
+        def state(db):
+            return ([tuple(r) for r in db.execute('SELECT revision,body,created_at_us,updated_at_us FROM hm_revisions')],
+                    [tuple(r) for r in db.execute('SELECT * FROM extra')],
+                    [tuple(r) for r in db.execute("SELECT name,sql FROM sqlite_schema WHERE name='mine'")])
+        with closing(Store(self.root)) as s:
+            s.put('p', 'task', 't', {'title': 'Kept'}, expected=None, request_id='first')
+            s.db.execute('CREATE TABLE extra(a TEXT,stamp INTEGER,note TEXT,PRIMARY KEY(a,stamp)) WITHOUT ROWID')
+            s.db.execute("INSERT INTO extra(a,stamp) VALUES('key',1)")
+            s.db.execute("CREATE TRIGGER mine AFTER DELETE ON extra BEGIN INSERT INTO extra(a,stamp) VALUES(OLD.a,OLD.stamp+1); END")
+            before, count = state(s.db), len(clocks.tables(s.db))
+        self.assertEqual(outdate(self.path), 2 * count)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(len(clocks.missing(db)), count)
+        with closing(Store(self.root)) as s:
+            self.assertEqual((clocks.missing(s.db), state(s.db)), ([], before))
+            version = s.db.execute('PRAGMA schema_version').fetchone()[0]
+        with closing(Store(self.root)) as s:
+            self.assertEqual(s.db.execute('PRAGMA schema_version').fetchone()[0], version)
+            s.put('p', 'task', 'u', {}, expected=None, request_id='second')
+            s.db.execute('DELETE FROM extra')
+            self.assertEqual(s.db.execute('SELECT count(*) FROM hm_revisions WHERE created_at_us>0').fetchone()[0], 2)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE extra SET note='raw'")
+            stamp, created, updated = db.execute('SELECT stamp,created_at_us,updated_at_us FROM extra').fetchone()
+            self.assertEqual(stamp, 2)
+            self.assertGreater(updated, created)
+
+    def test_auxiliary_databases_and_offline_maintenance_replace_outdated_triggers(self):
+        path = self.root / 'other.sqlite3'
+        with closing(clocks.connect(path)) as db, db:
+            db.execute('CREATE TABLE live(pid INTEGER UNIQUE)')
+            db.execute('INSERT INTO live(pid) VALUES(1)')
+        self.assertEqual(outdate(path), 2)
+        with closing(clocks.connect(path)) as db, db:
+            self.assertEqual(clocks.missing(db), [])
+            db.execute('INSERT INTO live(pid) VALUES(2)')
+            self.assertEqual(db.execute('SELECT count(*) FROM live WHERE created_at_us=updated_at_us').fetchone()[0], 2)
+        self.prior()
+        self.cli('--apply')
+        self.assertGreater(outdate(self.path), 2)
+        result = self.cli('--apply', '--observations', lines=[dict(
+            project_id='p', kind='task', record_id='untimed', revision=self.untimed['revision'],
+            started_at='2020-01-01T23:59:59Z', finished_at='2020-01-02T00:00:00.123456Z')])
+        self.assertEqual((result['status'], result['matched'], result['missing']), ('applied', 1, []))
 
     def test_failed_migration_is_atomic(self):
         self.prior()

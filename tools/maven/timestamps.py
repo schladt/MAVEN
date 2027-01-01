@@ -239,13 +239,11 @@ def _apply_dates(db, names, matches, version):
     # A maintenance correction is not a lifecycle event. Suspend only our own
     # update triggers inside this exclusive transaction; rollback restores DDL too.
     receipts = {'hm_requests', 'maven_intents'} & names
-    affected = {'hm_revisions'} | receipts
     if version == 1:
         _upgrade(db)
-        affected = clocks.tables(db)
     else:
         _columns(db)
-        for table in affected:
+        for table in {'hm_revisions'} | receipts:
             for event in ('guard', 'update'):
                 db.execute('DROP TRIGGER ' + clocks.quote(f'maven_{event}_{table}'))
     db.execute('''WITH events AS (SELECT key FROM json_each(?))
@@ -264,7 +262,7 @@ def _apply_dates(db, names, matches, version):
     if matches:
         db.execute('''UPDATE hm_revisions SET saved_by_us=j.value->>1 FROM json_each(?) j
                       WHERE revision=j.value->>0''', (json.dumps(matches),))
-    for table in affected:
+    for table in clocks.missing(db):
         clocks.install(db, table)
     installed = {r[0] for r in db.execute("SELECT sql FROM sqlite_schema WHERE name GLOB 'hm_*'")}
     if not _schema()[1] <= installed or clocks.missing(db) or db.execute('PRAGMA foreign_key_check').fetchone():

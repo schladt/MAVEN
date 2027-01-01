@@ -9,6 +9,7 @@ import unittest
 
 from tests.maven_keys import MemoryKeys
 from tests.test_maven_peer_transport import HOST, _connect, _port
+from tests.test_maven_timestamps import outdate
 from tools.maven import peer_identity, peer_revision, peer_routes, peer_stream, recovery, sync
 from tools.maven.store import Store
 
@@ -45,6 +46,22 @@ class SyncTest(unittest.TestCase):
         send(self.a, self.b)
         send(self.a, self.c)
         return initial
+
+    def test_peers_replicate_both_ways_after_their_outdated_triggers_are_replaced(self):
+        first = self.base_record()
+        for store in (self.a, self.b):
+            store.close()
+            self.assertTrue(outdate(store.root / 'maven.sqlite3'))
+        a, b = self.open('a'), self.open('b')
+        post = edit(a, {'title': 'From a'}, 'from-a')
+        send(a, b)
+        self.assertEqual(b.get('p', 'task', 'task')['revision'], post['revision'])
+        reply = edit(b, {'title': 'From b'}, 'from-b')
+        send(b, a)
+        self.assertEqual(a.get('p', 'task', 'task')['revision'], reply['revision'])
+        for store in (a, b):
+            self.assertIn(first['revision'], [r['revision'] for r in store.history('p', 'task', 'task')])
+            self.assertFalse(store.db.execute('SELECT 1 FROM hm_revisions WHERE created_at_us IS NULL').fetchone())
 
     def test_author_dates_survive_peer_signature_relay_and_visibility(self):
         from tools.maven import clocks, portfolio

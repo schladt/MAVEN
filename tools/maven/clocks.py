@@ -67,40 +67,48 @@ def tables(db):
 
 
 def _locator(db, table, without_rowid):
-    # WITHOUT ROWID indexes (including connector checkpoints) have a composite key.
+    # Name the table. Debian and Ubuntu build SQLite with ALLOW_ROWID_IN_VIEW, where
+    # the FROM subquery has a _rowid_ too and a bare one does not compile.
+    name = quote(table)
     if not without_rowid:
-        return '_rowid_=NEW._rowid_'
-    keys = [quote(r[1]) for r in db.execute(f'PRAGMA main.table_info({quote(table)})') if r[5]]
-    return ' AND '.join(f'{k}=NEW.{k}' for k in keys)
+        return f'{name}._rowid_=NEW._rowid_'
+    # WITHOUT ROWID indexes (including connector checkpoints) have a composite key.
+    keys = [quote(r[1]) for r in db.execute(f'PRAGMA main.table_info({name})') if r[5]]
+    return ' AND '.join(f'{name}.{k}=NEW.{k}' for k in keys)
 
 
 def _triggers(db, table, without_rowid, *, managed):
+    """Yield each trigger's quoted name and the rest of its definition."""
     name = quote(table)
     key = _locator(db, table, without_rowid)
     # TEMP triggers are private to the managed connection. Never call Python
     # from persisted DDL. The second writer sees the stamp and does nothing.
-    prefix, clock = ('TEMP ', 'maven_now_us()') if managed else ('', _SQL_NOW)
+    clock = 'maven_now_us()' if managed else _SQL_NOW
     for event, assignment, condition in (
         ('insert', f'created_at_us=c.stamp,updated_at_us=c.stamp FROM (SELECT {clock} AS stamp) c', 'created_at_us IS NULL'),
         ('update', f'updated_at_us=max({clock},coalesce(OLD.updated_at_us+1,0))', 'updated_at_us IS OLD.updated_at_us')):
-        trigger = quote(f'maven_{event}_{table}')
         when = 'WHEN NEW.updated_at_us IS OLD.updated_at_us' if event == 'update' else ''
-        sqlite3.Connection.execute(db, f'''CREATE {prefix}TRIGGER IF NOT EXISTS {trigger} AFTER {event} ON main.{name}
-            {when} BEGIN UPDATE {name} SET {assignment} WHERE {key} AND {condition}; END''')
+        yield quote(f'maven_{event}_{table}'), f'''AFTER {event} ON main.{name}
+            {when} BEGIN UPDATE {name} SET {assignment} WHERE {key} AND {condition}; END'''
     if not managed:
-        db.execute(f'''CREATE TRIGGER IF NOT EXISTS {quote('maven_create_' + table)} BEFORE INSERT ON {name}
+        yield quote(f'maven_create_{table}'), f'''BEFORE INSERT ON {name}
             WHEN NEW.created_at_us IS NOT NULL OR NEW.updated_at_us IS NOT NULL
-            BEGIN SELECT raise(ABORT,'Local timestamps are automatic'); END''')
-        db.execute(f'''CREATE TRIGGER IF NOT EXISTS {quote('maven_guard_' + table)}
-            BEFORE UPDATE OF created_at_us,updated_at_us ON {name}
+            BEGIN SELECT raise(ABORT,'Local timestamps are automatic'); END'''
+        yield quote(f'maven_guard_{table}'), f'''BEFORE UPDATE OF created_at_us,updated_at_us ON {name}
             WHEN (NEW.created_at_us IS NOT OLD.created_at_us AND
                  (OLD.created_at_us IS NOT NULL OR OLD.updated_at_us IS NOT NULL OR NEW.created_at_us IS NOT NEW.updated_at_us))
               OR (NEW.updated_at_us IS NOT OLD.updated_at_us AND
                  (typeof(NEW.updated_at_us)!='integer' OR NEW.updated_at_us<=OLD.updated_at_us))
-            BEGIN SELECT raise(ABORT,'Local timestamps are automatic'); END''')
+            BEGIN SELECT raise(ABORT,'Local timestamps are automatic'); END'''
+
+
+def _bind(db, table, without_rowid):
+    for trigger, body in _triggers(db, table, without_rowid, managed=True):
+        sqlite3.Connection.execute(db, f'CREATE TEMP TRIGGER IF NOT EXISTS {trigger} {body}')
 
 
 def install(db, table):
+    """Add the local time columns and put this release's triggers on one table. Stored times stay as they are."""
     name = quote(table)
     columns = {r[1]: r[2] for r in db.execute(f'PRAGMA main.table_info({name})')}
     for field in CLOCKS:
@@ -109,17 +117,20 @@ def install(db, table):
         elif columns[field].upper() != 'INTEGER':
             raise ValueError('Incompatible local timestamp column; restore the matching schema.')
     wr = db.execute("SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?", (table,)).fetchone()[0]
-    _triggers(db, table, wr, managed=False)
+    for trigger, body in _triggers(db, table, wr, managed=False):
+        db.execute(f'DROP TRIGGER IF EXISTS main.{trigger}')
+        db.execute(f'CREATE TRIGGER {trigger} {body}')
     if isinstance(db, Connection):
-        _triggers(db, table, wr, managed=True)
+        _bind(db, table, wr)
 
 
 def missing(db):
-    return [r[0] for r in db.execute("""SELECT name FROM pragma_table_list
-        WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*' AND name NOT IN
-        (SELECT tbl_name FROM sqlite_schema WHERE type='trigger' AND name IN
-          ('maven_insert_'||tbl_name,'maven_update_'||tbl_name,'maven_create_'||tbl_name,'maven_guard_'||tbl_name)
-          GROUP BY tbl_name HAVING count(*)=4)""")]
+    """Tables whose timestamp triggers are absent or from another release. SQLite keeps each definition as written."""
+    stored = {r[0] for r in db.execute("SELECT sql FROM main.sqlite_schema WHERE type='trigger'")}
+    found = db.execute("""SELECT name,wr FROM pragma_table_list
+        WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*'""").fetchall()
+    return [table for table, wr in found if any(f'CREATE TRIGGER {trigger} {body}' not in stored
+                                                for trigger, body in _triggers(db, table, wr, managed=False))]
 
 
 class Connection(sqlite3.Connection):
@@ -134,7 +145,7 @@ class Connection(sqlite3.Connection):
         tables = self.execute("""SELECT name,wr FROM pragma_table_list
             WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*'""").fetchall()
         for name, wr in tables:
-            _triggers(self, name, wr, managed=True)
+            _bind(self, name, wr)
         self.defer_clocks = False
 
     def executemany(self, sql, parameters):
