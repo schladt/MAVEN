@@ -327,8 +327,10 @@ function batchPanel(ctx, t, batch) {
     .when(open, el => el.child(outcomes(ctx, t, batch)));
 }
 
-const countLine = c => c && [plural(c.tasks_updated || 0, "task updated", "tasks updated"), plural(c.proposals || 0, "knowledge proposal"),
-  plural(c.conflicts || 0, "conflict"), plural(c.open_questions || 0, "open question")].join(" · ");
+// Earlier versions counted new tasks as updated ones, so their results have no separate number.
+const countLine = c => c && [c.tasks_created != null && plural(c.tasks_created, "missing task recovered", "missing tasks recovered"),
+  plural(c.tasks_updated || 0, "task updated", "tasks updated"), plural(c.proposals || 0, "knowledge proposal"),
+  plural(c.conflicts || 0, "conflict"), plural(c.open_questions || 0, "open question")].filter(Boolean).join(" · ");
 
 const coverageLine = c => c && [(CAPTURE[c.state] || [, formatHumanValue(c.state)])[1],
   c.bytes_behind > 0 && `${formatBytes(c.bytes_behind)} not read yet`,

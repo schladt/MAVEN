@@ -3677,7 +3677,7 @@ import MavenNexus from "./orig_main.js";
 import { densityMetrics, renderHealthView, setTextScale } from "./views.js";
 """ + _RECONCILE_FIXTURE + r"""
 const last = { finished_at:new Date(Date.now() - 7200000).toISOString(), device:"Mac", reviewed_through:"2026-12-29T18:00:00Z", session:session({ name:"", address:null, session_id:"01a2c986-feedbeef" }),
-  counts:{ tasks_updated:2, proposals:1, conflicts:0, open_questions:3 }, coverage:coverage("current", { withheld:2 }) };
+  counts:{ tasks_created:1, tasks_updated:2, proposals:1, conflicts:0, open_questions:3 }, coverage:coverage("current", { withheld:2 }) };
 const behind = coverage("catching_up", { bytes_behind:13002342, sessions:[
   { harness:"omp", session_id:"01a2c986-abcdef12", state:"catching_up", bytes_behind:13002342, last_captured_at:last.finished_at, duplicates_skipped:2, excluded:1, recovering_until:900,
     gaps:[{ id:"g", reason:"oversized", detail:"One record is too large to buffer.", start:10, end:90 }], reason:null },
@@ -3759,7 +3759,7 @@ export default class ReconcileScenes extends View {
         self.assertNotIn("No verified run", row)
         has("archived", "Project 5 (Archived)", "Archived projects are not reconciled.", "Reconcile all (3)")
         has("details", "Project ID: 00000001-0000-4000-8000-000000000000", "Success reviewed through: ", "Success session: Session feedbeef · OMP", "Question for you: Accept the proposal?", "2 items withheld by the sharing policy",
-            "2 tasks updated · 1 knowledge proposal · 0 conflicts · 3 open questions", "Unresolved gaps: 1", "bytes 10–90: One record is too large to buffer.", "Next step: ")
+            "Success result: 1 missing task recovered · 2 tasks updated · 1 knowledge proposal · 0 conflicts · 3 open questions", "Unresolved gaps: 1", "bytes 10–90: One record is too large to buffer.", "Next step: ")
         has("picker", "Select session", "Reconcile Twin (00000001). Choosing a session starts it now.", "Atlas lead closed. Nothing was started.",
             "Inbox Reviewer.", "New OMP", "New Antigravity")
         has("batch", "Latest batch: 6 of 8 finished", "Waiting", "Running", "Partial", "Failed", "Skipped", "Cancelled", "Not confirmed", "Completed")

@@ -121,7 +121,7 @@ Recover records exact finished terminals and preserves holds, sessions and outpu
 export default function fleet(pi) {
   const worker = process.env.MAVEN_ROLE === 'worker', hosted = /^t[0-9a-z]+$/.test(terminal || '');
   // Only a command the person types reaches this handler. Queued, relayed, quoted and replayed text never does.
-  pi.registerCommand('maven-reconcile', {description:'Review this project’s tasks, knowledge and history. In Nexus: --project NAME or --all',
+  pi.registerCommand('maven-reconcile', {description:'Review this project’s tasks, knowledge and history. In Nexus, --all covers every active project',
     async handler(args,ctx) {
       if (ctx.agent.kind !== 'main' || ctx.mode !== 'tui') return;
       const refuse = text => ctx.ui.notify(`${text} Nothing was started.`, 'warning');
@@ -181,10 +181,8 @@ export default function fleet(pi) {
       JSON.stringify({request:randomUUID(), command:`/maven-reconcile ${args || ''}`.trim()}));
     if (!live(a)) return;
     if (!result.text) {
-      const choices = (result.choices || []).map(c => `${c.title} · ${c.workspaces.join('; ') || 'no folder'} · ${c.short_id}`);
-      const reason = result.status === 'blocked' ? result.next_action :
-        'No reply from MAVEN, so the run may have started. Type /maven-reconcile again: it returns to that run, not a second one.';
-      return ctx.ui.notify([reason, ...choices].join('\n'), 'warning');
+      return ctx.ui.notify(result.status === 'blocked' ? result.next_action :
+        'No reply from MAVEN, so the run may have started. Type /maven-reconcile again: it returns to that run, not a second one.', 'warning');
     }
     registerReconcile();
     try {

@@ -225,7 +225,7 @@ def _clean(value, limit):
 
 def _title(record):
     data = record['data']
-    return _clean(data.get('title') or data.get('name') or record['id'], 200)
+    return _clean(data.get('title') or data.get('name') or data.get('topic') or record['id'], 200)
 
 
 def _link(store, address, allowed):

@@ -11,7 +11,6 @@ from uuid import uuid4
 
 from tests import test_maven_discussion
 from tests.test_maven_discussion import DiscussCase
-from tests.test_maven_nexus_scope import _project
 from tests.test_maven_peer_transport import _pair
 from tools import fleet_agy_leader, fleet_identity, fleet_reconcile, team_launch
 from tools.maven import capture, discussion, peer_hc, peer_revision, reconcile, runtime, service, sync, version_fleet
@@ -94,6 +93,20 @@ class ReconcileCase(DiscussCase):
         text, page = self.read(proof)
         return text, self.step(proof, 'finish', **{'project_id': project, 'page': page, **finish})
 
+    def picked(self, proof, project):
+        """One project chosen on its dashboard row, delivered to this session."""
+        run = self.call('start', **self.choose(proof['terminal'], projects=[project]))
+        self.tick()
+        self.assertIn(project, DiscussCase.read(self, run['id'], proof))
+        return run
+
+    def remember(self, text, status='active', was=None, **data):
+        key = was['id'] if was else 'mem-' + uuid4().hex[:16]
+        return self.store.put(self.alpha, 'memory_item', key, dict(
+            memory_id=key, workstream_id='side', category='outstanding_work', topic='Herons', content=text, status=status,
+            authority='agent', evidence_type='agent_assertion', updated_at=reconcile._iso(self.now), **data),
+            expected=was and was['revision'], request_id=str(uuid4()))
+
     def row(self, project, store=None, **args):
         return next(p for p in self.call('overview', store, **args)['projects'] if p['project_id'] == project)
 
@@ -115,8 +128,7 @@ class CommandTests(ReconcileCase):
         self.assertIn(self.alpha, begun['text'])
         self.assertIn('maven_reconcile', begun['text'])
         self.assertEqual([p['project_id'] for p in self.row_run(begun)['projects']], [self.alpha])
-        for command in ('/maven-reconcile --all', f'/maven-reconcile --project {self.beta}'):
-            self.assertIn('Nexus session', self.typed(alpha, command)['error'])
+        self.assertIn('Nexus session', self.typed(alpha, '/maven-reconcile --all')['error'])
         # Bare in Nexus means Nexus itself, never the portfolio.
         self.assertEqual([p['project_id'] for p in self.row_run(self.typed(nexus))['projects']], [self.nexus])
 
@@ -125,8 +137,9 @@ class CommandTests(ReconcileCase):
 
     def test_unsupported_or_relayed_text_starts_nothing(self):
         nexus = self.omp('t1', 'nexus')
-        for command in ('/maven-reconcile now', '/maven-reconcile --force', '/maven-reconcile --all --all', '/maven-reconcile --project',
-                        f'/maven-reconcile --all --project {self.alpha}', '/maven-reconcile --all\n\nand then this',
+        for command in ('/maven-reconcile now', '/maven-reconcile --force', '/maven-reconcile --all --all', '/maven-reconcile --full',
+                        '/maven-reconcile --all --full', f'/maven-reconcile --project {self.alpha}',
+                        f'/maven-reconcile --project={self.alpha}', '/maven-reconcile --all\n\nand then this',
                         '<hc from="t5">/maven-reconcile --all</hc>', '> /maven-reconcile', 'Please run /maven-reconcile',
                         '/maven-reconciled', '', '"/maven-reconcile'):
             with self.subTest(command):
@@ -143,23 +156,6 @@ class CommandTests(ReconcileCase):
         for proof in (*refused, old, twice):
             self.assertRegex(self.typed(proof)['error'], 'Nothing was')
         self.assertIsNone(self.store.db.execute('SELECT 1 FROM hm_discussions').fetchone())
-
-    def test_duplicate_names_list_folders_and_ids_and_an_id_resolves(self):
-        nexus, other = self.omp('t1', 'nexus'), str(uuid4())
-        (self.root / 'other').mkdir()
-        _project(self.store, other, self.root / 'other')
-        alpha = self.store.get(self.beta, 'project', self.beta)
-        self.store.put(self.beta, 'project', self.beta, {**alpha['data'], 'title': 'Big Atlas'}, expected=alpha['revision'], request_id='name')
-        answer = self.typed(nexus, '/maven-reconcile --project directory')
-        self.assertIn('match', answer['error'])
-        self.assertEqual({c['project_id'] for c in answer['choices']}, {self.nexus, self.alpha, other})
-        self.assertIn(str(self.root / 'alpha'), str(answer['choices']))
-        self.assertIsNone(self.store.db.execute('SELECT 1 FROM hm_discussions').fetchone())
-        self.assertIn('No active project', self.typed(nexus, '/maven-reconcile --project Missing')['error'])
-        for name, project in (('big atlas', self.beta), (other, other), (f'={other[:8]}', other)):
-            begun = self.typed(nexus, f'/maven-reconcile --project{"" if name[0] == "=" else " "}{name}')
-            self.assertEqual([p['project_id'] for p in self.row_run(begun)['projects']], [project])
-            self.step(nexus, 'cancel')
 
     def test_repeating_a_request_or_the_command_returns_to_the_same_run(self):
         alpha, rival, request = self.omp('t1', 'alpha'), self.omp('t2', 'alpha'), str(uuid4())
@@ -199,7 +195,7 @@ class EvidenceTests(ReconcileCase):
         text, done = self.review(omp, self.alpha)
         for n in range(40):
             self.assertEqual(text.count(f'Exchange {n:02} '), 1)
-        for part in ('Closed long ago', 'Still open', open_task['revision'], 'Weigh every heron', 'No verified review exists'):
+        for part in ('Closed long ago', 'Still open', open_task['revision'], 'Weigh every heron', 'No complete review'):
             self.assertIn(part, text)
         self.assertNotIn('RAW TOOL OUTPUT', text)
         self.assertEqual((done['status'], self.woken_sources), ('completed', [self.alpha]))
@@ -215,6 +211,69 @@ class EvidenceTests(ReconcileCase):
         for part in ('Exchange', 'Closed long ago', 'Weigh every heron'):
             self.assertNotIn(part, text)
         self.assertEqual(done['status'], 'completed')
+
+    def test_an_earlier_kind_of_review_is_no_checkpoint_but_keeps_its_date(self):
+        omp = self.omp('t1', 'alpha')
+        self.turn(self.alpha, 'I promised Ada the heron count', ago=9000)
+        self.typed(omp)
+        self.step(omp, 'next', page=0)
+        closed = self.step(omp, 'save_task', project_id=self.alpha, key='old', data={'title': 'Settled then', 'state': 'completed'})
+        self.review(omp, self.alpha)
+        last = self.row(self.alpha)['last']
+        # As the previous version left it.
+        self.store.db.execute('ALTER TABLE hm_reconciles DROP COLUMN whole')
+        self.now += 100
+        for finish, expected in ((dict(partial='Stopped'), 'partial'), ({}, 'completed')):
+            self.typed(omp)
+            self.assertEqual(self.row(self.alpha)['last'], last)
+            text, done = self.review(omp, self.alpha, **finish)
+            for part in ('I promised Ada', closed['id'], 'No complete review'):
+                self.assertIn(part, text)
+            self.assertEqual(done['status'], expected)
+            self.now += 100
+        self.assertNotEqual(self.row(self.alpha)['last'], last)
+        # Nothing new: only open work and active memory are left to check.
+        self.typed(omp)
+        text, done = self.review(omp, self.alpha)
+        self.assertNotIn('I promised Ada', text)
+        self.assertNotIn(closed['id'], text)
+        self.assertEqual((done['status'], sum(done['counts'].values())), ('completed', 0))
+
+    def test_active_memory_of_any_workstream_is_served_every_time(self):
+        omp, active = self.omp('t1', 'alpha'), self.remember('Reply to Ada about the herons')
+        for status in ('superseded', 'completed', 'abandoned', 'contradicted'):
+            self.remember(f'Was {status}', status)
+        for _ in range(2):
+            self.typed(omp)
+            text, done = self.review(omp, self.alpha)
+            self.assertEqual((text.count('Reply to Ada'), done['status']), (1, 'completed'))
+            self.assertIn('workstream side', text)
+            self.assertNotIn('Was ', text)
+            self.now += 10
+        self.remember('Reply to Ada about the herons', 'superseded', was=active)
+        self.typed(omp)
+        self.assertNotIn('Reply to Ada', self.review(omp, self.alpha)[0])
+
+    def test_a_long_message_is_served_to_its_end(self):
+        omp = self.omp('t1', 'alpha')
+        self.turn(self.alpha, 'word ' * 2000 + 'and I owe Ada a reply')
+        self.typed(omp)
+        self.assertIn('I owe Ada a reply', self.review(omp, self.alpha)[0])
+
+    def test_evidence_withheld_from_one_review_is_served_once_allowed(self):
+        omp, task, turn = self.omp('t1', 'alpha'), self.put(self.alpha, title='Hidden plan', state='completed'), self.turn(self.alpha, 'Hidden words')
+        with patch.object(discussion, '_is_model_permitted', lambda store, project, kind, key, data: key not in (task['id'], turn['id'])):
+            for _ in range(2):
+                self.typed(omp)
+                text, done = self.review(omp, self.alpha)
+                self.assertEqual(('Hidden' in text, done['status'], self.row(self.alpha)['latest']['coverage']['withheld']),
+                                 (False, 'completed', 2))
+                self.now += 10
+        for expected in (True, False):
+            self.typed(omp)
+            text, _ = self.review(omp, self.alpha)
+            self.assertEqual(('Hidden plan' in text, 'Hidden words' in text), (expected, expected))
+            self.now += 10
 
     def test_a_lost_page_is_served_again_and_skipping_one_is_refused(self):
         omp = self.omp('t1', 'alpha')
@@ -292,7 +351,7 @@ class EvidenceTests(ReconcileCase):
 class RightsTests(ReconcileCase):
     def test_writes_reach_only_the_current_project_with_ordinary_limits(self):
         nexus, task = self.omp('t1', 'nexus'), self.put(self.beta, title='Ship it')
-        self.typed(nexus, f'/maven-reconcile --project {self.beta}')
+        self.picked(nexus, self.beta)
         change = dict(project_id=self.beta, key='ship', id=task['id'], expected=task['revision'], data={'state': 'completed'})
         with self.assertRaisesRegex(ValueError, 'No project is open'):
             self.step(nexus, 'save_task', **change)
@@ -319,8 +378,58 @@ class RightsTests(ReconcileCase):
         _, page = self.read_rest(nexus)
         done = self.step(nexus, 'finish', project_id=self.beta, page=page, questions=['Retire the old fact?'], dropped=['share', 'fact'])
         self.assertEqual((done['status'], done['counts']),
-                         ('completed', dict(tasks_updated=1, proposals=1, conflicts=0, open_questions=1)))
+                         ('completed', dict(tasks_created=0, tasks_updated=1, proposals=1, conflicts=0, open_questions=1)))
         self.assertEqual(self.row(self.beta)['latest']['questions'], ['Retire the old fact?'])
+
+    def test_results_count_what_was_really_created_and_changed(self):
+        omp, task = self.omp('t1', 'alpha'), self.put(self.alpha, title='Count herons')
+        self.typed(omp)
+        self.step(omp, 'next', page=0)
+
+        def save(key, **args):
+            return self.step(omp, 'save_task', project_id=self.alpha, key=key, **args)
+
+        new = save('reply', data={'title': 'Reply to Ada'})
+        save('reply-due', id=new['id'], expected=new['revision'], data={'priority': 1})
+        same = save('same', id=task['id'], expected=task['revision'], data={'title': 'Count herons', 'priority': 3, 'owner': 'owner'})
+        done = self.step(omp, 'finish', project_id=self.alpha, page=1)
+        # The first save also filled in two defaults, which is a change. Saving the same again is not.
+        self.assertEqual((done['counts']['tasks_created'], done['counts']['tasks_updated']), (1, 1))
+        self.assertIn(f'Missing tasks recovered: 1\n- Reply to Ada [task {new["id"]}]\nTasks updated: 1\n- Count herons', done['text'])
+        self.typed(omp)
+        self.step(omp, 'next', page=0)
+        save('same', id=task['id'], expected=same['revision'], data={'title': 'Count herons'})
+        done = self.step(omp, 'finish', project_id=self.alpha, page=1)
+        self.assertEqual((done['counts']['tasks_created'], done['counts']['tasks_updated']), (0, 0))
+
+    def test_a_new_review_cannot_create_an_existing_task_again_whatever_its_state(self):
+        omp = self.omp('t1', 'alpha')
+        for state in ('completed', 'cancelled', 'open'):
+            self.put(self.alpha, title=f'Send the {state} ledger', state=state)
+        self.typed(omp)
+        self.step(omp, 'next', page=0)
+        made = self.step(omp, 'save_task', project_id=self.alpha, key='ada', data={'title': 'Reply to Ada'})
+        self.step(omp, 'finish', project_id=self.alpha, page=1, partial='Out of room')
+        self.typed(omp)
+        self.assertIn(made['id'], self.step(omp, 'next', page=0)['text'])
+        before = {r['id']: r['revision'] for r in self.store.list(self.alpha, 'task')}
+        for n, title in enumerate(('reply to  ADA', 'Send the completed ledger', 'Send the cancelled ledger', 'Send the open ledger')):
+            with self.assertRaisesRegex(ValueError, 'already has this title'):
+                self.step(omp, 'save_task', project_id=self.alpha, key=f'again-{n}', data={'title': title})
+        # An edit without the revision is refused as one, not as a second task.
+        with self.assertRaisesRegex(ValueError, 'Stale revision'):
+            self.step(omp, 'save_task', project_id=self.alpha, key='edit', id=made['id'], data={'title': 'Reply to Ada'})
+        self.assertEqual({r['id']: r['revision'] for r in self.store.list(self.alpha, 'task')}, before)
+        self.turn(self.alpha, 'The ledger was sent')
+        found = self.step(omp, 'evidence', query='ledger', kind='task')['text']
+        self.assertEqual((found.count('State: completed'), found.count('State: cancelled'), found.count('was sent')), (1, 1, 0))
+        self.assertIn('was sent', self.step(omp, 'evidence', query='ledger')['text'])
+        # Only the refused edit is unsettled, and the next review says so.
+        self.step(omp, 'finish', project_id=self.alpha, page=1, partial='Out of room')
+        self.typed(omp)
+        text = self.step(omp, 'next', page=0)['text']
+        self.assertIn(f'still needed:\n- edit: task {made["id"]}', text)
+        self.assertNotIn('again-', text)
 
     def read_rest(self, proof, page=1):
         while '[End of page' in self.step(proof, 'next', page=page)['text']:
@@ -330,7 +439,7 @@ class RightsTests(ReconcileCase):
     def test_other_sessions_never_share_the_rights(self):
         nexus = self.omp('t1', 'nexus')
         others = [self.omp('t2', 'nexus'), self.omp('t3', 'nexus', role='reviewer'), self.omp('t4', 'beta', labels={'maven_assignment': 'x'})]
-        self.typed(nexus, f'/maven-reconcile --project {self.beta}')
+        self.picked(nexus, self.beta)
         self.step(nexus, 'next', page=0)
         change = dict(project_id=self.beta, key='k', data={'title': 'Intruder'})
         for proof in others:
@@ -349,7 +458,7 @@ class RightsTests(ReconcileCase):
             omp = self.omp('t1', 'alpha')
             self.typed(omp)
             self.step(omp, 'next', page=0)
-            self.step(omp, 'save_task', project_id=self.alpha, key='probe', data={'title': 'Probe'})
+            self.step(omp, 'save_task', project_id=self.alpha, key='probe', data={'title': f'Probe {uuid4()}'})
             return omp
 
         def denied(omp, reason):
@@ -512,6 +621,38 @@ class OutcomeTests(ReconcileCase):
         self.assertEqual(sum(s[0] == 'completed' for s in states.values()), 55)
         self.assertEqual({r['project_id'] for r in self.store.list(kind='reconciliation')}, set(seen) - {seen[2]})
 
+    def test_all_covers_the_whole_history_of_each_project_once_then_what_is_new(self):
+        nexus, projects = self.omp('t1', 'nexus'), (self.alpha, self.beta, self.nexus)
+        for project in projects:
+            self.turn(project, f'Old promise in {project}', ago=9000)
+        unfinished = None
+
+        def everything():
+            self.typed(nexus, '/maven-reconcile --all')
+            seen = {}
+            for _ in projects:
+                text, page = self.read(nexus)
+                project = re.search(r'\[project ([0-9a-f-]{36})\]', text)[1]
+                seen[project] = text
+                self.step(nexus, 'finish', project_id=project, page=page, **(dict(partial='Stopped') if project == unfinished else {}))
+            self.now += 100
+            return {p for p in projects if f'Old promise in {p}' in seen[p]}, seen
+
+        everything()
+        self.store.db.execute('ALTER TABLE hm_reconciles DROP COLUMN whole')  # Those were the previous version's reviews.
+        unfinished = self.beta
+        self.assertEqual(everything()[0], set(projects))
+        self.assertEqual(self.call('overview')['batch']['state'], 'partial')
+        unfinished = None
+        self.turn(self.alpha, 'Recovered from long ago', ago=8000)
+        covered, seen = everything()
+        self.assertEqual(covered, {self.beta})
+        self.assertEqual([p for p in projects if 'Recovered from long ago' in seen[p]], [self.alpha])
+        self.assertEqual(everything()[0], set())
+        # The same checkpoint serves the other form.
+        self.typed(nexus)
+        self.assertNotIn('Old promise', self.review(nexus, self.nexus)[0])
+
     def test_restart_mid_batch_keeps_results_and_never_repeats_a_write(self):
         nexus = self.omp('t1', 'nexus')
         self.typed(nexus, '/maven-reconcile --all')
@@ -522,7 +663,9 @@ class OutcomeTests(ReconcileCase):
         saved = self.step(nexus, 'save_task', **change)
         self.store = self.open('host')  # The service restarted.
         self.tick()
-        self.assertIn(saved['revision'], self.step(nexus, 'status')['text'])
+        status = self.step(nexus, 'status')['text']
+        self.assertIn(saved['revision'], status)
+        self.assertIn('Before creating a task', status)
         self.assertTrue(self.step(nexus, 'save_task', **change)['replayed'])
         self.assertEqual(len(self.store.list(second, 'task')), 1)
         # Rights moved on with the project.
@@ -536,7 +679,7 @@ class OutcomeTests(ReconcileCase):
         self.assertEqual((states.pop(first), states.pop(second), *states.values()),
                          (('completed', 'completed'), ('partial', 'closed'), ('skipped', 'not_reached')))
         again = self.omp('t2', 'nexus')
-        self.typed(again, f'/maven-reconcile --project {second}')
+        self.picked(again, second)
         text, done = self.review(again, second)
         self.assertIn('Already saved by an unfinished review', text)
         self.assertIn(saved['revision'], text)
@@ -574,13 +717,14 @@ class OutcomeTests(ReconcileCase):
 
     def test_a_conflicted_project_stops_only_itself_and_the_batch_says_so(self):
         nexus, _ = self.omp('t1', 'nexus'), self.omp('t2', 'beta')
-        self.typed(nexus, f'/maven-reconcile --project {self.alpha}')
+        self.picked(nexus, self.alpha)
         self.step(nexus, 'next', page=0)
         self.dispute(self.beta)
         self.step(nexus, 'save_task', project_id=self.alpha, key='k', data={'title': 'Unaffected'})
         self.step(nexus, 'cancel')
         self.assertIn('t1', [s['address'] for s in self.offered(self.alpha)['sessions']])
-        self.assertIn('conflicting edits', self.typed(nexus, f'/maven-reconcile --project {self.beta}')['error'])
+        with self.assertRaisesRegex(ValueError, 'conflicting edits'):
+            self.call('start', **{**self.choose('t1', projects=[self.alpha]), 'projects': [self.beta]})
         self.assertIn('all 2 active projects', self.typed(nexus, '/maven-reconcile --all')['text'])
         for _ in range(2):
             project = re.search(r'\[project ([0-9a-f-]{36})\]', self.step(nexus, 'next', page=0)['text'])[1]
@@ -989,7 +1133,7 @@ class CallerTests(ReconcileCase):
             self.run_cli('begin', body, agy='A')
         _, sent, _ = self.run_cli('begin', body, omp='S')
         self.assertEqual(sent, [('reconcile.begin', {**body, 'harness': 'omp', 'session_id': 'S'})])
-        refused, _, _ = self.run_cli('begin', body, omp='S', answer={'error': 'No.', 'choices': [1]})
-        self.assertEqual((refused['status'], refused['next_action'], refused['choices']), ('blocked', 'No.', [1]))
+        refused, _, _ = self.run_cli('begin', body, omp='S', answer={'error': 'No.'})
+        self.assertEqual(refused, {'status': 'blocked', 'next_action': 'No.'})
         with self.assertRaisesRegex(TeamInputError, 'Repeat the same call'):
             self.run_cli('save_task', {}, omp='S', answer=ConnectionError('gone'))

@@ -52,7 +52,7 @@ def _run(args):
     except ValueError as exc:
         raise TeamInputError(str(exc)) from None
     if result.get('error'):
-        return {'status': 'blocked', 'next_action': result['error'], 'choices': result.get('choices', [])}
+        return {'status': 'blocked', 'next_action': result['error']}
     result = {'status': 'ok', **result}
     if harness == 'agy' and result.get('text'):
         print(result.pop('text'))  # Readable as is, not as one escaped JSON string.

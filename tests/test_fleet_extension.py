@@ -78,9 +78,8 @@ elif cmd == 'reconcile':
     with open('steps', 'a') as out:
         print(json.dumps([args[0], body]), file=out)
     block = '<!-- MAVEN_DISCUSSION_BEGIN delivery_id=run action=reconcile -->GUIDE<!-- MAVEN_DISCUSSION_END -->'
-    if args[0] == 'begin' and '--project' in body['command']:
-        print(json.dumps(dict(status='blocked', next_action='Two match.', choices=[
-            dict(title='Atlas', workspaces=['/w/a on mac'], short_id='aaaaaaaa'), dict(title='Atlas', workspaces=[], short_id='bbbbbbbb')])))
+    if args[0] == 'begin' and '--all' in body['command']:
+        print(json.dumps(dict(status='blocked', next_action='Use a Nexus session.')))
     elif args[0] == 'finish':
         sys.exit(1)
     else:
@@ -138,13 +137,13 @@ if (process.env.TEST_ROLE !== 'reviewer') {
   await type('--all',{...ctx,agent:{kind:'sub'}});
   await type('--all',{...ctx,mode:'rpc'});
   assert.deepEqual([steps(), sent.length, Boolean(tools.maven_reconcile)], [[], 0, false]);
-  await type('--project Atlas',ctx);
+  await type('--all',ctx);
   assert.equal(sent.length, 0);
-  assert.ok(notices.at(-1).includes('Two match.') && notices.at(-1).includes('/w/a on mac · aaaaaaaa'));
+  assert.equal(notices.at(-1), 'Use a Nexus session.');
   await type('',ctx);
   const [msg,opts] = sent[0];
   assert.deepEqual([msg.customType, msg.content.includes('GUIDE'), opts], ['maven.reconcile', true, {triggerTurn:true,deliverAs:'followUp'}]);
-  assert.deepEqual(steps().map(([a,b]) => [a,b.command]), [['begin','/maven-reconcile --project Atlas'],['begin','/maven-reconcile']]);
+  assert.deepEqual(steps().map(([a,b]) => [a,b.command]), [['begin','/maven-reconcile --all'],['begin','/maven-reconcile']]);
   const run = (params,context=ctx) => tools.maven_reconcile.execute('s',params,null,null,context);
   assert.equal((await run({action:'next',page:0})).content[0].text, 'PAGE');
   assert.deepEqual(steps().at(-1), ['next',{page:0}]);

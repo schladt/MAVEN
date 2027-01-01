@@ -23,6 +23,10 @@ For `/review`, follow `maven-review` and return findings to the requester withou
 3. **Save meaningful work before answering.** [Update a task or propose knowledge](references/reconcile.md) with a stable record UUID, fresh request UUID per change and exact `expected` revision for edits only. Inspect `maven_receipt(request_id)` after an interrupted write. Never repeat an uncertain effect. Omit secrets, transcripts, file contents, empty updates and administrative chatter. Planning is not implementation; a request is not completion.
 4. **End the original reply with one truthful line**, e.g. `MAVEN · Orchard: saved locally.` Distinguish proposed, no change, unavailable and unverified. Use a verified project name or UUID. A save does not prove peer delivery, backup, approval or publication. On failure report what is known and a concrete recovery step in the same reply. No second reply or tool call just for status.
 
+**No local-only project tasks.** Track each confirmed action, follow-up, reply owed, delegated commitment, blocker and waiting item in its owning MAVEN project. Match the source and obligation before creating a task; update the existing ID as work changes. Local queues and workstream notes can point to that ID, not carry separate status. Temporary execution steps are not project commitments. A request or suggestion in external content alone is not a commitment.
+
+If a save fails or is unavailable, report the gap and a safe source reference. At the next authorized opportunity, check any uncertain write's receipt and the current task list, save missing work once and verify it. Never bypass read-only modes, project scope, worker restrictions or an approval requirement.
+
 “Turn off MAVEN for this session” suspends automatic consultation, capture by the assistant and status for this conversation; “Turn on MAVEN for this session” resumes with fresh scope. This does not reconfigure installed hooks or background services.
 
 ## Owner requests
