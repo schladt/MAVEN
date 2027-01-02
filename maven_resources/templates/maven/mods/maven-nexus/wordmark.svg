@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 18" width="200" height="18" fill="#ffef26">
+  <title>MAVEN//NEXUS</title>
+  <path d="M0 17V1h4l5 7 5-7h4v16h-4V8l-5 7-5-7v9Z"/>
+  <path fill-rule="evenodd" d="M20 17V4l3-3h10l3 3v13h-4v-5h-8v5Zm4-9h8V5h-8Z"/>
+  <path d="M37 1h4.6L46 12l4.4-11H55l-7 16h-4Z"/>
+  <path d="M56 1h14v4H56Zm0 6h12v4h-8v2h10v4H56Z"/>
+  <path d="M72 17V1h4l9 10V1h4v16h-4L76 7v10Z"/>
+  <path fill="#ff397a" d="M91 18 97 0h5l-6 18Zm8 0 6-18h5l-6 18Z"/>
+  <path d="M112 17V1h4l9 10V1h4v16h-4l-9-10v10Z"/>
+  <path d="M131 1h14v4h-14Zm0 6h12v4h-8v2h10v4h-14Z"/>
+  <path d="M146 1h5.5l4 5 4-5h5.5l-7 8 7 8h-5.5l-4-5-4 5H146l7-8Z"/>
+  <path d="M166 1h4v12h8V1h4v13l-3 3h-10l-3-3Z"/>
+  <path d="M200 1v4h-12v2h9l3 3v4l-3 3h-13v-4h12v-2h-9l-3-3V4l3-3Z"/>
+</svg>

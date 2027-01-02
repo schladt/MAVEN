@@ -1,4 +1,4 @@
-// Refined dark charcoal & restrained cyan/teal views for MAVEN // NEXUS.
+// MAVEN // NEXUS dashboard views.
 // Supports daily work & system ops against real runtime UI contracts:
 // - Today: pinned focus (focus.save), plan & capacity, quick task start/complete/reopen, commitments
 // - Inbox: source-scoped Vault conversations, explicit sync and local decisions
@@ -333,7 +333,7 @@ function checkBox(t, id, checked, action, disabled = false) {
 function sectionHeader(t, m, title, subtitle = null, right = null) {
   return h_flex().w_full().flex_wrap().gap(6).items_center().justify_between().pb(4).border_b(1).border_color(t.border)
     .child(h_flex().max_w_full().min_w(0).gap(8).flex_wrap().items_center()
-      .child(div().max_w_full().text_size(textSize(m.head)).font_semibold().text_color(t.foreground).child(title))
+      .child(div().max_w_full().text_size(textSize(m.head)).font_semibold().text_color(t.accent).child(title))
       .when(Boolean(subtitle), el => el.child(div().max_w_full().text_size(textSize(11.5)).text_color(t.dim).child(subtitle))))
     .when(Boolean(right), el => el.child(right.max_w_full().flex_wrap()));
 }

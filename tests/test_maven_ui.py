@@ -1262,7 +1262,7 @@ with secret_consumers._installation(Path(root), instance=instance) as store:
                     nx_main_src = (base / "maven-nexus" / "main.js").read_text(encoding="utf-8")
                     nx_views_src = (base / "maven-nexus" / "views.js").read_text(encoding="utf-8")
                     (harness_dir / "shim_kit.mjs").write_text(
-                        "export class View {}\nexport function div() { return {}; }\n", encoding="utf-8"
+                        "export class View {}\nexport function div() { return {}; }\nexport { div as image };\n", encoding="utf-8"
                     )
                     (harness_dir / "shim_base.mjs").write_text(
                         """
@@ -2166,7 +2166,7 @@ export const WebSocket = {
 """,
                     encoding="utf-8",
                 )
-                (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\n", encoding="utf-8")
+                (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\nexport { div as image };\n", encoding="utf-8")
                 (js_dir / "shim_base.mjs").write_text(
                     "export function h_flex() { return {}; }\nexport function v_flex() { return {}; }\n"
                     "export const ScrollHandle = { new: () => ({scroll_to_item(){}}) }, Scrollbar = {};\nexport const Input = { new: () => ({}) };\n"
@@ -2745,7 +2745,7 @@ export const WebSocket = {
 """,
                     encoding="utf-8",
                 )
-                (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\n", encoding="utf-8")
+                (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\nexport { div as image };\n", encoding="utf-8")
                 (js_dir / "shim_base.mjs").write_text(
                     "export function h_flex() { return {}; }\nexport function v_flex() { return {}; }\n"
                     "let _shId = 0;\n"
@@ -3203,7 +3203,7 @@ export const WebSocket = {
 """,
                     encoding="utf-8",
                 )
-                (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\n", encoding="utf-8")
+                (js_dir / "shim_kit.mjs").write_text("export class View {}\nexport function div() { return {}; }\nexport { div as image };\n", encoding="utf-8")
                 (js_dir / "shim_base.mjs").write_text(
                     "export function h_flex() { return {}; }\nexport function v_flex() { return {}; }\n"
                     "export const ScrollHandle = { new: () => ({scroll_to_item(){}}) }, Scrollbar = {};\nexport const Input = { new: () => ({}) };\n"

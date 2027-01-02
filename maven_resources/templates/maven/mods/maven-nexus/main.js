@@ -2,7 +2,7 @@
 // and activity-specific workspace). Preserves ordinary Herdr spaces & native terminals.
 // Zero per-repaint exec; OS helper ui-ticket runs only on connect/reconnect.
 
-import { View, div } from "gpui-kit";
+import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   agents,
@@ -55,6 +55,16 @@ import {
 const DRAFT_STORAGE_KEY = "maven.nexus.drafts.v1";
 const SNAPSHOT_COALESCE_MS = 5000;
 const LIGHT_COALESCE_MS = 1500;
+
+function wordmark(width) {
+  return image("mods/maven-nexus/wordmark.svg").w(width).h(width * 18 / 200).flex_none();
+}
+
+function navHeading(t, label) {
+  return h_flex().min_w(0).gap(6).items_center().text_size(textSize(10.5)).font_semibold()
+    .child(div().text_color(t.ansi5).font_black().child("//"))
+    .child(div().truncate().text_color(t.muted).child(label));
+}
 
 function visibleForActivity(activity) {
   if (activity === "today") return ["plan", "calendar"];
@@ -2389,14 +2399,13 @@ export default class MavenNexus extends View {
 
   // --- Chrome & Layout Parts ---
 
-  renderTop(t, narrow) {
+  renderTop(t, narrow, width) {
     const mac = window()?.platform === "macos" && !window()?.fullscreen;
-    return h_flex().size_full().pt(10).px(narrow ? 6 : 12).items_center()
-      .justify_between()
-      .when(mac && !narrow, el => el.pl(74))
-      .when(!narrow, el => el.child(
-        div().text_size(textSize(12)).font_semibold().text_color(t.accent).truncate().child("MAVEN // NEXUS")
-      ))
+    const inset = narrow ? 6 : mac ? 78 : 14;
+    const available = width - inset - 48;
+    return h_flex().size_full().pt(8).pl(inset).pr(narrow ? 6 : 10).items_center()
+      .border_b(1).border_color(t.border).justify_between()
+      .when(!narrow && available >= 86, el => el.child(wordmark(Math.min(172, available))))
       .child(pillButton(t, "nx-sidebar-toggle", narrow ? "»" : "«", () => this.toggleSidebar(), {
         hint: narrow ? "Expand sidebar" : "Collapse sidebar",
       }));
@@ -2424,38 +2433,38 @@ export default class MavenNexus extends View {
 
     return v_flex().id("nx-nav").size_full().min_h(0).px(narrow ? 4 : 8).py(6).gap(6)
       .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
-      .when(!narrow, el => el.child(div().px(6).text_size(textSize(10.5)).font_semibold().text_color(t.dim).child("NEXUS")))
+      .when(!narrow, el => el.child(navHeading(t, "WORKSPACE").px(6)))
       .children(mainActs.map(act => {
         const isAct = active === act.id;
         return h_flex().id(`nav-${act.id}`).h(28).px(narrow ? 0 : 8).gap(8).items_center()
           .when(narrow, el => el.justify_center())
-          .rounded(6).when(isAct, el => el.bg(t.selected))
-          .text_color(isAct ? t.accent : t.muted)
+          .rounded(5).when(isAct, el => el.bg(t.selected).border_l(3).border_color(t.ansi5))
+          .text_color(isAct ? t.foreground : t.muted)
           .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
           .tooltip(act.label)
           .on_click((_e, cx) => this.setActivity(act.id, cx))
-          .child(div().text_size(textSize(12)).child(act.glyph))
+          .child(div().w(14).text_center().text_size(textSize(12)).text_color(isAct ? t.ansi5 : t.accent).child(act.glyph))
           .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(textSize(12.5)).child(act.label)));
       }))
       .when(!narrow, el => el.child(
         h_flex().id("nav-sys-toggle").h(24).px(6).mt(4).items_center().justify_between().text_size(textSize(10.5)).font_semibold().text_color(t.dim).cursor_pointer()
           .on_click((_e, cx) => { this.systemCollapsed = !this.systemCollapsed; cx.notify(); })
-          .child("SYSTEM & OPS")
+          .child(navHeading(t, "SYSTEM & OPS"))
           .child(this.systemCollapsed ? "+" : "−")
       ))
       .when(!this.systemCollapsed || narrow, el => el.children(sysActs.map(act => {
         const isAct = active === act.id;
         return h_flex().id(`nav-${act.id}`).h(26).px(narrow ? 0 : 8).gap(8).items_center()
           .when(narrow, el => el.justify_center())
-          .rounded(6).when(isAct, el => el.bg(t.selected))
-          .text_color(isAct ? t.accent : t.muted)
+          .rounded(5).when(isAct, el => el.bg(t.selected).border_l(3).border_color(t.ansi5))
+          .text_color(isAct ? t.foreground : t.muted)
           .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
           .tooltip(act.label)
           .on_click((_e, cx) => this.setActivity(act.id, cx))
-          .child(div().text_size(textSize(12)).child(act.glyph))
+          .child(div().w(14).text_center().text_size(textSize(12)).text_color(isAct ? t.ansi5 : t.accent).child(act.glyph))
           .when(!narrow, el => el.child(div().flex_1().min_w(0).truncate().text_size(textSize(12)).child(act.label)));
       })))
-      .when(!narrow, el => el.child(div().mt(6).px(6).text_size(textSize(10.5)).font_semibold().text_color(t.dim).child("SPACES")))
+      .when(!narrow, el => el.child(navHeading(t, "SPACES").mt(6).px(6)))
       .children(Array.from(byMachine, ([machine, group]) => {
         const label = machine || (window()?.platform === "macos" ? "This Mac" : "This computer");
         const foldKey = `maven.nexus.spaces.collapsed:${machine || ""}`;
@@ -2490,7 +2499,7 @@ export default class MavenNexus extends View {
       .when(!narrow, el => el.child(div().h(1).my(4).bg(t.border)))
       .when(!narrow, el => el.child(
         h_flex().px(6).items_center().justify_between()
-          .child(div().text_size(textSize(10.5)).font_semibold().text_color(t.dim).child(`AGENTS (${filteredAgents.length})`))
+          .child(navHeading(t, `AGENTS (${filteredAgents.length})`))
           .child(h_flex().gap(3).children(["all", "local", "remote"].map(f =>
             div().id(`mf-${f}`).px(4).rounded(4).text_size(textSize(10))
               .when(this.machineFilter === f, el => el.bg(t.selected))
@@ -2506,7 +2515,7 @@ export default class MavenNexus extends View {
           .on_click(() => run("agent.focus", { terminal: a.address }))
           .child(div().text_size(textSize(10)).text_color(t[a.status] ?? t.dim).child("●"))
           .child(div().flex_1().min_w(0).truncate().text_size(textSize(11.5)).child(label))
-          .child(div().text_size(textSize(10)).text_color(t.dim).child(a.status));
+          .child(div().text_size(textSize(10)).text_color(t[a.status] ?? t.dim).child(a.status));
       })));
   }
 
@@ -2585,7 +2594,7 @@ export default class MavenNexus extends View {
       .child(h_flex().min_h(40).py(5).flex_wrap().flex_none().px(m.pad).gap(6).items_center().justify_between()
         .bg(t.chrome).border_b(1).border_color(t.border)
         .child(h_flex().flex_wrap().max_w_full().min_w(0).gap(6).items_center()
-          .child(div().flex_none().text_size(textSize(12.5)).font_semibold().text_color(t.accent).child(this.compactHeader ? "NEXUS" : "MAVEN // NEXUS"))
+          .child(wordmark(this.compactHeader ? 112 : 144))
           .child(this.client.isConnected() && (!this._fresh || this._subscribed !== activity)
             ? statusBadge(t, "partial", "REFRESHING")
             : statusBadge(t, this.client.status))
@@ -2647,8 +2656,9 @@ export default class MavenNexus extends View {
       return workspace.renderWorkspace(t, this.handle, true);
     }
     const sidebar = findNode(root, "sidebar");
-    const narrow = (sidebar?.size?.px ?? 268) < 140;
-    if (this.part === "top") return this.renderTop(t, narrow);
+    const width = sidebar?.size?.px ?? 268;
+    const narrow = width < 140;
+    if (this.part === "top") return this.renderTop(t, narrow, width);
     if (this.part === "nav") return this.renderNav(t, narrow);
     if (this.part === "foot") return this.renderFooter(t, narrow);
     return this.renderWorkspace(t);

@@ -40,7 +40,9 @@ MANAGED_SINGLE_FILES = (
 )
 MANAGED_MOD_DIRS = ("mods/maven-nexus", "mods/maven-tabs", "mods/maven-files")
 OVERLAY_FILES = MANAGED_SINGLE_FILES + tuple(
-    f"mods/maven-nexus/{name}" for name in ("mod.json", "main.js", "protocol.js", "views.js", "details.js", "discuss.js", "reconcile.js", "versions.js")
+    f"mods/maven-nexus/{name}" for name in (
+        "mod.json", "main.js", "protocol.js", "views.js", "details.js", "discuss.js", "reconcile.js", "versions.js", "wordmark.svg",
+    )
 )
 # Older receipts and their backups can own this directory. Its name alone never does.
 _RETIRED_MOD = "mods/maven-companion"
